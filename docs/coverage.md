@@ -5,12 +5,11 @@ with the worst opt-in the cell offers, and how charon's operations measure
 against each system's full interface. The policy is `AGENTS.md` §18; the
 opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". Per-OS
 availability of socket families (`AF_*`) and socket types (`SOCK_*`) for
-the socket operations below is catalogued separately in
-`docs/sockets.md`. The matrix
-and the io_uring inventory are generated from `src/coverage.rs`, and the
-tests `the_matrix_in_the_docs_is_current` and
-`the_inventory_in_the_docs_is_current` fail until this file matches; on
-failure they print the text to paste between the markers.
+these operations is catalogued in [socket families](sockets.md).
+The matrix comes from `src/coverage.rs`. Inventory tests pin the io_uring,
+IoRing, RIO and kqueue tables to the corresponding Rust bindings and
+check the rendered rows. The Windows overlapped-call catalogue groups
+interfaces by subsystem and records their exposure separately.
 
 ## Reading a cell
 
@@ -285,8 +284,8 @@ without it.
 | 1 | `IORING_OP_READV` | vectored read | Public operation route | `Readv` |
 | 2 | `IORING_OP_WRITEV` | vectored write | Public operation route | `Writev` |
 | 3 | `IORING_OP_FSYNC` | flush a file | Public operation route | `FsSync` |
-| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Public operation route | `ReadFixed` |
-| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Public operation route | `WriteFixed` |
+| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | `ReadFixed` |
+| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | `WriteFixed` |
 | 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Planned operation | — |
@@ -341,8 +340,8 @@ without it.
 | 57 | `IORING_OP_LISTEN` | listen on a socket | Public operation route | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | Public operation route | `RecvZeroCopy` |
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | Internal | — |
-| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Public operation route | `ReadvFixed` |
-| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Public operation route | `WritevFixed` |
+| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Internal | `ReadvFixed` |
+| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Internal | `WritevFixed` |
 | 62 | `IORING_OP_PIPE` | create a pipe | Planned operation | — |
 <!-- uring:end -->
 
@@ -356,36 +355,47 @@ can create an `IORING_SETUP_SQE_MIXED` ring and probe the opcode.
 
 ### Windows
 
-Taken from `windows-sys` 0.61.2: the `IORING_OP_CODE` values, the
-`RIO_EXTENSION_FUNCTION_TABLE`, and every function or extension pointer
-whose signature takes an `OVERLAPPED` (found with
-`grep -E 'fn [A-Za-z0-9]+\([^)]*OVERLAPPED'` over its `src/Windows/Win32`).
-The table inventories mechanisms. Native tests verify implemented routes.
+The inventory uses `windows-sys` 0.101.0 for the `IORING_OP_CODE` values,
+`RIO_EXTENSION_FUNCTION_TABLE` and overlapped function signatures.
+Native tests verify implemented routes.
 
 Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 `SO_UPDATE_CONNECT_CONTEXT`, then applies its
 [supported options](options.md#after-creation) before success.
 
-**IoRing** (`WinIoRing`), 7 operations:
+**IoRing** (`WinIoRing`)
 
-| Operation | Kind |
+<!-- win-ioring:begin -->
+| Operation | Disposition |
 |---|---|
 | `IORING_OP_NOP` | Internal |
 | `IORING_OP_READ` | `Read` |
-| `IORING_OP_WRITE` | `Write` |
-| `IORING_OP_FLUSH` | none: blocks inside `SubmitIoRing`; `FsSync` uses the pool |
-| `IORING_OP_CANCEL` | `AsyncCancel` |
 | `IORING_OP_REGISTER_FILES` | Internal registration |
 | `IORING_OP_REGISTER_BUFFERS` | Internal registration |
+| `IORING_OP_CANCEL` | Internal cancellation (`AsyncCancel`) |
+| `IORING_OP_WRITE` | `Write` |
+| `IORING_OP_FLUSH` | Refused. Flush blocks inside `SubmitIoRing`. `FsSync` uses the pool |
+<!-- win-ioring:end -->
 
-**Registered I/O** (`WinRio`), 13 functions: `RIOSend` (`Send`),
-`RIOReceive` (`Recv`); `RIOSendEx` and `RIOReceiveEx` are planned routes for addressed
-`SendMsg` and `RecvMsg`; the driver uses seven of the other nine
-to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
-`RIOCreateRequestQueue`, `RIOCloseCompletionQueue`,
-`RIODequeueCompletion`, `RIONotify`, `RIORegisterBuffer`,
-`RIODeregisterBuffer`); `RIOResizeCompletionQueue` and
-`RIOResizeRequestQueue` are unused internal queue management calls.
+**Registered I/O** (`WinRio`)
+
+<!-- win-rio:begin -->
+| Function | Disposition |
+|---|---|
+| `RIOReceive` | `Recv` |
+| `RIOReceiveEx` | Planned `RecvMsg` route |
+| `RIOSend` | `Send` |
+| `RIOSendEx` | Planned `SendMsg` route |
+| `RIOCloseCompletionQueue` | Internal queue management |
+| `RIOCreateCompletionQueue` | Internal queue management |
+| `RIOCreateRequestQueue` | Internal queue management |
+| `RIODequeueCompletion` | Internal completion drain |
+| `RIODeregisterBuffer` | Internal registration |
+| `RIONotify` | Internal wakeup |
+| `RIORegisterBuffer` | Internal registration |
+| `RIOResizeCompletionQueue` | Unused internal queue management |
+| `RIOResizeRequestQueue` | Unused internal queue management |
+<!-- win-rio:end -->
 
 **Completion ports** (`WinIocp`): the calls in `kernel32`, `ws2_32` and
 `mswsock`, and the Winsock extension pointers.
@@ -402,7 +412,7 @@ to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
 | `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
 | `ReadDirectoryChangesW` | Planned `WatchVnode` route |
 | `PostQueuedCompletionStatus` | Internal wakeup (`MsgRing`) |
-| `CancelIoEx` | `AsyncCancel` |
+| `CancelIoEx` | Internal cancellation (`AsyncCancel`) |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
 | `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
 | `ReadFileScatter`, `WriteFileGather` | Planned vectored I/O route |
@@ -417,6 +427,7 @@ to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
 | `LPFN_DISCONNECTEX` | Planned disconnect and reuse contract |
 | `LPFN_TRANSMITPACKETS` | Planned transfer route |
 | `WSAIoctl` | Gated extension for arbitrary controls. Internal for extension discovery |
+| `WSASetSocketSecurity`, `WSAQuerySocketSecurity`, `WSASetSocketPeerTargetName`, `WSADeleteSocketPeerTargetName` | Socket security extensions require an option and privilege contract |
 | `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | Compositions of address resolution and connection |
 | `WSAProviderConfigChange` | Planned provider notification |
 | `GetAddrInfoExA`, `SetAddrInfoExA`, `SetAddrInfoExW` | `GetAddrInfoExA` duplicates the Unicode resolver route. Namespace updates need a separate contract |
@@ -425,11 +436,11 @@ to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
 Additional Windows libraries with overlapped calls require a separate
 caller contract before exposure:
 `cldapi` (cloud-file placeholders, 6), `clfsw32` (the Common Log File
-System, 14), `fltlib` (`FilterGetMessage`), `fwpuclnt` (socket security,
-4), `httpapi` (the kernel HTTP server, 17), `iphlpapi` (address and route
-change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
+System, 14), `fltlib` (`FilterGetMessage`), `httpapi` (the kernel HTTP
+server, 17), `iphlpapi` (address and route change notifications, 7),
+`ktmw32` (`GetNotificationResourceManagerAsync`), `mqrt` (Message Queuing, 3),
 `peerdist` (BranchCache, 14), `qwave` (quality of service, 4), `virtdisk`
-(virtual disks, 9), `wnvapi` (1).
+(virtual disks, 9), `winusb` (8) and `wnvapi` (1).
 
 ### kqueue
 
@@ -464,12 +475,13 @@ the driver's readiness, timer and opted-in signal paths. This inventory
 also lists filters that charon has yet to use. The Apple AIO entry records
 macOS kernel support for the filter in addition to the ABI constant.
 
+<!-- kqueue:begin -->
 | Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
 |---|---|---|---|---|---|---|
 | `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
 | `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
-| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` |
+| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on macOS and FreeBSD |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
@@ -482,6 +494,8 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
 | `EVFILT_SENDFILE` | no | yes | no | no | no | Planned transfer route |
 | `EVFILT_EMPTY` | no | yes | yes | no | no | Platform readiness extension requiring a drain contract |
+| `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |
+<!-- kqueue:end -->
 
 ### Socket families and message I/O
 

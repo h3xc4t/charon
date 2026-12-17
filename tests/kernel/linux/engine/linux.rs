@@ -135,6 +135,7 @@ fn descriptor_pair_adopts_into_io_uring_as_ordinary_descriptors() {
 fn linux_refuses_a_vnode_watch_intact() {
     use crate::op::VnodeEvents;
     each(&ALL, |engine| {
+        assert!(!engine.supports(SyscallOpKind::WatchVnode));
         let file = scratch_file();
         let op = SyscallOp::WatchVnode { target: file.as_fd().into(), events: VnodeEvents::all() };
         let rejected = engine.submit(op).expect_err("no route");
