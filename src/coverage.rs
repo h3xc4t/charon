@@ -220,6 +220,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Recv,
             K::RecvMsg,
             K::RecvMultishot,
+            K::ReadMultishot,
             K::Send,
             K::SendMsg,
             K::SendZeroCopy,
@@ -309,6 +310,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendHandles,
             K::RecvHandles,
             K::Accept,
+            K::AcceptMultishot,
+            K::RecvMultishot,
+            K::ReadMultishot,
             K::Connect,
             K::Shutdown,
             K::Timeout,
@@ -346,10 +350,12 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::Fallocate,
             K::MkdirAt,
             K::OpenAt,
+            K::Readv,
             K::RenameAt,
             K::Statx,
             K::Truncate,
             K::UnlinkAt,
+            K::Writev,
         ]));
     }
     // Default commits and decommits on the blocking pool.
@@ -419,7 +425,10 @@ const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Readv,
     SyscallOpKind::Writev,
     SyscallOpKind::Recv,
+    SyscallOpKind::RecvMultishot,
+    SyscallOpKind::ReadMultishot,
     SyscallOpKind::Accept,
+    SyscallOpKind::AcceptMultishot,
     SyscallOpKind::Connect,
     SyscallOpKind::Timeout,
 ]);
@@ -448,7 +457,14 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
     matches!(
         (kind, backend),
         (SyscallOpKind::SendZeroCopy | SyscallOpKind::RecvZeroCopy, Backend::BlockingPool)
-    ) || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
+            | (SyscallOpKind::SendZeroCopy, Backend::WinIocp)
+    ) || (matches!(
+        (kind, backend),
+        (SyscallOpKind::Splice | SyscallOpKind::Tee, Backend::BlockingPool)
+    ) && !matches!(os, Os::Linux))
+        || (matches!((kind, backend), (SyscallOpKind::CopyFileRange, Backend::BlockingPool))
+            && matches!(os, Os::Apple | Os::Windows))
+        || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::WinIocp))

@@ -88,7 +88,11 @@ const OPCODES: [(Op, Disposition, &str); 63] = [
     (Op::IORING_OP_URING_CMD, Gated(K::RawUringCmd), "driver-specific command (NVMe, sockets)"),
     (Op::IORING_OP_SEND_ZC, Operation(K::SendZeroCopy), "zero-copy send"),
     (Op::IORING_OP_SENDMSG_ZC, Operation(K::SendMsgZeroCopy), "zero-copy message send"),
-    (Op::IORING_OP_READ_MULTISHOT, PlannedRoute, "repeated reads into provided buffers"),
+    (
+        Op::IORING_OP_READ_MULTISHOT,
+        Operation(K::ReadMultishot),
+        "repeated reads into provided buffers",
+    ),
     (Op::IORING_OP_WAITID, PlannedOperation, "wait for a child process"),
     (Op::IORING_OP_FUTEX_WAIT, Withheld(K::FutexWait), "wait on a futex"),
     (Op::IORING_OP_FUTEX_WAKE, Withheld(K::FutexWake), "wake futex waiters"),

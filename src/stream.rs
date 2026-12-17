@@ -76,6 +76,8 @@ flat_enum! {
         Accept,
         /// Multishot stream receive backed by a provided buffer ring.
         Recv,
+        /// Multishot stream read on a pollable descriptor backed by a provided buffer ring.
+        Read,
     }
 }
 
@@ -251,7 +253,7 @@ impl fmt::Debug for StreamBuf<'_, '_> {
 pub enum StreamItem<'b, 'e> {
     /// A connection accepted by a multishot accept stream.
     Accept(OwnedDescriptor),
-    /// A received data chunk backed by a leased provided buffer.
+    /// A received or read data chunk backed by a leased provided buffer.
     ///
     /// On a message socket (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`) each item
     /// is one message, and an empty message is an empty buffer

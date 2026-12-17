@@ -96,8 +96,8 @@ operation's admission and routing as shown in the matrix.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
 | `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
-| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
+| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | N T1? |
+| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | N T1? |
 | `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
@@ -122,7 +122,7 @@ operation's admission and routing as shown in the matrix.
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | N | R T1? |
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
@@ -130,16 +130,17 @@ operation's admission and routing as shown in the matrix.
 | `SendMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `RecvMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
-| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
+| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | R T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
 | `SendHandles` | – | – | N | N | – | – | N | N | – | – | N T1 | – |
 | `RecvHandles` | – | – | N | N | – | – | R T1 | N | – | – | N T2 | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
-| `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
-| `Tee` | – | – | N | P | – | P | – | – | P | P | – | P |
-| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | N T1? | – | P T1? |
+| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – |
+| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | R T1? | N T1? | – | R T1? |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T1? |
@@ -163,15 +164,15 @@ operation's admission and routing as shown in the matrix.
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
-- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
+- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `Timeout`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`, `Timeout`
+- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
+- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
+- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 <!-- matrix:end -->
 
 Linux native AIO is an additional secondary route, not a primary column in
@@ -331,7 +332,7 @@ without it.
 | 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | Gated extension | `RawUringCmd` |
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | Public operation route | `SendZeroCopy` |
 | 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | Public operation route | `SendMsgZeroCopy` |
-| 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | Planned route | — |
+| 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | Public operation route | `ReadMultishot` |
 | 50 | `IORING_OP_WAITID` | wait for a child process | Planned operation | — |
 | 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Refused pending contract | `FutexWait` |
 | 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Refused pending contract | `FutexWake` |
@@ -411,13 +412,13 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `AcceptEx` (`LPFN_ACCEPTEX`) | `Accept` |
 | `ConnectEx` (`LPFN_CONNECTEX`) | `Connect` (binds a socket never bound first) |
 | `shutdown` (synchronous) | `Shutdown` |
-| `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
+| `TransmitFile` (`LPFN_TRANSMITFILE`) | Refused for `SendZeroCopy` (file-to-socket only; workstation 2-op concurrency throttle) |
 | `ReadDirectoryChangesW` | `WatchVnode` (directory watches on IOCP-associated handles) |
 | `PostQueuedCompletionStatus` | Internal wakeup |
 | `CancelIoEx` | Internal cancellation |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
 | `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
-| `ReadFileScatter`, `WriteFileGather` | Planned vectored I/O route |
+| `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
 | `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
 | `LockFileEx`, `UnlockFileEx` | Planned file lock operations |
@@ -427,7 +428,7 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |
 | `LPFN_DISCONNECTEX` | Planned disconnect and reuse contract |
-| `LPFN_TRANSMITPACKETS` | Planned transfer route |
+| `LPFN_TRANSMITPACKETS` | Refused for `SendZeroCopy` (workstation 2-op concurrency throttle; no per-buffer release contract) |
 | `WSAIoctl` | Gated extension for arbitrary controls. Internal for extension discovery |
 | `WSASetSocketSecurity`, `WSAQuerySocketSecurity`, `WSASetSocketPeerTargetName`, `WSADeleteSocketPeerTargetName` | Socket security extensions require an option and privilege contract |
 | `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | Compositions of address resolution and connection |
@@ -494,7 +495,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_VM` | yes | no | no | no | no | Platform extension requiring a VM notification contract |
 | `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
 | `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
-| `EVFILT_SENDFILE` | no | yes | no | no | no | Planned transfer route |
+| `EVFILT_SENDFILE` | no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only) |
 | `EVFILT_EMPTY` | no | yes | yes | no | no | Platform readiness extension requiring a drain contract |
 | `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |
 <!-- kqueue:end -->

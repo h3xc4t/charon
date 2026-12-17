@@ -1125,6 +1125,12 @@ impl<'env> Driver<'env> {
                 sqe.ioprio.recv_flags = IoringRecvFlags::MULTISHOT;
                 sqe.buf.buf_group = bgid;
             }
+            Request::ReadMultishot { target, bgid } => {
+                sqe.opcode = IoringOp::ReadMultishot;
+                set_target(&mut sqe, target);
+                sqe.flags |= IoringSqeFlags::BUFFER_SELECT;
+                sqe.buf.buf_group = bgid;
+            }
             Request::Connect { target, address } => {
                 let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
                     return Err(Start::Rejected(Errno::BUSY.into()));
@@ -1857,7 +1863,9 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
-        if kind == SyscallOpKind::RecvMultishot && self.pbuf_ring.is_none() {
+        if matches!(kind, SyscallOpKind::RecvMultishot | SyscallOpKind::ReadMultishot)
+            && self.pbuf_ring.is_none()
+        {
             return false;
         }
         opcode(kind).is_some_and(|op| self.opcode_supported(op))
@@ -2032,7 +2040,11 @@ impl Driver<'_> {
     ) -> Option<Event> {
         if matches!(
             cookie.kind(),
-            Some(SyscallOpKind::AcceptMultishot | SyscallOpKind::RecvMultishot)
+            Some(
+                SyscallOpKind::AcceptMultishot
+                    | SyscallOpKind::RecvMultishot
+                    | SyscallOpKind::ReadMultishot
+            )
         ) {
             let more = flags.contains(IoringCqeFlags::MORE);
             let buf_id = pbuf::cqe_buffer_id(flags);
@@ -2200,6 +2212,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Close { .. }
         | Request::Timeout { .. } => true,
@@ -2258,6 +2271,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::FsSync => Some(IoringOp::Fsync),
         K::RawUringCmd => Some(IoringOp::UringCmd),
         K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
+        K::ReadMultishot => Some(IoringOp::ReadMultishot),
         K::Send => Some(IoringOp::Send),
         K::SendMsg | K::SendHandles => Some(IoringOp::Sendmsg),
         K::RecvMsg | K::RecvHandles => Some(IoringOp::Recvmsg),
@@ -2445,6 +2459,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
@@ -2537,6 +2552,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
