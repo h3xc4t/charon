@@ -56,6 +56,26 @@ descriptors close-on-exec after `recvmsg`.
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
+## Compatibility backends
+
+The compatibility candidates below have no active driver. Their names in
+the matrix identify candidate mechanisms, independently of operation
+admission. Shipped AIO routes and their target limits appear below the matrix.
+
+| Candidate | Admission or integration constraint |
+|---|---|
+| `PosixAio` on glibc | The libc worker pool has process-wide lifetime. A signal, signalfd or `SIGEV_THREAD` notification only changes delivery, so it does not establish worker teardown. Current Linux routes use native AIO or the scoped pool. |
+| `PosixSigio` | Linux signal delivery requires process coordination and overflow recovery. Setting `O_ASYNC` and signal ownership affects aliases of the open file description. BSD and Darwin already have kqueue readiness. |
+| `DarwinDispatchIo` | Callbacks can wake the primary kqueue. The [Darwin file I/O catalogue](darwin-file-io.md) records the route's buffer and teardown requirements and the shipped kernel AIO path. |
+| `WinApc` and `WinEventWait` | APCs require alertable waits. A direct multiple-object wait is limited to 64 handles. An IOCP integration needs a tested alertable dequeue or a thread-pool event notification, respectively. |
+| `PosixPoll` and `PosixSelect` | Both scan readiness sets. A select route must reject descriptors at or above `FD_SETSIZE` before registration. |
+
+A compatibility secondary registers its wakeup with the primary when the
+platform supports it. The engine drains the secondary's completion queue
+under the [secondary wakeup protocol](architecture.md#engine-and-routing).
+The [compatibility backend draft](https://github.com/h3xc4t/charon/pull/83)
+owns driver admission and native verification.
+
 ## Executor readiness
 
 | Active backend | What wakes the readiness waiter |
