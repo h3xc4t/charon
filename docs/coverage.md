@@ -107,13 +107,22 @@ operation's admission and routing as shown in the matrix.
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
-| `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | N |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N |
+| `Close` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `WatchVnode` | – | – | P | P | – | – | N | N | – | – | P | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
@@ -288,7 +297,7 @@ without it.
 | 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | `WriteFixed` |
 | 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
-| 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Planned operation | — |
+| 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Public operation route | `SyncFileRange` |
 | 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | Public operation route | `SendMsg` |
 | 10 | `IORING_OP_RECVMSG` | receive a message | Public operation route | `RecvMsg` |
 | 11 | `IORING_OP_TIMEOUT` | timer | Public operation route | `Timeout` |
@@ -304,11 +313,11 @@ without it.
 | 21 | `IORING_OP_STATX` | file metadata | Public operation route | `Statx` |
 | 22 | `IORING_OP_READ` | read | Public operation route | `Read` |
 | 23 | `IORING_OP_WRITE` | write | Public operation route | `Write` |
-| 24 | `IORING_OP_FADVISE` | advise about file access | Planned operation | — |
+| 24 | `IORING_OP_FADVISE` | advise about file access | Public operation route | `FileAdvise` |
 | 25 | `IORING_OP_MADVISE` | advise about memory | Public operation route | `MemAdvise` |
 | 26 | `IORING_OP_SEND` | send on a socket | Public operation route | `Send` |
 | 27 | `IORING_OP_RECV` | receive on a socket | Public operation route | `Recv` |
-| 28 | `IORING_OP_OPENAT2` | open a path with resolve flags | Planned route | — |
+| 28 | `IORING_OP_OPENAT2` | open a path with resolve flags | Public operation route | `OpenAt` |
 | 29 | `IORING_OP_EPOLL_CTL` | change an epoll set | Internal | — |
 | 30 | `IORING_OP_SPLICE` | move data through a pipe | Public operation route | `Splice` |
 | 31 | `IORING_OP_PROVIDE_BUFFERS` | provide buffers for selection | Internal | — |
@@ -318,13 +327,13 @@ without it.
 | 35 | `IORING_OP_RENAMEAT` | rename a path | Public operation route | `RenameAt` |
 | 36 | `IORING_OP_UNLINKAT` | remove a path | Public operation route | `UnlinkAt` |
 | 37 | `IORING_OP_MKDIRAT` | create a directory | Public operation route | `MkdirAt` |
-| 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | Planned operation | — |
-| 39 | `IORING_OP_LINKAT` | create a hard link | Planned operation | — |
+| 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | Public operation route | `SymlinkAt` |
+| 39 | `IORING_OP_LINKAT` | create a hard link | Public operation route | `LinkAt` |
 | 40 | `IORING_OP_MSG_RING` | post to another ring | Internal | `MsgRing` |
-| 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | Planned operation | — |
-| 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | Planned operation | — |
-| 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | Planned operation | — |
-| 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | Planned operation | — |
+| 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | Public operation route | `FSetXattr` |
+| 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | Public operation route | `SetXattr` |
+| 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | Public operation route | `FGetXattr` |
+| 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | Public operation route | `GetXattr` |
 | 45 | `IORING_OP_SOCKET` | create a socket | Public operation route | `Socket` |
 | 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | Gated extension | `RawUringCmd` |
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | Public operation route | `SendZeroCopy` |
@@ -335,7 +344,7 @@ without it.
 | 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Refused pending contract | `FutexWake` |
 | 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | Planned route | — |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | Internal | — |
-| 55 | `IORING_OP_FTRUNCATE` | truncate a file | Planned operation | — |
+| 55 | `IORING_OP_FTRUNCATE` | truncate a file | Public operation route | `Truncate` |
 | 56 | `IORING_OP_BIND` | bind a socket | Public operation route | `Bind` |
 | 57 | `IORING_OP_LISTEN` | listen on a socket | Public operation route | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | Public operation route | `RecvZeroCopy` |

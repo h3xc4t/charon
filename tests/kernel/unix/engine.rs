@@ -1149,6 +1149,15 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::RawIoctl
         | Done::RawUringCmd(_)
         | Done::Fallocate
+        | Done::Truncate
+        | Done::SymlinkAt { .. }
+        | Done::LinkAt { .. }
+        | Done::FileAdvise
+        | Done::SyncFileRange
+        | Done::GetXattr { .. }
+        | Done::SetXattr { .. }
+        | Done::FGetXattr { .. }
+        | Done::FSetXattr { .. }
         | Done::Splice
         | Done::Tee
         | Done::CopyFileRange
@@ -4896,6 +4905,245 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
         engine.unregister(writer_reg).expect("unregister writer");
         engine.unregister(reader_reg).expect("unregister reader");
         engine.unregister(sock_reg).expect("unregister socket");
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises Truncate, SymlinkAt, LinkAt, xattrs, FileAdvise, SyncFileRange and OpenResolve on each primary"
+)]
+fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
+    use std::os::fd::AsFd as _;
+
+    use crate::op::{Disposition, FileAccess, FileAdvice, Symlinks, SyncRangeFlags, XattrFlags};
+    use crate::options::{OpenResolve, OpenSetup};
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    static NEXT: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+
+    let kpath = |s: &str| KernelPath::from(alloc::ffi::CString::new(s).expect("no NUL"));
+
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::Truncate));
+        assert!(engine.supports(SyscallOpKind::SymlinkAt));
+        assert!(engine.supports(SyscallOpKind::LinkAt));
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("charon-fs-parity-{}-{id}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).expect("scratch dir");
+        let dir = std::fs::File::open(&scratch.0).expect("open dir");
+        let file_path = scratch.0.join("data.bin");
+        std::fs::write(&file_path, b"0123456789abcdef").expect("write seed");
+        let file =
+            std::fs::OpenOptions::new().read(true).write(true).open(&file_path).expect("open");
+
+        // Truncate shrinks and grows the file; rejects > i64::MAX before side effects.
+        let rejected = engine
+            .submit(SyscallOp::Truncate { target: file.as_fd().into(), len: u64::MAX })
+            .expect_err("reject len > i64::MAX");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let ticket = engine
+            .submit(SyscallOp::Truncate { target: file.as_fd().into(), len: 6 })
+            .expect("submit Truncate");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::read(&file_path).expect("read truncated"), b"012345");
+
+        // SymlinkAt creates a symlink and LinkAt creates a hard link.
+        let ticket = engine
+            .submit(SyscallOp::SymlinkAt {
+                target: kpath("data.bin"),
+                dir: Some(dir.as_fd().into()),
+                link: kpath("sym"),
+            })
+            .expect("submit SymlinkAt");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(
+            std::fs::read_link(scratch.0.join("sym")).expect("readlink"),
+            std::path::PathBuf::from("data.bin")
+        );
+
+        let ticket = engine
+            .submit(SyscallOp::LinkAt {
+                old_dir: Some(dir.as_fd().into()),
+                old_path: kpath("data.bin"),
+                new_dir: Some(dir.as_fd().into()),
+                new_path: kpath("hard"),
+                symlinks: Symlinks::DoNotFollow,
+            })
+            .expect("submit LinkAt");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::read(scratch.0.join("hard")).expect("read hard"), b"012345");
+
+        // OpenResolve: on Linux enforces BENEATH & NO_SYMLINKS; on non-Linux rejects Unsupported.
+        let escape = SyscallOp::OpenAt {
+            dir: Some(dir.as_fd().into()),
+            path: kpath("../."),
+            access: FileAccess::Read,
+            disposition: Disposition::OpenExisting,
+            setup: OpenSetup::cached().with_resolve(OpenResolve::BENEATH),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let ticket = engine.submit(escape).expect("admit openat2 escape check");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
+
+            let no_sym = SyscallOp::OpenAt {
+                dir: Some(dir.as_fd().into()),
+                path: kpath("sym"),
+                access: FileAccess::Read,
+                disposition: Disposition::OpenExisting,
+                setup: OpenSetup::cached().with_resolve(OpenResolve::NO_SYMLINKS),
+            };
+            let ticket = engine.submit(no_sym).expect("admit openat2 no_symlinks");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
+
+            let inside = SyscallOp::OpenAt {
+                dir: Some(dir.as_fd().into()),
+                path: kpath("data.bin"),
+                access: FileAccess::Read,
+                disposition: Disposition::OpenExisting,
+                setup: OpenSetup::cached()
+                    .with_resolve(OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS),
+            };
+            let ticket = engine.submit(inside).expect("admit openat2 inside");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::OpenAt { file: Some(_), .. });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let rejected = engine.submit(escape).expect_err("openat2 unsupported off Linux");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        }
+
+        // FileAdvise on Linux and FreeBSD.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            assert!(engine.supports(SyscallOpKind::FileAdvise));
+            let ticket = engine
+                .submit(SyscallOp::FileAdvise {
+                    target: file.as_fd().into(),
+                    offset: 0,
+                    len: 0,
+                    advice: FileAdvice::Sequential,
+                })
+                .expect("submit FileAdvise");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        }
+
+        // SyncFileRange on Linux (distinct from durable FsSync).
+        #[cfg(target_os = "linux")]
+        {
+            assert!(engine.supports(SyscallOpKind::SyncFileRange));
+            let ticket = engine
+                .submit(SyscallOp::SyncFileRange {
+                    target: file.as_fd().into(),
+                    offset: 0,
+                    len: 6,
+                    flags: SyncRangeFlags::WRITE | SyncRangeFlags::WAIT_AFTER,
+                })
+                .expect("submit SyncFileRange");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (FileAdvice::Normal, SyncRangeFlags::WRITE);
+        }
+
+        // Path and descriptor xattrs on Linux and Apple (if tmpdir supports user xattrs).
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        {
+            assert!(engine.supports(SyscallOpKind::GetXattr));
+            assert!(engine.supports(SyscallOpKind::SetXattr));
+            assert!(engine.supports(SyscallOpKind::FGetXattr));
+            assert!(engine.supports(SyscallOpKind::FSetXattr));
+            let full_str = file_path.to_str().expect("utf8");
+            let attr_name = "user.charon_test";
+            let mut val = IoBuf::new(Heap::new(5));
+            val.fill_from(b"ferry");
+            let ticket = engine
+                .submit(SyscallOp::SetXattr {
+                    path: kpath(full_str),
+                    name: kpath(attr_name),
+                    value: val,
+                    flags: XattrFlags::Create,
+                })
+                .expect("submit SetXattr");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            if done.outcome == TerminalOutcome::Completed(0) {
+                let ticket = engine
+                    .submit(SyscallOp::GetXattr {
+                        path: kpath(full_str),
+                        name: kpath(attr_name),
+                        buf: IoBuf::new(Heap::new(16)),
+                    })
+                    .expect("submit GetXattr");
+                let done = only(engine);
+                assert_eq!(done.cookie, ticket.cookie());
+                assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+                core::assert_matches!(
+                    done.done,
+                    Done::GetXattr { ref buf, .. } if buf.as_slice() == b"ferry"
+                );
+
+                let mut val2 = IoBuf::new(Heap::new(4));
+                val2.fill_from(b"obol");
+                let ticket = engine
+                    .submit(SyscallOp::FSetXattr {
+                        target: file.as_fd().into(),
+                        name: kpath(attr_name),
+                        value: val2,
+                        flags: XattrFlags::Replace,
+                    })
+                    .expect("submit FSetXattr");
+                let done = only(engine);
+                assert_eq!(done.cookie, ticket.cookie());
+                assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+
+                let ticket = engine
+                    .submit(SyscallOp::FGetXattr {
+                        target: file.as_fd().into(),
+                        name: kpath(attr_name),
+                        buf: IoBuf::new(Heap::new(16)),
+                    })
+                    .expect("submit FGetXattr");
+                let done = only(engine);
+                assert_eq!(done.cookie, ticket.cookie());
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                core::assert_matches!(
+                    done.done,
+                    Done::FGetXattr { ref buf, .. } if buf.as_slice() == b"obol"
+                );
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        {
+            let _ = XattrFlags::Create;
+        }
     });
 }
 

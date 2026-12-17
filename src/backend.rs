@@ -267,7 +267,21 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
 
         // Namespace and metadata: only io_uring is async, everything else
         // blocks in path resolution.
-        K::OpenAt | K::Close | K::Statx | K::UnlinkAt | K::RenameAt | K::MkdirAt => URING_OR_POOL,
+        K::OpenAt
+        | K::Close
+        | K::Statx
+        | K::UnlinkAt
+        | K::RenameAt
+        | K::MkdirAt
+        | K::Truncate
+        | K::SymlinkAt
+        | K::LinkAt
+        | K::FileAdvise
+        | K::SyncFileRange
+        | K::GetXattr
+        | K::SetXattr
+        | K::FGetXattr
+        | K::FSetXattr => URING_OR_POOL,
         K::WatchVnode => B::LINUX_IO_URING
             .union(B::LINUX_EPOLL) // inotify / fanotify fd
             .union(B::WIN_IOCP) // ReadDirectoryChangesW
