@@ -701,10 +701,6 @@ mod tests;
 mod uring_inventory;
 
 #[cfg(all(test, windows))]
-#[expect(
-    clippy::expect_used,
-    reason = "test code; `allow-expect-in-tests` does not see this module's cfg"
-)]
 #[path = "../tests/unit/windows/coverage/inventory.rs"]
 mod windows_inventory;
 
