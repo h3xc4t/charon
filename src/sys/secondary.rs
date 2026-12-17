@@ -250,7 +250,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as holding a valid registration for this resource.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux", posix_aio)),
+        not(any(test, kani, target_os = "linux", posix_aio, windows)),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_registered(&mut self, backend: Backend) {
@@ -261,7 +261,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as having declined registration (capability loss).
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux", posix_aio)),
+        not(any(test, kani, target_os = "linux", posix_aio, windows)),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_declined(&mut self, backend: Backend) {
@@ -272,7 +272,7 @@ impl RegistrationNamespace {
 
     /// Clears registration state for `backend` after unregistration.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux", posix_aio)),
+        not(any(test, kani, target_os = "linux", posix_aio, windows)),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn clear(&mut self, backend: Backend) {
@@ -283,7 +283,7 @@ impl RegistrationNamespace {
 
     /// Whether `backend` holds an active registration for this resource.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux", posix_aio)),
+        not(any(test, kani, target_os = "linux", posix_aio, windows)),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) const fn is_registered(self, backend: Backend) -> bool {
@@ -413,7 +413,7 @@ impl<const CAP: usize> ActiveRegistry<CAP> {
     }
 }
 
-#[cfg(any(target_os = "linux", posix_aio))]
+#[cfg(any(target_os = "linux", posix_aio, windows))]
 use super::Driver as _;
 use super::{Event, Notifier, Primary, Request, Start, Wait};
 use crate::engine::Config;
@@ -454,6 +454,8 @@ pub(crate) enum DriverEntry<'env> {
     Libaio(Box<super::libaio::Driver<'env>>),
     #[cfg(posix_aio)]
     PosixAio(Box<super::posix_aio::Driver<'env>>),
+    #[cfg(windows)]
+    IoRing(Box<super::ioring::Driver<'env>>),
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
@@ -468,6 +470,8 @@ impl DriverEntry<'_> {
             Self::Libaio(_) => Some(Backend::LinuxLibaio),
             #[cfg(posix_aio)]
             Self::PosixAio(_) => Some(super::posix_aio::BACKEND),
+            #[cfg(windows)]
+            Self::IoRing(_) => Some(Backend::WinIoRing),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
@@ -482,6 +486,8 @@ impl DriverEntry<'_> {
             Self::Libaio(driver) => driver.supports(kind),
             #[cfg(posix_aio)]
             Self::PosixAio(driver) => driver.supports(kind),
+            #[cfg(windows)]
+            Self::IoRing(driver) => driver.supports(kind),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
@@ -502,6 +508,8 @@ impl DriverEntry<'_> {
             Self::Libaio(driver) => driver.start(cookie, request),
             #[cfg(posix_aio)]
             Self::PosixAio(driver) => driver.start(cookie, request),
+            #[cfg(windows)]
+            Self::IoRing(driver) => driver.start(cookie, request),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
@@ -516,6 +524,8 @@ impl DriverEntry<'_> {
             Self::Libaio(driver) => driver.cancel(cookie),
             #[cfg(posix_aio)]
             Self::PosixAio(driver) => driver.cancel(cookie),
+            #[cfg(windows)]
+            Self::IoRing(driver) => driver.cancel(cookie),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
@@ -530,6 +540,8 @@ impl DriverEntry<'_> {
             Self::Libaio(driver) => driver.poll(out, Wait::No),
             #[cfg(posix_aio)]
             Self::PosixAio(driver) => driver.poll(out, Wait::No),
+            #[cfg(windows)]
+            Self::IoRing(driver) => driver.poll(out, Wait::No),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
@@ -549,6 +561,8 @@ impl DriverEntry<'_> {
             Self::Libaio(_) => 0,
             #[cfg(posix_aio)]
             Self::PosixAio(_) => 0,
+            #[cfg(windows)]
+            Self::IoRing(_) => 0,
         }
     }
 }
@@ -658,6 +672,8 @@ impl<'env> Drivers<'env> {
         let mut primary = Primary::open(config, capacity, notifier, pcb);
         #[cfg(any(target_os = "linux", posix_aio))]
         let has_primary = primary.backend().is_some();
+        #[cfg(windows)]
+        let primary_is_port = primary.backend().is_some() && matches!(notifier, Notifier::Port(_));
         #[cfg(target_os = "linux")]
         let libaio_capacity =
             primary.capacity().map_or(capacity, |cap| capacity.min(crate::num::usize_from(cap)));
@@ -693,6 +709,15 @@ impl<'env> Drivers<'env> {
         {
             registered
                 .push(DriverEntry::PosixAio(Box::new(driver)))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+        }
+        #[cfg(windows)]
+        if primary_is_port
+            && config.backends.contains(Backend::WinIoRing.mask())
+            && let Ok(driver) = super::ioring::Driver::new(capacity, notifier)
+        {
+            registered
+                .push(DriverEntry::IoRing(Box::new(driver)))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
@@ -754,6 +779,7 @@ impl<'env> Drivers<'env> {
         &mut self,
         descriptor: &OwnedDescriptor,
         direct: Option<crate::direct::DirectAlign>,
+        attachment: super::Attachment,
         ns: &mut RegistrationNamespace,
     ) {
         for driver in self.secondaries_mut() {
@@ -765,11 +791,15 @@ impl<'env> Drivers<'env> {
             if let DriverEntry::PosixAio(_) = driver {
                 super::posix_aio::Driver::register_file(descriptor, ns);
             }
+            #[cfg(windows)]
+            if let DriverEntry::IoRing(_) = driver {
+                super::ioring::Driver::register_file(descriptor, attachment, ns);
+            }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.register_file(descriptor, ns);
             }
-            let _ = (driver, descriptor, direct, &ns);
+            let _ = (driver, descriptor, direct, attachment, &ns);
         }
     }
 
@@ -786,6 +816,10 @@ impl<'env> Drivers<'env> {
             #[cfg(posix_aio)]
             if let DriverEntry::PosixAio(_) = driver {
                 super::posix_aio::Driver::unregister_file(ns);
+            }
+            #[cfg(windows)]
+            if let DriverEntry::IoRing(_) = driver {
+                super::ioring::Driver::unregister_file(ns);
             }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {

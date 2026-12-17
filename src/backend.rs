@@ -248,8 +248,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // libaio only works for O_DIRECT, so it appears only here.
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
         K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
+        // An IoRing flush finishes inside `SubmitIoRing`, blocking the
+        // submitting thread, so IoRing has no usable route.
         K::FsSync => B::LINUX_IO_URING
-            .union(B::WIN_IORING)
             .union(B::WIN_IOCP)
             .union(B::DARWIN_POSIX_AIO)
             .union(B::BSD_KERNEL_AIO)

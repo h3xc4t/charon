@@ -280,6 +280,12 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::FsSync,
             K::AsyncCancel,
         ]),
+        // Positioned transfers on overlapped disk files registered without
+        // completion-port association. A flush blocks inside `SubmitIoRing`,
+        // so `FsSync` stays with the pool.
+        (Backend::WinIoRing, Os::Windows) => {
+            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        }
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -396,6 +402,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_EPOLL)
     .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
+    .union(BackendMask::WIN_IORING)
     .union(BackendMask::DARWIN_KQUEUE)
     .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)

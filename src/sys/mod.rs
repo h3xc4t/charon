@@ -46,6 +46,8 @@ pub(crate) mod fcntl;
 mod handle_wire;
 #[cfg(windows)]
 pub(crate) mod iocp;
+#[cfg(windows)]
+pub(crate) mod ioring;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
 #[cfg(target_os = "linux")]

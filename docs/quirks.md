@@ -127,6 +127,34 @@ only; the same test file runs natively on macOS once the
 [native checklist](native-kernel-verification.md) item is done. See
 [XNU `kern_aio.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_aio.c).
 
+## Windows IoRing
+
+The `WinIoRing` secondary loads the IoRing API at engine startup
+(`api-ms-win-core-ioring-l1-1-0.dll` from `System32`, with `kernel32` for
+`BuildIoRingWriteFile`), so the binary still loads on Windows without it;
+there the probe fails and IOCP keeps every route. The ring's completion
+event wakes the engine through a thread-pool wait that posts the IOCP
+primary's ordinary wakeup packet.
+
+Windows Server 2025 (build 26100, IoRing version 4) showed three
+conflicts with the IOCP route:
+
+| Behaviour | Effect | Default | Alternative |
+|---|---|---|---|
+| A read or write on a handle associated with a completion port fails with `E_INVALIDARG` (`0x80070057`), also through `IORING_REF_REGISTERED` | IoRing cannot serve a file IOCP serves | `register` associates; IoRing declines | `Engine::register_for_ioring` leaves an overlapped disk file unassociated: IoRing takes its positioned transfers, the pool every other kind |
+| A flush runs to completion inside `SubmitIoRing` (400–600 ms with 512 MiB dirty) | Submitting would block the engine thread | `FsSync` never uses IoRing | none |
+| On a synchronous handle, reads complete inside `SubmitIoRing` | Same | `register_for_ioring` registers it normally | none |
+
+The opt-in keeps P1–P10: the pool runs the opted-in file's other kinds
+with an `OVERLAPPED` and an event it waits on. The file loses the IOCP
+routes for those kinds, `ReadvDirect` and `WritevDirect` included. A
+parcel adopted by another engine is associated there again. On the
+emulated disk tested, an IoRing write returned from `SubmitIoRing` about
+as late as an overlapped `WriteFile` finished (1 to 256 MiB), so charon
+claims no speed-up. `tests/kernel/windows/engine/ioring.rs` covers
+transfers, EOF, the pool's share, ordinary registration, declines,
+cancellation, teardown and a task waiting in `Readiness`.
+
 ## Q1: a zero-copy send's buffer is released by the peer
 
 The io_uring result may precede the notification that releases the buffer.
