@@ -184,7 +184,7 @@ impl BackendMask {
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
         } else if cfg!(windows) {
-            Self::WIN_IOCP
+            Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO)
         } else {
             Self::empty()
         };

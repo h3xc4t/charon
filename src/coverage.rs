@@ -286,6 +286,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::WinIoRing, Os::Windows) => {
             KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::AsyncCancel])
         }
+        // `Send` and `Recv` from registered slabs on TCP sockets registered
+        // with `register_for_rio`, which refuse ordinary transfers.
+        (Backend::WinRio, Os::Windows) => KindSet::of(&[K::Send, K::Recv]),
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -403,6 +406,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::WIN_IORING)
+    .union(BackendMask::WIN_RIO)
     .union(BackendMask::DARWIN_KQUEUE)
     .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)

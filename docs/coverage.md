@@ -141,7 +141,6 @@ operation's admission and routing as shown in the matrix.
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
@@ -189,6 +188,17 @@ unassociated: IOCP declines it and the pool serves its other kinds,
 synchronous handles, other file types and engines whose IoRing probe
 fails keep the IOCP routes. Native runs cover Windows Server 2025
 (build 26100, IoRing version 4).
+
+Windows Registered I/O is a secondary beside the IOCP primary, for TCP
+sockets created with `WSA_FLAG_REGISTERED_IO` and registered with
+`Engine::register_for_rio`. `WinRio` runs `Send` and `Recv` whose
+buffers lie in a slab registered with `Engine::register_slab`. Such a
+socket refuses ordinary transfers, so the engine routes its `Connect`,
+`Shutdown`, `SetOption` and `Bind` to IOCP and `Inline` and refuses every
+other kind, `RecvMultishot` and receive streams included, before any
+syscall. RIO cannot cancel a request, so cancelling closes the socket
+([RIO](quirks.md#windows-rio)). Other sockets keep the IOCP routes.
+Native runs cover Windows Server 2025 (build 26100).
 
 The [Darwin file I/O reference](darwin-file-io.md) records the planned
 vectored, grouped and signal-based routes for older macOS.
@@ -339,14 +349,14 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `IORING_OP_REGISTER_FILES` | no kind yet (registration) |
 | `IORING_OP_REGISTER_BUFFERS` | no kind yet (registration) |
 
-**Registered I/O** (`WinRio`, no driver yet), 13 functions: `RIOSend`
-(`Send`), `RIOReceive` (`Recv`); `RIOSendEx` and `RIOReceiveEx` (addresses
-and control data) have no kind yet; the other nine set up and drain
-queues and buffers (`RIOCreateCompletionQueue`, `RIOCreateRequestQueue`,
-`RIOResizeCompletionQueue`, `RIOResizeRequestQueue`,
-`RIOCloseCompletionQueue`, `RIODequeueCompletion`, `RIONotify`,
-`RIORegisterBuffer`, `RIODeregisterBuffer`): machinery a driver would use,
-not operations.
+**Registered I/O** (`WinRio`), 13 functions: `RIOSend` (`Send`),
+`RIOReceive` (`Recv`); `RIOSendEx` and `RIOReceiveEx` (addresses and
+control data) have no kind yet; the driver uses seven of the other nine
+to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
+`RIOCreateRequestQueue`, `RIOCloseCompletionQueue`,
+`RIODequeueCompletion`, `RIONotify`, `RIORegisterBuffer`,
+`RIODeregisterBuffer`); `RIOResizeCompletionQueue` and
+`RIOResizeRequestQueue` are unused.
 
 **Completion ports** (`WinIocp`): the calls in `kernel32`, `ws2_32` and
 `mswsock`, and the Winsock extension pointers.

@@ -456,6 +456,8 @@ pub(crate) enum DriverEntry<'env> {
     PosixAio(Box<super::posix_aio::Driver<'env>>),
     #[cfg(windows)]
     IoRing(Box<super::ioring::Driver<'env>>),
+    #[cfg(windows)]
+    Rio(Box<super::rio::Driver<'env>>),
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
@@ -472,6 +474,8 @@ impl DriverEntry<'_> {
             Self::PosixAio(_) => Some(super::posix_aio::BACKEND),
             #[cfg(windows)]
             Self::IoRing(_) => Some(Backend::WinIoRing),
+            #[cfg(windows)]
+            Self::Rio(_) => Some(Backend::WinRio),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
@@ -488,6 +492,8 @@ impl DriverEntry<'_> {
             Self::PosixAio(driver) => driver.supports(kind),
             #[cfg(windows)]
             Self::IoRing(driver) => driver.supports(kind),
+            #[cfg(windows)]
+            Self::Rio(driver) => driver.supports(kind),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
@@ -510,6 +516,8 @@ impl DriverEntry<'_> {
             Self::PosixAio(driver) => driver.start(cookie, request),
             #[cfg(windows)]
             Self::IoRing(driver) => driver.start(cookie, request),
+            #[cfg(windows)]
+            Self::Rio(driver) => driver.start(cookie, request),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
@@ -526,6 +534,8 @@ impl DriverEntry<'_> {
             Self::PosixAio(driver) => driver.cancel(cookie),
             #[cfg(windows)]
             Self::IoRing(driver) => driver.cancel(cookie),
+            #[cfg(windows)]
+            Self::Rio(driver) => driver.cancel(cookie),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
@@ -542,6 +552,8 @@ impl DriverEntry<'_> {
             Self::PosixAio(driver) => driver.poll(out, Wait::No),
             #[cfg(windows)]
             Self::IoRing(driver) => driver.poll(out, Wait::No),
+            #[cfg(windows)]
+            Self::Rio(driver) => driver.poll(out, Wait::No),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
@@ -562,7 +574,7 @@ impl DriverEntry<'_> {
             #[cfg(posix_aio)]
             Self::PosixAio(_) => 0,
             #[cfg(windows)]
-            Self::IoRing(_) => 0,
+            Self::IoRing(_) | Self::Rio(_) => 0,
         }
     }
 }
@@ -720,6 +732,17 @@ impl<'env> Drivers<'env> {
                 .push(DriverEntry::IoRing(Box::new(driver)))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
+        #[cfg(windows)]
+        if primary_is_port
+            && config.backends.contains(Backend::WinRio.mask())
+            && let Notifier::Port(port) = notifier
+            && let Ok(driver) =
+                super::rio::Driver::new(capacity, config.registered_buffers, port, pcb.winsock())
+        {
+            registered
+                .push(DriverEntry::Rio(Box::new(driver)))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+        }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
     }
 
@@ -765,6 +788,14 @@ impl<'env> Drivers<'env> {
 
     pub(crate) fn secondary_mut(&mut self, backend: Backend) -> Option<&mut DriverEntry<'env>> {
         self.secondaries_mut().find(|driver| driver.secondary_backend() == Some(backend))
+    }
+
+    /// The RIO driver, if this engine runs one.
+    #[cfg(windows)]
+    pub(crate) fn rio_mut(&mut self) -> Option<&mut super::rio::Driver<'env>> {
+        self.secondaries_mut().find_map(|driver| {
+            if let DriverEntry::Rio(driver) = driver { Some(&mut **driver) } else { None }
+        })
     }
 
     pub(crate) fn has_secondary(&self, backend: Backend) -> bool {

@@ -63,6 +63,8 @@ pub(crate) mod pbuf;
 pub(crate) mod posix_aio;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
+#[cfg(windows)]
+pub(crate) mod rio;
 pub(crate) mod secondary;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
@@ -529,6 +531,12 @@ pub(crate) enum Attachment {
     /// association outlives the registration.
     #[cfg(windows)]
     Associated,
+    /// Associated with this engine's completion port, which serves only
+    /// its `Connect` and `Shutdown`, and with this RIO request queue, which
+    /// serves its `Send` and `Recv`. The queue lives as long as the socket,
+    /// so the engine closes the socket rather than give it back.
+    #[cfg(windows)]
+    Rio(windows_sys::Win32::Networking::WinSock::RIO_RQ),
     /// At this index of the io_uring fixed-file table, which holds its own
     /// reference to the file. Never negative: it goes in the entry's `fd`.
     #[cfg(target_os = "linux")]
@@ -1658,6 +1666,14 @@ impl<'env> Primary<'env> {
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes()))
+            }
+            // An IoRing or RIO secondary alone also creates the port; both
+            // need the IOCP primary.
+            #[cfg(windows)]
+            Notifier::Port(_)
+                if !config.backends.contains(crate::backend::BackendMask::WIN_IOCP) =>
+            {
+                Self::None
             }
             #[cfg(windows)]
             Notifier::Port(port) => {

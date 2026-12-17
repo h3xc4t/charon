@@ -271,7 +271,10 @@ impl<T> BySlot<T> {
     /// reference one of its values.
     #[cfg_attr(
         not(any(target_os = "linux", posix_aio, windows)),
-        expect(dead_code, reason = "only kernel AIO and IoRing drivers need to leak active slots")
+        expect(
+            dead_code,
+            reason = "only kernel AIO, IoRing and RIO drivers need to leak active slots"
+        )
     )]
     pub(crate) fn leak(&mut self) {
         let entries = core::mem::replace(&mut self.entries, Vec::new().into_boxed_slice());
