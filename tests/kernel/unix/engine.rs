@@ -1399,8 +1399,8 @@ fn a_refused_connect_fails() {
             .expect("address")
             .try_into()
             .expect("an internet address");
-        // XNU and OpenBSD can time out while the bound socket owns the port.
-        #[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
+        // XNU, NetBSD and OpenBSD can time out while the bound socket owns the port.
+        #[cfg(any(target_vendor = "apple", target_os = "netbsd", target_os = "openbsd"))]
         drop(held);
         let client = new_socket(engine);
         let _connect = engine
