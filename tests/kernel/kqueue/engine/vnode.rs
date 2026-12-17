@@ -1,5 +1,5 @@
-//! `WatchVnode` on macOS and FreeBSD kqueue (`EVFILT_VNODE`), on the
-//! file system `TMPDIR` names.
+//! `WatchVnode` on kqueue (`EVFILT_VNODE`), on the file system `TMPDIR`
+//! names.
 
 use super::*;
 

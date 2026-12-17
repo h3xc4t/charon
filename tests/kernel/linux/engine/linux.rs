@@ -129,16 +129,70 @@ fn descriptor_pair_adopts_into_io_uring_as_ordinary_descriptors() {
     .expect("io_uring engine");
 }
 
-/// Linux has no vnode watch yet: every primary refuses it intact.
+/// Linux routes `WatchVnode` through `inotify(7)` on both `io_uring` and `epoll`,
+/// supporting write/extend/delete/rename events, competing watches with cancellation
+/// isolation, and intact refusal on pool-only or non-vnode descriptors.
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_refuses_a_vnode_watch_intact() {
+fn linux_vnode_watch_routes_through_inotify_on_both_primaries() {
+    use std::io::Write as _;
+
     use crate::op::VnodeEvents;
-    each(&ALL, |engine| {
+
+    each(&[URING, EPOLL], |engine| {
+        assert!(engine.supports(SyscallOpKind::WatchVnode));
+
+        // Sockets have no vnode: refused intact with InvalidInput.
+        let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let rejected = engine
+            .submit(SyscallOp::WatchVnode {
+                target: sock.as_fd().into(),
+                events: VnodeEvents::WRITE,
+            })
+            .expect_err("socket has no vnode");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        // Two competing watches on the same file: cancelling one leaves the other active.
+        let dir = std::env::temp_dir().join(format!("charon-inotify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("watched.txt");
+        std::fs::write(&path, b"seed").expect("seed");
+        let mut file =
+            std::fs::OpenOptions::new().read(true).write(true).open(&path).expect("open");
+
+        let keep = engine
+            .submit(SyscallOp::WatchVnode {
+                target: file.as_fd().into(),
+                events: VnodeEvents::WRITE | VnodeEvents::EXTEND,
+            })
+            .expect("submit keep watch");
+        let drop_watch = engine
+            .submit(SyscallOp::WatchVnode {
+                target: file.as_fd().into(),
+                events: VnodeEvents::ATTRIB,
+            })
+            .expect("submit canceled watch");
+
+        let canceling = engine.cancel(drop_watch);
+        let canceled = only(engine);
+        assert_eq!(canceled.cookie, canceling.cookie());
+        assert_eq!(canceled.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+
+        file.write_all(b"more-bytes").expect("extend file");
+        let done = only(engine);
+        assert_eq!(done.cookie, keep.cookie());
+        core::assert_matches!(
+            done.done,
+            Done::WatchVnode(Some(ev)) if ev.contains(VnodeEvents::WRITE) && ev.contains(VnodeEvents::EXTEND)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    });
+
+    each(&[POOL], |engine| {
         assert!(!engine.supports(SyscallOpKind::WatchVnode));
         let file = scratch_file();
         let op = SyscallOp::WatchVnode { target: file.as_fd().into(), events: VnodeEvents::all() };
-        let rejected = engine.submit(op).expect_err("no route");
+        let rejected = engine.submit(op).expect_err("no route on pool-only");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         core::assert_matches!(rejected.op, SyscallOp::WatchVnode { events, .. } if events.is_all());
     });

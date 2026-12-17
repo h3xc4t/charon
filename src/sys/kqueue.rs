@@ -623,12 +623,6 @@ impl DriverTrait for Driver<'_> {
         if kind == SyscallOpKind::RecvHandles {
             return cfg!(any(target_os = "freebsd", darwin_msg_nosignal));
         }
-        // Other kqueue targets have no native verification for this route.
-        if kind == SyscallOpKind::WatchVnode
-            && !cfg!(any(target_os = "freebsd", target_os = "macos"))
-        {
-            return false;
-        }
         // The BSD table counts signal waits native, but OpenBSD has no
         // `sigtimedwait`; the driver decides.
         if kind == SyscallOpKind::SignalWait {

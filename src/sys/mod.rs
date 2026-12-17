@@ -44,6 +44,8 @@ pub(crate) mod epoll;
 pub(crate) mod fcntl;
 #[cfg(any(windows, kani))]
 mod handle_wire;
+#[cfg(target_os = "linux")]
+pub(crate) mod inotify;
 #[cfg(windows)]
 pub(crate) mod iocp;
 #[cfg(windows)]
@@ -832,7 +834,10 @@ pub(crate) enum Request<'a> {
     },
     WatchVnode {
         target: Target<'a>,
-        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue watches vnodes"))]
+        #[cfg_attr(
+            not(any(kqueue, target_os = "linux", windows)),
+            expect(dead_code, reason = "no vnode watch on this target")
+        )]
         events: crate::op::VnodeEvents,
     },
     OpenAt {

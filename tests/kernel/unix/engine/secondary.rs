@@ -66,6 +66,8 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
             .expect("prototype secondary");
         assert!(engine.active_backends().contains(PROTOTYPE.mask()));
         assert!(engine.supports(SyscallOpKind::WatchVnode));
+        #[cfg(target_os = "linux")]
+        engine.decline_on_linux_primary(SyscallOpKind::WatchVnode);
 
         let file = scratch_file();
         let file_reg = engine.register_as::<Seekable>(file).expect("register file");
@@ -287,6 +289,8 @@ fn secondary_scope_teardown_cancels_and_drains_both_drivers() {
                 decline_fd: None,
             })
             .expect("prototype secondary");
+        #[cfg(target_os = "linux")]
+        engine.decline_on_linux_primary(SyscallOpKind::WatchVnode);
         let file = scratch_file();
         let file_reg = engine.register_as::<Seekable>(file).expect("register file");
         let _w1 = engine
@@ -329,6 +333,8 @@ fn secondary_graph_node_holds_its_descriptor_until_completion() {
                 decline_fd: None,
             })
             .expect("prototype secondary");
+        #[cfg(target_os = "linux")]
+        engine.decline_on_linux_primary(SyscallOpKind::WatchVnode);
         let file_reg = engine.register_as::<Seekable>(scratch_file()).expect("register file");
         let graph = OpGraph::build(|graph| {
             graph.add(
@@ -409,6 +415,8 @@ fn adopted_descriptor_keeps_the_secondary_decline() {
                 decline_fd: Some(raw),
             })
             .expect("prototype secondary");
+        #[cfg(target_os = "linux")]
+        engine.decline_on_linux_primary(SyscallOpKind::WatchVnode);
         let registered = engine.register_as::<Seekable>(file).expect("register file");
         let parcel = engine.detach(&PCB, registered).expect("detach");
         let adopted = engine.adopt(parcel).map_err(|(error, _)| error).expect("adopt");
@@ -419,7 +427,7 @@ fn adopted_descriptor_keeps_the_secondary_decline() {
             0,
             "declined descriptor must skip the secondary"
         );
-        // Linux primaries decline WatchVnode; kqueue watches it.
+        // Linux primaries were told to decline WatchVnode above; kqueue watches it.
         if let Ok(ticket) = submitted {
             let _cancel = engine.cancel(ticket);
             let _ = engine.wait().expect("wait").expect("cancel completion");
@@ -494,6 +502,8 @@ fn registered_and_bridged_secondaries_share_one_wait_target() {
                 })
                 .expect("direct backend");
             let file = engine.register_as::<Seekable>(scratch_file()).expect("file");
+            #[cfg(target_os = "linux")]
+            engine.decline_on_linux_primary(SyscallOpKind::WatchVnode);
             let watch = engine
                 .submit(SyscallOp::WatchVnode { target: file.into(), events: VnodeEvents::WRITE })
                 .expect("watch");

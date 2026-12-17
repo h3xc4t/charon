@@ -2299,3 +2299,76 @@ fn windows_open_stat_unlink_rename_and_fallocate_routes() {
         assert!(!sub.exists());
     });
 }
+
+#[test]
+fn windows_watch_vnode_monitors_directory_changes_and_cancels() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    };
+
+    use crate::op::VnodeEvents;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    each(&[IOCP], |engine| {
+        assert!(engine.supports(SyscallOpKind::WatchVnode));
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch(ntfs().join(format!("charon-watch-{}-{unique}", std::process::id())));
+        std::fs::create_dir_all(&scratch.0).expect("watch dir");
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+            .open(&scratch.0)
+            .expect("open overlapped dir");
+        let reg = engine.register(dir).expect("register dir");
+
+        // Unsupported event bits are rejected intact before arming.
+        let rejected = engine
+            .submit(SyscallOp::WatchVnode { target: reg.id().into(), events: VnodeEvents::DELETE })
+            .expect_err("DELETE unsupported on ReadDirectoryChangesW");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+
+        // Creating a child triggers WRITE on the watched directory.
+        let watch = engine
+            .submit(SyscallOp::WatchVnode { target: reg.id().into(), events: VnodeEvents::WRITE })
+            .expect("submit WatchVnode");
+        std::fs::write(scratch.0.join("child.txt"), b"hi").expect("create child");
+        let done = only(engine);
+        assert_eq!(done.cookie, watch.cookie());
+        core::assert_matches!(
+            done.done,
+            Done::WatchVnode(Some(ev)) if ev.contains(VnodeEvents::WRITE)
+        );
+
+        // Canceling an armed watch on a quiet directory returns Canceled.
+        let quiet_path = scratch.0.join("quiet");
+        std::fs::create_dir(&quiet_path).expect("quiet dir");
+        let quiet_dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+            .open(&quiet_path)
+            .expect("open quiet dir");
+        let quiet_reg = engine.register(quiet_dir).expect("register quiet dir");
+        let watch2 = engine
+            .submit(SyscallOp::WatchVnode {
+                target: quiet_reg.id().into(),
+                events: VnodeEvents::WRITE,
+            })
+            .expect("submit WatchVnode 2");
+        let canceling = engine.cancel(watch2);
+        let canceled = only(engine);
+        assert_eq!(canceled.cookie, canceling.cookie());
+        assert_eq!(canceled.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+
+        let owned_quiet = engine.unregister(quiet_reg.id()).expect("unregister quiet dir");
+        drop(owned_quiet);
+        let owned = engine.unregister(reg.id()).expect("unregister dir");
+        drop(owned);
+    });
+}
