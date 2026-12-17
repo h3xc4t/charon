@@ -1284,6 +1284,10 @@ pub(crate) fn perform_blocking(
         Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
         | Request::Splice { .. }
@@ -1996,6 +2000,30 @@ pub(crate) unsafe fn issue_scatter_gather(
             WriteFileGather(handle, segments, total_bytes, ptr::null(), overlapped)
         },
     }
+}
+
+/// Creates an anonymous pipe `(read, write)` with explicit inheritance.
+pub(crate) fn create_pipe(
+    setup: crate::process::PipeSetup,
+) -> Result<(crate::op::OwnedDescriptor, crate::op::OwnedDescriptor), Error> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: i32::from(setup.inherit),
+    };
+    let mut read: HANDLE = ptr::null_mut();
+    let mut write: HANDLE = ptr::null_mut();
+    // SAFETY: `read`, `write`, and `sa` are valid stack locations for the call.
+    check(unsafe { CreatePipe(&raw mut read, &raw mut write, &raw const sa, 0) })
+        .map_err(Error::from_win32)?;
+    // SAFETY: `CreatePipe` succeeded and returned two fresh owned handles.
+    let read = unsafe { OwnedHandle::from_raw_handle(read) };
+    // SAFETY: as above.
+    let write = unsafe { OwnedHandle::from_raw_handle(write) };
+    Ok((crate::op::OwnedDescriptor::from(read), crate::op::OwnedDescriptor::from(write)))
 }
 
 fn transferv_buffered(

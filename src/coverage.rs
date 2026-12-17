@@ -202,9 +202,11 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             // A socket, `bind` and `listen` on IP sockets (and on Unix a
             // socket with a setup, Unix-domain sockets, and `fcntl(2)`
             // commands that cannot wait).
-            let set = set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]));
+            let set = set.union(KindSet::of(&[K::Socket, K::Pipe, K::Bind, K::Listen]));
             let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
+            let set =
+                if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FutexWake])) } else { set };
             if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
@@ -256,6 +258,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::LinkTimeout,
             K::MemAdvise,
             K::SignalWait,
+            K::WaitChild,
+            K::FutexWait,
+            K::FutexWake,
             K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
@@ -267,6 +272,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::RecvHandles,
                 K::WatchVnode,
                 K::SignalWait,
+                K::WaitChild,
             ]))
         }
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
@@ -291,6 +297,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvMsg,
             K::SendHandles,
             K::WatchVnode,
+            K::WaitChild,
         ])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
@@ -317,6 +324,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Shutdown,
             K::Timeout,
             K::SignalWait,
+            K::WaitChild,
             K::ResolveDns,
         ]),
         // Rayon's threads exist on every system (`rayon` feature).
@@ -336,6 +344,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::ReadDirect,
         K::WriteDirect,
         K::FsSync,
+        K::Pipe,
         K::MemCopy,
         K::AeadEncrypt,
         K::AeadDecrypt,

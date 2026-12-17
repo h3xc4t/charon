@@ -228,6 +228,10 @@ flat_enum! {
         LinkTimeout,
         /// Wait for a signal as an ordinary completion.
         SignalWait,
+        /// Create a pipe with two owned endpoints.
+        Pipe,
+        /// Wait for a child process to exit (observing or reaping).
+        WaitChild,
         /// Wait on a futex.
         FutexWait,
         /// Wake futex waiters.
@@ -2151,6 +2155,47 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// is written. Comes back in [`Done::SignalWait`].
         buf: SignalBuf,
     },
+    /// Create a pipe with two owned endpoints (read end, write end) and an
+    /// explicit inheritance policy (`O_CLOEXEC` / `bInheritHandle`).
+    Pipe {
+        /// Whether the created endpoints may be inherited by child processes.
+        setup: crate::process::PipeSetup,
+    },
+    /// Wait for a child process to exit.
+    ///
+    /// Takes ownership of [`ChildHandle`](crate::process::ChildHandle) for the
+    /// flight and returns it in [`Done::WaitChild`]. [`WaitMode::Observe`](crate::process::WaitMode::Observe)
+    /// waits without reaping so the handle remains usable for a later reap;
+    /// [`WaitMode::Reap`](crate::process::WaitMode::Reap) reaps the child once.
+    WaitChild {
+        /// Owned child process handle.
+        child: crate::process::ChildHandle,
+        /// Whether to only observe exit or also reap the child.
+        mode: crate::process::WaitMode,
+    },
+    /// Wait on a heap-pinned 32-bit futex word while its value equals
+    /// `expected`.
+    ///
+    /// Fails with [`ErrorKind::WouldBlock`]
+    /// if the word already differs from `expected`. Pair with
+    /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
+    /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
+    /// loads after completion.
+    FutexWait {
+        /// Heap-pinned atomic wait word.
+        word: crate::process::FutexWord,
+        /// Value the word must still hold to sleep.
+        expected: u32,
+    },
+    /// Wake up to `max_waiters` waiters sleeping on `word`.
+    ///
+    /// Completes with the number of waiters woken in the outcome count.
+    FutexWake {
+        /// Heap-pinned atomic wait word.
+        word: crate::process::FutexWord,
+        /// Maximum number of waiters to wake.
+        max_waiters: u32,
+    },
     /// Look up the addresses of `host` (`getaddrinfo(3)`), as the system
     /// resolves names: the hosts file, DNS and whatever else the system
     /// is configured to ask. A numeric address is returned as it is.
@@ -2764,6 +2809,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Timeout { duration } => SyscallOp::Timeout { duration },
             Self::LinkTimeout { duration } => SyscallOp::LinkTimeout { duration },
             Self::SignalWait { buf } => SyscallOp::SignalWait { buf },
+            Self::Pipe { setup } => SyscallOp::Pipe { setup },
+            Self::WaitChild { child, mode } => SyscallOp::WaitChild { child, mode },
+            Self::FutexWait { word, expected } => SyscallOp::FutexWait { word, expected },
+            Self::FutexWake { word, max_waiters } => SyscallOp::FutexWake { word, max_waiters },
             Self::ResolveDns { host, port, family, buf } => {
                 SyscallOp::ResolveDns { host, port, family, buf }
             }
@@ -2844,6 +2893,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::SignalWait { .. }
+            | Self::Pipe { .. }
+            | Self::WaitChild { .. }
+            | Self::FutexWait { .. }
+            | Self::FutexWake { .. }
             | Self::ResolveDns { .. } => None,
         };
         [registered(self.target()), registered(second)]
@@ -2936,6 +2989,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::SignalWait { .. }
+            | Self::Pipe { .. }
+            | Self::WaitChild { .. }
+            | Self::FutexWait { .. }
+            | Self::FutexWake { .. }
             | Self::ResolveDns { .. } => None,
         }
     }
@@ -3011,6 +3068,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
+            Self::Pipe { .. } => SyscallOpKind::Pipe,
+            Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::FutexWait { .. } => SyscallOpKind::FutexWait,
+            Self::FutexWake { .. } => SyscallOpKind::FutexWake,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
     }
@@ -3301,6 +3362,21 @@ pub enum Done<S: KernelSource> {
         /// The buffer.
         buf: SignalBuf,
     },
+    /// The two owned endpoints `(read, write)` created by [`SyscallOp::Pipe`],
+    /// or `None` on failure or cancellation.
+    Pipe(Option<(OwnedDescriptor, OwnedDescriptor)>),
+    /// The child handle and its decoded exit status from
+    /// [`SyscallOp::WaitChild`], or `None` on failure or cancellation.
+    WaitChild {
+        /// Owned child handle returned after the wait.
+        child: crate::process::ChildHandle,
+        /// Decoded exit status when the wait completed.
+        status: Option<crate::process::ExitStatus>,
+    },
+    /// Nothing to return; `FutexWait` completed.
+    FutexWait,
+    /// Nothing to return; the outcome count is the number of waiters woken.
+    FutexWake,
     /// The host name, and the buffer, holding what the lookup found if it
     /// succeeded and nothing otherwise.
     ResolveDns {

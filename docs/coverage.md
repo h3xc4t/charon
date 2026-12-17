@@ -151,8 +151,10 @@ operation's admission and routing as shown in the matrix.
 | `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
-| `FutexWait` | – | – | P | – | – | P | – | – | P | P | – | P |
-| `FutexWake` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N |
+| `WaitChild` | – | – | N | N | – | – | N | N | – | – | N | – |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
@@ -333,9 +335,9 @@ without it.
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | Public operation route | `SendZeroCopy` |
 | 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | Public operation route | `SendMsgZeroCopy` |
 | 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | Public operation route | `ReadMultishot` |
-| 50 | `IORING_OP_WAITID` | wait for a child process | Planned operation | — |
-| 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Refused pending contract | `FutexWait` |
-| 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Refused pending contract | `FutexWake` |
+| 50 | `IORING_OP_WAITID` | wait for a child process | Public operation route | `WaitChild` |
+| 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Public operation route | `FutexWait` |
+| 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Public operation route | `FutexWake` |
 | 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | Planned route | — |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | Internal | — |
 | 55 | `IORING_OP_FTRUNCATE` | truncate a file | Public operation route | `Truncate` |
@@ -345,7 +347,7 @@ without it.
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | Internal | — |
 | 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Internal | — |
 | 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Internal | — |
-| 62 | `IORING_OP_PIPE` | create a pipe | Planned operation | — |
+| 62 | `IORING_OP_PIPE` | create a pipe | Public operation route | `Pipe` |
 <!-- uring:end -->
 
 On Linux, registered TCP `ConnectWithSetup` uses the io_uring or epoll
@@ -488,7 +490,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
-| `EVFILT_PROC` | yes | yes | yes | yes | yes | Planned process wait route |
+| `EVFILT_PROC` | yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`) |
 | `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Platform readiness extension requiring an operand contract |
 | `EVFILT_MACHPORT` | yes | no | no | no | no | Platform extension requiring a Mach port ownership contract |

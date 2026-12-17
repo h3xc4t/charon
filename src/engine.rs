@@ -553,6 +553,13 @@ enum Held<S: KernelSource, P: Phase> {
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
+    Pipe,
+    WaitChild {
+        child: crate::process::ChildHandle,
+        mode: crate::process::WaitMode,
+    },
+    FutexWait(crate::process::FutexWord),
+    FutexWake(crate::process::FutexWord),
     ResolveDns {
         host: KernelPath,
         buf: AddrBuf,
@@ -655,6 +662,10 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
+            SyscallOp::Pipe { .. } => Self::Pipe,
+            SyscallOp::WaitChild { child, mode } => Self::WaitChild { child, mode },
+            SyscallOp::FutexWait { word, .. } => Self::FutexWait(word),
+            SyscallOp::FutexWake { word, .. } => Self::FutexWake(word),
             SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
             #[cfg(feature = "crypto")]
             SyscallOp::AeadSeal { src, dst, .. } => {
@@ -767,6 +778,10 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::Timeout { .. }
             | SyscallOp::LinkTimeout { .. }
             | SyscallOp::SignalWait { .. }
+            | SyscallOp::Pipe { .. }
+            | SyscallOp::WaitChild { .. }
+            | SyscallOp::FutexWait { .. }
+            | SyscallOp::FutexWake { .. }
             | SyscallOp::ResolveDns { .. }) => Self::submit(other),
         }
     }
@@ -880,6 +895,10 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Timeout => Held::Timeout,
             Self::LinkTimeout => Held::LinkTimeout,
             Self::SignalWait(buf) => Held::SignalWait(buf),
+            Self::Pipe => Held::Pipe,
+            Self::WaitChild { child, mode } => Held::WaitChild { child, mode },
+            Self::FutexWait(word) => Held::FutexWait(word),
+            Self::FutexWake(word) => Held::FutexWake(word),
             Self::ResolveDns { host, buf } => Held::ResolveDns { host, buf },
         }
     }
@@ -967,6 +986,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Timeout
             | Self::LinkTimeout
             | Self::SignalWait(_)
+            | Self::Pipe
+            | Self::WaitChild { .. }
+            | Self::FutexWait(_)
+            | Self::FutexWake(_)
             | Self::ResolveDns { .. } => None,
         }
     }
@@ -1048,6 +1071,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Timeout => SyscallOpKind::Timeout,
             Self::LinkTimeout => SyscallOpKind::LinkTimeout,
             Self::SignalWait(_) => SyscallOpKind::SignalWait,
+            Self::Pipe => SyscallOpKind::Pipe,
+            Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::FutexWait(_) => SyscallOpKind::FutexWait,
+            Self::FutexWake(_) => SyscallOpKind::FutexWake,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
     }
@@ -1131,6 +1158,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Timeout
             | Self::LinkTimeout
             | Self::SignalWait(_)
+            | Self::Pipe
+            | Self::WaitChild { .. }
+            | Self::FutexWait(_)
+            | Self::FutexWake(_)
             | Self::ResolveDns { .. } => false,
         }
     }
@@ -1204,6 +1235,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A failed read of a signalfd took no signal; a failed
             // lookup changed nothing.
             | Self::SignalWait(_)
+            | Self::Pipe
+            | Self::WaitChild { .. }
+            | Self::FutexWait(_)
+            | Self::FutexWake(_)
             | Self::ResolveDns { .. }
             // A map that left its granules unknown says so
             // (`Moved::Unknown`); any other failure reserved them again.
@@ -1335,6 +1370,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A cancelled wait took no signal; it stays pending. A
             // lookup is cancelled only before it starts.
             | Self::SignalWait(_)
+            | Self::Pipe
+            | Self::WaitChild { .. }
+            | Self::FutexWait(_)
+            | Self::FutexWake(_)
             | Self::ResolveDns { .. } => CancelEffect::NoEffect,
         }
     }
@@ -1578,6 +1617,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 let info = signal_info(&buf, outcome);
                 Done::SignalWait { info, buf }
             }
+            Self::Pipe => Done::Pipe(None),
+            Self::WaitChild { mut child, mode } => {
+                let status = finish_wait_child(&mut child, mode, outcome);
+                Done::WaitChild { child, status }
+            }
+            Self::FutexWait(_) => Done::FutexWait,
+            Self::FutexWake(_) => Done::FutexWake,
             Self::ResolveDns { host, mut buf } => {
                 if !matches!(outcome, TerminalOutcome::Completed(_)) {
                     buf.clear();
@@ -1936,6 +1982,10 @@ impl Expect {
             | Request::MemMap { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::Pipe { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
             | Request::ResolveDns { .. } => Self::Success,
         }
     }
@@ -2451,6 +2501,10 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Timeout { .. } => Done::Timeout,
         SyscallOp::LinkTimeout { .. } => Done::LinkTimeout,
         SyscallOp::SignalWait { buf } => Done::SignalWait { info: None, buf },
+        SyscallOp::Pipe { .. } => Done::Pipe(None),
+        SyscallOp::WaitChild { child, .. } => Done::WaitChild { child, status: None },
+        SyscallOp::FutexWait { .. } => Done::FutexWait,
+        SyscallOp::FutexWake { .. } => Done::FutexWake,
         SyscallOp::ResolveDns { host, mut buf, .. } => {
             buf.clear();
             Done::ResolveDns { host, buf }
@@ -2756,6 +2810,8 @@ pub struct Engine<'env, S: KernelSource> {
     graphs: Slots<GraphRecord>,
     /// Preallocated buffers for graph handoffs and two-step bounce transfers.
     handoff_pool: HandoffPool,
+    /// Per-slot output rooms for in-flight `Pipe` operations.
+    pipe_outs: Box<[PipeOutSlot]>,
     /// Software buffer pool used for multishot receive streams when no kernel
     /// provided buffer ring is registered.
     stream_pool: Option<StreamBufPool>,
@@ -3053,6 +3109,7 @@ impl<'env> Parts<'env> {
             reservations: Slots::new(self.reservations),
             graphs: Slots::new(self.graphs),
             handoff_pool,
+            pipe_outs: (0..self.capacity).map(|_| core::cell::UnsafeCell::new(None)).collect(),
             stream_pool: self.stream_pool,
             stream_buffers: self.stream_buffers,
             stream_buffer_size: self.stream_buffer_size,
@@ -5676,6 +5733,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
+            pipe_outs: &self.pipe_outs,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
@@ -5743,6 +5801,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
+            pipe_outs: &self.pipe_outs,
         };
         let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => backend,
@@ -6199,6 +6258,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
+            pipe_outs: &self.pipe_outs,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         if let Some(Flight {
@@ -6260,6 +6320,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
+            pipe_outs: &self.pipe_outs,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         let GraphMemory::Heap(memory) = self
@@ -7830,6 +7891,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let mut done = unsafe { flight.phase.complete(outcome, created) };
+        take_pipe_out(&self.pipe_outs, index, &mut done, outcome);
         apply_event_payload(&mut done, outcome, &event);
         Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
         self.take_graph_descriptor(member, &mut done);
@@ -8008,6 +8070,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Timeout
             | Done::LinkTimeout
             | Done::SignalWait { .. }
+            | Done::Pipe(_)
+            | Done::WaitChild { .. }
+            | Done::FutexWait
+            | Done::FutexWake
             | Done::ResolveDns { .. }) => return (outcome, other),
         };
         let split = carrier.links.split_outcome(outcome);
@@ -8087,6 +8153,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
+            pipe_outs: &self.pipe_outs,
         };
         lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
@@ -8334,12 +8401,46 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
 }
 
 /// The engine's drivers, borrowed for one offer.
+type PipeOutSlot = core::cell::UnsafeCell<Option<(OwnedDescriptor, OwnedDescriptor)>>;
+
+const fn finish_wait_child(
+    child: &mut crate::process::ChildHandle,
+    mode: crate::process::WaitMode,
+    outcome: TerminalOutcome,
+) -> Option<crate::process::ExitStatus> {
+    let TerminalOutcome::Completed(encoded) = outcome else {
+        return None;
+    };
+    if matches!(mode, crate::process::WaitMode::Reap) {
+        child.mark_reaped();
+    }
+    Some(crate::process::ExitStatus::decode(encoded))
+}
+
+fn take_pipe_out<S: KernelSource>(
+    pipe_outs: &[PipeOutSlot],
+    index: u32,
+    done: &mut Done<S>,
+    outcome: TerminalOutcome,
+) {
+    if let Done::Pipe(pair_out) = done
+        && let Some(cell) = pipe_outs.get(usize_from(index))
+    {
+        // SAFETY: terminal event arrived; this slot's pipe_out is exclusively ours.
+        let taken = unsafe { (*cell.get()).take() };
+        if matches!(outcome, TerminalOutcome::Completed(_)) {
+            *pair_out = taken;
+        }
+    }
+}
+
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     drivers: &'a mut Drivers<'env>,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
     quirks: Quirks,
+    pipe_outs: &'a [PipeOutSlot],
 }
 
 impl Lanes<'_, '_> {
@@ -8385,10 +8486,17 @@ impl Lanes<'_, '_> {
         request: &Request<'_>,
         entry: Entry,
     ) -> Result<Backend, Error> {
+        let mut bound = *request;
+        if let Request::Pipe { ref mut out, .. } = bound {
+            let Some(cell) = self.pipe_outs.get(usize_from(cookie.slot().value())) else {
+                return Err(Error::new(ErrorKind::Busy));
+            };
+            *out = crate::sys::RawPipeOut::new(cell.get());
+        }
         let mut error = Error::new(ErrorKind::Unsupported);
-        let active = rio_route(request, active);
-        for backend in candidates(request.kind(), active) {
-            match self.offer(backend, cookie, request, entry) {
+        let active = rio_route(&bound, active);
+        for backend in candidates(bound.kind(), active) {
+            match self.offer(backend, cookie, &bound, entry) {
                 Start::Accepted => return Ok(backend),
                 Start::Declined => {}
                 Start::Rejected(rejected) => {
@@ -8740,6 +8848,10 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. } => [None, None],
     }
 }
@@ -9095,6 +9207,24 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
+        SyscallOp::Pipe { setup } => {
+            Request::Pipe { setup, out: crate::sys::RawPipeOut::dangling() }
+        }
+        SyscallOp::WaitChild { ref child, mode } => {
+            if child.is_reaped() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::WaitChild {
+                pid: child.id(),
+                #[cfg(target_os = "linux")]
+                pidfd: child.pidfd(),
+                #[cfg(windows)]
+                handle: child.as_handle(),
+                mode,
+            }
+        }
+        SyscallOp::FutexWait { ref word, expected } => Request::FutexWait { word, expected },
+        SyscallOp::FutexWake { ref word, max_waiters } => Request::FutexWake { word, max_waiters },
         SyscallOp::ResolveDns { ref host, port, family, ref buf } => {
             Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
         }
@@ -10194,6 +10324,10 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::Timeout { .. }
             | SyscallOp::LinkTimeout { .. }
             | SyscallOp::SignalWait { .. }
+            | SyscallOp::Pipe { .. }
+            | SyscallOp::WaitChild { .. }
+            | SyscallOp::FutexWait { .. }
+            | SyscallOp::FutexWake { .. }
             | SyscallOp::ResolveDns { .. },
         ) => None,
     }
