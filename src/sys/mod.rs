@@ -836,30 +836,10 @@ pub(crate) enum Request<'a> {
         events: crate::op::VnodeEvents,
     },
     OpenAt {
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         dir: Option<Target<'a>>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         path: RawPath,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         access: FileAccess,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         disposition: Disposition,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         setup: crate::options::OpenSetup,
     },
     /// The descriptor's number: the engine owns the descriptor until the
@@ -869,75 +849,39 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,
     },
     MkdirAt {
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         dir: Option<Target<'a>>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         path: RawPath,
     },
     UnlinkAt {
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         dir: Option<Target<'a>>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         path: RawPath,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         kind: UnlinkKind,
     },
     RenameAt {
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         from_dir: Option<Target<'a>>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         from: RawPath,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         to_dir: Option<Target<'a>>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend runs path operations yet")
-        )]
         to: RawPath,
     },
     FsSync {
@@ -975,18 +919,33 @@ pub(crate) enum Request<'a> {
     Fallocate {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "only Linux, Apple, FreeBSD and Windows backends run it")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "only Linux, Apple, FreeBSD and Windows backends run it")
         )]
         len: core::num::NonZeroU64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "only Linux, Apple, FreeBSD and Windows backends run it")
         )]
         mode: crate::op::Allocation,
     },

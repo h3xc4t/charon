@@ -134,7 +134,9 @@ impl RawPath {
 pub(crate) type StatStorage = rustix::fs::Statx;
 #[cfg(kqueue)]
 pub(crate) type StatStorage = rustix::fs::Stat;
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(windows)]
+pub(crate) type StatStorage = crate::sys::windows::WinStat;
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 pub(crate) type StatStorage = u8;
 
 /// Room for the metadata [`SyscallOp::Statx`](crate::op::SyscallOp::Statx)
@@ -175,7 +177,7 @@ impl MetadataBuf {
     ///
     /// An operation that fills the buffer completed successfully, and
     /// nothing writes it any more.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     pub(crate) const unsafe fn read(&self) -> StatStorage {
         // SAFETY: the allocation is live and aligned, and nothing writes it
         // meanwhile (the caller's contract).
@@ -212,7 +214,7 @@ pub(crate) struct RawMetadata(NonNull<core::mem::MaybeUninit<StatStorage>>);
 
 impl RawMetadata {
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, test)),
+        not(any(target_os = "linux", kqueue, windows, test)),
         expect(dead_code, reason = "no metadata route on this target")
     )]
     pub(crate) const fn as_ptr(self) -> *mut StatStorage {
@@ -225,7 +227,7 @@ impl RawMetadata {
     ///
     /// The operation must be in flight, and nothing else may access the
     /// buffer meanwhile.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     pub(crate) const unsafe fn write(self, value: StatStorage) {
         // SAFETY: the buffer is allocated, aligned and exclusively the
         // operation's while it is in flight.

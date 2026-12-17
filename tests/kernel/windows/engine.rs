@@ -1943,3 +1943,355 @@ fn staged_readiness_packet(forget_registration: bool) {
         core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
     });
 }
+
+#[test]
+fn mkdir_at_uses_the_directory_handle_after_rename() {
+    use std::os::windows::io::AsHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::MkdirAt));
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch(ntfs().join(format!("charon-mkdir-{}-{unique}", std::process::id())));
+        let original = scratch.0.join("original");
+        let moved = scratch.0.join("moved");
+        std::fs::create_dir_all(&original).expect("parent");
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&original)
+            .expect("directory handle");
+        std::fs::rename(&original, &moved).expect("rename parent");
+        std::fs::create_dir(&original).expect("create replacement parent");
+
+        let path = |name| KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"));
+        let create =
+            || SyscallOp::MkdirAt { dir: Some(directory.as_handle().into()), path: path("🦀") };
+        let ticket = engine.submit(create()).expect("admit handle-relative create");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::MkdirAt(returned) if returned == path("🦀"));
+        assert!(moved.join("🦀").is_dir());
+        assert!(!original.join("🦀").exists());
+
+        let ticket = engine.submit(create()).expect("admit existing child check");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::AlreadyExists
+        );
+        for name in ["", ".", "..", "sub/child", r"sub\child", "C:child", "child:stream", "child."]
+        {
+            let op =
+                SyscallOp::MkdirAt { dir: Some(directory.as_handle().into()), path: path(name) };
+            let rejected = engine.submit(op).expect_err("invalid single child name");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            core::assert_matches!(
+                rejected.op, SyscallOp::MkdirAt { path: returned, .. } if returned == path(name)
+            );
+        }
+        let unanchored = SyscallOp::MkdirAt { dir: None, path: path("unanchored") };
+        let rejected = engine.submit(unanchored).expect_err("directory required");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert!(engine.reap().is_none());
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises OpenAt, Fallocate, Statx, RenameAt and UnlinkAt end-to-end on NTFS"
+)]
+fn windows_open_stat_unlink_rename_and_fallocate_routes() {
+    use core::num::NonZeroU64;
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::io::AsHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    use crate::op::{Allocation, Disposition, FileAccess, FileKind, Symlinks, UnlinkKind};
+    use crate::options::OpenSetup;
+    use crate::path::MetadataBuf;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    let open_dir = |p: &PathBuf| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(p)
+            .expect("open dir handle")
+    };
+    let kpath = |name: &str| KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"));
+
+    each(&ALL, |engine| {
+        for kind in [
+            SyscallOpKind::OpenAt,
+            SyscallOpKind::Statx,
+            SyscallOpKind::UnlinkAt,
+            SyscallOpKind::RenameAt,
+            SyscallOpKind::Fallocate,
+        ] {
+            assert!(engine.supports(kind), "expected {kind:?} support");
+        }
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch(ntfs().join(format!("charon-fs-{}-{unique}", std::process::id())));
+        let dir_a_path = scratch.0.join("a");
+        let dir_b_path = scratch.0.join("b");
+        std::fs::create_dir_all(&dir_a_path).expect("dir a");
+        std::fs::create_dir_all(&dir_b_path).expect("dir b");
+        let dir_a = open_dir(&dir_a_path);
+        let dir_b = open_dir(&dir_b_path);
+
+        // OpenAt CreateNew creates a file and returns an owned handle.
+        let ticket = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(dir_a.as_handle().into()),
+                path: kpath("alpha.bin"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: OpenSetup::default(),
+            })
+            .expect("submit OpenAt CreateNew");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::OpenAt { file: Some(created), .. } = done.done else {
+            panic!("expected OpenAt handle");
+        };
+        let reg = engine.register(created).expect("register created file");
+        let mut buf = IoBuf::new(Heap::new(12));
+        buf.fill_from(b"hello-charon");
+        let ticket = engine
+            .submit(SyscallOp::Write { target: reg.id().into(), buf, offset: Some(0) })
+            .expect("write opened handle");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(12));
+        core::assert_matches!(done.done, Done::Write(_));
+
+        // Fallocate ReserveKeepSize preserves EOF and existing bytes.
+        let ticket = engine
+            .submit(SyscallOp::Fallocate {
+                target: reg.id().into(),
+                offset: 0,
+                len: NonZeroU64::new(4096).expect("nonzero"),
+                mode: Allocation::ReserveKeepSize,
+            })
+            .expect("submit ReserveKeepSize");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 12);
+
+        // Fallocate Reserve extends EOF and preserves prefix.
+        let ticket = engine
+            .submit(SyscallOp::Fallocate {
+                target: reg.id().into(),
+                offset: 0,
+                len: NonZeroU64::new(64).expect("nonzero"),
+                mode: Allocation::Reserve,
+            })
+            .expect("submit Reserve");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 64);
+
+        // Fallocate ZeroRange zeroes interior bytes without shrinking EOF.
+        let ticket = engine
+            .submit(SyscallOp::Fallocate {
+                target: reg.id().into(),
+                offset: 5,
+                len: NonZeroU64::new(7).expect("nonzero"),
+                mode: Allocation::ZeroRange,
+            })
+            .expect("submit ZeroRange");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let mut check_bytes = Vec::new();
+        File::open(dir_a_path.join("alpha.bin"))
+            .expect("open check")
+            .read_to_end(&mut check_bytes)
+            .expect("read check");
+        assert_eq!(check_bytes.len(), 64);
+        assert_eq!(&check_bytes[..5], b"hello");
+        assert!(check_bytes[5..12].iter().all(|&b| b == 0));
+
+        // PunchHole on a non-sparse file reports Unsupported without shrinking EOF.
+        let ticket = engine
+            .submit(SyscallOp::Fallocate {
+                target: reg.id().into(),
+                offset: 0,
+                len: NonZeroU64::new(16).expect("nonzero"),
+                mode: Allocation::PunchHole,
+            })
+            .expect("submit PunchHole");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::Unsupported
+        );
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 64);
+
+        // Close the registered handle via unregister + drop.
+        let owned = engine.unregister(reg.id()).expect("unregister");
+        drop(owned);
+
+        // OpenAt TruncateExisting empties the file.
+        let ticket = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(dir_a.as_handle().into()),
+                path: kpath("alpha.bin"),
+                access: FileAccess::Write,
+                disposition: Disposition::TruncateExisting,
+                setup: OpenSetup::default(),
+            })
+            .expect("submit TruncateExisting");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        drop(done.done);
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 0);
+
+        // Statx on empty path describes dir_a; on child describes alpha.bin.
+        let ticket = engine
+            .submit(SyscallOp::Statx {
+                dir: Some(dir_a.as_handle().into()),
+                path: kpath(""),
+                symlinks: Symlinks::DoNotFollow,
+                buf: MetadataBuf::new(),
+            })
+            .expect("submit Statx empty");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::Statx { metadata: Some(dir_meta), buf, .. } = done.done else {
+            panic!("dir metadata");
+        };
+        assert_eq!(dir_meta.kind, Some(FileKind::Directory));
+        assert_eq!(dir_meta.permissions, None);
+        assert!(dir_meta.inode.is_some());
+
+        let ticket = engine
+            .submit(SyscallOp::Statx {
+                dir: Some(dir_a.as_handle().into()),
+                path: kpath("alpha.bin"),
+                symlinks: Symlinks::Follow,
+                buf,
+            })
+            .expect("submit Statx file");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::Statx { metadata: Some(file_meta), .. } = done.done else {
+            panic!("file metadata");
+        };
+        assert_eq!(file_meta.kind, Some(FileKind::File));
+        assert_eq!(file_meta.size, Some(0));
+        assert_eq!(file_meta.links, Some(1));
+        assert_eq!(file_meta.permissions, None);
+        assert!(file_meta.modified.is_some());
+
+        // RenameAt moves alpha.bin from dir_a into dir_b as beta.bin.
+        let ticket = engine
+            .submit(SyscallOp::RenameAt {
+                from_dir: Some(dir_a.as_handle().into()),
+                from: kpath("alpha.bin"),
+                to_dir: Some(dir_b.as_handle().into()),
+                to: kpath("beta.bin"),
+            })
+            .expect("submit RenameAt");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert!(!dir_a_path.join("alpha.bin").exists());
+        assert!(dir_b_path.join("beta.bin").is_file());
+
+        // UnlinkAt removes beta.bin even while another handle is open (POSIX semantics).
+        let mut held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir_b_path.join("beta.bin"))
+            .expect("open held");
+        held.write_all(b"still-alive").expect("write held");
+        let ticket = engine
+            .submit(SyscallOp::UnlinkAt {
+                dir: Some(dir_b.as_handle().into()),
+                path: kpath("beta.bin"),
+                kind: UnlinkKind::File,
+            })
+            .expect("submit UnlinkAt open file");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert!(!dir_b_path.join("beta.bin").exists());
+        drop(held);
+
+        // UnlinkAt on a nonempty directory fails with DirectoryNotEmpty and leaves it intact.
+        let sub = dir_b_path.join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        std::fs::write(sub.join("keep"), b"x").expect("keep");
+        let ticket = engine
+            .submit(SyscallOp::UnlinkAt {
+                dir: Some(dir_b.as_handle().into()),
+                path: kpath("sub"),
+                kind: UnlinkKind::Directory,
+            })
+            .expect("submit UnlinkAt nonempty dir");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::DirectoryNotEmpty
+        );
+        assert!(sub.join("keep").is_file());
+
+        // UnlinkAt with wrong UnlinkKind fails with IsADirectory.
+        let ticket = engine
+            .submit(SyscallOp::UnlinkAt {
+                dir: Some(dir_b.as_handle().into()),
+                path: kpath("sub"),
+                kind: UnlinkKind::File,
+            })
+            .expect("submit UnlinkAt dir as file");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::IsADirectory
+        );
+        std::fs::remove_file(sub.join("keep")).expect("remove keep");
+        let ticket = engine
+            .submit(SyscallOp::UnlinkAt {
+                dir: Some(dir_b.as_handle().into()),
+                path: kpath("sub"),
+                kind: UnlinkKind::Directory,
+            })
+            .expect("submit UnlinkAt empty dir");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert!(!sub.exists());
+    });
+}

@@ -1442,7 +1442,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// file before returning `EMFILE`, so those dispositions require
     /// [`Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`](crate::quirks::Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT)
     /// there and report [`FailureEffect::Uncertain`] on `EMFILE`.
-    /// Unix only so far.
+    /// On Windows, the blocking pool opens or creates a single UTF-8 child
+    /// name under a live local directory handle without following reparse
+    /// points, returning an overlapped non-inheritable handle.
     ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].
@@ -1472,7 +1474,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux and the kqueue targets.
+    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
+    /// (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -1483,8 +1486,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the kernel writes. Comes back in [`Done::Statx`].
         buf: MetadataBuf,
     },
-    /// Create the directory `path` (mode `0o777`, less the process's
-    /// umask). Unix only so far.
+    /// Create the directory `path`. On Unix the mode is `0o777` less the
+    /// process umask. On Windows the blocking pool creates one UTF-8 child
+    /// name relative to an open local directory, with inherited security.
+    /// Windows requires `dir`, refuses separators, stream names and
+    /// trailing dots or spaces, and does not follow a final reparse point.
     MkdirAt {
         /// The directory a relative `path` is resolved in, or `None` for
         /// the process's current directory when the operation runs.
@@ -1492,7 +1498,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The directory to create. Comes back in [`Done::MkdirAt`].
         path: KernelPath,
     },
-    /// Remove the directory entry `path`. Unix only so far.
+    /// Remove the directory entry `path`. On Windows, requires a live local
+    /// directory handle and uses NTFS POSIX unlink semantics.
     UnlinkAt {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -1502,7 +1509,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         kind: UnlinkKind,
     },
     /// Rename `from` to `to`, replacing what `to` names, as `rename(2)`
-    /// does. Unix only so far.
+    /// does. On Windows, requires live local directory handles for both
+    /// `from_dir` and `to_dir` and uses NTFS POSIX rename semantics.
     RenameAt {
         /// The directory a relative `from` is resolved in, as for
         /// [`MkdirAt`](Self::MkdirAt).

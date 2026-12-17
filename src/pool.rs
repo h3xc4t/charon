@@ -47,16 +47,18 @@ use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(any(target_os = "linux", kqueue))]
 use crate::op::IpFamily;
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
+#[cfg(any(unix, windows))]
+use crate::op::{Disposition, FileAccess, UnlinkKind};
 #[cfg(unix)]
-use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 use crate::sys::RawMetadata;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::sys::RawPath;
 use crate::sys::{
     self, Driver, Event, HeldDescriptor, Moved, RawBuf, Request, Start, Target, Wait,
@@ -164,7 +166,7 @@ enum Work {
         descriptor: HeldDescriptor,
         call: sys::fcntl::RawIoctlCall,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", windows))]
     Fallocate {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -258,6 +260,15 @@ enum Work {
         disposition: Disposition,
         setup: crate::options::OpenSetup,
     },
+    /// Open or create a file under a live local directory handle.
+    #[cfg(windows)]
+    OpenAt {
+        dir: HeldDescriptor,
+        path: RawPath,
+        access: FileAccess,
+        disposition: Disposition,
+        setup: crate::options::OpenSetup,
+    },
     /// The engine owns the descriptor and closes nothing until the job's
     /// result. `close` waits at most for a bounded flush or linger.
     Close {
@@ -271,9 +282,21 @@ enum Work {
         symlinks: Symlinks,
         out: RawMetadata,
     },
+    #[cfg(windows)]
+    Statx {
+        dir: HeldDescriptor,
+        path: RawPath,
+        symlinks: Symlinks,
+        out: RawMetadata,
+    },
     #[cfg(unix)]
     MkdirAt {
         dir: Option<HeldDescriptor>,
+        path: RawPath,
+    },
+    #[cfg(windows)]
+    MkdirAt {
+        dir: HeldDescriptor,
         path: RawPath,
     },
     #[cfg(unix)]
@@ -282,11 +305,24 @@ enum Work {
         path: RawPath,
         kind: UnlinkKind,
     },
+    #[cfg(windows)]
+    UnlinkAt {
+        dir: HeldDescriptor,
+        path: RawPath,
+        kind: UnlinkKind,
+    },
     #[cfg(unix)]
     RenameAt {
         from_dir: Option<HeldDescriptor>,
         from: RawPath,
         to_dir: Option<HeldDescriptor>,
+        to: RawPath,
+    },
+    #[cfg(windows)]
+    RenameAt {
+        from_dir: HeldDescriptor,
+        from: RawPath,
+        to_dir: HeldDescriptor,
         to: RawPath,
     },
     /// `getaddrinfo(3)`, which may wait without bound: queued only under
@@ -347,6 +383,10 @@ impl Work {
     }
 
     /// Runs the work on this worker's thread, reusing `local`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per pool work kind: the exhaustive match is the worker dispatch table"
+    )]
     fn run(&self, local: &sys::os::Local) -> Result<u32, Error> {
         match *self {
             #[cfg(unix)]
@@ -357,6 +397,12 @@ impl Work {
                 // has been reported.
                 let path = unsafe { path.as_c_str() };
                 sys::os::open_at(borrow(dir.as_ref()), path, access, disposition, setup)
+            }
+            #[cfg(windows)]
+            Self::OpenAt { ref dir, path, access, disposition, setup } => {
+                // SAFETY: the engine holds the path until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                sys::os::open_at(dir.borrow(), path, access, disposition, setup)
             }
             Self::Close { descriptor } => {
                 // SAFETY: the engine owns the live descriptor exclusively.
@@ -373,17 +419,38 @@ impl Work {
                 unsafe { out.write(statx) };
                 Ok(0)
             }
+            #[cfg(windows)]
+            Self::Statx { ref dir, path, symlinks, out } => {
+                // SAFETY: the engine holds the path until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                let stat = sys::os::statx(dir.borrow(), path, symlinks)?;
+                // SAFETY: the engine keeps the buffer untouched until completion.
+                unsafe { out.write(stat) };
+                Ok(0)
+            }
             #[cfg(unix)]
             Self::MkdirAt { ref dir, path } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
                 sys::os::mkdir_at(borrow(dir.as_ref()), path).map(|()| 0)
             }
+            #[cfg(windows)]
+            Self::MkdirAt { ref dir, path } => {
+                // SAFETY: the engine holds the path until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                sys::os::mkdir_at(dir.borrow(), path).map(|()| 0)
+            }
             #[cfg(unix)]
             Self::UnlinkAt { ref dir, path, kind } => {
                 // SAFETY: as for `MkdirAt`.
                 let path = unsafe { path.as_c_str() };
                 sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0)
+            }
+            #[cfg(windows)]
+            Self::UnlinkAt { ref dir, path, kind } => {
+                // SAFETY: the engine holds the path until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                sys::os::unlink_at(dir.borrow(), path, kind).map(|()| 0)
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
@@ -429,6 +496,14 @@ impl Work {
                 let (from_dir, to_dir) = (borrow(from_dir.as_ref()), borrow(to_dir.as_ref()));
                 sys::os::rename_at(from_dir, from, to_dir, to).map(|()| 0)
             }
+            #[cfg(windows)]
+            Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let from = unsafe { from.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let to = unsafe { to.as_c_str() };
+                sys::os::rename_at(from_dir.borrow(), from, to_dir.borrow(), to).map(|()| 0)
+            }
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { host, port, family, out } => {
                 // SAFETY: as for `OpenAt`.
@@ -447,7 +522,12 @@ impl Work {
             | Self::ReadvDirect { .. }
             | Self::WritevDirect { .. }
             | Self::FsSync { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
             Self::Readv { .. }
@@ -492,7 +572,12 @@ impl Work {
             Self::FsSync { ref descriptor, data_only } => {
                 (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
@@ -510,15 +595,21 @@ impl Work {
             Self::RawIoctl { ref descriptor, call } => {
                 (descriptor, Request::RawIoctl { target: target(descriptor), call })
             }
-            Self::Close { .. } => return Err(invalid()),
-            #[cfg(unix)]
-            Self::Socket { .. }
-            | Self::OpenAt { .. }
+            Self::Close { .. }
             | Self::MkdirAt { .. }
+            | Self::OpenAt { .. }
             | Self::UnlinkAt { .. }
-            | Self::RenameAt { .. } => return Err(invalid()),
+            | Self::RenameAt { .. } => {
+                return Err(invalid());
+            }
+            #[cfg(unix)]
+            Self::Socket { .. } => {
+                return Err(invalid());
+            }
+            #[cfg(any(target_os = "linux", kqueue, windows))]
+            Self::Statx { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
-            Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
+            Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { .. } => return Err(invalid()),
             #[cfg(feature = "crypto")]
@@ -730,11 +821,24 @@ fn copy_work(
     Ok(Some(Work::CopyFileRange { from, from_offset, to, to_offset, len }))
 }
 
-/// Windows close requests have already been checked for a disk handle.
 #[cfg(windows)]
-const fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
+fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
+    } else if let Request::MkdirAt { dir: Some(dir), path } = *request {
+        Some(dir.persist().map(|dir| Work::MkdirAt { dir, path }))
+    } else if let Request::OpenAt { dir: Some(dir), path, access, disposition, setup } = *request {
+        Some(dir.persist().map(|dir| Work::OpenAt { dir, path, access, disposition, setup }))
+    } else if let Request::Statx { dir: Some(dir), path, symlinks, out } = *request {
+        Some(dir.persist().map(|dir| Work::Statx { dir, path, symlinks, out }))
+    } else if let Request::UnlinkAt { dir: Some(dir), path, kind } = *request {
+        Some(dir.persist().map(|dir| Work::UnlinkAt { dir, path, kind }))
+    } else if let Request::RenameAt { from_dir: Some(from_dir), from, to_dir: Some(to_dir), to } =
+        *request
+    {
+        Some(from_dir.persist().and_then(|from_dir| {
+            to_dir.persist().map(|to_dir| Work::RenameAt { from_dir, from, to_dir, to })
+        }))
     } else {
         None
     }
@@ -1233,9 +1337,19 @@ impl Driver for Pool {
             {
                 return Start::Declined;
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Request::Fallocate { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )))]
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
@@ -1372,11 +1486,21 @@ impl Driver for Pool {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Request::Fallocate { offset, len, mode, .. } => {
                 Work::Fallocate { descriptor, offset, len, mode }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )))]
             Request::Fallocate { .. } => return Start::Declined,
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,

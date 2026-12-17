@@ -107,13 +107,13 @@ operation's admission and routing as shown in the matrix.
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | N |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N |
 | `WatchVnode` | – | – | P | P | – | – | N | N | – | – | P | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
