@@ -173,6 +173,39 @@ fn ioring_teardown_drains_requests_in_flight() {
     });
 }
 
+/// A task parked in `Readiness` wakes on IoRing completions, which reach
+/// the port only through the thread-pool wait on the ring's event.
+#[test]
+fn a_task_awaits_ioring_reads() {
+    with_ioring(|engine| {
+        let file = engine.register_for_ioring(scratch_file("ioring-task", 0)).expect("register");
+        let file = file.id();
+        put_at(engine, file.into(), b"hello, styx");
+        let ticket = engine.submit(read_at(file.into(), 4, 7)).expect("submit");
+        assert!(on_ioring(engine, &ticket), "the same reads below take IoRing");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+
+        let driver = crate::task::Driver::new(engine);
+        let mut readiness = driver.readiness().expect("readiness");
+        let waker = crate::task::test_support::thread_waker();
+        // Park first, so the completion has to wake the registered waiter.
+        assert!(readiness.poll_turn(&mut core::task::Context::from_waker(&waker)).is_pending());
+        let head = driver.submit(read_at(file.into(), 5, 0)).expect("head");
+        let tail = driver.submit(read_at(file.into(), 4, 7)).expect("tail");
+        let (head, tail) =
+            crate::task::test_support::local(readiness.run(async { (head.await, tail.await) }))
+                .expect("run");
+        for (done, bytes) in [(head, &b"hello"[..]), (tail, b"styx")] {
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(bytes.len().try_into().expect("u32"))
+            );
+            let Done::Read(buf) = done.done else { panic!("not a read") };
+            assert_eq!(buf.as_slice(), bytes);
+        }
+    });
+}
+
 #[test]
 fn ioring_needs_the_port_primary() {
     for backends in [BackendMask::WIN_IORING | POOL, BackendMask::WIN_IORING] {

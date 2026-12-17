@@ -153,7 +153,7 @@ emulated disk tested, an IoRing write returned from `SubmitIoRing` about
 as late as an overlapped `WriteFile` finished (1 to 256 MiB), so charon
 claims no speed-up. `tests/kernel/windows/engine/ioring.rs` covers
 transfers, EOF, the pool's share, ordinary registration, declines,
-cancellation and teardown.
+cancellation, teardown and a task waiting in `Readiness`.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
