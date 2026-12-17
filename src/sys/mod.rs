@@ -808,6 +808,14 @@ pub(crate) enum Request<'a> {
         )]
         bgid: u16,
     },
+    ReadMultishot {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only io_uring uses bgid")
+        )]
+        bgid: u16,
+    },
     Connect {
         target: Target<'a>,
         address: crate::net::SocketAddress<'a>,
@@ -1324,6 +1332,7 @@ impl<'a> Request<'a> {
             | Self::LinkTimeout { .. }
             | Self::AcceptMultishot { .. }
             | Self::RecvMultishot { .. }
+            | Self::ReadMultishot { .. }
             | Self::ResolveDns { .. } => return None,
         };
         Some((target, attempt))
@@ -1361,6 +1370,7 @@ impl<'a> Request<'a> {
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,
             Self::RecvMultishot { .. } => SyscallOpKind::RecvMultishot,
+            Self::ReadMultishot { .. } => SyscallOpKind::ReadMultishot,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,

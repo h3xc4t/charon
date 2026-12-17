@@ -138,13 +138,11 @@ enum Work {
         bufs: RawBufs,
         offset: u64,
     },
-    #[cfg(unix)]
     Readv {
         descriptor: HeldDescriptor,
         bufs: RawBufs,
         offset: Option<u64>,
     },
-    #[cfg(unix)]
     Writev {
         descriptor: HeldDescriptor,
         bufs: RawBufs,
@@ -637,11 +635,9 @@ impl Work {
                 windows
             ))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
+            Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
-            Self::Readv { .. }
-            | Self::Writev { .. }
-            | Self::Bind { .. }
-            | Self::Shutdown { .. } => self.run_on_descriptor(local),
+            Self::Bind { .. } | Self::Shutdown { .. } => self.run_on_descriptor(local),
             Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
         }
     }
@@ -659,11 +655,9 @@ impl Work {
             Self::Write { ref descriptor, buf, offset } => {
                 (descriptor, Request::Write { target: target(descriptor), buf, offset })
             }
-            #[cfg(unix)]
             Self::Readv { ref descriptor, bufs, offset } => {
                 (descriptor, Request::Readv { target: target(descriptor), bufs, offset })
             }
-            #[cfg(unix)]
             Self::Writev { ref descriptor, bufs, offset } => {
                 (descriptor, Request::Writev { target: target(descriptor), bufs, offset })
             }
@@ -938,6 +932,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         // `Inline` runs them.
         | Request::Bind { .. }
@@ -1489,12 +1484,9 @@ impl Driver for Pool {
             #[cfg(not(target_os = "solaris"))]
             Request::ReadvDirect { target, offset, .. }
             | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
-            #[cfg(unix)]
             Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
                 (target, offset)
             }
-            #[cfg(not(unix))]
-            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             // No position involved.
             Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1632,6 +1624,7 @@ impl Driver for Pool {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. } => {
                 return Start::Declined;
             }
@@ -1663,14 +1656,10 @@ impl Driver for Pool {
             Request::WritevDirect { bufs, offset, .. } => {
                 Work::WritevDirect { descriptor, bufs, offset }
             }
-            #[cfg(unix)]
             Request::Readv { bufs, offset, .. } => Work::Readv { descriptor, bufs, offset },
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => return Start::Declined,
-            #[cfg(unix)]
             Request::Writev { bufs, offset, .. } => Work::Writev { descriptor, bufs, offset },
-            #[cfg(not(unix))]
-            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1741,6 +1730,7 @@ impl Driver for Pool {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

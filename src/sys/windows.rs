@@ -1244,6 +1244,12 @@ pub(crate) fn perform_blocking(
         Request::WriteDirect { buf, offset, .. } => {
             transfer(raw, buf, Some(offset), Direction::Write, local)
         }
+        Request::Readv { ref bufs, offset, .. } => {
+            transferv_buffered(raw, bufs, offset, Direction::Read, local)
+        }
+        Request::Writev { ref bufs, offset, .. } => {
+            transferv_buffered(raw, bufs, offset, Direction::Write, local)
+        }
         Request::ReadvDirect { ref bufs, offset, .. } => {
             transferv(raw, bufs, offset, super::Direction::Read, local)
         }
@@ -1276,8 +1282,6 @@ pub(crate) fn perform_blocking(
         // The pool takes no sockets, paths, pipes or allocations here, and
         // timeouts never reach it.
         Request::Timeout { .. }
-        | Request::Readv { .. }
-        | Request::Writev { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
@@ -1301,6 +1305,7 @@ pub(crate) fn perform_blocking(
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
@@ -1991,6 +1996,39 @@ pub(crate) unsafe fn issue_scatter_gather(
             WriteFileGather(handle, segments, total_bytes, ptr::null(), overlapped)
         },
     }
+}
+
+fn transferv_buffered(
+    handle: HANDLE,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    local: &Local,
+) -> Result<u32, Error> {
+    let mut total = 0_u32;
+    for &buf in bufs.iter() {
+        if buf.len == 0 {
+            continue;
+        }
+        let next_offset = match offset {
+            Some(base) => Some(
+                base.checked_add(u64::from(total))
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
+            ),
+            None => None,
+        };
+        match transfer(handle, buf, next_offset, direction, local) {
+            Ok(n) => {
+                total = total.checked_add(n).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+                if n < buf.len {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => return Ok(total),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
 }
 
 fn transferv(

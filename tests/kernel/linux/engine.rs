@@ -4743,6 +4743,7 @@ fn supported_kinds_include_recv_multishot_when_stream_buffers_configured() {
         Engine::<Heap>::scope(&PCB, &cfg, |engine| {
             assert!(engine.supports(SyscallOpKind::AcceptMultishot));
             assert!(engine.supports(SyscallOpKind::RecvMultishot));
+            assert!(engine.supports(SyscallOpKind::ReadMultishot));
         })
         .expect("engine");
     }
@@ -4750,6 +4751,7 @@ fn supported_kinds_include_recv_multishot_when_stream_buffers_configured() {
     Engine::<Heap>::scope(&PCB, &pool_cfg, |engine| {
         assert!(!engine.supports(SyscallOpKind::AcceptMultishot));
         assert!(!engine.supports(SyscallOpKind::RecvMultishot));
+        assert!(!engine.supports(SyscallOpKind::ReadMultishot));
     })
     .expect("engine");
 }
@@ -4825,6 +4827,38 @@ fn recv_stream_seqpacket_ends_at_zero_bytes() {
             assert_eq!(next_recv(engine), (true, Some(b"rec".to_vec()), None));
             drop(tx);
             assert_eq!(next_recv(engine), (false, None, Some(TerminalOutcome::Completed(0))));
+        })
+        .expect("engine");
+    }
+}
+
+#[test]
+fn read_stream_pipe_delivers_chunks_eof_and_cancels() {
+    for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+        let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            if force_decline {
+                engine.decline_on_uring(SyscallOpKind::ReadMultishot);
+            }
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let ticket = engine.submit_read_stream(reader.as_fd().into()).expect("read stream");
+            assert_eq!(ticket.kind(), StreamKind::Read);
+            let mut w = writer;
+            std::io::Write::write_all(&mut w, b"hello").expect("write 1");
+            assert_eq!(next_recv(engine), (true, Some(b"hello".to_vec()), None));
+            std::io::Write::write_all(&mut w, b"world").expect("write 2");
+            assert_eq!(next_recv(engine), (true, Some(b"world".to_vec()), None));
+            drop(w);
+            assert_eq!(next_recv(engine), (false, None, Some(TerminalOutcome::Completed(0))));
+
+            // Cancel a quiet pipe read stream and confirm slot reuse.
+            let (reader2, _writer2) = std::io::pipe().expect("pipe 2");
+            let ticket2 = engine.submit_read_stream(reader2.as_fd().into()).expect("read stream 2");
+            let _canceling = engine.cancel_stream(ticket2);
+            let (more, data, outcome) = next_recv(engine);
+            assert!(!more);
+            assert!(data.is_none());
+            core::assert_matches!(outcome, Some(TerminalOutcome::Canceled(_)));
         })
         .expect("engine");
     }

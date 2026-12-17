@@ -1448,7 +1448,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         stream: &crate::stream::StreamTicket<'e, crate::stream::StreamRunning>,
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, BufferPort>, Error> {
-        (stream.kind() == crate::stream::StreamKind::Recv)
+        matches!(stream.kind(), crate::stream::StreamKind::Recv | crate::stream::StreamKind::Read)
             .ok_or(Error::new(ErrorKind::InvalidInput))?;
         self.push_handoff(
             NodeOp::BufferSource { ownership: Ownership::Intermediate },

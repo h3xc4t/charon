@@ -185,6 +185,8 @@ flat_enum! {
         RecvMsg,
         /// Receive multiple chunks in a stream.
         RecvMultishot,
+        /// Read multiple chunks from a pollable descriptor in a stream.
+        ReadMultishot,
         /// Send without copying into kernel buffers.
         SendZeroCopy,
         /// Send a UDP message through the kernel's zero-copy message opcode.
