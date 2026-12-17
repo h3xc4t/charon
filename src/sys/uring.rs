@@ -1343,6 +1343,10 @@ impl<'env> Driver<'env> {
                 sqe.addr3_or_cmd.addr3.addr3 = u64::from(u32::MAX);
             }
             Request::Pipe { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
@@ -2291,6 +2295,10 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::Timeout { .. } => true,
         // `io_openat_force_async`: creating or truncating forces a worker.
         Request::OpenAt { disposition, .. } => !disposition.modifies(),
@@ -2407,6 +2415,10 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
         | K::Listen
+        | K::PipeConnect
+        | K::PipeDisconnect
+        | K::LockFile
+        | K::UnlockFile
         | K::SetOption => None,
     }
 }
@@ -2569,6 +2581,10 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
@@ -2672,6 +2688,10 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }

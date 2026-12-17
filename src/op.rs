@@ -161,6 +161,10 @@ flat_enum! {
         FGetXattr,
         /// Set an extended attribute on an open descriptor.
         FSetXattr,
+        /// Take an advisory (Unix) or mandatory (Windows) file lock.
+        LockFile,
+        /// Release a file lock taken by [`LockFile`](Self::LockFile).
+        UnlockFile,
         /// Watch a file or directory for changes.
         WatchVnode,
         /// Create a socket.
@@ -199,6 +203,11 @@ flat_enum! {
         RecvZeroCopy,
         /// Shut down part of a connection.
         Shutdown,
+        /// Wait for a client to open the server end of a Windows named pipe.
+        PipeConnect,
+        /// Drop the client of a Windows named pipe so the server end can
+        /// accept another.
+        PipeDisconnect,
         /// Move data between descriptors inside the kernel.
         Splice,
         /// Duplicate pipe contents inside the kernel.
@@ -277,6 +286,46 @@ pub enum IpFamily {
     Ipv4,
     /// IPv6 (`AF_INET6`).
     Ipv6,
+}
+
+/// Whether [`SyscallOp::LockFile`] shares the lock with other shared
+/// holders or excludes every other holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockMode {
+    /// A read lock (`LOCK_SH`, `F_RDLCK`; `LockFileEx` without
+    /// `LOCKFILE_EXCLUSIVE_LOCK`).
+    Shared,
+    /// A write lock (`LOCK_EX`, `F_WRLCK`, `LOCKFILE_EXCLUSIVE_LOCK`).
+    Exclusive,
+}
+
+/// What [`SyscallOp::LockFile`] does when another holder conflicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockWait {
+    /// Fail at once with [`ErrorKind::WouldBlock`](crate::error::ErrorKind)
+    /// (`LOCK_NB`, `F_OFD_SETLK`, `LOCKFILE_FAIL_IMMEDIATELY`).
+    Fail,
+    /// Wait until the lock is granted or the operation is cancelled. Only
+    /// the Windows completion port waits without a blocked thread; Unix
+    /// refuses it with [`ErrorKind::Unsupported`](crate::error::ErrorKind).
+    Wait,
+}
+
+/// The bytes a [`SyscallOp::LockFile`] or [`SyscallOp::UnlockFile`] covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockRange {
+    /// The whole file, including bytes appended later: `flock(2)` on Unix,
+    /// and bytes `0..u64::MAX` through `LockFileEx` on Windows.
+    WholeFile,
+    /// `len` bytes from `offset`: Linux open file description locks
+    /// (`F_OFD_SETLK`) and Windows `LockFileEx`. Other systems refuse it
+    /// with [`ErrorKind::Unsupported`](crate::error::ErrorKind).
+    Bytes {
+        /// First locked byte.
+        offset: u64,
+        /// Number of locked bytes.
+        len: NonZeroU64,
+    },
 }
 
 /// The communication style of a socket [`SyscallOp::Socket`] creates.
@@ -1462,6 +1511,21 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Which side.
         how: std::net::Shutdown,
     },
+    /// Wait until a client opens the server end `target` of a Windows named
+    /// pipe (`ConnectNamedPipe`). A client that connected before the call
+    /// completes it at once. The server handle must be registered with the
+    /// completion port; cancellation leaves it unconnected and reusable.
+    PipeConnect {
+        /// The named pipe server end.
+        target: TargetDescriptor<'e, 'fd>,
+    },
+    /// Disconnect the client from the server end `target` of a Windows named
+    /// pipe (`DisconnectNamedPipe`), discarding unread data, so a later
+    /// [`PipeConnect`](Self::PipeConnect) can accept another client.
+    PipeDisconnect {
+        /// The named pipe server end.
+        target: TargetDescriptor<'e, 'fd>,
+    },
     /// Wait once for any of `events` to happen to the file, directory or
     /// FIFO `target` refers to (`EVFILT_VNODE`). Completes with the events
     /// seen, as bits of [`VnodeEvents`]; [`Done::WatchVnode`] decodes
@@ -1668,6 +1732,33 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         value: IoBuf<S, Unsubmitted>,
         /// Create/replace policy.
         flags: XattrFlags,
+    },
+    /// Lock `range` of the open file `target` in `mode`.
+    ///
+    /// Unix locks are advisory and belong to the open file description, so
+    /// they last until [`UnlockFile`](Self::UnlockFile) or the last close of
+    /// that description; Linux `flock(2)` and `F_OFD_SETLK` locks do not
+    /// conflict with each other. Windows locks are mandatory for other
+    /// handles and belong to the handle. A conflict ends as `wait` says.
+    /// A pending Windows wait is cancellable and takes no lock when
+    /// cancelled.
+    LockFile {
+        /// The open file.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Shared or exclusive.
+        mode: LockMode,
+        /// The bytes to lock.
+        range: LockRange,
+        /// What to do on a conflict.
+        wait: LockWait,
+    },
+    /// Release the lock on `range` of `target`. Windows needs the exact
+    /// range of an earlier [`LockFile`](Self::LockFile).
+    UnlockFile {
+        /// The open file.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The bytes to unlock.
+        range: LockRange,
     },
     /// Flush to stable storage. On Apple systems the backing filesystem
     /// must support `F_FULLFSYNC`.
@@ -2735,6 +2826,30 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::FsSync { target: t, data_only }
             }
+            Self::LockFile { target, mode, range, wait } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::LockFile { target, mode, range, wait });
+                };
+                SyscallOp::LockFile { target: t, mode, range, wait }
+            }
+            Self::UnlockFile { target, range } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::UnlockFile { target, range });
+                };
+                SyscallOp::UnlockFile { target: t, range }
+            }
+            Self::PipeConnect { target } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::PipeConnect { target });
+                };
+                SyscallOp::PipeConnect { target: t }
+            }
+            Self::PipeDisconnect { target } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::PipeDisconnect { target });
+                };
+                SyscallOp::PipeDisconnect { target: t }
+            }
             Self::RawFcntl { target, call } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RawFcntl { target, call });
@@ -2874,6 +2989,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Listen { .. }
             | Self::SetOption { .. }
             | Self::Shutdown { .. }
+            | Self::PipeConnect { .. }
+            | Self::PipeDisconnect { .. }
+            | Self::LockFile { .. }
+            | Self::UnlockFile { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -2937,6 +3056,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Listen { target, .. }
             | Self::SetOption { target, .. }
             | Self::Shutdown { target, .. }
+            | Self::PipeConnect { target }
+            | Self::PipeDisconnect { target }
+            | Self::LockFile { target, .. }
+            | Self::UnlockFile { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -3033,6 +3156,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             #[cfg(feature = "crypto")]
             Self::Hash { .. } => SyscallOpKind::Hash,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::PipeConnect { .. } => SyscallOpKind::PipeConnect,
+            Self::PipeDisconnect { .. } => SyscallOpKind::PipeDisconnect,
+            Self::LockFile { .. } => SyscallOpKind::LockFile,
+            Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
@@ -3174,6 +3301,10 @@ pub enum Done<S: KernelSource> {
     SetOption,
     /// Nothing to return.
     Shutdown,
+    /// Nothing to return; a client is connected.
+    PipeConnect,
+    /// Nothing to return.
+    PipeDisconnect,
     /// The events that ended the watch, never empty, or `None` if it
     /// failed or was cancelled. Only requested events and
     /// [`VnodeEvents::REVOKE`] appear.
@@ -3263,6 +3394,10 @@ pub enum Done<S: KernelSource> {
         /// The value buffer.
         value: IoBuf<S, Completed>,
     },
+    /// Nothing to return; the lock is held.
+    LockFile,
+    /// Nothing to return.
+    UnlockFile,
     /// Nothing to return.
     FsSync,
     /// Nothing to return; the outcome's count is the command's return

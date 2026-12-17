@@ -1168,6 +1168,10 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::WaitChild { .. }
         | Done::FutexWait
         | Done::FutexWake
+        | Done::PipeConnect
+        | Done::PipeDisconnect
+        | Done::LockFile
+        | Done::UnlockFile
         | Done::ResolveDns { .. }
         | Done::Readv(_)
         | Done::Writev(_)
@@ -4068,6 +4072,8 @@ mod hazmat;
 #[cfg(posix_aio)]
 #[path = "../kqueue/engine/kernel_aio.rs"]
 mod kernel_aio;
+#[path = "engine/locks.rs"]
+mod locks;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
 #[path = "engine/raw_fcntl.rs"]

@@ -973,6 +973,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return None,
     };
@@ -1634,6 +1638,10 @@ impl Driver for Pool {
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
@@ -1742,6 +1750,10 @@ impl Driver for Pool {
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }

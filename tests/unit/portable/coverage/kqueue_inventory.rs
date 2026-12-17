@@ -26,13 +26,13 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
         EVFILT_AIO => "macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+",
         EVFILT_PROC => "yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`)",
         EVFILT_FS [not(target_os = "openbsd")] => "yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`)",
-        EVFILT_EXCEPT [any(target_vendor = "apple", target_os = "openbsd", target_os = "dragonfly")] => "yes | no | no | yes | yes | Platform readiness extension requiring an operand contract",
-        EVFILT_MACHPORT [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a Mach port ownership contract",
-        EVFILT_VM [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a VM notification contract",
+        EVFILT_EXCEPT [any(target_vendor = "apple", target_os = "openbsd", target_os = "dragonfly")] => "yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data",
+        EVFILT_MACHPORT [target_vendor = "apple"] => "yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract",
+        EVFILT_VM [target_vendor = "apple"] => "yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner",
         EVFILT_PROCDESC [target_os = "freebsd"] => "no | yes | no | no | no | Planned process descriptor wait route",
         EVFILT_LIO [target_os = "freebsd"] => "verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion",
         EVFILT_SENDFILE [target_os = "freebsd"] => "no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only)",
-        EVFILT_EMPTY [any(target_os = "freebsd", target_os = "netbsd")] => "no | yes | yes | no | no | Platform readiness extension requiring a drain contract",
+        EVFILT_EMPTY [any(target_os = "freebsd", target_os = "netbsd")] => "no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes",
         EVFILT_DEVICE [target_os = "openbsd"] => "no | no | no | yes | no | Device extension requiring an operand contract",
     ];
     let mut rendered = String::from(

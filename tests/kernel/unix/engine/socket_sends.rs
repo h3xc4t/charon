@@ -80,6 +80,10 @@ fn sockets_send_and_receive() {
                 | Done::WaitChild { .. }
                 | Done::FutexWait
                 | Done::FutexWake
+                | Done::PipeConnect
+                | Done::PipeDisconnect
+                | Done::LockFile
+                | Done::UnlockFile
                 | Done::ResolveDns { .. }
                 | Done::Readv(_)
                 | Done::Writev(_)

@@ -21,7 +21,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::cpu::{INLINE_COPY_MAX, MemCopy};
 use crate::op::SyscallOpKind;
-use crate::op::{SocketDomain, SocketType};
+use crate::op::{LockWait, SocketDomain, SocketType};
 use crate::options::{self, SocketSetup};
 use crate::sys::{self, Driver, Event, Request, Start, Wait};
 
@@ -73,6 +73,12 @@ impl Inline {
             Request::FutexWake { .. } => true,
             #[cfg(not(target_os = "linux"))]
             Request::FutexWake { .. } => false,
+            // A Unix lock that fails at once and every unlock end without
+            // waiting; a waiting lock belongs to the completion port.
+            Request::LockFile { wait, .. } => cfg!(unix) && matches!(wait, LockWait::Fail),
+            Request::UnlockFile { .. } => true,
+            Request::PipeDisconnect { .. } => cfg!(windows),
+            Request::PipeConnect { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
             // No other Windows backend creates a socket.
             Request::Socket { setup: None, .. } => cfg!(windows),
@@ -130,6 +136,22 @@ impl Inline {
 }
 
 impl Inline {
+    /// A lock or unlock that cannot wait: a range this system cannot
+    /// express is refused before the call, anything else completes.
+    #[cfg(unix)]
+    fn lock(
+        &mut self,
+        cookie: CompletionCookie,
+        range: crate::op::LockRange,
+        call: impl FnOnce() -> Result<u32, crate::error::Error>,
+    ) -> Start {
+        if let Err(error) = sys::unix::check_lock_range(range) {
+            return Start::Rejected(error);
+        }
+        self.ready.push_back(Event::new(cookie, call()));
+        Start::Accepted
+    }
+
     /// `bind` or `listen`, run at once on an IP or Unix-domain socket and
     /// declined on anything else ([`sys::os::inline_socket`]), and for a
     /// bind that would create a socket file. Borrowed sockets are asked
@@ -313,6 +335,31 @@ impl Driver for Inline {
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);
             }
+            #[cfg(unix)]
+            Request::LockFile { target, mode, range, wait: LockWait::Fail } => {
+                return self.lock(cookie, range, || {
+                    sys::unix::lock_file_now(target.descriptor, Some(mode), range)
+                });
+            }
+            #[cfg(unix)]
+            Request::UnlockFile { target, range } => {
+                return self.lock(cookie, range, || sys::unix::lock_file_now(target.descriptor, None, range));
+            }
+            #[cfg(windows)]
+            Request::UnlockFile { target, range } => {
+                let result = sys::windows::unlock_file(target.descriptor, range);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
+            #[cfg(windows)]
+            Request::PipeDisconnect { target } => {
+                let result = sys::windows::disconnect_pipe(target.descriptor);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
+            Request::LockFile { .. } | Request::PipeConnect { .. } => return Start::Declined,
+            #[cfg(unix)]
+            Request::PipeDisconnect { .. } => return Start::Declined,
             Request::Pipe { setup, out } => {
                 match sys::os::create_pipe(setup) {
                     Ok(pair) => {

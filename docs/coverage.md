@@ -119,6 +119,8 @@ operation's admission and routing as shown in the matrix.
 | `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `LockFile` | N | P | – | – | – | – | – | – | – | – | N | – |
+| `UnlockFile` | N | N | – | – | – | – | – | – | – | – | N | – |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
@@ -138,6 +140,8 @@ operation's admission and routing as shown in the matrix.
 | `RecvHandles` | – | – | N | N | – | – | R T1 | N | – | – | N T2 | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
+| `PipeConnect` | – | – | – | – | – | – | – | – | – | – | N | – |
+| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – |
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – |
 | `CopyFileRange` | – | – | – | – | – | N T1? | – | – | R T1? | N T1? | – | R T1? |
@@ -423,18 +427,21 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
 | `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx`, `UnlockFileEx` | Planned file lock operations |
-| `ConnectNamedPipe`, `TransactNamedPipe` | Planned named pipe operations |
+| `LockFileEx` | `LockFile` (waiting or failing at once; a cancelled wait takes no lock) |
+| `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
+| `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
+| `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
+| `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
 | `WaitCommEvent` | Planned [serial line events](https://github.com/h3xc4t/charon/pull/84) |
 | `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |
-| `LPFN_DISCONNECTEX` | Planned disconnect and reuse contract |
+| `LPFN_DISCONNECTEX` | Not exposed: `TF_REUSE_SOCKET` hands a used socket to a later `AcceptEx` or `ConnectEx`, which takes fresh sockets; `Shutdown` and `Close` end a connection |
 | `LPFN_TRANSMITPACKETS` | Refused for `SendZeroCopy` (workstation 2-op concurrency throttle; no per-buffer release contract) |
 | `WSAIoctl` | Gated extension for arbitrary controls. Internal for extension discovery |
 | `WSASetSocketSecurity`, `WSAQuerySocketSecurity`, `WSASetSocketPeerTargetName`, `WSADeleteSocketPeerTargetName` | Socket security extensions require an option and privilege contract |
 | `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | Compositions of address resolution and connection |
-| `WSAProviderConfigChange` | Planned provider notification |
+| `WSAProviderConfigChange` | Not exposed: a process-wide provider notification with no operand; a route needs a caller contract for its notification handle |
 | `GetAddrInfoExA`, `SetAddrInfoExA`, `SetAddrInfoExW` | `GetAddrInfoExA` duplicates the Unicode resolver route. Namespace updates need a separate contract |
 | `GetQueuedCompletionStatus`, `GetQueuedCompletionStatusEx`, `GetOverlappedResult`, `GetOverlappedResultEx`, `WSAGetOverlappedResult`, `GetAddrInfoExOverlappedResult`, `BindIoCompletionCallback`, `ProcessSocketNotifications`, `WPUCompleteOverlappedRequest` | machinery, not operations |
 
@@ -492,13 +499,13 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
 | `EVFILT_PROC` | yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`) |
 | `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |
-| `EVFILT_EXCEPT` | yes | no | no | yes | yes | Platform readiness extension requiring an operand contract |
-| `EVFILT_MACHPORT` | yes | no | no | no | no | Platform extension requiring a Mach port ownership contract |
-| `EVFILT_VM` | yes | no | no | no | no | Platform extension requiring a VM notification contract |
+| `EVFILT_EXCEPT` | yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data |
+| `EVFILT_MACHPORT` | yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract |
+| `EVFILT_VM` | yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner |
 | `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
 | `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
 | `EVFILT_SENDFILE` | no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only) |
-| `EVFILT_EMPTY` | no | yes | yes | no | no | Platform readiness extension requiring a drain contract |
+| `EVFILT_EMPTY` | no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes |
 | `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |
 <!-- kqueue:end -->
 
