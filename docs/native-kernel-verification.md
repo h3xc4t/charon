@@ -11,24 +11,20 @@ integration commit.
 | Kernel | Local access | Standard GitHub-hosted CI |
 |---|---|---|
 | Linux | Linux workstation. The MacBook also has an arm64 Linux VM for a second architecture. | Ubuntu x64 and arm64. Slim is used for formatting. |
-| NT | Windows Server VM. Record the build and architecture. Windows client and ARM64 coverage require an appropriate guest or hosted image. | Windows Server x64 and Windows 11 ARM64. |
-| XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
-| FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
-| NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
-| OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
-| DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
-| illumos | amd64 KVM guest from the OmniOS r151060 cloud image ([native runs](native-runs.md#illumos-vm)). | None. |
-| Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
+| NT | Windows 11 ARM64 QEMU guest on the MacBook and Windows Server VM. | Windows Server x64 and Windows 11 ARM64. |
+| XNU | Apple Silicon MacBook. Intel requires a compatible Mac or hosted image. | macOS arm64 and Intel. |
+| FreeBSD | FreeBSD 15.2 arm64 QEMU guest. Use UFS and ZFS fixtures. | None. |
+| NetBSD | NetBSD 11.1 amd64 QEMU guest ([native runs](native-runs.md#netbsd-vm)). | None. |
+| OpenBSD | OpenBSD 8.0 arm64 QEMU guest. The packaged Rust is below the MSRV. | None. |
+| DragonFly BSD | DragonFly BSD 6.4.2 amd64 QEMU guest. The packaged Rust is below the MSRV. | None. |
+| illumos | OmniOS r151060 amd64 QEMU guest ([native runs](native-runs.md#illumos-vm)). | None. |
+| Oracle Solaris | Deferred. The installer requires an Oracle account. | None. |
 
-Linux, NT and XNU are available on the named machines. BSD, illumos and
-Solaris require booting the target kernel in a guest or on a separate host.
-FreeBSD, NetBSD, OpenBSD, DragonFly BSD and illumos have local KVM guests.
-Oracle Solaris has no confirmed local execution path. Hosted Intel and ARM64 lanes cover architectures the
-named machines may lack, subject to Actions quota. CI selects one label
-per distinct standard image. Ubuntu 24.04 x64 and macOS 15 arm64 run the
-full CI gates. Other full VM images run Clippy and both test profiles in
-one job each. Ubuntu Slim runs formatting. Larger paid pools stay outside
-the matrix. [GitHub standard runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+On the MacBook, QEMU accelerates ARM64 guests with HVF and emulates amd64
+guests with TCG. Hosted lanes cover additional architectures and images,
+subject to Actions quota. Ubuntu 24.04 x64 and macOS 15 arm64 run the
+full CI gates. Other full VM images run Clippy and both test profiles.
+Ubuntu Slim runs formatting. [GitHub standard runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
 
 ## How to hand off a run
 
@@ -193,7 +189,7 @@ summary checklist in the PR body to record sign-off.
 - [ ] Verify the scoped pipe and socket routes for capacity, stale events,
   cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
   separately from event ports.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
 
 ## Oracle Solaris
 
@@ -201,7 +197,7 @@ summary checklist in the PR body to record sign-off.
   toolchain and native build and probe event ports and `/dev/poll`.
 - [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
 
 ## CI and sign-off
 

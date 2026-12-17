@@ -699,3 +699,15 @@ mod tests;
 )]
 #[path = "../tests/unit/linux/coverage/uring_inventory.rs"]
 mod uring_inventory;
+
+#[cfg(all(test, windows))]
+#[expect(
+    clippy::expect_used,
+    reason = "test code; `allow-expect-in-tests` does not see this module's cfg"
+)]
+#[path = "../tests/unit/windows/coverage/inventory.rs"]
+mod windows_inventory;
+
+#[cfg(test)]
+#[path = "../tests/unit/portable/coverage/kqueue_inventory.rs"]
+mod kqueue_inventory;
