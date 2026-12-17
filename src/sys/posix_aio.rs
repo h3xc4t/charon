@@ -1,37 +1,40 @@
 //! Kernel POSIX AIO with kqueue completion (`SIGEV_KEVENT`) on FreeBSD and
-//! macOS 26 and later.
+//! macOS 26 and later, and `SIGEV_SIGNAL` + `EVFILT_SIGNAL` on NetBSD and
+//! macOS before 26.
 //!
-//! A registered secondary for explicitly-offset reads and writes and for
-//! `fsync` on registered regular files. Every request names this driver's
-//! own kqueue in `sigev_notify_kqueue` and its engine slot in
-//! `sigev_value`; the kernel adds a one-shot `EVFILT_AIO` registration
-//! whose identifier is the `aiocb`. The primary kqueue watches this queue
-//! with a level `EVFILT_READ`, so a completion wakes the engine, which
-//! drains the queue through [`DriverTrait::poll`].
+//! A registered secondary for explicitly-offset reads and writes (including
+//! `ReadvDirect` and `WritevDirect` where `aio_readv` and `aio_writev` are
+//! present) and for `fsync` on registered regular files. Every `SIGEV_KEVENT`
+//! request names this driver's own kqueue in `sigev_notify_kqueue` and its
+//! engine slot in `sigev_value`; the kernel adds a one-shot `EVFILT_AIO`
+//! registration whose identifier is the `aiocb`. The primary kqueue watches
+//! this queue with a level `EVFILT_READ`, so a completion wakes the engine,
+//! which drains the queue through [`DriverTrait::poll`].
 //!
-//! The `aiocb`, its buffer and its descriptor stay in the slot until the
-//! terminal event, including after `aio_cancel`: a canceled request still
-//! posts its event, with `ECANCELED`. On FreeBSD `aio_return` runs exactly
-//! once per event and frees the kernel's job. XNU instead consumes the job
-//! while reporting the event and puts its errno and result in the
-//! `kevent64` extensions, so this queue is only read through `kevent64`;
-//! it is separate from the primary so the primary keeps its `kevent` ABI.
-//! XNU before macOS 26 refuses `SIGEV_KEVENT` with `EINVAL` before looking
-//! at the descriptor, so a request for descriptor -1 probes support at
-//! startup without queuing anything. Positioned writes to an `O_APPEND`
-//! descriptor and stream-position transfers are declined to the pool.
+//! The `aiocb`, its `iovec` array (for vectored transfers), its buffers and
+//! its descriptor stay in the slot until the terminal event, including after
+//! `aio_cancel`: a canceled request still posts its event, with `ECANCELED`.
+//! On FreeBSD `aio_return` runs exactly once per event and frees the kernel's
+//! job. XNU with `SIGEV_KEVENT` instead consumes the job while reporting the
+//! event and puts its errno and result in the `kevent64` extensions, so that
+//! queue is only read through `kevent64`; it is separate from the primary so
+//! the primary keeps its `kevent` ABI. XNU before macOS 26 refuses
+//! `SIGEV_KEVENT` with `EINVAL` before looking at the descriptor, so a
+//! request for descriptor -1 probes support at startup without queuing
+//! anything. Positioned writes to an `O_APPEND` descriptor and
+//! stream-position transfers are declined to the pool.
 //!
-//! NetBSD has no `SIGEV_KEVENT`. There each request raises the real-time
-//! signal the process claimed with
+//! NetBSD has no `SIGEV_KEVENT`, and macOS before 26 refuses it. There each
+//! request raises the signal the process claimed with
 //! [`ProcessControlBlock::claim_aio_signal`](crate::process::ProcessControlBlock::claim_aio_signal)
 //! (`SIGEV_SIGNAL`), whose disposition is `SIG_IGN`. The driver's own
-//! kqueue watches that signal with `EVFILT_SIGNAL`, which NetBSD reports
-//! even for an ignored signal, and an `EVFILT_USER` trigger that a
-//! cancellation fires. Each drain empties that queue, then asks
-//! `aio_error` about every request in flight and takes the result of each
-//! finished one with `aio_return`. Without a claimed signal the driver
-//! does not start.
-#![allow(unsafe_code, reason = "POSIX AIO and kevent system calls")]
+//! kqueue watches that signal with `EVFILT_SIGNAL`, which both NetBSD and
+//! XNU report even for an ignored signal, and an `EVFILT_USER` trigger that a
+//! cancellation fires. Each drain empties that queue, then asks `aio_error`
+//! about every request in flight and takes the result of each finished one
+//! with `aio_return`. Without a claimed signal the driver does not start
+//! where `SIGEV_KEVENT` is unavailable.
+#![allow(unsafe_code, reason = "POSIX AIO, dlsym and kevent system calls")]
 
 use alloc::collections::VecDeque;
 use core::mem::MaybeUninit;
@@ -41,7 +44,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use rustix::event::kqueue::{Event as KEvent, EventFilter, EventFlags, kevent, kqueue};
 
 use super::secondary::RegistrationNamespace;
-use super::{Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait};
+use super::{
+    Driver as DriverTrait, Event, HeldDescriptor, RawBuf, RawBufs, Request, Start, Target, Wait,
+};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
@@ -62,8 +67,39 @@ const SIGEV_KEVENT: libc::c_int = libc::SIGEV_KEVENT;
 #[cfg(target_vendor = "apple")]
 const SIGEV_KEVENT: libc::c_int = 4;
 
-/// The completion records this queue is read with.
-#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+/// Signature of `aio_readv` and `aio_writev` on FreeBSD and macOS 26+.
+#[cfg(not(target_os = "netbsd"))]
+type AioVectoredFn = unsafe extern "C" fn(*mut libc::aiocb) -> libc::c_int;
+
+/// Probed vectored AIO entry points and the effective segment cap.
+#[cfg(not(target_os = "netbsd"))]
+#[derive(Clone, Copy)]
+struct Vectored {
+    readv: AioVectoredFn,
+    writev: AioVectoredFn,
+    max_iov: usize,
+}
+
+#[cfg(not(target_os = "netbsd"))]
+impl core::fmt::Debug for Vectored {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Vectored").field("max_iov", &self.max_iov).finish_non_exhaustive()
+    }
+}
+
+/// How macOS reports AIO completions on this kernel.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notify {
+    /// macOS 26+: `SIGEV_KEVENT` -> `EVFILT_AIO` read with `kevent64`.
+    Kevent,
+    /// macOS before 26: `SIGEV_SIGNAL` -> `EVFILT_SIGNAL` + `EVFILT_USER`
+    /// read with `kevent`, reaped via `aio_error` + `aio_return`.
+    Signal(libc::c_int),
+}
+
+/// The completion records the `SIGEV_KEVENT` queue is read with.
+#[cfg(target_os = "freebsd")]
 type AioEvent = libc::kevent;
 #[cfg(target_vendor = "apple")]
 type AioEvent = libc::kevent64_s;
@@ -91,12 +127,33 @@ const WATCH: usize = usize::MAX;
 enum Op {
     Read,
     Write,
-    Sync { data_only: bool },
+    #[cfg(not(target_os = "netbsd"))]
+    Readv,
+    #[cfg(not(target_os = "netbsd"))]
+    Writev,
+    Sync {
+        data_only: bool,
+    },
 }
 
-/// One request: the control block the kernel references until its event.
+/// Buffer payload carried by a submission.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    None,
+    Scalar(RawBuf),
+    #[cfg_attr(
+        target_os = "netbsd",
+        expect(dead_code, reason = "NetBSD has no aio_readv/aio_writev")
+    )]
+    Vectored(&'a RawBufs),
+}
+
+/// One request: the control block (and any `iovec` table) the kernel
+/// references until its terminal event.
 struct Pending {
     cb: libc::aiocb,
+    #[cfg(not(target_os = "netbsd"))]
+    iovs: [libc::iovec; crate::op::MAX_IOV],
     _descriptor: HeldDescriptor,
     len: u32,
 }
@@ -117,14 +174,21 @@ pub(crate) struct Driver<'env> {
     kq: OwnedFd,
     _primary: BorrowedFd<'env>,
     pending: BySlot<Pending>,
-    /// The claimed signal each request raises.
+    /// Probed `aio_readv`/`aio_writev` entry points, where available.
+    #[cfg(not(target_os = "netbsd"))]
+    vectored: Option<Vectored>,
+    /// The claimed signal each request raises on NetBSD.
     #[cfg(target_os = "netbsd")]
     signal: libc::c_int,
+    /// Notification path selected at startup on macOS.
+    #[cfg(target_vendor = "apple")]
+    notify: Notify,
 }
 
 impl<'env> Driver<'env> {
     /// Creates the AIO queue and has the primary kqueue `primary` watch it.
-    /// On NetBSD, `Unsupported` unless `pcb` holds a claimed signal.
+    /// On NetBSD (and on macOS before 26), `Unsupported` unless `pcb` holds
+    /// a claimed signal.
     pub(crate) fn new(
         capacity: usize,
         primary: BorrowedFd<'env>,
@@ -133,15 +197,19 @@ impl<'env> Driver<'env> {
         if capacity == 0 {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        #[cfg(target_os = "freebsd")]
+        let _: &crate::process::ProcessControlBlock = pcb;
         #[cfg(target_os = "netbsd")]
         let signal = pcb.aio_signal().ok_or(Error::new(ErrorKind::Unsupported))?;
-        #[cfg(not(target_os = "netbsd"))]
-        let _: &crate::process::ProcessControlBlock = pcb;
         let kq = kqueue()?;
         #[cfg(target_vendor = "apple")]
-        probe(kq.as_fd())?;
+        let notify = select_apple_notify(kq.as_fd(), pcb)?;
         #[cfg(target_os = "netbsd")]
         watch_completions(kq.as_fd(), signal)?;
+        #[cfg(target_os = "freebsd")]
+        let vectored = probe_vectored(kq.as_fd(), None);
+        #[cfg(target_vendor = "apple")]
+        let vectored = probe_vectored(kq.as_fd(), Some(notify));
         let watch = KEvent::new(
             EventFilter::Read(kq.as_raw_fd()),
             EventFlags::ADD,
@@ -154,8 +222,12 @@ impl<'env> Driver<'env> {
             kq,
             _primary: primary,
             pending: BySlot::new(capacity)?,
+            #[cfg(not(target_os = "netbsd"))]
+            vectored,
             #[cfg(target_os = "netbsd")]
             signal,
+            #[cfg(target_vendor = "apple")]
+            notify,
         })
     }
 
@@ -182,18 +254,27 @@ impl<'env> Driver<'env> {
         &mut self,
         cookie: CompletionCookie,
         target: Target<'_>,
-        buf: Option<RawBuf>,
+        payload: Payload<'_>,
         offset: u64,
         op: Op,
     ) -> Start {
         let Ok(offset) = libc::off_t::try_from(offset) else {
             return Start::Rejected(Error::new(ErrorKind::InvalidInput));
         };
-        if op == Op::Write {
+        if is_write(op) {
             match rustix::fs::fcntl_getfl(target.descriptor) {
                 Ok(flags) if flags.contains(rustix::fs::OFlags::APPEND) => return Start::Declined,
                 Ok(_) => {}
                 Err(error) => return Start::Rejected(error.into()),
+            }
+        }
+        #[cfg(not(target_os = "netbsd"))]
+        if let Payload::Vectored(bufs) = payload {
+            let Some(vectored) = self.vectored else {
+                return Start::Declined;
+            };
+            if bufs.count() > vectored.max_iov {
+                return Start::Declined;
             }
         }
         let descriptor = match target.persist() {
@@ -205,33 +286,64 @@ impl<'env> Driver<'env> {
         let mut cb: libc::aiocb = unsafe { core::mem::zeroed() };
         cb.aio_fildes = target.descriptor.as_raw_fd();
         cb.aio_offset = offset;
-        if let Some(buf) = buf {
-            cb.aio_buf = buf.ptr.as_ptr().cast();
-            cb.aio_nbytes = usize_from(buf.len);
-        }
         #[cfg(not(target_os = "netbsd"))]
-        {
-            cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
-            cb.aio_sigevent.sigev_signo = self.kq.as_raw_fd();
-        }
-        #[cfg(target_os = "netbsd")]
-        {
-            cb.aio_sigevent.sigev_notify = libc::SIGEV_SIGNAL;
-            cb.aio_sigevent.sigev_signo = self.signal;
-        }
-        cb.aio_sigevent.sigev_value = libc::sigval {
-            sival_ptr: ptr::without_provenance_mut(usize_from(cookie.slot().value())),
+        let mut iovs = [libc::iovec { iov_base: ptr::null_mut(), iov_len: 0 }; crate::op::MAX_IOV];
+        let (len, is_vectored) = match payload {
+            Payload::None => (0, false),
+            Payload::Scalar(buf) => {
+                cb.aio_buf = buf.ptr.as_ptr().cast();
+                cb.aio_nbytes = usize_from(buf.len);
+                (buf.len, false)
+            }
+            #[cfg(not(target_os = "netbsd"))]
+            Payload::Vectored(bufs) => {
+                for (slot, seg) in iovs.iter_mut().zip(bufs.iter()) {
+                    slot.iov_base = seg.ptr.as_ptr().cast();
+                    slot.iov_len = usize_from(seg.len);
+                }
+                // `aio_iovcnt` aliases `aio_nbytes` on FreeBSD and macOS.
+                cb.aio_nbytes = bufs.count();
+                (bufs.total_bytes(), true)
+            }
+            #[cfg(target_os = "netbsd")]
+            Payload::Vectored(_) => return Start::Declined,
         };
-        let len = buf.map_or(0, |buf| buf.len);
-        if self.pending.insert(cookie, Pending { cb, _descriptor: descriptor, len }).is_err() {
+        self.set_sigevent(&mut cb, cookie);
+        let entry = Pending {
+            cb,
+            #[cfg(not(target_os = "netbsd"))]
+            iovs,
+            _descriptor: descriptor,
+            len,
+        };
+        if self.pending.insert(cookie, entry).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         let Some(pending) = self.pending.get_mut(cookie) else {
             return Start::Rejected(Error::new(ErrorKind::Other));
         };
-        // SAFETY: the control block lives at a fixed address in its slot,
-        // with its buffer and descriptor, until `complete` takes its result.
-        if unsafe { issue(op, &raw mut pending.cb) } == 0 {
+        #[cfg(not(target_os = "netbsd"))]
+        if is_vectored {
+            // Point `aio_iov` (`aio_buf`) into `pending.iovs` only after
+            // `Pending` rests at its fixed slot address.
+            pending.cb.aio_buf = pending.iovs.as_mut_ptr().cast();
+        }
+        #[cfg(target_os = "netbsd")]
+        let _ = is_vectored;
+        // SAFETY: the control block (and `iovs` for vectored transfers) lives
+        // at a fixed address in its slot, with its buffers and descriptor,
+        // until `complete` takes its result.
+        let rc = unsafe {
+            #[cfg(not(target_os = "netbsd"))]
+            {
+                issue(op, &raw mut pending.cb, self.vectored)
+            }
+            #[cfg(target_os = "netbsd")]
+            {
+                issue(op, &raw mut pending.cb)
+            }
+        };
+        if rc == 0 {
             return Start::Accepted;
         }
         let error = std::io::Error::last_os_error();
@@ -246,9 +358,40 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// Takes the result of the request in slot `index` whose `EVFILT_AIO`
-    /// event names control block `ident`. `reported` is the errno and
-    /// result the event carries, where the kernel reports them (XNU).
+    #[cfg_attr(
+        target_os = "netbsd",
+        expect(clippy::missing_const_for_fn, reason = "uses as_raw_fd on FreeBSD and macOS")
+    )]
+    fn set_sigevent(&self, cb: &mut libc::aiocb, cookie: CompletionCookie) {
+        #[cfg(target_os = "freebsd")]
+        {
+            cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
+            cb.aio_sigevent.sigev_signo = self.kq.as_raw_fd();
+        }
+        #[cfg(target_os = "netbsd")]
+        {
+            cb.aio_sigevent.sigev_notify = libc::SIGEV_SIGNAL;
+            cb.aio_sigevent.sigev_signo = self.signal;
+        }
+        #[cfg(target_vendor = "apple")]
+        match self.notify {
+            Notify::Kevent => {
+                cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
+                cb.aio_sigevent.sigev_signo = self.kq.as_raw_fd();
+            }
+            Notify::Signal(signal) => {
+                cb.aio_sigevent.sigev_notify = libc::SIGEV_SIGNAL;
+                cb.aio_sigevent.sigev_signo = signal;
+            }
+        }
+        cb.aio_sigevent.sigev_value = libc::sigval {
+            sival_ptr: ptr::without_provenance_mut(usize_from(cookie.slot().value())),
+        };
+    }
+
+    /// Takes the result of the request in slot `index` whose event names
+    /// control block `ident`. `reported` is the errno and result the event
+    /// carries, where the kernel reports them (XNU `SIGEV_KEVENT`).
     fn complete(
         &mut self,
         index: usize,
@@ -265,18 +408,16 @@ impl<'env> Driver<'env> {
         }
         let len = pending.len;
         let (status, bytes) = match reported {
-            // XNU widens the `int` errno and `user_ssize_t` result into the
-            // extensions.
+            // XNU `SIGEV_KEVENT` widens the `int` errno and `user_ssize_t`
+            // result into the `kevent64` extensions.
             Some((errno, returned)) => (
                 i32::try_from(errno).map_err(|_| Error::new(ErrorKind::InvalidData)),
                 u32::try_from(returned).ok(),
             ),
-            // SAFETY: the event reports this request done; FreeBSD finds the
-            // job by the control block's address, so it is read in its slot.
-            #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+            // SAFETY: the request is done (reported by FreeBSD `EVFILT_AIO`
+            // or `aio_error != EINPROGRESS` on NetBSD / macOS `SIGEV_SIGNAL`);
+            // the kernel finds the job by `cb`'s fixed slot address.
             None => unsafe { take_result(cb) },
-            #[cfg(target_vendor = "apple")]
-            None => (Err(Error::new(ErrorKind::InvalidData)), None),
         };
         self.pending.remove(cookie);
         let result = match status {
@@ -291,10 +432,10 @@ impl<'env> Driver<'env> {
         Ok(Event::new(cookie, result))
     }
 
-    /// Takes up to `EVENTS` completions without waiting.
-    fn fetch(&self, events: &mut [MaybeUninit<AioEvent>; EVENTS]) -> std::io::Result<usize> {
+    /// Takes up to `EVENTS` `EVFILT_AIO` completions without waiting.
+    #[cfg(not(target_os = "netbsd"))]
+    fn fetch_aio(&self, events: &mut [MaybeUninit<AioEvent>; EVENTS]) -> std::io::Result<usize> {
         let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        #[cfg(not(target_os = "netbsd"))]
         let capacity = libc::c_int::try_from(EVENTS).unwrap_or(libc::c_int::MAX);
         // SAFETY: the kernel writes at most `EVENTS` entries into `events`;
         // the zero timeout keeps this nonblocking.
@@ -309,7 +450,35 @@ impl<'env> Driver<'env> {
                 &raw const zero,
             )
         };
-        // SAFETY: as above; NetBSD counts records in `size_t`.
+        // SAFETY: as above, with no flags.
+        #[cfg(target_vendor = "apple")]
+        let received = unsafe {
+            libc::kevent64(
+                self.kq.as_raw_fd(),
+                ptr::null(),
+                0,
+                events.as_mut_ptr().cast(),
+                capacity,
+                0,
+                &raw const zero,
+            )
+        };
+        let count = usize::try_from(received).map_err(|_| std::io::Error::last_os_error())?;
+        if count > EVENTS {
+            return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+        }
+        Ok(count)
+    }
+
+    /// Takes up to `EVENTS` signal/user wakeups without waiting.
+    #[cfg(any(target_os = "netbsd", target_vendor = "apple"))]
+    fn fetch_signal(
+        &self,
+        events: &mut [MaybeUninit<libc::kevent>; EVENTS],
+    ) -> std::io::Result<usize> {
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the kernel writes at most `EVENTS` entries into `events`;
+        // the zero timeout keeps this nonblocking.
         #[cfg(target_os = "netbsd")]
         let received = unsafe {
             libc::kevent(
@@ -321,16 +490,16 @@ impl<'env> Driver<'env> {
                 &raw const zero,
             )
         };
-        // SAFETY: as above, with no flags.
+        // SAFETY: as above; macOS counts records in `c_int`.
         #[cfg(target_vendor = "apple")]
         let received = unsafe {
-            libc::kevent64(
+            let capacity = libc::c_int::try_from(EVENTS).unwrap_or(libc::c_int::MAX);
+            libc::kevent(
                 self.kq.as_raw_fd(),
                 ptr::null(),
                 0,
                 events.as_mut_ptr().cast(),
                 capacity,
-                0,
                 &raw const zero,
             )
         };
@@ -363,11 +532,11 @@ impl<'env> Driver<'env> {
     }
 
     #[cfg(not(target_os = "netbsd"))]
-    fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+    fn drain_kevent(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
         let mut first_error = None;
         let mut events = [const { MaybeUninit::<AioEvent>::uninit() }; EVENTS];
         loop {
-            let count = match self.fetch(&mut events) {
+            let count = match self.fetch_aio(&mut events) {
                 Ok(count) => count,
                 Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
                 Err(error) => return Err(error.into()),
@@ -388,11 +557,11 @@ impl<'env> Driver<'env> {
     /// Empties the signal and trigger queue, then completes every request
     /// `aio_error` no longer reports in progress. A completion after the
     /// scan raises the signal again, so it wakes a later drain.
-    #[cfg(target_os = "netbsd")]
-    fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
-        let mut events = [const { MaybeUninit::<AioEvent>::uninit() }; EVENTS];
+    #[cfg(any(target_os = "netbsd", target_vendor = "apple"))]
+    fn drain_signal(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        let mut events = [const { MaybeUninit::<libc::kevent>::uninit() }; EVENTS];
         loop {
-            match self.fetch(&mut events) {
+            match self.fetch_signal(&mut events) {
                 Ok(count) if count < EVENTS => break,
                 Ok(_) => {}
                 Err(error) if error.raw_os_error() == Some(libc::EINTR) => {}
@@ -417,10 +586,56 @@ impl<'env> Driver<'env> {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        #[cfg(target_os = "freebsd")]
+        return self.drain_kevent(out);
+        #[cfg(target_os = "netbsd")]
+        return self.drain_signal(out);
+        #[cfg(target_vendor = "apple")]
+        match self.notify {
+            Notify::Kevent => self.drain_kevent(out),
+            Notify::Signal(_) => self.drain_signal(out),
+        }
+    }
+}
+
+const fn is_write(op: Op) -> bool {
+    match op {
+        Op::Write => true,
+        #[cfg(not(target_os = "netbsd"))]
+        Op::Writev => true,
+        Op::Read | Op::Sync { .. } => false,
+        #[cfg(not(target_os = "netbsd"))]
+        Op::Readv => false,
+    }
+}
+
+/// Picks macOS completion notification: `SIGEV_KEVENT` on macOS 26+, or the
+/// claimed `SIGEV_SIGNAL` fallback where `SIGEV_KEVENT` is unsupported.
+#[cfg(target_vendor = "apple")]
+fn select_apple_notify(
+    kq: BorrowedFd<'_>,
+    pcb: &crate::process::ProcessControlBlock,
+) -> Result<Notify, Error> {
+    #[cfg(all(test, not(miri)))]
+    let forced = pcb.aio_signal_forced();
+    #[cfg(not(all(test, not(miri))))]
+    let forced = false;
+    if !forced {
+        match probe(kq) {
+            Ok(()) => return Ok(Notify::Kevent),
+            Err(error) if error.kind() == ErrorKind::Unsupported => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let signal = pcb.aio_signal().ok_or(Error::new(ErrorKind::Unsupported))?;
+    watch_completions(kq, signal)?;
+    Ok(Notify::Signal(signal))
 }
 
 /// Watches `signal` and the cancellation trigger on the driver's queue.
-#[cfg(target_os = "netbsd")]
+#[cfg(any(target_os = "netbsd", target_vendor = "apple"))]
 fn watch_completions(kq: BorrowedFd<'_>, signal: libc::c_int) -> Result<(), Error> {
     let ident = usize::try_from(signal).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let changes = [
@@ -430,16 +645,25 @@ fn watch_completions(kq: BorrowedFd<'_>, signal: libc::c_int) -> Result<(), Erro
     submit_changes(kq, &changes)
 }
 
-/// One kqueue change record.
+/// One kqueue change record on NetBSD.
 #[cfg(target_os = "netbsd")]
 const fn kevent_change(ident: usize, filter: u32, flags: u32, note: u32) -> libc::kevent {
     libc::kevent { ident, filter, flags, fflags: note, data: 0, udata: ptr::null_mut() }
 }
 
+/// One kqueue change record on macOS.
+#[cfg(target_vendor = "apple")]
+const fn kevent_change(ident: usize, filter: i16, flags: u16, note: u32) -> libc::kevent {
+    libc::kevent { ident, filter, flags, fflags: note, data: 0, udata: ptr::null_mut() }
+}
+
 /// Applies `changes` to `kq` without collecting events.
-#[cfg(target_os = "netbsd")]
+#[cfg(any(target_os = "netbsd", target_vendor = "apple"))]
 fn submit_changes(kq: BorrowedFd<'_>, changes: &[libc::kevent]) -> Result<(), Error> {
+    #[cfg(target_os = "netbsd")]
     let count = libc::size_t::try_from(changes.len()).unwrap_or(0);
+    #[cfg(target_vendor = "apple")]
+    let count = libc::c_int::try_from(changes.len()).unwrap_or(0);
     // SAFETY: `changes` holds `count` initialised records; no event buffer
     // is passed, so the kernel writes nothing.
     let rc = unsafe {
@@ -451,13 +675,12 @@ fn submit_changes(kq: BorrowedFd<'_>, changes: &[libc::kevent]) -> Result<(), Er
     Ok(())
 }
 
-/// Reads a FreeBSD or NetBSD request's status and result, consuming the job.
+/// Reads a finished request's status and result, consuming the kernel job.
 ///
 /// # Safety
 ///
-/// `cb` must be the address of a control block whose request has posted its
-/// terminal event and whose result has not been taken yet.
-#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+/// `cb` must be the address of a control block whose request has finished
+/// and whose result has not been taken yet.
 unsafe fn take_result(cb: *mut libc::aiocb) -> (Result<i32, Error>, Option<u32>) {
     // SAFETY: the caller upholds the contract above.
     let status = match unsafe { libc::aio_error(cb) } {
@@ -498,12 +721,110 @@ fn probe(kq: BorrowedFd<'_>) -> Result<(), Error> {
     }
 }
 
+/// Probes `aio_readv` and `aio_writev` by symbol lookup and a descriptor -1
+/// call using the driver's notification mode. Returns `None` if either symbol
+/// is absent or the kernel does not answer `EBADF`.
+#[cfg(not(target_os = "netbsd"))]
+fn probe_vectored(kq: BorrowedFd<'_>, notify: Option<NotifyProbe>) -> Option<Vectored> {
+    // SAFETY: `RTLD_DEFAULT` and the NUL-terminated symbol name are valid.
+    let readv_ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"aio_readv".as_ptr()) };
+    // SAFETY: as above.
+    let writev_ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"aio_writev".as_ptr()) };
+    if readv_ptr.is_null() || writev_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `aio_readv` and `aio_writev` on FreeBSD and macOS take
+    // `*mut libc::aiocb` and return `libc::c_int`.
+    let readv: AioVectoredFn = unsafe { core::mem::transmute(readv_ptr) };
+    // SAFETY: as above.
+    let writev: AioVectoredFn = unsafe { core::mem::transmute(writev_ptr) };
+    // SAFETY: `_SC_IOV_MAX` is a valid `sysconf` key.
+    let sys_max = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+    let max_iov =
+        usize::try_from(sys_max).ok().filter(|&n| n > 0).unwrap_or(16).min(crate::op::MAX_IOV);
+    if !probe_vectored_fn(readv, kq, notify) || !probe_vectored_fn(writev, kq, notify) {
+        return None;
+    }
+    Some(Vectored { readv, writev, max_iov })
+}
+
+#[cfg(target_os = "freebsd")]
+type NotifyProbe = ();
+#[cfg(target_vendor = "apple")]
+type NotifyProbe = Notify;
+
+#[cfg(not(target_os = "netbsd"))]
+fn probe_vectored_fn(func: AioVectoredFn, kq: BorrowedFd<'_>, notify: Option<NotifyProbe>) -> bool {
+    // SAFETY: all zero bytes are the empty `aiocb` and `iovec`.
+    let Ok(mut request): Result<Box<(libc::aiocb, libc::iovec, u8)>, _> =
+        crate::fallible::boxed(unsafe { core::mem::zeroed() })
+    else {
+        return false;
+    };
+    let (cb, iov, byte) = &mut *request;
+    iov.iov_base = (&raw mut *byte).cast();
+    iov.iov_len = 1;
+    cb.aio_fildes = -1;
+    cb.aio_buf = (&raw mut *iov).cast();
+    cb.aio_nbytes = 1;
+    #[cfg(target_os = "freebsd")]
+    {
+        let _ = notify;
+        cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
+        cb.aio_sigevent.sigev_signo = kq.as_raw_fd();
+    }
+    #[cfg(target_vendor = "apple")]
+    match notify {
+        Some(Notify::Signal(signal)) => {
+            cb.aio_sigevent.sigev_notify = libc::SIGEV_SIGNAL;
+            cb.aio_sigevent.sigev_signo = signal;
+        }
+        Some(Notify::Kevent) | None => {
+            cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
+            cb.aio_sigevent.sigev_signo = kq.as_raw_fd();
+        }
+    }
+    // SAFETY: `request` owns the control block, `iovec` and byte at stable
+    // heap addresses; all are leaked if the kernel unexpectedly queues it.
+    if unsafe { func(&raw mut *cb) } == 0 {
+        let _queued = core::mem::ManuallyDrop::new(request);
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+}
+
 /// Submits the control block at `cb`.
 ///
 /// # Safety
 ///
 /// `cb` must point to an initialised control block that stays at its
+/// address, with its `iovec` table (for vectored ops), buffers and
+/// descriptor, until its terminal completion.
+#[cfg(not(target_os = "netbsd"))]
+unsafe fn issue(op: Op, cb: *mut libc::aiocb, vectored: Option<Vectored>) -> libc::c_int {
+    match op {
+        // SAFETY: the caller upholds the contract above, for each call.
+        Op::Read => unsafe { libc::aio_read(cb) },
+        // SAFETY: as above.
+        Op::Write => unsafe { libc::aio_write(cb) },
+        // SAFETY: as above; `vectored` was checked before submission.
+        Op::Readv => vectored.map_or(-1, |v| unsafe { (v.readv)(cb) }),
+        // SAFETY: as above.
+        Op::Writev => vectored.map_or(-1, |v| unsafe { (v.writev)(cb) }),
+        // SAFETY: as above.
+        Op::Sync { data_only: true } => unsafe { libc::aio_fsync(libc::O_DSYNC, cb) },
+        // SAFETY: as above.
+        Op::Sync { data_only: false } => unsafe { libc::aio_fsync(libc::O_SYNC, cb) },
+    }
+}
+
+/// Submits the control block at `cb` on NetBSD.
+///
+/// # Safety
+///
+/// `cb` must point to an initialised control block that stays at its
 /// address, with its buffer and descriptor, until its single `aio_return`.
+#[cfg(target_os = "netbsd")]
 unsafe fn issue(op: Op, cb: *mut libc::aiocb) -> libc::c_int {
     match op {
         // SAFETY: the caller upholds the contract above, for each call.
@@ -523,18 +844,38 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        if matches!(kind, SyscallOpKind::ReadvDirect | SyscallOpKind::WritevDirect) {
+            #[cfg(target_os = "netbsd")]
+            return false;
+            #[cfg(not(target_os = "netbsd"))]
+            return self.vectored.is_some();
+        }
         coverage::native(BACKEND, Os::CURRENT).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let (target, buf, offset, op) = match *request {
+        let (target, payload, offset, op) = match *request {
             Request::Read { target, buf, offset: Some(offset) }
-            | Request::ReadDirect { target, buf, offset } => (target, Some(buf), offset, Op::Read),
+            | Request::ReadDirect { target, buf, offset } => {
+                (target, Payload::Scalar(buf), offset, Op::Read)
+            }
             Request::Write { target, buf, offset: Some(offset) }
             | Request::WriteDirect { target, buf, offset } => {
-                (target, Some(buf), offset, Op::Write)
+                (target, Payload::Scalar(buf), offset, Op::Write)
             }
-            Request::FsSync { target, data_only } => (target, None, 0, Op::Sync { data_only }),
+            #[cfg(not(target_os = "netbsd"))]
+            Request::ReadvDirect { target, ref bufs, offset } => {
+                (target, Payload::Vectored(bufs), offset, Op::Readv)
+            }
+            #[cfg(not(target_os = "netbsd"))]
+            Request::WritevDirect { target, ref bufs, offset } => {
+                (target, Payload::Vectored(bufs), offset, Op::Writev)
+            }
+            #[cfg(target_os = "netbsd")]
+            Request::ReadvDirect { .. } | Request::WritevDirect { .. } => return Start::Declined,
+            Request::FsSync { target, data_only } => {
+                (target, Payload::None, 0, Op::Sync { data_only })
+            }
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
             #[cfg(target_os = "freebsd")]
@@ -543,8 +884,6 @@ impl DriverTrait for Driver<'_> {
             | Request::Write { offset: None, .. }
             | Request::Readv { .. }
             | Request::Writev { .. }
-            | Request::ReadvDirect { .. }
-            | Request::WritevDirect { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendMsg { .. }
@@ -611,7 +950,7 @@ impl DriverTrait for Driver<'_> {
         if !file.secondary.is_registered(BACKEND) {
             return Start::Declined;
         }
-        self.submit(cookie, target, buf, offset, op)
+        self.submit(cookie, target, payload, offset, op)
     }
 
     #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
@@ -635,9 +974,25 @@ impl DriverTrait for Driver<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn cancel(&mut self, _cookie: CompletionCookie) {
-        // XNU can return AIO_CANCELED without posting EVFILT_AIO. Let the
-        // request finish so its event releases the slot and buffer.
+    fn cancel(&mut self, cookie: CompletionCookie) {
+        // Under `SIGEV_KEVENT`, XNU can return `AIO_CANCELED` without posting
+        // `EVFILT_AIO`: let the request finish so its event releases the slot.
+        if self.notify == Notify::Kevent {
+            return;
+        }
+        let Some(pending) = self.pending.get_mut(cookie) else {
+            return;
+        };
+        let fd = pending.cb.aio_fildes;
+        // SAFETY: this is the control block submitted for `cookie`.
+        // The driver retains it and the buffer until drain confirms completion.
+        unsafe { libc::aio_cancel(fd, &raw mut pending.cb) };
+        // A canceled request may not raise the signal; trigger `EVFILT_USER`
+        // so the next drain reaps it via `aio_error` + `aio_return`.
+        _ = submit_changes(
+            self.kq.as_fd(),
+            &[kevent_change(0, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)],
+        );
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {

@@ -52,10 +52,13 @@ pub struct ProcessControlBlock {
     /// the mode, under the lock.
     #[cfg(any(target_os = "linux", kqueue))]
     modes: crate::sys::modes::Lock,
-    /// The real-time signal NetBSD kernel AIO completions raise, or 0
+    /// The signal NetBSD or pre-26 macOS kernel AIO completions raise, or 0
     /// before [`claim_aio_signal`](Self::claim_aio_signal).
-    #[cfg(target_os = "netbsd")]
+    #[cfg(any(target_os = "netbsd", target_os = "macos"))]
     aio_signal: portable_atomic::AtomicI32,
+    /// Forces the macOS `SIGEV_SIGNAL` fallback path in tests on macOS 26+.
+    #[cfg(all(test, not(miri), target_os = "macos"))]
+    force_aio_signal: portable_atomic::AtomicBool,
     /// Keeps the fields private on every system.
     _private: (),
 }
@@ -87,8 +90,10 @@ impl ProcessControlBlock {
             winsock: crate::sys::lookup::Winsock::new(),
             #[cfg(any(target_os = "linux", kqueue))]
             modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
-            #[cfg(target_os = "netbsd")]
+            #[cfg(any(target_os = "netbsd", target_os = "macos"))]
             aio_signal: portable_atomic::AtomicI32::new(0),
+            #[cfg(all(test, not(miri), target_os = "macos"))]
+            force_aio_signal: portable_atomic::AtomicBool::new(false),
             _private: (),
         }
     }
@@ -351,13 +356,82 @@ impl ProcessControlBlock {
             .map(|_| ())
     }
 
+    /// Claims the standard signal `signal` for macOS kernel AIO
+    /// (`DarwinPosixAio`) on macOS before 26, where the kernel does not bind
+    /// AIO completions to a kqueue (`SIGEV_KEVENT`). Engines opened afterwards
+    /// with `DarwinPosixAio` fall back to `SIGEV_SIGNAL` when the kqueue
+    /// probe is unsupported. Each request then raises `signal`, whose
+    /// disposition becomes `SIG_IGN` for the rest of the process; the driver
+    /// observes it through `EVFILT_SIGNAL` and reaps finished requests with
+    /// `aio_error` and `aio_return`. Calling again with the same signal does
+    /// nothing. `SignalWait` refuses any set containing the claimed signal
+    /// with `Busy`.
+    ///
+    /// # Safety
+    ///
+    /// For the rest of the process nothing else may install a handler for
+    /// the signal, wait for it (`sigwait`, a `SignalWait` operation) or
+    /// send it: a handler would run for every AIO completion, a waiter
+    /// would consume completions' signals, and a stray signal causes an
+    /// extra completion scan.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` if another signal is claimed; the C library's error if
+    /// `sigaction` refuses, when nothing is claimed.
+    #[cfg(target_os = "macos")]
+    #[expect(unsafe_code, reason = "the caller keeps the signal to AIO for the process")]
+    pub unsafe fn claim_aio_signal(&'static self, signal: crate::op::Signal) -> Result<(), Error> {
+        use portable_atomic::Ordering;
+        let signo = crate::sys::signal::standard_number(signal);
+        // Acquire pairs with the Release store below: a second caller sees
+        // the claim only after its disposition is set.
+        match self.aio_signal.load(Ordering::Acquire) {
+            0 => {}
+            claimed if claimed == signo => return Ok(()),
+            _ => return Err(Error::new(crate::error::ErrorKind::Busy)),
+        }
+        crate::sys::signal::ignore(signo)?;
+        self.aio_signal
+            .compare_exchange(0, signo, Ordering::Release, Ordering::Acquire)
+            .or_else(|claimed| {
+                if claimed == signo {
+                    Ok(0)
+                } else {
+                    Err(Error::new(crate::error::ErrorKind::Busy))
+                }
+            })
+            .map(|_| ())
+    }
+
     /// The signal [`claim_aio_signal`](Self::claim_aio_signal) claimed.
-    #[cfg(target_os = "netbsd")]
+    #[cfg(any(target_os = "netbsd", target_os = "macos"))]
     pub(crate) fn aio_signal(&self) -> Option<libc::c_int> {
         // Acquire pairs with the claim's Release store.
         match self.aio_signal.load(portable_atomic::Ordering::Acquire) {
             0 => None,
             signo => Some(signo),
         }
+    }
+
+    /// Whether `set` contains the signal claimed for kernel AIO.
+    #[cfg(any(target_os = "netbsd", target_os = "macos"))]
+    pub(crate) fn aio_signal_collides(&self, set: SignalSet) -> bool {
+        let Some(claimed) = self.aio_signal() else {
+            return false;
+        };
+        set.iter().any(|signal| crate::sys::signal::number(signal).ok() == Some(claimed))
+    }
+
+    /// Forces the macOS `SIGEV_SIGNAL` fallback path in tests on macOS 26+.
+    #[cfg(all(test, not(miri), target_os = "macos"))]
+    pub(crate) fn force_aio_signal_fallback(&self, enabled: bool) {
+        self.force_aio_signal.store(enabled, portable_atomic::Ordering::Release);
+    }
+
+    /// Whether tests forced the macOS `SIGEV_SIGNAL` fallback path.
+    #[cfg(all(test, not(miri), target_os = "macos"))]
+    pub(crate) fn aio_signal_forced(&self) -> bool {
+        self.force_aio_signal.load(portable_atomic::Ordering::Acquire)
     }
 }

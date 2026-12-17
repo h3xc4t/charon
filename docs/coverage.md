@@ -190,23 +190,30 @@ regular files opened with `O_DIRECT` and forwards cancellation through
 `io_setup` succeeds; otherwise routing continues to the next available backend.
 
 FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
-`Read` and `Write` at an explicit offset, `ReadDirect`, `WriteDirect` and
-`FsSync` on registered regular files, and forwards cancellation through
-`aio_cancel`. It activates beside the kqueue primary. Stream-position
-transfers, positioned writes to an `O_APPEND` descriptor, borrowed
-descriptors and other file types continue to the pool. `ReadvDirect` and
-`WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
-FreeBSD 15.1 amd64 on ZFS and UFS. On NetBSD, which notifies by signal
-only (`sys_aio.c` accepts `SIGEV_NONE` through `SIGEV_SA`, and
-`kern_event.c` gives `EVFILT_AIO` no filter operations), `BsdKernelAio`
-runs the same kinds once the process claims a real-time signal (T2,
-[kernel AIO](quirks.md#kernel-aio)); native runs cover NetBSD 11.1 amd64
-on FFS. OpenBSD and DragonFly keep file I/O on the pool: OpenBSD has no
-POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
+`Read` and `Write` at an explicit offset, `ReadDirect`, `WriteDirect`,
+`ReadvDirect`, `WritevDirect` (through `aio_readv` and `aio_writev`, probed
+at startup and bounded by `MAX_IOV` and `_SC_IOV_MAX`), and `FsSync` on
+registered regular files, and forwards cancellation through `aio_cancel`. It
+activates beside the kqueue primary. Stream-position transfers, positioned
+writes to an `O_APPEND` descriptor, borrowed descriptors and other file
+types continue to the pool. Native runs cover FreeBSD 15.1 amd64 (ZFS and
+UFS) and FreeBSD 15.2 arm64 (UFS). On NetBSD, which notifies by signal only
+(`sys_aio.c` accepts `SIGEV_NONE` through `SIGEV_SA`, and `kern_event.c`
+gives `EVFILT_AIO` no filter operations) and lacks `aio_readv`/`aio_writev`,
+`BsdKernelAio` runs the scalar kinds and `FsSync` once the process claims a
+real-time signal (T2, [kernel AIO](quirks.md#kernel-aio)) and declines
+`ReadvDirect`/`WritevDirect` to the pool; native runs cover NetBSD 11.1
+amd64 on FFS. OpenBSD and DragonFly keep file I/O on the pool: OpenBSD has
+no POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
 (`sys/kern/vfs_aio.c`).
-`DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
-startup probe on earlier releases. It has cross-target checks only; the
-native run is pending.
+`DarwinPosixAio` runs the scalar kinds, `ReadvDirect`/`WritevDirect` (when
+`aio_readv`/`aio_writev` probe succeeds), and `FsSync` on macOS 26 and later
+via `SIGEV_KEVENT`, and falls back to `SIGEV_SIGNAL` on earlier macOS when
+the process claims a standard signal with
+`ProcessControlBlock::claim_aio_signal` (T2); without a claim, pre-26 macOS
+leaves file I/O on the pool. Native runs cover macOS 27.3 arm64 (APFS) for
+both `SIGEV_KEVENT` and the forced `SIGEV_SIGNAL` fallback; natural macOS 15
+verification remains open.
 
 Windows IoRing is a secondary beside the IOCP primary, for files the
 caller registers with `Engine::register_for_ioring`. `WinIoRing` runs
@@ -497,16 +504,16 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
-| `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
+| `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal) |
 | `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup |
-| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
+| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
 | `EVFILT_PROC` | yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`) |
 | `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data |
 | `EVFILT_MACHPORT` | yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract |
 | `EVFILT_VM` | yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner |
 | `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
-| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
+| `EVFILT_LIO` | verified on macOS 27.3 | yes | no | no | no | Evaluated and not used: XNU consumes per-item jobs on `EVFILT_LIO` (losing byte counts); FreeBSD adds head-of-line blocking and partial-admission ambiguity |
 | `EVFILT_SENDFILE` | no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only) |
 | `EVFILT_EMPTY` | no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes |
 | `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |

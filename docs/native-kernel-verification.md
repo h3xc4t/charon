@@ -188,11 +188,16 @@ separately on a NIC that supports launch time.
   Done on macOS 27.2.1 arm64 at `53ca91c` in both profiles.
   [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
 - [x] On macOS 27.3 arm64, `test --lib -- kernel_aio` passes in both
-  profiles with `DarwinPosixAio` active. Covered transfers, EOF, declines,
-  completion after cancellation, and teardown. See
+  profiles with `DarwinPosixAio` active. Covered scalar and vectored
+  (`ReadvDirect`/`WritevDirect`, `MAX_IOV`) transfers, short counts, EOF,
+  declines, cancellation, capacity (`Busy` at the per-process limit),
+  simultaneous engines, teardown, and the forced `SIGEV_SIGNAL` fallback
+  (unclaimed/claimed states, `aio_cancel` + `EVFILT_USER`, `SignalWait`
+  collision refusal, and stray signal delivery). See
   [recorded runs](native-runs.md#recorded-runs).
-- [ ] On macOS 15, run the same filter in both profiles with the driver
-  inactive.
+- [ ] On macOS 15, run the same filter in both profiles with `SIGEV_KEVENT`
+  inactive (both unclaimed pool fallback and claimed `SIGEV_SIGNAL`
+  fallback).
 - [x] Verify `flock` locks and refusals (`locks::*`) with kqueue and
   pool-only. Done on macOS 27.3 arm64 (APFS) at `0bf7fb4` with every local
   gate in AGENTS.md except Kani, which passed all 90 harnesses at
@@ -216,7 +221,11 @@ separately on a NIC that supports launch time.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
 - [x] Verify kernel AIO capacity, cancel, notification and teardown on
   amd64, ZFS and UFS. [AIO](https://github.com/h3xc4t/charon/pull/34)
-- [ ] Repeat kernel AIO on arm64.
+- [x] Repeat kernel AIO on arm64 (including #57 vectored `aio_readv`/
+  `aio_writev`, `MAX_IOV`, declines, cancellation, capacity and simultaneous
+  engines). Done on FreeBSD 15.2-RELEASE arm64 (UFS, Rust 1.100.1) in debug
+  and release (11/11 `kernel_aio` tests; native Clippy clean). FreeBSD amd64
+  and ZFS re-checks for vectored AIO remain open. [Kernel AIO follow-ups](https://github.com/h3xc4t/charon/pull/57)
 - [x] #69: verify `SCM_RIGHTS` send/receive with atomic `MSG_CMSG_CLOEXEC` and
   truncation/surplus/rejection cleanup, kqueue notifier saturation and wakeup
   delivery, shared worker traffic, non-IP descriptor identity, restored modes
@@ -246,8 +255,11 @@ separately on a NIC that supports launch time.
   route `SendMsg` and `RecvMsg` (also on OpenBSD).
 - [x] Run the `fcntl` command table (`raw_fcntl`) natively.
 - [x] Run `test --lib -- kernel_aio` with a claimed signal in both
-  profiles: `BsdKernelAio` activates and passes transfers, EOF, declines,
-  cancellation and teardown.
+  profiles: `BsdKernelAio` activates and passes transfers, EOF, declines
+  (including `ReadvDirect`/`WritevDirect` decline to the pool), cancellation,
+  capacity, simultaneous engines and teardown. Re-verified for #57 on NetBSD
+  11.1 amd64 (TCG, FFS, Rust 1.100.1) in debug and release (12/12 tests;
+  native Clippy clean).
 - [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
   Done on NetBSD 11.1 amd64 (TCG) at `0bf7fb4` with Rust 1.100.1 in debug
   and release: 443 library (10 ignored), 12 integration and 81 doc tests.
