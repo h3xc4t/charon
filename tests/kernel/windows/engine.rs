@@ -31,15 +31,20 @@ fn scratch_file(name: &str, flags: u32) -> File {
 }
 
 fn scratch_file_with_flags(name: &str, flags: u32) -> File {
+    scratch_file_and_path(name, flags).0
+}
+
+fn scratch_file_and_path(name: &str, flags: u32) -> (File, PathBuf) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = ntfs().join(format!("charon-{name}-{}-{unique}", std::process::id()));
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
         .create_new(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | flags)
-        .open(path)
-        .expect("scratch file")
+        .open(&path)
+        .expect("scratch file");
+    (file, path)
 }
 
 /// An overlapped named pipe server with its connected synchronous client.
@@ -363,6 +368,50 @@ fn vectored_direct_round_trip_on_all_primaries() {
         let Done::ReadvDirect(bufs) = done.done else { panic!("expected Done::ReadvDirect") };
         let bytes: Vec<u8> = bufs.iter().flat_map(|buf| buf.as_slice().iter().copied()).collect();
         assert_eq!(bytes, [vec![1; chunk], vec![2; chunk]].concat());
+    });
+}
+
+#[test]
+fn close_releases_an_owned_disk_handle() {
+    each(&ALL, |engine| {
+        let (file, path) = scratch_file_and_path("close", FILE_FLAG_OVERLAPPED);
+        let _ticket = engine.submit(SyscallOp::Close { descriptor: file.into() }).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::Close(None));
+        assert!(!path.try_exists().expect("query file after close"));
+    });
+}
+
+#[test]
+fn close_refuses_a_pipe_and_a_socket_intact() {
+    use std::os::windows::io::{AsRawHandle as _, AsRawSocket as _};
+
+    each(&ALL, |engine| {
+        let (server, _client) = pipe();
+        let raw = server.as_raw_handle();
+        let refused = engine
+            .submit(SyscallOp::Close { descriptor: server.into() })
+            .expect_err("pipe refused");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            refused.op,
+            SyscallOp::Close { descriptor: OwnedDescriptor::Handle(handle) }
+                if handle.as_raw_handle() == raw
+        );
+
+        let listener =
+            std::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).expect("listen");
+        let raw = listener.as_raw_socket();
+        let refused = engine
+            .submit(SyscallOp::Close { descriptor: listener.into() })
+            .expect_err("socket refused");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            refused.op,
+            SyscallOp::Close { descriptor: OwnedDescriptor::Socket(socket) }
+                if socket.as_raw_socket() == raw
+        );
     });
 }
 

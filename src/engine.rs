@@ -1313,12 +1313,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
             Self::OpenAt { path, .. } => Done::OpenAt { file: adopt(), path },
-            // Only a cancellation reported before the close leaves the
-            // descriptor open; otherwise the wrapper goes without closing.
-            Self::Close(descriptor) => Done::Close(
-                matches!(outcome, TerminalOutcome::Canceled(_))
-                    .then(|| ManuallyDrop::into_inner(descriptor)),
-            ),
+            Self::Close(descriptor) => {
+                let still_open = matches!(outcome, TerminalOutcome::Canceled(_))
+                    || (cfg!(windows) && matches!(outcome, TerminalOutcome::Failed { .. }));
+                Done::Close(still_open.then(|| ManuallyDrop::into_inner(descriptor)))
+            }
             Self::Statx { path, buf } => {
                 let metadata = if matches!(outcome, TerminalOutcome::Completed(_)) {
                     // SAFETY: the operation succeeded, so its backend wrote
@@ -8634,9 +8633,12 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             open_at(resolve_dir(files, dir)?, path, access, disposition, setup)?
         }
-        SyscallOp::Close { ref descriptor } => {
-            Request::Close { descriptor: crate::sys::os::raw(descriptor) }
-        }
+        SyscallOp::Close { ref descriptor } => Request::Close {
+            descriptor: core::cfg_select! {
+                windows => { crate::sys::os::close_target(descriptor)? }
+                _ => { crate::sys::os::raw(descriptor) }
+            },
+        },
         SyscallOp::Statx { dir, ref path, symlinks, ref buf } => Request::Statx {
             dir: resolve_dir(files, dir)?,
             path: RawPath::new(path),

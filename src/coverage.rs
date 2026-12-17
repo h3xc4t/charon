@@ -346,6 +346,9 @@ const fn lowered_pool(os: Os) -> KindSet {
     if !cfg!(target_os = "solaris") || !matches!(os, Os::Other) {
         set = set.union(KindSet::of(&[K::ReadvDirect, K::WritevDirect]));
     }
+    if matches!(os, Os::Windows) {
+        set = set.union(KindSet::of(&[K::Close]));
+    }
     // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
