@@ -105,8 +105,9 @@ and P-384 with SHA-256, and RSA signatures
 (`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
 Native verification covers macOS arm64, Windows Server x64 and Windows 11
-arm64; Intel macOS links with `MACOSX_DEPLOYMENT_TARGET=10.15` and its
-native run is tracked in the [native kernel checklist](native-kernel-verification.md).
+arm64. On Intel macOS 15 the provider suite passed natively with
+`MACOSX_DEPLOYMENT_TARGET=10.15`
+([run 49692022084](https://github.com/h3xc4t/charon/actions/runs/49692022084)).
 
 ### Engine integration
 

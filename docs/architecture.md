@@ -510,6 +510,11 @@ with native tests and distinguish execution from cross-target type checking.
 Use loom for concurrent state and Miri for Rust-side memory safety. See
 [verification](verification.md) for the proof inventory and commands.
 
+The illumos and Solaris builds use the blocking pool for regular-file I/O
+until a readiness driver is available. Solaris declines positioned
+vectored file transfers at admission to support releases without those
+libc entry points.
+
 ## Open work
 
 See the [implementation order](roadmap/README.md) for active plans and dependencies.

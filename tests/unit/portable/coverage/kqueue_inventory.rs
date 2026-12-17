@@ -1,0 +1,48 @@
+use core::fmt::Write as _;
+
+use super::tests::shown;
+
+macro_rules! filters {
+    ($($filter:ident $([$platform:meta])? => $cells:literal),+ $(,)?) => {{
+        $(
+            #[cfg(all(kqueue $(, $platform)?))]
+            let _ = libc::$filter;
+        )+
+        [$( (stringify!($filter), $cells) ),+]
+    }};
+}
+
+#[test]
+fn the_kqueue_inventory_in_the_docs_is_current() {
+    // The Rust binding checks cover filter constants. The availability cells
+    // also report where a kernel implements the corresponding filter.
+    let filters = filters![
+        EVFILT_READ => "yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`",
+        EVFILT_WRITE => "yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`",
+        EVFILT_TIMER => "yes | yes | yes | yes | yes | `Timeout`",
+        EVFILT_VNODE => "yes | yes | yes | yes | yes | `WatchVnode` on macOS and FreeBSD",
+        EVFILT_SIGNAL => "yes | yes | yes | yes | yes | `SignalWait`",
+        EVFILT_USER => "yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`)",
+        EVFILT_AIO => "macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+",
+        EVFILT_PROC => "yes | yes | yes | yes | yes | Planned process wait route",
+        EVFILT_FS [not(target_os = "openbsd")] => "yes | yes | yes | no | yes | Planned filesystem notification",
+        EVFILT_EXCEPT [any(target_vendor = "apple", target_os = "openbsd", target_os = "dragonfly")] => "yes | no | no | yes | yes | Platform readiness extension requiring an operand contract",
+        EVFILT_MACHPORT [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a Mach port ownership contract",
+        EVFILT_VM [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a VM notification contract",
+        EVFILT_PROCDESC [target_os = "freebsd"] => "no | yes | no | no | no | Planned process descriptor wait route",
+        EVFILT_LIO [target_os = "freebsd"] => "verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion",
+        EVFILT_SENDFILE [target_os = "freebsd"] => "no | yes | no | no | no | Planned transfer route",
+        EVFILT_EMPTY [any(target_os = "freebsd", target_os = "netbsd")] => "no | yes | yes | no | no | Platform readiness extension requiring a drain contract",
+        EVFILT_DEVICE [target_os = "openbsd"] => "no | no | no | yes | no | Device extension requiring an operand contract",
+    ];
+    let mut rendered = String::from(
+        "| Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
+|---|---|---|---|---|---|---|
+",
+    );
+    for (index, (name, cells)) in filters.into_iter().enumerate() {
+        assert!(!filters[..index].iter().any(|&(listed, _)| listed == name), "{name}");
+        writeln!(rendered, "| `{name}` | {cells} |").expect("write");
+    }
+    assert_eq!(shown("kqueue"), rendered);
+}

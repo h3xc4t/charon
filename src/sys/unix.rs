@@ -20,8 +20,8 @@ use rustix::fs::FileType;
 use rustix::io::Errno;
 
 #[cfg(any(target_os = "linux", kqueue))]
-use super::{Attempt, Ready};
-use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
+use super::{Attempt, Ready, Target};
+use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
@@ -662,13 +662,13 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(matches!(file_type, FileType::RegularFile | FileType::BlockDevice))
 }
 
-#[cfg(not(target_os = "openbsd"))]
+#[cfg(not(no_direct_io))]
 fn valid_block_size(candidate: u64) -> Option<usize> {
     let size = usize::try_from(candidate).ok()?;
     (size >= 512 && size.is_power_of_two()).then_some(size)
 }
 
-#[cfg(not(target_os = "openbsd"))]
+#[cfg(not(no_direct_io))]
 fn fallback_direct_align(
     fd: BorrowedFd<'_>,
     stat: &rustix::fs::Stat,
@@ -724,8 +724,9 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
-/// See the other versions: OpenBSD has no direct I/O mode.
-#[cfg(target_os = "openbsd")]
+/// See the other versions: OpenBSD, illumos and Solaris have no direct I/O
+/// open mode.
+#[cfg(no_direct_io)]
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the other versions")]
 pub(crate) const fn probe_direct(
     _fd: BorrowedFd<'_>,
@@ -1223,6 +1224,7 @@ fn raw_ioctl(fd: BorrowedFd<'_>, call: super::fcntl::RawIoctlCall) -> Result<u32
 
 /// No `ioctl(2)` binding on this system.
 #[cfg(not(any(target_os = "linux", kqueue)))]
+#[expect(clippy::missing_const_for_fn, reason = "the signature of the bindings elsewhere")]
 fn raw_ioctl(_fd: BorrowedFd<'_>, _call: super::fcntl::RawIoctlCall) -> Result<u32, Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -1230,6 +1232,7 @@ fn raw_ioctl(_fd: BorrowedFd<'_>, _call: super::fcntl::RawIoctlCall) -> Result<u
 /// No `fcntl(2)` binding on this system; nothing reaches it, since the
 /// table here is empty.
 #[cfg(not(any(target_os = "linux", kqueue)))]
+#[expect(clippy::missing_const_for_fn, reason = "the signature of the bindings elsewhere")]
 fn raw_fcntl(_fd: BorrowedFd<'_>, _call: super::fcntl::RawCall) -> Result<u32, Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -1287,8 +1290,9 @@ const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
 }
 
-// OpenBSD has no direct I/O; `open_at` refuses `CacheMode::Direct` instead.
-#[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
+// OpenBSD, illumos and Solaris have no direct I/O open mode; `open_at`
+// refuses `CacheMode::Direct` there instead.
+#[cfg(any(target_vendor = "apple", no_direct_io))]
 const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::empty()
 }
@@ -1339,7 +1343,7 @@ pub(crate) fn open_at(
     disposition: Disposition,
     setup: crate::options::OpenSetup,
 ) -> Result<u32, Error> {
-    #[cfg(target_os = "openbsd")]
+    #[cfg(no_direct_io)]
     if matches!(setup.cache, crate::options::CacheMode::Direct) {
         return Err(Error::new(ErrorKind::Unsupported));
     }
@@ -2101,7 +2105,8 @@ impl SocketFdinfo {
 /// `kf_sock_pcb`. Every socket gets its block when it is
 /// created and keeps it until it is closed, so no two open sockets share
 /// one, and a key is listed only while a registration holds the socket
-/// open. Type-checked only: not run on FreeBSD here.
+/// open. Every socket registration in the native FreeBSD suite goes
+/// through it.
 ///
 /// # Errors
 ///
@@ -2345,6 +2350,10 @@ fn vectored_transfer_once(
     let iovcnt = libc::c_int::try_from(count).map_err(|_| Errno::INVAL)?;
     let ptr = vecs.as_ptr();
     let result = match (direction, offset) {
+        // The Solaris baseline does not provide positioned vectored transfers.
+        #[cfg(target_os = "solaris")]
+        (_, Some(_)) => return Err(Errno::OPNOTSUPP),
+        #[cfg(not(target_os = "solaris"))]
         (Direction::Read, Some(offset)) => {
             // SAFETY: `vecs[..count]` holds non-owning pointers into the
             // operation's in-flight buffers; only the kernel writes into them.
@@ -2352,6 +2361,7 @@ fn vectored_transfer_once(
         }
         // SAFETY: as above.
         (Direction::Read, None) => unsafe { libc::readv(fd.as_raw_fd(), ptr, iovcnt) },
+        #[cfg(not(target_os = "solaris"))]
         (Direction::Write, Some(offset)) => {
             // SAFETY: `vecs[..count]` holds non-owning pointers into the
             // operation's in-flight buffers; only the kernel reads from them.
