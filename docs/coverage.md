@@ -447,17 +447,17 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
-| `EVFILT_USER` | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
+| `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
-| `EVFILT_PROC` | yes | yes | yes | yes | Planned process wait route |
-| `EVFILT_FS` | yes | yes | yes | no | Planned filesystem notification |
-| `EVFILT_EXCEPT` | yes | no | no | yes | Platform readiness extension requiring an operand contract |
-| `EVFILT_MACHPORT` | yes | no | no | no | Platform extension requiring a Mach port ownership contract |
-| `EVFILT_VM` | yes | no | no | no | Platform extension requiring a VM notification contract |
-| `EVFILT_PROCDESC` | no | yes | no | no | Planned process descriptor wait route |
-| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | Planned internal group completion |
-| `EVFILT_SENDFILE` | no | yes | no | no | Planned transfer route |
-| `EVFILT_EMPTY` | no | yes | yes | no | Platform readiness extension requiring a drain contract |
+| `EVFILT_PROC` | yes | yes | yes | yes | yes | Planned process wait route |
+| `EVFILT_FS` | yes | yes | yes | no | yes | Planned filesystem notification |
+| `EVFILT_EXCEPT` | yes | no | no | yes | yes | Platform readiness extension requiring an operand contract |
+| `EVFILT_MACHPORT` | yes | no | no | no | no | Platform extension requiring a Mach port ownership contract |
+| `EVFILT_VM` | yes | no | no | no | no | Platform extension requiring a VM notification contract |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
+| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
+| `EVFILT_SENDFILE` | no | yes | no | no | no | Planned transfer route |
+| `EVFILT_EMPTY` | no | yes | yes | no | no | Platform readiness extension requiring a drain contract |
 
 ### Socket families and message I/O
 
