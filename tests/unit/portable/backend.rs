@@ -195,6 +195,7 @@ fn unroutable_operations_are_known() {
             K::Timeout,
             K::LinkTimeout,
             K::SignalWait,
+            K::WaitChild,
             K::RawUringCmd,
             K::SetOption,
         ]
@@ -223,6 +224,7 @@ fn unroutable_operations_are_known() {
             K::RecvHandles,
             K::LinkTimeout,
             K::SignalWait,
+            K::WaitChild,
             K::RawUringCmd,
         ]
     );

@@ -63,6 +63,7 @@ pub mod parcel;
 pub mod path;
 mod pool;
 pub mod process;
+mod process_ops;
 #[cfg(all(
     feature = "quic",
     any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)

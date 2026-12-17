@@ -67,7 +67,12 @@ impl Inline {
             Request::RawFcntl { may_block, .. } => !may_block && cfg!(unix),
             Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::Pipe { .. }
             | Request::Socket { setup: Some(_), .. } => true,
+            #[cfg(target_os = "linux")]
+            Request::FutexWake { .. } => true,
+            #[cfg(not(target_os = "linux"))]
+            Request::FutexWake { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
             // No other Windows backend creates a socket.
             Request::Socket { setup: None, .. } => cfg!(windows),
@@ -79,6 +84,8 @@ impl Inline {
             | Request::ReadvDirect { .. }
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::FsSync { .. }
@@ -306,6 +313,28 @@ impl Driver for Inline {
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);
             }
+            Request::Pipe { setup, out } => {
+                match sys::os::create_pipe(setup) {
+                    Ok(pair) => {
+                        // SAFETY: `out` belongs exclusively to this in-flight op.
+                        #[allow(unsafe_code, reason = "write created pipe endpoints into engine-owned slot")]
+                        unsafe {
+                            out.write(pair);
+                        }
+                        self.ready.push_back(Event::new(cookie, Ok(0)));
+                    }
+                    Err(error) => self.ready.push_back(Event::new(cookie, Err(error))),
+                }
+                return Start::Accepted;
+            }
+            #[cfg(target_os = "linux")]
+            Request::FutexWake { word, max_waiters } => {
+                let result = sys::unix::futex_wake(word, max_waiters);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::FutexWake { .. } => return Start::Declined,
             Request::Socket { domain, kind, setup: Some(setup) } => {
                 return self.set_up_socket(cookie, domain, kind, Some(setup));
             }
@@ -327,6 +356,8 @@ impl Driver for Inline {
             | Request::ReadvDirect { .. }
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             // One that can wait goes to the pool, behind Q11.

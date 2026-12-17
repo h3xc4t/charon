@@ -1164,6 +1164,10 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::Timeout
         | Done::LinkTimeout
         | Done::SignalWait { .. }
+        | Done::Pipe(_)
+        | Done::WaitChild { .. }
+        | Done::FutexWait
+        | Done::FutexWake
         | Done::ResolveDns { .. }
         | Done::Readv(_)
         | Done::Writev(_)

@@ -280,6 +280,8 @@ pub(crate) struct Driver<'env> {
     waiters: BySlot<Waiter>,
     /// Vnode watches, by engine slot.
     watches: BySlot<Watch>,
+    /// Child-process waits (`EVFILT_PROC` `NOTE_EXIT`), by engine slot.
+    proc_waits: BySlot<(u32, crate::process::WaitMode)>,
     /// The waits for each signal, by number: its registration exists while
     /// this is above zero. `SIGNALS` long, allocated at start-up.
     watched: Box<[u32]>,
@@ -330,6 +332,7 @@ impl<'env> Driver<'env> {
             timers: BySlot::new(capacity),
             waiters: BySlot::new(capacity),
             watches: BySlot::new(capacity),
+            proc_waits: BySlot::new(capacity),
             watched: vec![0; SIGNALS].into_boxed_slice(),
             quirks,
             modes,
@@ -423,6 +426,61 @@ impl<'env> Driver<'env> {
     /// Starts a vnode watch on a duplicate of `target`. A socket or pipe
     /// has no vnode: the kernel refuses it with `EINVAL`, which rejects
     /// the watch rather than declining it, as no other driver can take it.
+    fn start_wait_child(
+        &mut self,
+        cookie: CompletionCookie,
+        pid: u32,
+        mode: crate::process::WaitMode,
+    ) -> Start {
+        let Some(rpid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        };
+        let filter =
+            EventFilter::Proc { pid: rpid, flags: rustix::event::kqueue::ProcessEvents::EXIT };
+        if self.proc_waits.insert(cookie, (pid, mode)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        match self.register(filter, cookie) {
+            Ok(()) => Start::Accepted,
+            Err(Errno::SRCH) => {
+                // Child already exited before registration: poll non-blocking.
+                self.proc_waits.remove(cookie);
+                match super::unix::wait_pid_nonblocking(pid, mode) {
+                    Ok(Some(status)) => {
+                        self.ready.push_back(Event::new(cookie, Ok(status.encode())));
+                        Start::Accepted
+                    }
+                    Ok(None) => Start::Rejected(Errno::SRCH.into()),
+                    Err(err) => Start::Rejected(err),
+                }
+            }
+            Err(errno) => {
+                self.proc_waits.remove(cookie);
+                Start::Rejected(errno.into())
+            }
+        }
+    }
+
+    fn on_proc(
+        &mut self,
+        index: usize,
+        event: &rustix::event::kqueue::Event,
+        out: &mut VecDeque<Event>,
+    ) {
+        let Some((cookie, (pid, mode))) = self.proc_waits.remove_slot(index) else {
+            return;
+        };
+        let result = match super::unix::wait_pid_nonblocking(pid, mode) {
+            Ok(Some(status)) => Ok(status.encode()),
+            Ok(None) => {
+                let raw = i32::try_from(event.data()).unwrap_or(0);
+                Ok(crate::process::ExitStatus::from_wait_status(raw).encode())
+            }
+            Err(err) => Err(err),
+        };
+        out.push_back(Event::new(cookie, result));
+    }
+
     fn start_watch(
         &mut self,
         cookie: CompletionCookie,
@@ -649,6 +707,9 @@ impl DriverTrait for Driver<'_> {
         if let Request::WatchVnode { target, events } = *request {
             return self.start_watch(cookie, target, events);
         }
+        if let Request::WaitChild { pid, mode, .. } = *request {
+            return self.start_wait_child(cookie, pid, mode);
+        }
         // `supports` keeps `Send` away where it could raise `SIGPIPE`.
         if !self.supports(request.kind()) {
             return Start::Declined;
@@ -724,6 +785,14 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(watch) = self.watches.remove(cookie) {
             self.deregister(watch.filter());
             self.ready.push_back(Event::canceled(cookie));
+        } else if let Some((pid, _)) = self.proc_waits.remove(cookie) {
+            if let Some(rpid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
+                self.deregister(EventFilter::Proc {
+                    pid: rpid,
+                    flags: rustix::event::kqueue::ProcessEvents::EXIT,
+                });
+            }
+            self.ready.push_back(Event::canceled(cookie));
         }
     }
 
@@ -758,6 +827,7 @@ impl DriverTrait for Driver<'_> {
                     self.on_ready(index, event.flags(), event.data(), out);
                 }
                 EventFilter::Vnode { vnode, .. } => self.on_vnode(index, vnode, event, out),
+                EventFilter::Proc { .. } => self.on_proc(index, event, out),
                 EventFilter::Signal { signal, .. } => {
                     woken = range.signal(signal.as_raw()).map_or(woken, |it| woken.with_any(it));
                 }
