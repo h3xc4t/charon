@@ -96,12 +96,8 @@ operation's admission and routing as shown in the matrix.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
 | `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `ReadFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
-| `WriteFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
 | `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
 | `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
-| `ReadvFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
-| `WritevFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
 | `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
@@ -151,13 +147,11 @@ operation's admission and routing as shown in the matrix.
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | R T2? | R T2? | – | P T2? |
 | `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P |
-| `MsgRing` | – | – | P | P | – | – | P | P | – | – | P | – |
 | `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
 | `FutexWait` | – | – | P | – | – | P | – | – | P | P | – | P |
 | `FutexWake` | – | – | P | – | – | P | – | – | P | P | – | P |
-| `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
@@ -172,23 +166,23 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `Timeout`
+- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
+- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 <!-- matrix:end -->
 
 Linux native AIO is an additional secondary route, not a primary column in
 this matrix: `LinuxLibaio` runs `ReadDirect` and `WriteDirect` on registered
-regular files opened with `O_DIRECT` and forwards `AsyncCancel` through
+regular files opened with `O_DIRECT` and forwards cancellation through
 `io_cancel`. It activates only beside a working Linux primary and after
 `io_setup` succeeds; otherwise routing continues to the next available backend.
 
 FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
 `Read` and `Write` at an explicit offset, `ReadDirect`, `WriteDirect` and
-`FsSync` on registered regular files, and forwards `AsyncCancel` through
+`FsSync` on registered regular files, and forwards cancellation through
 `aio_cancel`. It activates beside the kqueue primary. Stream-position
 transfers, positioned writes to an `O_APPEND` descriptor, borrowed
 descriptors and other file types continue to the pool. `ReadvDirect` and
@@ -208,7 +202,7 @@ native run is pending.
 Windows IoRing is a secondary beside the IOCP primary, for files the
 caller registers with `Engine::register_for_ioring`. `WinIoRing` runs
 `Read` and `Write` at an explicit offset, `ReadDirect` and `WriteDirect`,
-and forwards `AsyncCancel` through `BuildIoRingCancelRequest`. IoRing
+and forwards cancellation through `BuildIoRingCancelRequest`. IoRing
 refuses a handle associated with a completion port, so such a file stays
 unassociated: IOCP declines it and the pool serves its other kinds,
 `FsSync` included, because an IoRing flush runs inside `SubmitIoRing`
@@ -263,8 +257,7 @@ support Solaris releases without the corresponding libc entry points.
 
 The inventory classifies platform interfaces by caller-visible contract.
 A public operation route can still be planned on a particular backend.
-Internal machinery may have a diagnostic kind. Its presence does not
-grant a public submission API. Gated extensions require their documented
+Internal machinery has no public `SyscallOpKind`. Gated extensions require their documented
 opt-in. A refused entry needs a defined contract before it can be exposed.
 
 ### Linux: io_uring
@@ -293,8 +286,8 @@ without it.
 | 1 | `IORING_OP_READV` | vectored read | Public operation route | `Readv` |
 | 2 | `IORING_OP_WRITEV` | vectored write | Public operation route | `Writev` |
 | 3 | `IORING_OP_FSYNC` | flush a file | Public operation route | `FsSync` |
-| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | `ReadFixed` |
-| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | `WriteFixed` |
+| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | — |
+| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | — |
 | 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Public operation route | `SyncFileRange` |
@@ -303,7 +296,7 @@ without it.
 | 11 | `IORING_OP_TIMEOUT` | timer | Public operation route | `Timeout` |
 | 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | Internal | — |
 | 13 | `IORING_OP_ACCEPT` | accept a connection | Public operation route | `Accept` |
-| 14 | `IORING_OP_ASYNC_CANCEL` | cancel a request | Internal | `AsyncCancel` |
+| 14 | `IORING_OP_ASYNC_CANCEL` | cancel a request | Internal | — |
 | 15 | `IORING_OP_LINK_TIMEOUT` | timeout for a linked request | Public operation route | `LinkTimeout` |
 | 16 | `IORING_OP_CONNECT` | connect a socket | Public operation route | `Connect` |
 | 17 | `IORING_OP_FALLOCATE` | allocate file space | Public operation route | `Fallocate` |
@@ -329,7 +322,7 @@ without it.
 | 37 | `IORING_OP_MKDIRAT` | create a directory | Public operation route | `MkdirAt` |
 | 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | Public operation route | `SymlinkAt` |
 | 39 | `IORING_OP_LINKAT` | create a hard link | Public operation route | `LinkAt` |
-| 40 | `IORING_OP_MSG_RING` | post to another ring | Internal | `MsgRing` |
+| 40 | `IORING_OP_MSG_RING` | post to another ring | Internal | — |
 | 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | Public operation route | `FSetXattr` |
 | 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | Public operation route | `SetXattr` |
 | 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | Public operation route | `FGetXattr` |
@@ -349,8 +342,8 @@ without it.
 | 57 | `IORING_OP_LISTEN` | listen on a socket | Public operation route | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | Public operation route | `RecvZeroCopy` |
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | Internal | — |
-| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Internal | `ReadvFixed` |
-| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Internal | `WritevFixed` |
+| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Internal | — |
+| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Internal | — |
 | 62 | `IORING_OP_PIPE` | create a pipe | Planned operation | — |
 <!-- uring:end -->
 
@@ -381,7 +374,7 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `IORING_OP_READ` | `Read` |
 | `IORING_OP_REGISTER_FILES` | Internal registration |
 | `IORING_OP_REGISTER_BUFFERS` | Internal registration |
-| `IORING_OP_CANCEL` | Internal cancellation (`AsyncCancel`) |
+| `IORING_OP_CANCEL` | Internal cancellation |
 | `IORING_OP_WRITE` | `Write` |
 | `IORING_OP_FLUSH` | Refused. Flush blocks inside `SubmitIoRing`. `FsSync` uses the pool |
 <!-- win-ioring:end -->
@@ -419,9 +412,9 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ConnectEx` (`LPFN_CONNECTEX`) | `Connect` (binds a socket never bound first) |
 | `shutdown` (synchronous) | `Shutdown` |
 | `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
-| `ReadDirectoryChangesW` | Planned `WatchVnode` route |
-| `PostQueuedCompletionStatus` | Internal wakeup (`MsgRing`) |
-| `CancelIoEx` | Internal cancellation (`AsyncCancel`) |
+| `ReadDirectoryChangesW` | `WatchVnode` (directory watches on IOCP-associated handles) |
+| `PostQueuedCompletionStatus` | Internal wakeup |
+| `CancelIoEx` | Internal cancellation |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
 | `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
 | `ReadFileScatter`, `WriteFileGather` | Planned vectored I/O route |
@@ -492,7 +485,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
-| `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
+| `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
 | `EVFILT_PROC` | yes | yes | yes | yes | yes | Planned process wait route |
 | `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |

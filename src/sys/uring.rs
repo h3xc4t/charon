@@ -2288,14 +2288,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Timeout => Some(IoringOp::Timeout),
         K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
-        K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::WatchVnode => Some(IoringOp::PollAdd),
-        K::ReadFixed
-        | K::WriteFixed
-        | K::ReadvFixed
-        | K::WritevFixed
-        | K::RecvZeroCopy
-        | K::MsgRing
+        K::RecvZeroCopy
         | K::FutexWait
         | K::FutexWake
         | K::ResolveDns

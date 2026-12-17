@@ -22,7 +22,7 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
         EVFILT_TIMER => "yes | yes | yes | yes | yes | `Timeout`",
         EVFILT_VNODE => "yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets",
         EVFILT_SIGNAL => "yes | yes | yes | yes | yes | `SignalWait`",
-        EVFILT_USER => "yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`)",
+        EVFILT_USER => "yes | yes | yes | yes | yes | Internal wakeup",
         EVFILT_AIO => "macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+",
         EVFILT_PROC => "yes | yes | yes | yes | yes | Planned process wait route",
         EVFILT_FS [not(target_os = "openbsd")] => "yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`)",
