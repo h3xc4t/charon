@@ -39,6 +39,23 @@ io_uring's current-position sentinel. Staging leaves the cursor untouched.
 Linked operations that use the cursor observe the preceding links'
 position updates when the backend supports linked execution.
 
+### Filesystem operations on Windows
+
+The blocking pool routes handle-relative `OpenAt`, `Statx`, `MkdirAt`,
+`UnlinkAt`, `RenameAt` and descriptor `Fallocate` on local disk volumes.
+Path operations require a live local directory handle (`dir: Some(...)`)
+and a single UTF-8 child name (or an empty path for `Statx` on `dir`),
+retaining the directory handle until completion so lookups follow directory
+identity across renames. Unanchored paths, separators, stream syntax and
+trailing dots or spaces are rejected before side effects. `OpenAt`,
+`MkdirAt`, `UnlinkAt` and `RenameAt` do not follow a final reparse point;
+`Statx` honors `Symlinks::Follow` vs `Symlinks::DoNotFollow` and leaves
+POSIX `permissions` as `None`. `UnlinkAt` and `RenameAt` use POSIX
+semantics on NTFS (`FileDispositionInformationEx` and
+`FileRenameInformationEx`). `Fallocate` never shortens EOF on
+`Reserve` or `ReserveKeepSize`, zeroes ranges via `FSCTL_SET_ZERO_DATA`
+for `ZeroRange`, and requires a sparse file for `PunchHole`.
+
 ### Outcomes and limits
 
 `TerminalOutcome` distinguishes success, cancellation and failure. Preserve the

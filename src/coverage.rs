@@ -347,7 +347,15 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::ReadvDirect, K::WritevDirect]));
     }
     if matches!(os, Os::Windows) {
-        set = set.union(KindSet::of(&[K::Close]));
+        set = set.union(KindSet::of(&[
+            K::Close,
+            K::Fallocate,
+            K::MkdirAt,
+            K::OpenAt,
+            K::RenameAt,
+            K::Statx,
+            K::UnlinkAt,
+        ]));
     }
     // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {

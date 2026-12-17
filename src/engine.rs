@@ -1312,7 +1312,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
-            Self::OpenAt { path, .. } => Done::OpenAt { file: adopt(), path },
+            Self::OpenAt { path, .. } => {
+                #[cfg(windows)]
+                // SAFETY: the result belongs to this file open, as required by the caller.
+                let file = created.map(|raw| unsafe { crate::sys::os::adopt_file(raw) });
+                #[cfg(not(windows))]
+                let file = adopt();
+                Done::OpenAt { file, path }
+            }
             Self::Close(descriptor) => {
                 let still_open = matches!(outcome, TerminalOutcome::Canceled(_))
                     || (cfg!(windows) && matches!(outcome, TerminalOutcome::Failed { .. }));
@@ -8631,7 +8638,10 @@ fn describe<'a, S: KernelSource>(
             Request::WatchVnode { target: resolve(files, target)?, events }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
-            open_at(resolve_dir(files, dir)?, path, access, disposition, setup)?
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            crate::sys::os::validate_child(dir, path)?;
+            open_at(dir, path, access, disposition, setup)?
         }
         SyscallOp::Close { ref descriptor } => Request::Close {
             descriptor: core::cfg_select! {
@@ -8639,24 +8649,34 @@ fn describe<'a, S: KernelSource>(
                 _ => { crate::sys::os::raw(descriptor) }
             },
         },
-        SyscallOp::Statx { dir, ref path, symlinks, ref buf } => Request::Statx {
-            dir: resolve_dir(files, dir)?,
-            path: RawPath::new(path),
-            symlinks,
-            out: buf.raw(),
-        },
+        SyscallOp::Statx { dir, ref path, symlinks, ref buf } => {
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            crate::sys::os::validate_stat_target(dir, path)?;
+            Request::Statx { dir, path: RawPath::new(path), symlinks, out: buf.raw() }
+        }
         SyscallOp::MkdirAt { dir, ref path } => {
-            Request::MkdirAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path) }
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            crate::sys::os::validate_child(dir, path)?;
+            Request::MkdirAt { dir, path: RawPath::new(path) }
         }
         SyscallOp::UnlinkAt { dir, ref path, kind } => {
-            Request::UnlinkAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path), kind }
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            crate::sys::os::validate_child(dir, path)?;
+            Request::UnlinkAt { dir, path: RawPath::new(path), kind }
         }
-        SyscallOp::RenameAt { from_dir, ref from, to_dir, ref to } => Request::RenameAt {
-            from_dir: resolve_dir(files, from_dir)?,
-            from: RawPath::new(from),
-            to_dir: resolve_dir(files, to_dir)?,
-            to: RawPath::new(to),
-        },
+        SyscallOp::RenameAt { from_dir, ref from, to_dir, ref to } => {
+            let from_dir = resolve_dir(files, from_dir)?;
+            let to_dir = resolve_dir(files, to_dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(from_dir, from)?;
+                crate::sys::os::validate_child(to_dir, to)?;
+            }
+            Request::RenameAt { from_dir, from: RawPath::new(from), to_dir, to: RawPath::new(to) }
+        }
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
         }
