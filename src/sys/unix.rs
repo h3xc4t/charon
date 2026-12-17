@@ -2350,6 +2350,10 @@ fn vectored_transfer_once(
     let iovcnt = libc::c_int::try_from(count).map_err(|_| Errno::INVAL)?;
     let ptr = vecs.as_ptr();
     let result = match (direction, offset) {
+        // The Solaris baseline does not provide positioned vectored transfers.
+        #[cfg(target_os = "solaris")]
+        (_, Some(_)) => return Err(Errno::OPNOTSUPP),
+        #[cfg(not(target_os = "solaris"))]
         (Direction::Read, Some(offset)) => {
             // SAFETY: `vecs[..count]` holds non-owning pointers into the
             // operation's in-flight buffers; only the kernel writes into them.
@@ -2357,6 +2361,7 @@ fn vectored_transfer_once(
         }
         // SAFETY: as above.
         (Direction::Read, None) => unsafe { libc::readv(fd.as_raw_fd(), ptr, iovcnt) },
+        #[cfg(not(target_os = "solaris"))]
         (Direction::Write, Some(offset)) => {
             // SAFETY: `vecs[..count]` holds non-owning pointers into the
             // operation's in-flight buffers; only the kernel reads from them.

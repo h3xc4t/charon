@@ -1391,14 +1391,17 @@ fn an_accept_in_flight_keeps_its_socket_non_blocking() {
 #[test]
 fn a_refused_connect_fails() {
     each(&POLLERS, |engine| {
-        // A bound socket that never listens holds the port, so no other
-        // test can take it, and a connect to it is refused.
+        // Hold the port against parallel tests on kernels that refuse a
+        // connection to a bound, non-listening socket.
         let held = stream_socket();
         rustix::net::bind(&held, &core::net::SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
         let address: core::net::SocketAddr = rustix::net::getsockname(&held)
             .expect("address")
             .try_into()
             .expect("an internet address");
+        // XNU can time out while the bound socket still owns the port.
+        #[cfg(target_vendor = "apple")]
+        drop(held);
         let client = new_socket(engine);
         let _connect = engine
             .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })

@@ -227,6 +227,10 @@ FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
 when installed via `Engine::enable_ktls` and fall back to the software AEAD
 route otherwise; see [crypto and direction-specific kTLS](architecture.md#crypto-and-direction-specific-ktls).
 
+The Solaris pool accepts stream-position vectored transfers on regular
+files. It declines positioned vectored transfers before submission to
+support Solaris releases without the corresponding libc entry points.
+
 ## Inventory
 
 The inventory classifies platform interfaces by caller-visible contract.
