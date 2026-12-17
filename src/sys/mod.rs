@@ -865,7 +865,6 @@ pub(crate) enum Request<'a> {
     /// The descriptor's number: the engine owns the descriptor until the
     /// operation's terminal event.
     Close {
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend closes yet"))]
         descriptor: RawDescriptor,
     },
     Statx {

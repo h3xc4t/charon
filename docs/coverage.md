@@ -109,7 +109,7 @@ operation's admission and routing as shown in the matrix.
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
 | `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
-| `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `Close` | – | – | N | – | – | N | – | – | N | N | – | N |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |

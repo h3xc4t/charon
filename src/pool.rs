@@ -260,7 +260,6 @@ enum Work {
     },
     /// The engine owns the descriptor and closes nothing until the job's
     /// result. `close` waits at most for a bounded flush or linger.
-    #[cfg(unix)]
     Close {
         descriptor: sys::RawDescriptor,
     },
@@ -359,11 +358,9 @@ impl Work {
                 let path = unsafe { path.as_c_str() };
                 sys::os::open_at(borrow(dir.as_ref()), path, access, disposition, setup)
             }
-            #[cfg(unix)]
             Self::Close { descriptor } => {
-                // SAFETY: the engine owns the descriptor, keeps it open until
-                // this job's result, and uses it no more unless the job was
-                // withdrawn, in which case it never runs.
+                // SAFETY: the engine owns the live descriptor exclusively.
+                // It relinquishes ownership when the platform releases it.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
             #[cfg(any(target_os = "linux", kqueue))]
@@ -513,10 +510,10 @@ impl Work {
             Self::RawIoctl { ref descriptor, call } => {
                 (descriptor, Request::RawIoctl { target: target(descriptor), call })
             }
+            Self::Close { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::Socket { .. }
             | Self::OpenAt { .. }
-            | Self::Close { .. }
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. } => return Err(invalid()),
@@ -733,10 +730,14 @@ fn copy_work(
     Ok(Some(Work::CopyFileRange { from, from_offset, to, to_offset, len }))
 }
 
-/// Windows runs none of these in the pool yet.
+/// Windows close requests have already been checked for a disk handle.
 #[cfg(windows)]
-const fn bounded_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
-    None
+const fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
+    if let Request::Close { descriptor } = *request {
+        Some(Ok(Work::Close { descriptor }))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug)]

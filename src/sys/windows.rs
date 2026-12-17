@@ -680,9 +680,39 @@ pub(crate) const unsafe fn decode_metadata(
     None
 }
 
-/// A handle's value, for an operation that takes over its ownership.
-pub(crate) fn raw(descriptor: &crate::op::OwnedDescriptor) -> super::RawDescriptor {
-    descriptor.as_handle().as_raw_handle()
+/// Admits an owned disk handle for closing on the pool.
+pub(crate) fn close_target(
+    descriptor: &crate::op::OwnedDescriptor,
+) -> Result<super::RawDescriptor, Error> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_PROTECT_FROM_CLOSE};
+
+    let crate::op::OwnedDescriptor::Handle(handle) = descriptor else {
+        return Err(Error::new(ErrorKind::Unsupported));
+    };
+    if !is_disk(handle.as_handle())? {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let raw = handle.as_raw_handle();
+    let mut flags = 0;
+    // SAFETY: the owner keeps the handle live and flags is writable.
+    check(unsafe { GetHandleInformation(raw, &raw mut flags) }).map_err(Error::from_win32)?;
+    if flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(raw)
+}
+
+/// Releases an admitted NT disk handle. On failure it remains owned by the caller.
+///
+/// # Safety
+///
+/// The handle is live and exclusively owned. A successful close consumes it.
+pub(crate) unsafe fn close(handle: super::RawDescriptor) -> Result<(), Error> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    // SAFETY: the caller passes a uniquely owned handle, and stops using it
+    // after success.
+    check(unsafe { CloseHandle(handle) }).map_err(Error::from_win32)
 }
 
 /// Takes ownership of a socket an operation created, which a driver

@@ -1458,11 +1458,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Typed open options such as [`OpenSetup::direct`].
         setup: OpenSetup,
     },
-    /// Close `descriptor`. The engine owns it from submission: a
-    /// cancellation that stopped the close first hands it back in
-    /// [`Done::Close`]; any other outcome, including a failure, leaves it
-    /// closed (on Linux `close` releases the descriptor even when it
-    /// reports an error). Unix only so far.
+    /// Close `descriptor`. The engine owns it after admission. Cancellation
+    /// before the native close returns it in [`Done::Close`]. On Unix an
+    /// attempted close consumes the descriptor even if it reports an error.
+    /// On Windows the blocking pool accepts disk handles and returns the
+    /// handle if the native close fails. Handles protected from close,
+    /// sockets, pipes and other non-disk handles are refused at submission.
     Close {
         /// The descriptor to close.
         descriptor: OwnedDescriptor,
@@ -2898,8 +2899,8 @@ pub enum Done<S: KernelSource> {
         /// The path.
         path: KernelPath,
     },
-    /// The descriptor, if a cancellation stopped the close before it
-    /// happened; `None` once it is closed.
+    /// The descriptor after cancellation before the native close or a failed
+    /// Windows close. Otherwise `None`.
     Close(Option<OwnedDescriptor>),
     /// What was found out, or `None` if the operation failed or was
     /// cancelled, and the path and buffer, for reuse.
