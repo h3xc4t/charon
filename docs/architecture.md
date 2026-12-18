@@ -440,6 +440,17 @@ once. `PipeDisconnect` runs `DisconnectNamedPipe` the same way as `UnlockFileEx`
 instance takes no client until the next `PipeConnect`. See
 [file locks](quirks.md#file-locks) for how lock semantics differ.
 
+`SerialControl` runs on `Inline` on Unix and never waits for the line:
+`Configure` (`tcsetattr` with `TCSANOW` in raw mode), `Discard`
+(`tcflush`) and `Access` (`TIOCEXCL`, `TIOCNXCL`). `Configure` reads the
+settings back after `tcsetattr`, which succeeds when any change applied;
+on a mismatch it restores the saved settings and fails with
+`Unsupported`, or with an uncertain effect if the restore fails. Terminal
+bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
+pool refuses them, since a terminal read or write waits on the other side
+(P8). Windows communication ports, output drain (`tcdrain`) and line
+events are planned; see [serial devices](quirks.md#serial-devices).
+
 ## Graphs and streams
 
 A branded builder produces a bounded DAG. Separate its topological shape from

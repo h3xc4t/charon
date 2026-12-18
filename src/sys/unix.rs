@@ -1102,6 +1102,7 @@ pub(crate) fn perform_blocking(
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -2893,6 +2894,7 @@ pub(crate) fn perform_ready(
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
         | Request::Socket { .. }
@@ -3416,4 +3418,104 @@ pub(crate) fn lock_file_now(
         #[cfg(target_os = "solaris")]
         LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
     }
+}
+
+/// Runs a `SerialControl` on terminal device `fd` at once. A configuration
+/// the kernel did not apply as asked is rolled back: [`Moved::Unknown`]
+/// marks the failure whose rollback also failed.
+pub(crate) fn serial_control(
+    fd: BorrowedFd<'_>,
+    control: crate::op::SerialControl,
+) -> (Result<u32, Error>, Moved) {
+    use crate::op::{SerialAccess, SerialControl, SerialQueue};
+    use rustix::termios::{QueueSelector, ioctl_tiocexcl, ioctl_tiocnxcl, tcflush};
+
+    let result = match control {
+        SerialControl::Configure(config) => return configure_serial(fd, config),
+        SerialControl::Discard(queue) => tcflush(
+            fd,
+            match queue {
+                SerialQueue::Input => QueueSelector::IFlush,
+                SerialQueue::Output => QueueSelector::OFlush,
+                SerialQueue::Both => QueueSelector::IOFlush,
+            },
+        ),
+        SerialControl::Access(SerialAccess::Exclusive) => ioctl_tiocexcl(fd),
+        SerialControl::Access(SerialAccess::Shared) => ioctl_tiocnxcl(fd),
+    };
+    (result.map(|()| 0).map_err(Error::from), Moved::Nothing)
+}
+
+/// The `c_cflag` bits [`SerialConfig`](crate::op::SerialConfig) sets.
+fn serial_control_mask() -> rustix::termios::ControlModes {
+    use rustix::termios::ControlModes as C;
+    C::CSIZE | C::PARENB | C::PARODD | C::CSTOPB | C::CRTSCTS
+}
+
+/// `tcsetattr(TCSANOW)` in raw mode, then a read-back of every requested
+/// setting. `tcsetattr` succeeds when any change applied, and some drivers
+/// accept settings they ignore (a FreeBSD pseudoterminal keeps 115200
+/// for faster rates; a Linux one keeps `CS8` without parity).
+fn configure_serial(
+    fd: BorrowedFd<'_>,
+    config: crate::op::SerialConfig,
+) -> (Result<u32, Error>, Moved) {
+    use crate::op::{DataBits, FlowControl, Parity, StopBits};
+    use rustix::termios::{
+        ControlModes as C, InputModes as I, OptionalActions, tcgetattr, tcsetattr,
+    };
+
+    let saved = match tcgetattr(fd) {
+        Ok(saved) => saved,
+        Err(error) => return (Err(error.into()), Moved::Nothing),
+    };
+    let mut wanted = saved.clone();
+    wanted.make_raw();
+    if let Err(error) = wanted.set_speed(config.baud.get()) {
+        return (Err(error.into()), Moved::Nothing);
+    }
+    let size = match config.data_bits {
+        DataBits::Five => C::CS5,
+        DataBits::Six => C::CS6,
+        DataBits::Seven => C::CS7,
+        DataBits::Eight => C::CS8,
+    };
+    let parity = match config.parity {
+        Parity::None => C::empty(),
+        Parity::Even => C::PARENB,
+        Parity::Odd => C::PARENB | C::PARODD,
+    };
+    let stop = match config.stop_bits {
+        StopBits::One => C::empty(),
+        StopBits::Two => C::CSTOPB,
+    };
+    let (hardware, software) = match config.flow {
+        FlowControl::None => (C::empty(), I::empty()),
+        FlowControl::Hardware => (C::CRTSCTS, I::empty()),
+        FlowControl::Software => (C::empty(), I::IXON | I::IXOFF),
+    };
+    wanted.control_modes.remove(serial_control_mask());
+    wanted.control_modes.insert(size | parity | stop | hardware | C::CREAD | C::CLOCAL);
+    wanted.input_modes.remove(I::IXON | I::IXOFF);
+    wanted.input_modes.insert(software);
+    // A failed `tcsetattr` changed nothing.
+    if let Err(error) = tcsetattr(fd, OptionalActions::Now, &wanted) {
+        return (Err(error.into()), Moved::Nothing);
+    }
+    let applied = tcgetattr(fd).is_ok_and(|applied| {
+        applied.input_speed() == wanted.input_speed()
+            && applied.output_speed() == wanted.output_speed()
+            && applied.control_modes & serial_control_mask()
+                == wanted.control_modes & serial_control_mask()
+            && applied.input_modes & (I::IXON | I::IXOFF)
+                == wanted.input_modes & (I::IXON | I::IXOFF)
+    });
+    if applied {
+        return (Ok(0), Moved::Nothing);
+    }
+    let restored = tcsetattr(fd, OptionalActions::Now, &saved).is_ok();
+    (
+        Err(Error::new(ErrorKind::Unsupported)),
+        if restored { Moved::Nothing } else { Moved::Unknown },
+    )
 }

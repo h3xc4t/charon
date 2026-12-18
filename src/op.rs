@@ -165,6 +165,9 @@ flat_enum! {
         LockFile,
         /// Release a file lock taken by [`LockFile`](Self::LockFile).
         UnlockFile,
+        /// Configure a terminal device, discard its queues or set its
+        /// exclusive access.
+        SerialControl,
         /// Watch a file or directory for changes.
         WatchVnode,
         /// Create a socket.
@@ -326,6 +329,104 @@ pub enum LockRange {
         /// Number of locked bytes.
         len: NonZeroU64,
     },
+}
+
+/// What [`SyscallOp::SerialControl`] does to a terminal device: a UART, a
+/// USB serial adapter or a pseudoterminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SerialControl {
+    /// Put the line in raw mode with these settings (`tcsetattr` with
+    /// `TCSANOW`). The kernel may accept settings it does not apply, so the
+    /// settings are read back; on a mismatch the previous settings are
+    /// restored and the operation fails with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind) and no effect.
+    Configure(SerialConfig),
+    /// Discard bytes not yet read or not yet sent (`tcflush`).
+    Discard(SerialQueue),
+    /// Refuse or allow further opens of the device (`TIOCEXCL`,
+    /// `TIOCNXCL`). The superuser can still open an exclusive device.
+    Access(SerialAccess),
+}
+
+/// Line settings for [`SerialControl::Configure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SerialConfig {
+    /// Bits per second, in both directions. Each system accepts its own
+    /// set of rates; an unaccepted rate fails with no effect.
+    pub baud: NonZeroU32,
+    /// Bits per character.
+    pub data_bits: DataBits,
+    /// Parity bit.
+    pub parity: Parity,
+    /// Stop bits.
+    pub stop_bits: StopBits,
+    /// Flow control.
+    pub flow: FlowControl,
+}
+
+/// Bits per character (`CS5` to `CS8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DataBits {
+    /// `CS5`.
+    Five,
+    /// `CS6`.
+    Six,
+    /// `CS7`.
+    Seven,
+    /// `CS8`.
+    Eight,
+}
+
+/// Parity bit (`PARENB`, `PARODD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Parity {
+    /// No parity bit.
+    None,
+    /// Even parity.
+    Even,
+    /// Odd parity.
+    Odd,
+}
+
+/// Stop bits (`CSTOPB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StopBits {
+    /// One stop bit.
+    One,
+    /// Two stop bits.
+    Two,
+}
+
+/// Flow control for [`SerialConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FlowControl {
+    /// None.
+    None,
+    /// RTS and CTS lines (`CRTSCTS`).
+    Hardware,
+    /// XON and XOFF characters in both directions (`IXON`, `IXOFF`).
+    Software,
+}
+
+/// The queue a [`SerialControl::Discard`] empties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SerialQueue {
+    /// Received bytes not yet read (`TCIFLUSH`).
+    Input,
+    /// Written bytes not yet sent (`TCOFLUSH`).
+    Output,
+    /// Both (`TCIOFLUSH`).
+    Both,
+}
+
+/// Whether other opens of a terminal device are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SerialAccess {
+    /// Allow other opens (`TIOCNXCL`).
+    Shared,
+    /// Refuse other opens with `EBUSY` until [`Shared`](Self::Shared) or
+    /// the last close (`TIOCEXCL`).
+    Exclusive,
 }
 
 /// The communication style of a socket [`SyscallOp::Socket`] creates.
@@ -1760,6 +1861,19 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The bytes to unlock.
         range: LockRange,
     },
+    /// Configure a terminal device, discard its queues, or set its
+    /// exclusive access. Runs at once on Unix (`Inline`); none of the
+    /// controls waits for the line. Windows communication ports are not
+    /// routed yet. Transfers use [`Read`](Self::Read) and
+    /// [`Write`](Self::Write) on a readiness or completion primary; the pool
+    /// refuses them. A descriptor that is not a terminal fails (`ENOTTY`)
+    /// with no effect.
+    SerialControl {
+        /// The open terminal device.
+        target: TargetDescriptor<'e, 'fd>,
+        /// What to do.
+        control: SerialControl,
+    },
     /// Flush to stable storage. On Apple systems the backing filesystem
     /// must support `F_FULLFSYNC`.
     FsSync {
@@ -2838,6 +2952,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::UnlockFile { target: t, range }
             }
+            Self::SerialControl { target, control } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SerialControl { target, control });
+                };
+                SyscallOp::SerialControl { target: t, control }
+            }
             Self::PipeConnect { target } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::PipeConnect { target });
@@ -2993,6 +3113,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::PipeDisconnect { .. }
             | Self::LockFile { .. }
             | Self::UnlockFile { .. }
+            | Self::SerialControl { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3060,6 +3181,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::PipeDisconnect { target }
             | Self::LockFile { target, .. }
             | Self::UnlockFile { target, .. }
+            | Self::SerialControl { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -3160,6 +3282,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::PipeDisconnect { .. } => SyscallOpKind::PipeDisconnect,
             Self::LockFile { .. } => SyscallOpKind::LockFile,
             Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
+            Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
@@ -3398,6 +3521,8 @@ pub enum Done<S: KernelSource> {
     LockFile,
     /// Nothing to return.
     UnlockFile,
+    /// Nothing to return.
+    SerialControl,
     /// Nothing to return.
     FsSync,
     /// Nothing to return; the outcome's count is the command's return

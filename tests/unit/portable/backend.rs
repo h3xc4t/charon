@@ -100,6 +100,7 @@ fn io_uring_only() {
                 | K::Hash
                 | K::LockFile
                 | K::UnlockFile
+                | K::SerialControl
                 | K::PipeConnect
                 | K::PipeDisconnect
         );
@@ -178,6 +179,7 @@ fn unroutable_operations_are_known() {
         [
             K::LockFile,
             K::UnlockFile,
+            K::SerialControl,
             K::Listen,
             K::SendMsgZeroCopy,
             K::PipeConnect,
@@ -194,6 +196,7 @@ fn unroutable_operations_are_known() {
         [
             K::LockFile,
             K::UnlockFile,
+            K::SerialControl,
             K::WatchVnode,
             K::Accept,
             K::AcceptMultishot,
