@@ -702,7 +702,7 @@ reading the settings back and restores the previous ones.
 | Pseudoterminal applies `CS5` and parity | no | yes | yes | yes | yes | yes | yes |
 | Pseudoterminal applies rates above 115200 | yes | yes | no | yes | yes | yes | yes |
 | `TIOCEXCL` refuses later opens (`EBUSY`) | yes | accepted, not enforced | yes | yes | yes | yes | refused (`EINVAL`) |
-| Device read after the controller closes | 0 (end of file) | 0 | 0; kqueue refuses to register it (`ENXIO`), so `Read` is refused at submission | 0 | 0 | 0 | 0 |
+| Device read after the controller closes | 0 (end of file) | 0 | 0; kqueue refuses to register it (`ENXIO`), so `Read` is refused at submission | 0; kqueue refuses to register it (`ENOENT`) or reports nothing, so `Read` is refused or waits until cancelled | 0; kqueue reports nothing while device output is unsent, so `Read` can wait until cancelled | 0 | 0 |
 | Device write after the controller closes | `EIO` | `EIO` | `ENXIO` | `EIO` | `EIO` | `EIO` | `EIO` |
 | Controller read after the device closes | `EIO` | 0 | 0 | 0 | 0 | 0 | `EAGAIN`, no hangup |
 | Device write buffer before `EAGAIN` | 11776 bytes | 1024 | 1984 | 1024 | 8192 | 2100 | 16384 |

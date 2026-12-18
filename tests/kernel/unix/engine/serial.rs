@@ -217,7 +217,8 @@ fn exclusive_access_refuses_other_opens() {
 /// Bytes cross the pair through `Write` and `Read` on a readiness or
 /// completion primary; a write larger than the line's buffer completes
 /// short; and a closed controller reads as end of file on the device, or
-/// on FreeBSD refuses the read at submission. The
+/// on FreeBSD and NetBSD refuses the read at submission, or on NetBSD and
+/// OpenBSD may leave it waiting until cancelled. The
 /// pool refuses terminal transfers, which wait on the other side (P8).
 #[cfg(any(target_os = "linux", kqueue))]
 #[test]
@@ -259,10 +260,31 @@ fn transfers_complete_short_and_end_at_hangup() {
 
         drop(controller);
         match engine.submit(read_op(device.as_fd().into(), 16)) {
+            // kqueue may report nothing at hangup there: the read waits
+            // until cancelled.
+            Ok(read) if cfg!(any(target_os = "netbsd", target_os = "openbsd")) => {
+                let timer = engine
+                    .submit(SyscallOp::Timeout { duration: Duration::from_millis(200) })
+                    .expect("timer");
+                let first = only(engine);
+                if first.cookie == timer.cookie() {
+                    let _canceling = engine.cancel(read);
+                    core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+                } else {
+                    assert_eq!(first.outcome, TerminalOutcome::Completed(0));
+                    assert_eq!(only(engine).cookie, timer.cookie());
+                }
+            }
             Ok(_ticket) => assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0)),
-            // FreeBSD revokes the device, and kqueue will not register it.
-            Err(rejected) if cfg!(target_os = "freebsd") => {
-                assert_eq!(rejected.error.os_code(), rustix::io::Errno::NXIO.raw_os_error());
+            // kqueue will not register a revoked device: FreeBSD says
+            // `ENXIO`, NetBSD `ENOENT`.
+            Err(rejected) if cfg!(any(target_os = "freebsd", target_os = "netbsd")) => {
+                let refused = if cfg!(target_os = "freebsd") {
+                    rustix::io::Errno::NXIO
+                } else {
+                    rustix::io::Errno::NOENT
+                };
+                assert_eq!(rejected.error.os_code(), refused.raw_os_error());
                 core::assert_matches!(rejected.op, SyscallOp::Read { .. });
             }
             Err(rejected) => panic!("read at hangup: {:?}", rejected.error),
