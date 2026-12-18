@@ -465,18 +465,14 @@ impl Drop for PublishedLoad {
 /// [`Transfer`](crate::op::SyscallOp::Transfer) depends on it: a socket sends and receives, a pipe splices, anything else reads
 /// and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    windows,
-    expect(dead_code, reason = "Windows splices nothing, and its sockets read and write as files")
-)]
 pub(crate) enum Medium {
     /// A socket: `Send` and `Recv`, never `SIGPIPE`.
     Socket,
     /// A pipe or FIFO: one end of a splice.
     Pipe,
     /// A file, a character device, or a descriptor with no type (an
-    /// eventfd). On Windows, everything: nothing there splices, and a
-    /// socket reads and writes as the file handle it is.
+    /// eventfd). On Windows, everything but a socket: nothing there
+    /// splices.
     Other,
 }
 

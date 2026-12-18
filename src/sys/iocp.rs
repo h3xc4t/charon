@@ -364,6 +364,58 @@ fn address(entry: &ADDRINFOEXW, port: u16) -> Option<SocketAddr> {
     lookup::address(entry.ai_family, raw, port)
 }
 
+/// The addresses of `host`, each with `port`, through `GetAddrInfoExW`
+/// without an `OVERLAPPED`: the calling thread waits for the lookup,
+/// without bound. For the blocking pool's workers behind
+/// `Quirks::DNS_MAY_BLOCK` (Q5); the engine starts Winsock first.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] for a host Windows cannot take; the
+/// resolver's error; [`ErrorKind::NotFound`] for a success with no list.
+pub(crate) fn resolve_blocking(
+    host: &core::ffi::CStr,
+    port: u16,
+    family: Option<IpFamily>,
+) -> Result<Addrs, Error> {
+    let host = lookup::wide_host(host)?;
+    let hints = ADDRINFOEXW {
+        ai_family: match family {
+            None => 0,
+            Some(IpFamily::Ipv4) => lookup::AF_INET,
+            Some(IpFamily::Ipv6) => lookup::AF_INET6,
+        },
+        // One socket type, as for the asynchronous lookup.
+        ai_socktype: SOCK_STREAM,
+        ..ADDRINFOEXW::default()
+    };
+    let mut list = ptr::null_mut();
+    // SAFETY: the host is NUL-terminated and, like the hints and the
+    // result pointer, outlives the call; with no `OVERLAPPED`, timeout or
+    // routine the call returns only once the lookup has ended.
+    let code = unsafe {
+        GetAddrInfoExW(
+            host.as_ptr(),
+            ptr::null(),
+            NS_ALL,
+            ptr::null(),
+            &raw const hints,
+            &raw mut list,
+            ptr::null(),
+            ptr::null(),
+            None,
+            ptr::null_mut(),
+        )
+    };
+    // Freed whatever the outcome, as for the asynchronous lookup.
+    let list = NonNull::new(list).map(List);
+    if code != 0 {
+        return Err(Error::from_win32(code.cast_unsigned()));
+    }
+    let list = list.ok_or(Error::new(ErrorKind::NotFound))?;
+    Ok(Addrs::collect(list.iter().filter_map(|entry| address(entry, port))))
+}
+
 /// A lookup in flight, by engine slot: where its addresses go, and the
 /// port number they get. Only the engine thread can mark it discarded.
 #[derive(Debug)]

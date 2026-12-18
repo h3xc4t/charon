@@ -3836,7 +3836,7 @@ pub(super) fn advise<S: KernelSource + core::fmt::Debug>(
     advice: Advice,
 ) -> IoBuf<S, crate::state::Completed> {
     let uring = engine.active_backends().contains(BackendMask::LINUX_IO_URING);
-    let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
+    let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice, vouch: None }).expect("submit");
     let expected = if uring { Backend::LinuxIoUring } else { Backend::BlockingPool };
     assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
     let done = only(engine);
@@ -3884,7 +3884,7 @@ fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
             first.fill_from(b"charon");
             second.fill_from(b"styx");
             let rejected = engine
-                .submit(SyscallOp::MemAdvise { buf: first, advice })
+                .submit(SyscallOp::MemAdvise { buf: first, advice, vouch: None })
                 .expect_err("half a page");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             let SyscallOp::MemAdvise { buf: first, .. } = rejected.op else {
@@ -3893,7 +3893,7 @@ fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
             assert_eq!(first.as_slice(), b"charon", "returned intact");
             // The second granule starts mid-page.
             let rejected = engine
-                .submit(SyscallOp::MemAdvise { buf: second, advice })
+                .submit(SyscallOp::MemAdvise { buf: second, advice, vouch: None })
                 .expect_err("starts mid-page");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             assert_eq!(first.as_slice(), b"charon", "the neighbour is untouched");
@@ -3905,13 +3905,58 @@ fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
     each(&ALL, |engine| {
         let buf = filled(b"obol");
         let rejected = engine
-            .submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+            .submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed, vouch: None })
             .expect_err("heap");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
     });
 }
 
-fn advice_slab(bytes: usize) -> Slab {
+/// `Quirks::MEM_ADVISE_ROUNDS_OUT` takes the advice the test above
+/// rejects, for the whole page, and both halves keep their bytes;
+/// `DontNeed` still needs the caller's word.
+#[test]
+fn rounded_advice_keeps_both_halves_of_the_page() {
+    for &backends in &ALL {
+        let slab = advice_slab(rustix::param::page_size() / 2);
+        let config = config(backends).with_quirks(Quirks::MEM_ADVISE_ROUNDS_OUT);
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config, |engine| {
+            let mut first = IoBuf::new(slab.take().expect("granule"));
+            let mut second = IoBuf::new(slab.take().expect("granule"));
+            first.fill_from(b"charon");
+            second.fill_from(b"styx");
+            let keeping = core::cfg_select! { target_os = "linux" => [
+                Advice::WillNeed,
+                Advice::Cold,
+                Advice::PageOut,
+                Advice::PopulateRead,
+                Advice::PopulateWrite,
+                Advice::HugePage,
+                Advice::NoHugePage,
+            ], _ => [Advice::WillNeed], };
+            for advice in keeping {
+                second = advise(engine, second, advice).reset();
+                second.fill_from(b"styx");
+                assert_eq!(first.as_slice(), b"charon", "{advice:?} kept the neighbour");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let rejected = engine
+                    .submit(SyscallOp::MemAdvise {
+                        buf: second,
+                        advice: Advice::DontNeed,
+                        vouch: None,
+                    })
+                    .expect_err("emptying the neighbour needs the word");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            }
+            assert_eq!(first.as_slice(), b"charon");
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+}
+
+pub(super) fn advice_slab(bytes: usize) -> Slab {
     use crate::slab::{GranuleOrder, PageSize};
     let order = GranuleOrder::new(u8::try_from(bytes.trailing_zeros()).expect("page order"))
         .expect("granule order");

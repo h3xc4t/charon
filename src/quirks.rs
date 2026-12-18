@@ -106,8 +106,9 @@ bitflags! {
         /// With this flag the pool runs it. A lookup that hangs then holds
         /// one pool worker for as long as it hangs, cancelling it has an
         /// effect only before a worker starts it, and the engine's
-        /// teardown waits for it to return. No effect on Windows, whose
-        /// completion port resolves names asynchronously, with no flag.
+        /// teardown waits for it to return. On Windows the completion port
+        /// resolves names asynchronously with no flag; the Windows pool
+        /// runs `GetAddrInfoExW` on a worker behind this flag.
         const DNS_MAY_BLOCK = 1 << 4;
         /// Q6: a commit may give access without memory behind it
         /// (`docs/quirks.md`).
@@ -261,6 +262,28 @@ bitflags! {
         /// teardown waits for it; queued work can still be canceled.
         const POOL_MAY_WAIT = 1 << 17;
 
+        /// Allow [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)
+        /// on a buffer that is not whole pages of the size mapping it, for
+        /// advice that keeps the bytes (every advice but `DontNeed`): the
+        /// range is rounded out to whole pages, so the advice also reaches
+        /// the memory beside the buffer in its first and last page (P10).
+        /// `DontNeed` still needs [`AdviseVouch`](crate::op::AdviseVouch).
+        const MEM_ADVISE_ROUNDS_OUT = 1 << 18;
+
+        /// Allow Windows
+        /// [`Advice::DontNeed`](crate::op::Advice::DontNeed) through
+        /// `DiscardVirtualMemory` (P10): afterwards each page reads back
+        /// as its old bytes or as zero, not always as zero. No effect on
+        /// other systems.
+        const WINDOWS_DISCARD_MAY_KEEP_BYTES = 1 << 19;
+
+        /// Allow Windows
+        /// [`Advice::PopulateRead`](crate::op::Advice::PopulateRead) and
+        /// [`Advice::PopulateWrite`](crate::op::Advice::PopulateWrite)
+        /// through `PrefetchVirtualMemory` (P10): a hint the system may
+        /// carry out in part or not at all without reporting it, so later
+        /// accesses can still fault. No effect on other systems.
+        const WINDOWS_POPULATE_MAY_FAULT_LATER = 1 << 20;
     }
 }
 

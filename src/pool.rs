@@ -46,7 +46,7 @@ use crate::cpu;
 use crate::engine::RemoteShared;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 use crate::op::IpFamily;
 #[cfg(any(unix, windows))]
 use crate::op::Symlinks;
@@ -266,17 +266,47 @@ enum Work {
         len: u32,
         copying: bool,
     },
-    /// `madvise(2)` on the operation's buffer. It touches only that memory:
-    /// populating faults in the same pages a `Read` into the buffer would,
-    /// and the other advice only marks or drops pages, so it ends.
+    /// `madvise(2)` on the range the engine admitted for the operation's
+    /// buffer: its own pages, or the pages it touches when
+    /// `Quirks::MEM_ADVISE_ROUNDS_OUT` or an `AdviseVouch` rounded it out.
+    /// Populating faults in the pages a `Read` into the range would, and
+    /// the other advice only marks or drops pages, so it ends.
     #[cfg(any(target_os = "linux", kqueue))]
     MemAdvise {
         buf: RawBuf,
         advice: rustix::mm::Advice,
     },
+    /// A peer-dependent Winsock call on a registered socket no port
+    /// holds, behind `Quirks::POOL_MAY_WAIT`: the worker waits for the
+    /// peer. The buffer belongs to the engine's slot, as for `Read`.
+    #[cfg(windows)]
+    WinPeer {
+        descriptor: HeldDescriptor,
+        call: sys::os::PeerCall,
+    },
+    /// A datagram message on a registered UDP socket no port holds,
+    /// behind `Quirks::POOL_MAY_WAIT`, waited for on the worker's event.
+    #[cfg(windows)]
+    WinMessage {
+        descriptor: HeldDescriptor,
+        call: sys::os::PeerMessage,
+    },
+    /// A handle frame on a registered `AF_UNIX` stream no port holds,
+    /// behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(windows)]
+    WinHandles {
+        descriptor: HeldDescriptor,
+        call: sys::os::handles::PeerHandles,
+    },
     /// Prefetches whole pages without changing their bytes or access.
     #[cfg(windows)]
     Prefetch {
+        buf: RawBuf,
+    },
+    /// Discards whole pages' contents (`DiscardVirtualMemory`), behind
+    /// `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`.
+    #[cfg(windows)]
+    Discard {
         buf: RawBuf,
     },
     /// A CPU copy between two buffers the engine holds, checked at submit
@@ -448,10 +478,11 @@ enum Work {
         value: RawBuf,
         flags: crate::op::XattrFlags,
     },
-    /// `getaddrinfo(3)`, which may wait without bound: queued only under
+    /// `getaddrinfo(3)`, or `GetAddrInfoExW` without an `OVERLAPPED` on
+    /// Windows, which may wait without bound: queued only under
     /// `Quirks::DNS_MAY_BLOCK` (Q5). The host name and the buffer belong
     /// to the engine's slot, like a path and a metadata buffer.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     ResolveDns {
         host: RawPath,
         port: u16,
@@ -467,13 +498,15 @@ impl Work {
             Self::Sleep(_) => true,
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => true,
+            #[cfg(windows)]
+            Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
             | Self::Readv { may_wait, .. }
             | Self::Writev { may_wait, .. } => may_wait,
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => true,
             Self::RawFcntl { may_block, .. } => may_block,
             Self::RawIoctl { .. } => true,
@@ -623,9 +656,25 @@ impl Work {
                 unsafe { sys::os::madvise(buf, advice) }
             }
             #[cfg(windows)]
+            Self::WinMessage { .. } | Self::WinHandles { .. } => {
+                Err(Error::new(ErrorKind::InvalidInput))
+            }
+            #[cfg(windows)]
+            Self::WinPeer { ref descriptor, call } => {
+                // SAFETY: the operation is in flight, so the engine keeps its
+                // buffer alive and to itself until this job reports.
+                unsafe { sys::os::wait_peer(descriptor.borrow(), call) }
+            }
+            #[cfg(windows)]
             Self::Prefetch { buf } => {
                 // SAFETY: the engine owns the live buffer and checked whole pages.
                 unsafe { sys::os::prefetch(buf) }
+            }
+            #[cfg(windows)]
+            Self::Discard { buf } => {
+                // SAFETY: the engine owns the live buffer and admitted whole
+                // pages; a rounded range came with the caller's word.
+                unsafe { sys::os::discard(buf) }
             }
             Self::MemCopy(copy) => Ok(copy.run()),
             #[cfg(feature = "crypto")]
@@ -702,11 +751,14 @@ impl Work {
                 unsafe { sys::os::setxattr(path, name, value, flags)? };
                 Ok(0)
             }
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { host, port, family, out } => {
                 // SAFETY: as for `OpenAt`.
                 let host = unsafe { host.as_c_str() };
+                #[cfg(unix)]
                 let addrs = sys::resolve::resolve(host, port, family)?;
+                #[cfg(windows)]
+                let addrs = sys::iocp::resolve_blocking(host, port, family)?;
                 let found = u32::try_from(addrs.found()).unwrap_or(u32::MAX);
                 // SAFETY: the engine keeps the buffer, untouched, until this
                 // job's result has been reported.
@@ -858,12 +910,18 @@ impl Work {
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             #[cfg(windows)]
             Self::Prefetch { .. } => return Err(invalid()),
+            #[cfg(windows)]
+            Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => {
+                return Err(invalid());
+            }
+            #[cfg(windows)]
+            Self::Discard { .. } => return Err(invalid()),
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
@@ -1382,7 +1440,7 @@ impl Pool {
     /// without bound; only on the engine's own workers, never on the
     /// process's, whose other engines did not opt in to waiting behind it.
     const fn resolves(&self) -> bool {
-        cfg!(any(target_os = "linux", kqueue))
+        cfg!(any(target_os = "linux", kqueue, windows))
             && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
             && self.local.is_some()
     }
@@ -1479,8 +1537,13 @@ impl Pool {
         }
         matches!(kind, K::Timeout)
             || (cfg!(all(unix, not(target_os = "solaris"))) && matches!(kind, K::LockFile))
-            || (cfg!(any(target_os = "linux", kqueue))
+            || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
+            || (cfg!(windows)
+                && matches!(
+                    kind,
+                    K::Send | K::SendMsg | K::RecvMsg | K::SendHandles | K::RecvHandles
+                ))
             || (cfg!(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
@@ -1515,6 +1578,9 @@ impl Pool {
         if !matches!(request.kind(), SyscallOpKind::LockFile) {
             return self.peer_work(request);
         }
+        #[cfg(windows)]
+        return win_peer_work(request, self.quirks);
+        #[cfg(not(windows))]
         Ok(None)
     }
 
@@ -1636,7 +1702,120 @@ impl Pool {
     }
 }
 
+/// The work for a peer-dependent Winsock call, or `None` where the pool
+/// does not run it: an unregistered socket cannot be held across the
+/// wait (`Target::persist`), and one a completion port holds is the
+/// port's.
+#[cfg(windows)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "callers pass only `waiting_kind` requests; the rest have no peer call"
+)]
+fn win_peer_work(request: &Request<'_>, quirks: Quirks) -> Result<Option<Work>, Error> {
+    use sys::os::PeerCall;
+    use sys::os::handles::PeerHandles;
+    let (target, call) = match *request {
+        Request::SendHandles { target, message } => {
+            return win_handle_work(target, quirks, message.shape().contains_sockets(), |socket| {
+                message.hold(socket).map(PeerHandles::Send)
+            });
+        }
+        Request::RecvHandles { target, buf, accept_sockets } => {
+            return win_handle_work(target, quirks, accept_sockets, |socket| {
+                sys::os::handles::peer_pid(socket)
+                    .map(|_| PeerHandles::Receive(buf, accept_sockets))
+            });
+        }
+        Request::Recv { target, buf } => (target, PeerCall::Recv(buf)),
+        Request::Send { target, buf } => (target, PeerCall::Send(buf)),
+        Request::Accept { target } => (target, PeerCall::Accept),
+        Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
+            (target, PeerCall::Connect(address))
+        }
+        Request::Connect { target, address: crate::net::SocketAddress::Unix(address) } => {
+            (target, PeerCall::ConnectUnix(*address))
+        }
+        Request::SendMsg { target, message } => {
+            return win_message_work(target, sys::os::PeerMessage::Send(message));
+        }
+        Request::RecvMsg { target, message } => {
+            return win_message_work(target, sys::os::PeerMessage::Receive(message));
+        }
+        _ => return Ok(None),
+    };
+    let plain = target.registered.is_some_and(|file| file.attachment == sys::Attachment::Plain);
+    if !plain || !sys::os::is_socket(target.descriptor) {
+        return Ok(None);
+    }
+    Ok(Some(Work::WinPeer { descriptor: target.persist()?, call }))
+}
+
+/// The work for a handle frame, its peer checked before anything moves;
+/// a frame that may carry sockets needs `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
+#[cfg(windows)]
+fn win_handle_work(
+    target: Target<'_>,
+    quirks: Quirks,
+    sockets: bool,
+    call: impl FnOnce(
+        std::os::windows::io::BorrowedHandle<'_>,
+    ) -> Result<sys::os::handles::PeerHandles, Error>,
+) -> Result<Option<Work>, Error> {
+    if target.registered.is_none_or(|file| file.attachment != sys::Attachment::Plain) {
+        return Ok(None);
+    }
+    if sockets && !quirks.contains(Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let call = call(target.descriptor)?;
+    Ok(Some(Work::WinHandles { descriptor: target.persist()?, call }))
+}
+
+/// The work for a datagram message, checked before anything is sent; as
+/// for [`win_peer_work`], on registered sockets no port holds.
+#[cfg(windows)]
+#[expect(clippy::large_types_passed_by_value, reason = "moved into the work it builds")]
+fn win_message_work(target: Target<'_>, call: sys::os::PeerMessage) -> Result<Option<Work>, Error> {
+    if target.registered.is_none_or(|file| file.attachment != sys::Attachment::Plain) {
+        return Ok(None);
+    }
+    let Some(checked) = call.check(target.descriptor) else { return Ok(None) };
+    checked?;
+    Ok(Some(Work::WinMessage { descriptor: target.persist()?, call }))
+}
+
 fn run_worker_job(cookie: CompletionCookie, work: &Work, local: &sys::os::Local) -> Event {
+    #[cfg(windows)]
+    if let Work::WinHandles { descriptor, call } = work {
+        return match catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the operation is in flight, so the engine keeps its
+            // sources and output alive and to itself until this job
+            // reports; a receive carries the caller's vouch.
+            unsafe { sys::os::handles::wait_handles(descriptor.borrow(), call) }
+        })) {
+            Ok(Ok(count)) => Event::new(cookie, Ok(count)),
+            Ok(Err((error, moved))) => Event { moved, ..Event::new(cookie, Err(error)) },
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
+    #[cfg(windows)]
+    if let Work::WinMessage { descriptor, call } = work {
+        return match catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the operation is in flight, so the engine keeps its
+            // buffers alive and to itself until this job reports.
+            unsafe { sys::os::wait_message(descriptor.borrow(), call, local) }
+        })) {
+            Ok(Ok((bytes, message))) => Event { message, ..Event::new(cookie, Ok(bytes)) },
+            Ok(Err(error)) => Event::new(cookie, Err(error)),
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
     #[cfg(any(target_os = "linux", kqueue))]
     if let Work::Peer { descriptor, attempt, connect } = work {
         return match catch_unwind(AssertUnwindSafe(|| {
@@ -1831,9 +2010,21 @@ impl Driver for Pool {
                     Work::MemAdvise { buf, advice: rustix::mm::Advice::WillNeed },
                 );
             }
+            // The engine admitted the populating advice and `DontNeed` only
+            // behind their opt-ins (`engine::advice_routed`).
             #[cfg(windows)]
-            Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
+            Request::MemAdvise {
+                buf,
+                advice:
+                    crate::op::Advice::WillNeed
+                    | crate::op::Advice::PopulateRead
+                    | crate::op::Advice::PopulateWrite,
+            } => {
                 return self.enqueue(cookie, Work::Prefetch { buf });
+            }
+            #[cfg(windows)]
+            Request::MemAdvise { buf, advice: crate::op::Advice::DontNeed } => {
+                return self.enqueue(cookie, Work::Discard { buf });
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,
@@ -1889,7 +2080,7 @@ impl Driver for Pool {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::Pipe { .. } => return self.offer(cookie, bounded_work(request)),
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
             }

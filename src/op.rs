@@ -591,6 +591,54 @@ pub enum Advice {
     NoHugePage,
 }
 
+/// The caller's word for one [`SyscallOp::MemAdvise`] with
+/// [`Advice::DontNeed`] that charon would otherwise refuse with
+/// [`ErrorKind::InvalidInput`]:
+///
+/// * on a buffer that is not whole pages of the size mapping it, the range
+///   is rounded out to whole pages, so the advice also empties the memory
+///   beside the buffer in its first and last page;
+/// * on a slab that
+///   [`Engine::register_slab`](crate::engine::Engine::register_slab)
+///   pinned (io_uring), the advice goes ahead, and `register_slab` no
+///   longer reports [`ErrorKind::Busy`] while it is in flight: fixed
+///   transfers go on using the pinned pages while the buffer is given
+///   fresh ones.
+///
+/// Advice other than `DontNeed` ignores the word. Not `Clone`: each advice
+/// takes its own. The word is given only through `unsafe`:
+///
+#[doc = include_str!("../tests/doctest/compile-fail/portable/op/advise_vouch.md")]
+#[derive(Debug)]
+#[expect(
+    missing_copy_implementations,
+    reason = "a word vouches for one advice; copying it would vouch for others"
+)]
+pub struct AdviseVouch(());
+
+impl AdviseVouch {
+    /// The word for one advice.
+    ///
+    /// # Safety
+    ///
+    /// From the moment the advice is submitted until the operation's
+    /// terminal completion:
+    ///
+    /// * the memory in the buffer's first and last page that lies outside
+    ///   the buffer holds no value anything reads afterwards: it may read as
+    ///   zero (private anonymous memory) or as the file's bytes once the
+    ///   advice completes, and no reference to it may be live;
+    /// * if the buffer lies in a pinned slab, no fixed transfer reads or
+    ///   writes the advised range until the slab's registration ends: such
+    ///   a transfer would use the pinned pages, which are no longer the
+    ///   pages the buffer shows.
+    #[must_use]
+    #[expect(unsafe_code, reason = "the word is an unchecked caller obligation (T2)")]
+    pub const unsafe fn new() -> Self {
+        Self(())
+    }
+}
+
 flat_enum! {
     /// A signal [`SyscallOp::SignalWait`] can wait for.
     ///
@@ -2266,12 +2314,26 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
     /// io_uring or the blocking pool. On kqueue systems the pool supports
     /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
-    /// The Windows pool also accepts only `WillNeed`.
+    /// The Windows pool accepts `WillNeed`, and with
+    /// [`Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`](crate::quirks::Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES)
+    /// `DontNeed`, and with
+    /// [`Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`](crate::quirks::Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER)
+    /// `PopulateRead` and `PopulateWrite`.
+    ///
+    /// [`Quirks::MEM_ADVISE_ROUNDS_OUT`](crate::quirks::Quirks::MEM_ADVISE_ROUNDS_OUT)
+    /// accepts a buffer that is not whole pages for every advice but
+    /// `DontNeed`, rounding the range out to whole pages; `vouch` does so
+    /// for `DontNeed` and also admits it on a pinned slab ([`AdviseVouch`]).
+    /// The rounded range must still fit in `u32::MAX` bytes.
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,
         /// What to tell the kernel.
         advice: Advice,
+        /// The caller's word for a `DontNeed` that empties memory beside
+        /// the buffer or pages a pinned slab still holds; `None` for the
+        /// routes that need none.
+        vouch: Option<AdviseVouch>,
     },
     /// Back granules of a [`Reservation`](crate::vm::Reservation)
     /// registered with this engine with memory, readable and writable; it
@@ -3241,7 +3303,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     len,
                 }
             }
-            Self::MemAdvise { buf, advice } => SyscallOp::MemAdvise { buf, advice },
+            Self::MemAdvise { buf, advice, vouch } => SyscallOp::MemAdvise { buf, advice, vouch },
             op @ (Self::VmCommit { .. }
             | Self::VmDecommit { .. }
             | Self::MemMap { .. }

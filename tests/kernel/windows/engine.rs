@@ -302,6 +302,60 @@ fn an_unanswered_lookup_fails_before_the_provider_wait() {
     });
 }
 
+/// The pool resolves only behind Q5, on a worker that waits for
+/// `GetAddrInfoExW`: without it the lookup is refused intact; with it a
+/// numeric host comes back as itself, `localhost` from the hosts file,
+/// and a host with no address of the family fails.
+#[test]
+fn the_windows_pool_resolves_behind_q5() {
+    use core::net::{Ipv4Addr, SocketAddr};
+    fn lookup<'e>(
+        host: &core::ffi::CStr,
+        family: Option<crate::op::IpFamily>,
+    ) -> SyscallOp<'e, 'static, Heap> {
+        SyscallOp::ResolveDns {
+            host: KernelPath::from(alloc::ffi::CString::from(host)),
+            port: 8080,
+            family,
+            buf: AddrBuf::try_new().expect("allocate"),
+        }
+    }
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        assert!(!engine.supports(SyscallOpKind::ResolveDns));
+        let rejected = engine.submit(lookup(c"127.0.0.1", None)).expect_err("no route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::ResolveDns { ref host, .. } if host.as_c_str() == c"127.0.0.1");
+    })
+    .expect("engine");
+    let config = config(POOL).with_quirks(Quirks::DNS_MAY_BLOCK);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        assert!(engine.supports(SyscallOpKind::ResolveDns));
+        let ticket = engine.submit(lookup(c"127.0.0.1", None)).expect("lookup");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        core::assert_matches!(done.done, Done::ResolveDns { ref buf, .. } if buf.addresses() == [v4]);
+
+        let _ticket =
+            engine.submit(lookup(c"localhost", Some(crate::op::IpFamily::Ipv4))).expect("lookup");
+        let done = only(engine);
+        let Done::ResolveDns { buf, .. } = done.done else { panic!("a lookup") };
+        assert_ne!(buf.addresses(), []);
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(u32::try_from(buf.found()).expect("few"))
+        );
+
+        let _ticket =
+            engine.submit(lookup(c"::1", Some(crate::op::IpFamily::Ipv4))).expect("lookup");
+        let done = only(engine);
+        let error = done.outcome.to_result().expect_err("no IPv4 address");
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    })
+    .expect("engine");
+}
+
 /// A buffer and a registered file trade bytes at the file's offset, as
 /// `Write` and `Read`; `len` and the buffer bound the count.
 #[test]
@@ -1449,6 +1503,274 @@ fn accept_meets_connect() {
     }
 }
 
+/// Whether `socket` would pass to a child process (`HANDLE_FLAG_INHERIT`).
+fn inheritable(socket: &std::os::windows::io::OwnedSocket) -> bool {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    let mut flags = 0;
+    let handle =
+        core::ptr::without_provenance_mut(usize::try_from(socket.as_raw_socket()).expect("fits"));
+    // SAFETY: the socket is live for the call; `flags` is writable.
+    let ok = unsafe { GetHandleInformation(handle, &raw mut flags) };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    flags & HANDLE_FLAG_INHERIT != 0
+}
+
+/// Without `Quirks::POOL_MAY_WAIT` the pool refuses a socket call that
+/// waits for its peer, and the operation comes back intact. With it, the
+/// engine's own workers run `recv`, `send`, `connect` and `accept`, each
+/// completing once the peer acts; the accepted socket is not inheritable.
+#[test]
+fn waiting_pool_runs_socket_calls_when_enabled() {
+    use std::io::{Read as _, Write as _};
+    let pool = [POOL.union(BackendMask::INLINE)];
+    each(&pool, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::try_heap(8).expect("heap") })
+            .expect_err("waits for the peer");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Recv { ref buf, .. } if buf.capacity() == 8);
+    });
+    let config = config(pool[0]).with_quirks(Quirks::POOL_MAY_WAIT);
+    for ip in LOOPBACKS {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let ticket = engine
+                .submit(SyscallOp::Recv {
+                    target: id.into(),
+                    buf: IoBuf::try_heap(8).expect("heap"),
+                })
+                .expect("receive");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            assert!(engine.reap().is_none(), "the peer has not written");
+            peer.write_all(b"peer").expect("peer write");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"peer");
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: id.into(), buf: filled(b"styx") })
+                .expect("send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut got = [0; 4];
+            peer.read_exact(&mut got).expect("peer read");
+            assert_eq!(&got, b"styx");
+
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let listener =
+                engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+            let accept = engine
+                .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+                .expect("accept");
+            assert_eq!(engine.backend_of(accept.cookie()), Some(Backend::BlockingPool));
+            let client = unbound(engine, ip);
+            let connect = engine
+                .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+                .expect("connect");
+            assert_eq!(engine.backend_of(connect.cookie()), Some(Backend::BlockingPool));
+            let [accepted, connected] = both(engine);
+            assert_eq!(connected.outcome, TerminalOutcome::Completed(0));
+            assert_eq!(accepted.outcome, TerminalOutcome::Completed(0));
+            let Done::Accept(Some(OwnedDescriptor::Socket(conn))) = accepted.done else {
+                panic!("no socket")
+            };
+            assert!(!inheritable(&conn), "an accepted socket must not pass to children");
+            let conn = engine.register(OwnedDescriptor::Socket(conn)).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: client.into(), buf: filled(b"x") })
+                .expect("send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+            let _ticket = engine
+                .submit(SyscallOp::Recv {
+                    target: conn.into(),
+                    buf: IoBuf::try_heap(1).expect("heap"),
+                })
+                .expect("receive");
+            core::assert_matches!(only(engine).done, Done::Recv(buf) if buf.as_slice() == b"x");
+        })
+        .expect("engine");
+    }
+}
+
+/// Behind `Quirks::POOL_MAY_WAIT` the pool's workers wait for datagram
+/// messages: a receive completes when a datagram arrives, truncated to
+/// its buffers with the sender's address; a send reaches its peer; and,
+/// with `Quirks::COPY_ZERO_COPY_SEND` as well, zero-copy sends copy on
+/// the pool. Without the waiting flag each is refused.
+#[test]
+fn waiting_pool_runs_datagram_messages_when_enabled() {
+    let pool = POOL.union(BackendMask::INLINE);
+    let waiting = config(pool).with_quirks(Quirks::POOL_MAY_WAIT | Quirks::COPY_ZERO_COPY_SEND);
+    for ip in LOOPBACKS {
+        Engine::<Heap>::scope(&PCB, &waiting, |engine| {
+            let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            let target = socket.local_addr().expect("receiver address");
+            let id = engine.register(socket).expect("register").id();
+            let peer = std::net::UdpSocket::bind((ip, 0)).expect("peer");
+            peer.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            let ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::try_heap(1).expect("heap"), IoBuf::try_heap(2).expect("heap")]
+                        .into_iter()
+                        .collect(),
+                    control: crate::net::ReceiveControl::Ignore,
+                })
+                .expect("receive");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            assert!(engine.reap().is_none(), "nothing sent yet");
+            assert_eq!(peer.send_to(b"styx", target).expect("send"), 4);
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("first").as_slice(), b"s");
+            assert_eq!(bufs.last().expect("last").as_slice(), b"ty");
+            assert_eq!(message.source, Some(peer.local_addr().expect("source")));
+            assert!(message.payload_truncated);
+            // A datagram already queued, and too long, is truncated alike.
+            assert_eq!(peer.send_to(b"lethe", target).expect("send"), 5);
+            thread::sleep(Duration::from_millis(50));
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::try_heap(2).expect("heap")].into_iter().collect(),
+                    control: crate::net::ReceiveControl::Ignore,
+                })
+                .expect("receive");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("first").as_slice(), b"le");
+            assert!(message.payload_truncated);
+
+            let destination = Some(peer.local_addr().expect("peer address"));
+            let ticket = engine
+                .submit(SyscallOp::SendMsg {
+                    target: id.into(),
+                    bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                    destination,
+                    packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time: None,
+                })
+                .expect("send");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut got = [0; 8];
+            assert_eq!(peer.recv(&mut got).expect("datagram"), 4);
+            assert_eq!(got.get(..4), Some(b"styx".as_slice()));
+
+            let ticket = engine
+                .submit(SyscallOp::SendMsgZeroCopy {
+                    target: id.into(),
+                    bufs: [filled(b"ob"), filled(b"ol")].into_iter().collect(),
+                    destination,
+                    packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time: None,
+                })
+                .expect("copying send");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(done.done, Done::SendMsgZeroCopy(bufs) if bufs.len() == 2);
+            assert_eq!(peer.recv(&mut got).expect("datagram"), 4);
+            assert_eq!(got.get(..4), Some(b"obol".as_slice()));
+        })
+        .expect("engine");
+    }
+}
+
+/// Without `Quirks::COPY_ZERO_COPY_SEND` the waiting pool refuses a
+/// zero-copy send, and without `Quirks::POOL_MAY_WAIT` a receive; each
+/// comes back intact.
+#[test]
+fn waiting_pool_refuses_messages_without_their_flags() {
+    let pool = POOL.union(BackendMask::INLINE);
+    let copying = config(pool).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &copying, |engine| {
+        let socket = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("sender");
+        let id = engine.register(socket).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::SendMsgZeroCopy {
+                target: id.into(),
+                bufs: [filled(b"ob")].into_iter().collect(),
+                destination: Some((LOOPBACKS[0], 9).into()),
+                packet_info: None,
+                segmentation: crate::net::SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect_err("copying needs its own flag");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::SendMsgZeroCopy { ref bufs, .. } if bufs.len() == 1);
+    })
+    .expect("engine");
+    Engine::<Heap>::scope(&PCB, &config(pool), |engine| {
+        let socket = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("receiver");
+        let id = engine.register(socket).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: id.into(),
+                bufs: [IoBuf::try_heap(4).expect("heap")].into_iter().collect(),
+                control: crate::net::ReceiveControl::Ignore,
+            })
+            .expect_err("waits for the peer");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+}
+
+/// A `Transfer` to or from a socket lowers to `Send` or `Recv`, which the
+/// waiting pool then runs; the peer's bytes bound a receive.
+#[test]
+fn waiting_pool_transfers_through_a_socket() {
+    use std::io::{Read as _, Write as _};
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (stream, mut peer) = tcp_pair(LOOPBACKS[0]);
+        let socket = engine.register_as::<crate::resource::Sequential>(stream).expect("register");
+        let to = Endpoint::Sequential(socket);
+        let done = transfer(engine, Endpoint::Buffer(filled(b"charon")), to, 6);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(6));
+        let mut got = [0; 6];
+        peer.read_exact(&mut got).expect("peer read");
+        assert_eq!(&got, b"charon");
+        peer.write_all(b"obol").expect("peer write");
+        let into = Endpoint::Buffer(IoBuf::try_heap(16).expect("heap"));
+        let done = transfer(engine, Endpoint::Sequential(socket), into, 16);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        assert_eq!(transferred_bytes(done.done), b"obol");
+    })
+    .expect("engine");
+}
+
+/// With both flags, a zero-copy stream send copies on the pool's worker.
+#[test]
+fn waiting_pool_copies_zero_copy_stream_sends() {
+    use std::io::Read as _;
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT | Quirks::COPY_ZERO_COPY_SEND);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (stream, mut peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let ticket = engine
+            .submit(SyscallOp::SendZeroCopy { target: id.into(), buf: filled(b"lethe") })
+            .expect("copying send");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+        let mut got = [0; 5];
+        peer.read_exact(&mut got).expect("peer read");
+        assert_eq!(&got, b"lethe");
+    })
+    .expect("engine");
+}
+
 /// A connect to a port nothing listens on fails as refused.
 #[test]
 fn a_refused_connect_fails() {
@@ -2012,6 +2334,7 @@ fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
             let rejected = engine.submit(SyscallOp::MemAdvise {
                 buf: filled(b"x"),
                 advice: Advice::WillNeed,
+                vouch: None,
             }).expect_err("partial page");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"x");
@@ -2028,7 +2351,7 @@ fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
             ] {
                 let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
                 buf.fill_from(b"keep");
-                let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice })
+                let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
                     .expect_err("only prefetch advice is routed");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
                 core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"keep");
@@ -2037,7 +2360,7 @@ fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
             buf.fill_from(b"keep");
             assert!(engine.reap().is_none());
 
-            let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+            let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed, vouch: None })
                 .expect("prefetch");
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
@@ -2045,6 +2368,72 @@ fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
             core::assert_matches!(done.done, Done::MemAdvise(buf) if buf.as_slice() == b"keep" && buf.capacity() == page);
             assert!(engine.reap().is_none());
         }).expect("engine");
+    }
+}
+
+/// Behind their opt-ins, the populating advice prefetches and keeps the
+/// bytes, `DontNeed` discards (each byte reads back as before or as
+/// zero), and a buffer that is not whole pages is advised for the pages
+/// it touches; the advice without a route stays refused.
+#[test]
+fn windows_discard_and_populate_take_their_opt_ins() {
+    let quirks = Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES
+        | Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER
+        | Quirks::MEM_ADVISE_ROUNDS_OUT;
+    let page = crate::sys::os::page_size();
+    for backends in ALL {
+        Engine::<Heap>::scope(&PCB, &config(backends).with_quirks(quirks), |engine| {
+            for advice in [Advice::PopulateRead, Advice::PopulateWrite] {
+                let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+                buf.fill_from(b"keep");
+                let _ticket = engine
+                    .submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
+                    .expect("prefetch");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{advice:?}");
+                core::assert_matches!(done.done, Done::MemAdvise(buf) if buf.as_slice() == b"keep");
+            }
+            let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+            buf.fill_from(b"keep");
+            let _ticket = engine
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
+                .expect("discard");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(
+                done.done,
+                Done::MemAdvise(buf) if buf.as_slice() == b"keep" || buf.as_slice() == [0; 4]
+            );
+            // Rounded out: the heap buffer's own page.
+            let _ticket = engine
+                .submit(SyscallOp::MemAdvise {
+                    buf: filled(b"x"),
+                    advice: Advice::WillNeed,
+                    vouch: None,
+                })
+                .expect("rounded prefetch");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::MemAdvise(buf) if buf.as_slice() == b"x");
+            // Discarding beside the buffer still needs the word.
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise {
+                    buf: filled(b"x"),
+                    advice: Advice::DontNeed,
+                    vouch: None,
+                })
+                .expect_err("partial discard");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            for advice in [Advice::Cold, Advice::PageOut, Advice::HugePage, Advice::NoHugePage] {
+                let buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+                let rejected = engine
+                    .submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
+                    .expect_err("no route");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported, "{advice:?}");
+            }
+            assert!(engine.reap().is_none());
+        })
+        .expect("engine");
     }
 }
 

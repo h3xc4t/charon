@@ -77,6 +77,24 @@ pub(crate) unsafe fn prefetch(buf: RawBuf) -> Result<u32, Error> {
     check(result).map(|()| 0).map_err(Error::from_win32)
 }
 
+/// Discards the contents of the pages in `buf` (`DiscardVirtualMemory`):
+/// each page then reads back as its old bytes or as zero.
+///
+/// # Safety
+///
+/// `buf` spans whole committed pages kept alive throughout the call, and
+/// nothing reads their old contents afterwards: the buffer's memory
+/// belongs to the operation, and memory beside it in a rounded range is
+/// the caller's to discard ([`AdviseVouch`](crate::op::AdviseVouch)).
+pub(crate) unsafe fn discard(buf: RawBuf) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
+
+    // SAFETY: the caller's contract; the call reads and writes no Rust
+    // memory and returns a Win32 error code.
+    let code = unsafe { DiscardVirtualMemory(buf.ptr.as_ptr().cast(), usize_from(buf.len)) };
+    if code == 0 { Ok(0) } else { Err(Error::from_win32(code)) }
+}
+
 pub(crate) mod vm;
 pub(crate) use vm::{Left, commit, decommit, map_file, placeholders, reserve, unmap_file};
 
@@ -1209,12 +1227,13 @@ pub(super) fn new_event() -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-/// What carries `handle`'s bytes: [`Other`](super::Medium::Other) for
-/// everything: nothing splices on Windows, and a socket reads and writes
-/// as the file handle it is.
+/// What carries `handle`'s bytes: a socket is
+/// [`Socket`](super::Medium::Socket), so a transfer through it is a
+/// `Send` or `Recv` that any socket route runs; everything else is
+/// [`Other`](super::Medium::Other), since nothing splices on Windows.
 #[expect(clippy::unnecessary_wraps, reason = "same signature as Unix's")]
-pub(crate) const fn medium(_handle: BorrowedHandle<'_>) -> Result<super::Medium, Error> {
-    Ok(super::Medium::Other)
+pub(crate) fn medium(handle: BorrowedHandle<'_>) -> Result<super::Medium, Error> {
+    Ok(if is_socket(handle) { super::Medium::Socket } else { super::Medium::Other })
 }
 
 /// Whether `handle` is a device whose transfers finish at once. None is
@@ -1626,6 +1645,195 @@ fn socket_protocol(
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     Ok(info)
+}
+
+/// A peer-dependent socket call the blocking pool runs on one of the
+/// engine's own workers, behind `Quirks::POOL_MAY_WAIT`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PeerCall {
+    /// `recv` into the buffer.
+    Recv(RawBuf),
+    /// `send` from the buffer.
+    Send(RawBuf),
+    /// `accept`; the result is the new socket ([`release`]).
+    Accept,
+    /// `connect` to an IP address.
+    Connect(core::net::SocketAddr),
+    /// `connect` to a Unix-domain path ([`connect_unix`]).
+    ConnectUnix(crate::net::UnixAddress),
+}
+
+/// Runs `call` on `handle`, a registered socket no completion port holds,
+/// waiting for the peer without bound: a blocking socket waits in the
+/// call, a non-blocking one in `WSAPoll` between attempts. Changes no
+/// socket mode.
+///
+/// # Safety
+///
+/// A buffer in `call` stays alive and the engine's alone until this
+/// returns.
+///
+/// # Errors
+///
+/// Winsock's error for the call or the wait; for a connect, the
+/// connection's.
+pub(crate) unsafe fn wait_peer(handle: BorrowedHandle<'_>, call: PeerCall) -> Result<u32, Error> {
+    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        INVALID_SOCKET, POLLRDNORM, POLLWRNORM, SO_ERROR, SOL_SOCKET, WSAEWOULDBLOCK, WSAPOLLFD,
+        WSAPoll, accept, connect, recv, send,
+    };
+    let socket = handle.as_raw_handle().addr();
+    let wait = |events| {
+        let mut poll = WSAPOLLFD { fd: socket, events, revents: 0 };
+        // SAFETY: `poll` is one writable entry; -1 waits for the peer,
+        // which the opt-in admits.
+        if unsafe { WSAPoll(&raw mut poll, 1, -1) } < 0 { Err(wsa_error()) } else { Ok(()) }
+    };
+    let would_block = |error: &Error| error.os_code() == WSAEWOULDBLOCK;
+    match call {
+        PeerCall::ConnectUnix(address) => return connect_unix(handle, &address).map(|()| 0),
+        PeerCall::Connect(address) => {
+            let (raw, len) = sockaddr(address);
+            // SAFETY: the handle is live for the borrow, and `raw` holds
+            // `len` bytes of socket address.
+            if unsafe { connect(socket, (&raw const raw).cast(), len) } == 0 {
+                return Ok(0);
+            }
+            let error = wsa_error();
+            if !would_block(&error) {
+                return Err(error);
+            }
+            wait(POLLWRNORM)?;
+            return match socket_option(handle, SOL_SOCKET, SO_ERROR)? {
+                0 => Ok(0),
+                code => Err(Error::from_win32(code.cast_unsigned())),
+            };
+        }
+        PeerCall::Recv(_) | PeerCall::Send(_) | PeerCall::Accept => {}
+    }
+    loop {
+        let (done, events) = match call {
+            PeerCall::Recv(buf) => {
+                let len = i32::try_from(buf.len).unwrap_or(i32::MAX);
+                // SAFETY: the caller keeps `len` writable bytes at `ptr`.
+                let got = unsafe { recv(socket, buf.ptr.as_ptr(), len, 0) };
+                (u32::try_from(got).ok(), POLLRDNORM)
+            }
+            PeerCall::Send(buf) => {
+                let len = i32::try_from(buf.len).unwrap_or(i32::MAX);
+                // SAFETY: the caller keeps `len` readable bytes at `ptr`.
+                let sent = unsafe { send(socket, buf.ptr.as_ptr(), len, 0) };
+                (u32::try_from(sent).ok(), POLLWRNORM)
+            }
+            PeerCall::Accept => {
+                // SAFETY: the handle is live; no address is asked for.
+                let accepted = unsafe { accept(socket, ptr::null_mut(), ptr::null_mut()) };
+                if accepted != INVALID_SOCKET {
+                    // SAFETY: `accept` made the socket, owned by nothing else.
+                    let accepted = unsafe {
+                        OwnedSocket::from_raw_socket(crate::num::u64_from_usize(accepted))
+                    };
+                    return release(accepted);
+                }
+                (None, POLLRDNORM)
+            }
+            // Both returned above.
+            PeerCall::Connect(_) | PeerCall::ConnectUnix(_) => return Ok(0),
+        };
+        if let Some(done) = done {
+            return Ok(done);
+        }
+        let error = wsa_error();
+        if !would_block(&error) {
+            return Err(error);
+        }
+        wait(events)?;
+    }
+}
+
+/// A datagram message call the blocking pool runs on one of the engine's
+/// own workers, behind `Quirks::POOL_MAY_WAIT`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PeerMessage {
+    /// `WSASendMsg`.
+    Send(super::SendMsg),
+    /// `WSARecvMsg`.
+    Receive(super::RecvMsg),
+}
+
+impl PeerMessage {
+    /// Checks the message against `handle`, a UDP socket, before anything
+    /// is sent: `None` if it is no IPv4 or IPv6 UDP socket.
+    pub(crate) fn check(&self, handle: BorrowedHandle<'_>) -> Option<Result<(), Error>> {
+        let domain = message::udp_domain(handle)?;
+        Some(self.operation().check(handle, domain))
+    }
+
+    const fn operation(&self) -> message::Operation<'_> {
+        match self {
+            Self::Send(message) => message::Operation::Send(message),
+            Self::Receive(message) => message::Operation::Receive(message),
+        }
+    }
+}
+
+/// Runs `call` on `handle`, a registered UDP socket no completion port
+/// holds, waiting on the worker's event without bound. Returns the bytes
+/// and, for a receive, what came with them.
+///
+/// # Safety
+///
+/// The message's buffers stay alive and the engine's alone until this
+/// returns.
+///
+/// # Errors
+///
+/// Winsock's error; [`ErrorKind::Other`] if the worker has no event.
+pub(crate) unsafe fn wait_message(
+    handle: BorrowedHandle<'_>,
+    call: &PeerMessage,
+    local: &Local,
+) -> Result<(u32, Option<crate::net::ReceivedMessage>), Error> {
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::Networking::WinSock::{WSAEMSGSIZE, WSAGetOverlappedResult};
+    let event = local.event().ok_or(Error::new(ErrorKind::Other))?;
+    let mut room = message::Room::default();
+    // The low bit keeps a completion port from being sent a packet.
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.as_raw_handle().map_addr(|address| address | 1),
+        ..OVERLAPPED::default()
+    };
+    // SAFETY: the room, the entry and the caller's buffers outlive the
+    // wait below, which returns only once the call has ended.
+    unsafe { call.operation().issue(handle, &raw mut room, &raw mut overlapped) }?;
+    let (mut bytes, mut flags) = (0_u32, 0_u32);
+    // SAFETY: as above; waits for the call to end.
+    let ok = unsafe {
+        WSAGetOverlappedResult(
+            handle.as_raw_handle().addr(),
+            &raw const overlapped,
+            &raw mut bytes,
+            1,
+            &raw mut flags,
+        )
+    };
+    // A truncated datagram is `WSAEMSGSIZE` here and `ERROR_MORE_DATA`
+    // through the port, which the room's decoding expects.
+    let error = (ok == 0).then(|| match wsa_error().os_code() {
+        code if code == WSAEMSGSIZE => ERROR_MORE_DATA,
+        code => code.cast_unsigned(),
+    });
+    match call {
+        PeerMessage::Send(_) => match error {
+            Some(code) => Err(Error::from_win32(code)),
+            None => Ok((bytes, None)),
+        },
+        PeerMessage::Receive(_) => {
+            let (bytes, received) = room.received(bytes, error)?;
+            Ok((bytes, Some(received)))
+        }
+    }
 }
 
 /// A socket address in Winsock's layout, and its length.

@@ -1295,10 +1295,14 @@ pub(crate) const fn advice(advice: crate::op::Advice) -> rustix::mm::Advice {
 ///
 /// The operation must be in flight (the engine keeps the memory alive),
 /// `buf` must span whole pages, and its memory must belong to the
-/// operation alone: [`Advice::DontNeed`](crate::op::Advice) empties it.
+/// operation alone, or for a range rounded out to whole pages, the memory
+/// beside the buffer must be the caller's to advise:
+/// [`Advice::DontNeed`](crate::op::Advice) empties it, which needs
+/// [`AdviseVouch`](crate::op::AdviseVouch).
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<u32, Error> {
-    // SAFETY: the caller's contract; the range is exactly the buffer's.
+    // SAFETY: the caller's contract; the range is the one the engine
+    // admitted for the buffer.
     unsafe {
         rustix::mm::madvise(buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len), advice)
     }?;

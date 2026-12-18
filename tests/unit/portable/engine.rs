@@ -101,7 +101,7 @@ fn only_dont_need_fails_uncertainly() {
         Advice::NoHugePage,
     ] {
         let buf = IoBuf::try_heap(8).expect("heap");
-        let held = Held::<Heap, Running>::submit(SyscallOp::MemAdvise { buf, advice });
+        let held = Held::<Heap, Running>::submit(SyscallOp::MemAdvise { buf, advice, vouch: None });
         let expected = if advice == Advice::DontNeed {
             FailureEffect::Uncertain
         } else {

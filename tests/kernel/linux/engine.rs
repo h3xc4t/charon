@@ -1032,7 +1032,7 @@ fn mem_advise_refuses_dont_need_on_pinned_slabs() {
         let mut buf = IoBuf::new(slab.take().expect("granule"));
         buf.fill_from(b"obol");
         let rejected = engine
-            .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+            .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
             .expect_err("pinned");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         let SyscallOp::MemAdvise { buf, .. } = rejected.op else { panic!("not the operation") };
@@ -1089,8 +1089,9 @@ fn register_slab_refuses_while_dont_need_is_in_flight() {
     Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
         let mut buf = IoBuf::new(pinned.take().expect("granule"));
         buf.fill_from(b"aaaa");
-        let _ticket =
-            engine.queue(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed }).expect("queue");
+        let _ticket = engine
+            .queue(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
+            .expect("queue");
         let refused = engine.register_slab(&pinned).expect_err("advice in flight");
         assert_eq!(refused.kind(), ErrorKind::Busy);
         engine.flush().expect("flush");
@@ -1115,13 +1116,80 @@ fn register_slab_refuses_while_dont_need_is_in_flight() {
         Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
             let buf = IoBuf::new(slab.take().expect("granule"));
             let advice = if backends == URING { Advice::Cold } else { Advice::DontNeed };
-            let _ticket = engine.queue(SyscallOp::MemAdvise { buf, advice }).expect("queue");
+            let _ticket =
+                engine.queue(SyscallOp::MemAdvise { buf, advice, vouch: None }).expect("queue");
             engine.register_slab(&slab).expect("nothing to wait for");
             engine.flush().expect("flush");
             drop(only(engine));
         })
         .expect("engine");
     }
+}
+
+/// On the caller's word, `DontNeed` on half a page empties the whole
+/// page, its neighbour included; without it the advice is refused and
+/// both halves keep their bytes.
+#[test]
+fn vouched_dont_need_empties_the_whole_page() {
+    for &backends in &ALL {
+        let slab = advice_slab(rustix::param::page_size() / 2);
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let mut first = IoBuf::new(slab.take().expect("granule"));
+            let mut second = IoBuf::new(slab.take().expect("granule"));
+            first.fill_from(b"charon");
+            second.fill_from(b"styx");
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed, vouch: None })
+                .expect_err("half a page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::MemAdvise { buf: second, .. } = rejected.op else {
+                panic!("not the operation")
+            };
+            assert_eq!(second.as_slice(), b"styx", "returned intact");
+            // SAFETY: nothing reads `first` until it is checked below, and
+            // the slab is not pinned.
+            let vouch = Some(unsafe { crate::op::AdviseVouch::new() });
+            let _ticket = engine
+                .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed, vouch })
+                .expect("vouched");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::MemAdvise(second) = done.done else { panic!("not the operation") };
+            assert_eq!(second.as_slice(), [0; 4], "the buffer reads as zero");
+            assert_eq!(first.as_slice(), [0; 6], "so does its neighbour");
+        })
+        .expect("engine");
+    }
+}
+
+/// On the caller's word, `DontNeed` runs on a pinned slab, and
+/// `register_slab` does not wait for one in flight: fixed transfers then
+/// use the pinned page, not the fresh one the buffer shows.
+#[test]
+fn vouched_dont_need_runs_on_pinned_slabs() {
+    let slab = slab();
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+        let mut buf = IoBuf::new(slab.take().expect("granule"));
+        buf.fill_from(b"aaaa");
+        // SAFETY: the test makes no fixed transfer from this granule.
+        let vouch = Some(unsafe { crate::op::AdviseVouch::new() });
+        let _ticket = engine
+            .queue(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch })
+            .expect("queue");
+        assert_eq!(engine.register_slab(&slab).expect("not Busy"), Pinning::Pinned);
+        engine.flush().expect("flush");
+        let Done::MemAdvise(buf) = only(engine).done else { panic!("not the operation") };
+        let mut buf = buf.reset();
+        buf.fill_from(b"obol");
+        // SAFETY: as above.
+        let vouch = Some(unsafe { crate::op::AdviseVouch::new() });
+        let _ticket = engine
+            .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch })
+            .expect("pinned, vouched");
+        let Done::MemAdvise(buf) = only(engine).done else { panic!("not the operation") };
+        assert_eq!(buf.as_slice(), [0; 4], "the process sees a fresh page");
+    })
+    .expect("engine");
 }
 
 /// A base-page granule that claims huge pages, standing in for a
@@ -1169,7 +1237,7 @@ fn mem_advise_rejects_parts_of_huge_pages() {
             for advice in [Advice::DontNeed, Advice::WillNeed] {
                 let buf = IoBuf::new(ClaimsHuge(slab.take().expect("granule")));
                 let rejected = engine
-                    .submit(SyscallOp::MemAdvise { buf, advice })
+                    .submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
                     .expect_err("a 4 KiB part of a huge page");
                 assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput, "{advice:?}");
             }
@@ -1184,6 +1252,54 @@ fn mem_advise_rejects_parts_of_huge_pages() {
     let order = GranuleOrder::new(21).expect("order");
     if let Ok(huge) = Slab::new(order, 1, PageSize::Huge) {
         assert_eq!(huge.take().expect("granule").page_size(), PageSize::Huge);
+    }
+}
+
+/// On a real hugetlb slab, `Quirks::MEM_ADVISE_ROUNDS_OUT` advises the
+/// whole huge page a 4 KiB granule lies in and every granule keeps its
+/// bytes; on the caller's word, `DontNeed` empties the whole huge page.
+/// Needs a reserved pool (`vm.nr_hugepages`); without one it says so and
+/// returns.
+#[test]
+#[expect(clippy::print_stderr, reason = "a skipped fixture says so in the test log")]
+fn rounded_advice_covers_the_whole_huge_page() {
+    use crate::slab::{GranuleOrder, PageSize};
+    let order = GranuleOrder::new(12).expect("order");
+    for &backends in &ALL {
+        let Ok(slab) = Slab::new(order, 512, PageSize::Huge) else {
+            eprintln!("rounded_advice_covers_the_whole_huge_page: no hugetlb pool, skipped");
+            return;
+        };
+        let config = config(backends).with_quirks(Quirks::MEM_ADVISE_ROUNDS_OUT);
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config, |engine| {
+            let mut first = IoBuf::new(slab.take().expect("granule"));
+            let mut second = IoBuf::new(slab.take().expect("granule"));
+            first.fill_from(b"charon");
+            second.fill_from(b"styx");
+            assert_eq!(second.page_size(), PageSize::Huge);
+            let mut second = advise(engine, second, Advice::WillNeed).reset();
+            second.fill_from(b"styx");
+            assert_eq!(first.as_slice(), b"charon", "the neighbour keeps its bytes");
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed, vouch: None })
+                .expect_err("emptying the huge page needs the word");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::MemAdvise { buf: second, .. } = rejected.op else {
+                panic!("not the operation")
+            };
+            // SAFETY: nothing reads the slab's other granules until `first`
+            // is checked below, and the slab is not pinned.
+            let vouch = Some(unsafe { crate::op::AdviseVouch::new() });
+            let _ticket = engine
+                .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed, vouch })
+                .expect("vouched");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::MemAdvise(second) = done.done else { panic!("not the operation") };
+            assert_eq!(second.as_slice(), [0; 4]);
+            assert_eq!(first.as_slice(), [0; 6], "the whole huge page was emptied");
+        })
+        .expect("engine");
     }
 }
 
@@ -1462,7 +1578,7 @@ fn mem_advise_rejects_more_than_u32_bytes() {
         Engine::<Mapping>::scope(&PCB, &config(backends), |engine| {
             let buf = IoBuf::new(Mapping::new(len));
             let rejected = engine
-                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
                 .expect_err("past u32::MAX");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             assert_eq!(engine.in_flight(), 0);
@@ -1482,7 +1598,9 @@ fn mem_advise_cancel_returns_the_buffer() {
                 let mut buf = IoBuf::new(slab.take().expect("granule"));
                 buf.fill_from(b"obol");
                 let advice = Advice::DontNeed;
-                let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
+                let ticket = engine
+                    .submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
+                    .expect("submit");
                 let _canceling = engine.cancel(ticket);
                 let done = only(engine);
                 let Done::MemAdvise(buf) = done.done else { panic!("not the operation") };
@@ -1855,12 +1973,16 @@ fn read_only_views_map_sealed_memfds() {
 
             // Advice that would make the view writable is refused;
             // dropping the pages only drops the mapping.
-            let advise = SyscallOp::MemAdvise { buf: first.reset(), advice: Advice::PopulateWrite };
+            let advise = SyscallOp::MemAdvise {
+                buf: first.reset(),
+                advice: Advice::PopulateWrite,
+                vouch: None,
+            };
             let refused = engine.submit(advise).expect_err("a read-only view");
             assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
             let SyscallOp::MemAdvise { buf, .. } = refused.op else { panic!("the advice") };
             let ticket = engine
-                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
                 .expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
@@ -2691,6 +2813,7 @@ fn a_link_timeout_cannot_bound_a_worker() {
             &engine.reservations,
             engine.drivers.primary(),
             engine.pcb,
+            engine.quirks,
         )
         .expect("describe");
         let keys = engine.slots.next_keys::<2>().expect("room");
