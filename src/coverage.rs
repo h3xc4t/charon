@@ -207,6 +207,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
             let set =
                 if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FutexWake])) } else { set };
+            // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
+            // `UnlockFileEx`) and `DisconnectNamedPipe`.
+            let set = match os {
+                Os::Linux | Os::Apple | Os::Bsd => {
+                    set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
+                }
+                Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
+                Os::Other => set,
+            };
             if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
@@ -303,6 +312,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which can pend and discard results on cancellation.
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
+            K::LockFile,
+            K::UnlockFile,
+            K::PipeConnect,
+            K::PipeDisconnect,
             K::Read,
             K::Write,
             K::ReadDirect,

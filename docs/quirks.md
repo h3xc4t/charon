@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
-| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -653,6 +653,35 @@ macOS engine delivered `REVOKE` to a watch that asked only for `ATTRIB`.
 DragonFly declines this route pending a native run.
 [Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
 [FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
+
+### File locks
+
+`LockFile` and `UnlockFile` expose each system's own lock, so the meaning of
+a lock differs by system.
+
+| System | `WholeFile` | `Bytes` | Owner | Enforcement |
+| --- | --- | --- | --- | --- |
+| Linux | `flock(2)` | `F_OFD_SETLK` | Open file description | Advisory |
+| Apple, FreeBSD, NetBSD, OpenBSD, DragonFly | `flock(2)` | Refused (`Unsupported`) | Open file description | Advisory |
+| Windows | `LockFileEx` on bytes `0..u64::MAX` | `LockFileEx` | Handle | Mandatory for other handles' reads and writes |
+
+On Linux, `flock` locks and open file description locks do not see each
+other, so a whole-file lock and a byte-range lock on one file never
+conflict. POSIX `F_SETLK` locks, which a process loses when it closes any
+descriptor for the file, are not used. Windows `UnlockFileEx` must name the
+exact range of an earlier lock. Unix byte ranges must fit `off_t`; a range
+past it is refused (`InvalidInput`) before any call.
+
+A Unix lock that waits would block a thread, so `LockWait::Wait` is refused
+there (`Unsupported`); see the planned opt-in for operations that wait on
+another party in [opt-ins](#opt-ins). Windows waits on the completion port;
+cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
+a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
+packet. Native tests cover conflicts, shared holders, cancellation, a
+granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
+io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
+[Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
+[`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
 
 ### Socket families and privileges
 

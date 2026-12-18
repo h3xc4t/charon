@@ -47,7 +47,7 @@ use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(any(target_os = "linux", kqueue))]
 use crate::op::IpFamily;
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(unix, windows))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(any(unix, windows))]
@@ -973,6 +973,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return None,
     };
@@ -1634,6 +1638,10 @@ impl Driver for Pool {
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
@@ -1742,6 +1750,10 @@ impl Driver for Pool {
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }

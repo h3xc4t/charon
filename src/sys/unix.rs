@@ -25,9 +25,10 @@ use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
+use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue))]
-use crate::op::{FileKind, Symlinks, Timestamp};
+use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
@@ -1097,6 +1098,10 @@ pub(crate) fn perform_blocking(
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -2884,6 +2889,10 @@ pub(crate) fn perform_ready(
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
         | Request::Socket { .. }
@@ -3327,3 +3336,84 @@ mod zero_read_tests;
 #[cfg(all(test, kqueue, any(not(target_vendor = "apple"), darwin_msg_nosignal), not(miri)))]
 #[path = "../../tests/kernel/kqueue/sys/unix/datagrams.rs"]
 mod datagrams_tests;
+
+/// Refuses a lock range this system cannot express: a byte range outside
+/// Linux, or one past `off_t`. Runs before any call, so a refusal has no
+/// effect.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(clippy::missing_const_for_fn, reason = "Linux checks the range with `TryFrom`")
+)]
+pub(crate) fn check_lock_range(range: crate::op::LockRange) -> Result<(), Error> {
+    match range {
+        #[cfg(target_os = "solaris")]
+        crate::op::LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(not(target_os = "solaris"))]
+        crate::op::LockRange::WholeFile => Ok(()),
+        #[cfg(target_os = "linux")]
+        crate::op::LockRange::Bytes { offset, len } => {
+            let start = i64::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            let len = i64::try_from(len.get()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            start.checked_add(len).map(|_| ()).ok_or(Error::new(ErrorKind::InvalidInput))
+        }
+        #[cfg(not(target_os = "linux"))]
+        crate::op::LockRange::Bytes { .. } => Err(Error::new(ErrorKind::Unsupported)),
+    }
+}
+
+/// Takes or releases a whole-file `flock(2)` lock, or a Linux open file
+/// description lock on a byte range, without waiting: a conflict fails with
+/// `EWOULDBLOCK` (`flock`) or `EAGAIN` (`F_OFD_SETLK`). `mode: None` unlocks.
+/// The range must have passed [`check_lock_range`].
+pub(crate) fn lock_file_now(
+    fd: BorrowedFd<'_>,
+    mode: Option<crate::op::LockMode>,
+    range: crate::op::LockRange,
+) -> Result<u32, Error> {
+    use crate::op::{LockMode, LockRange};
+    check_lock_range(range)?;
+    match range {
+        #[cfg(not(target_os = "solaris"))]
+        LockRange::WholeFile => {
+            use rustix::fs::FlockOperation as F;
+            let operation = match mode {
+                Some(LockMode::Shared) => F::NonBlockingLockShared,
+                Some(LockMode::Exclusive) => F::NonBlockingLockExclusive,
+                None => F::NonBlockingUnlock,
+            };
+            rustix::fs::flock(fd, operation)?;
+            Ok(0)
+        }
+        #[cfg(target_os = "linux")]
+        LockRange::Bytes { offset, len } => {
+            use std::os::fd::AsRawFd as _;
+            let invalid = |_| Error::new(ErrorKind::InvalidInput);
+            let kind = match mode {
+                Some(LockMode::Shared) => libc::F_RDLCK,
+                Some(LockMode::Exclusive) => libc::F_WRLCK,
+                None => libc::F_UNLCK,
+            };
+            let narrow = |value: libc::c_int| {
+                libc::c_short::try_from(value).map_err(|_| Error::new(ErrorKind::Unsupported))
+            };
+            // SAFETY: an all-zero `flock` is a valid value of a plain C struct.
+            let mut lock: libc::flock = unsafe { core::mem::zeroed() };
+            lock.l_type = narrow(kind)?;
+            lock.l_whence = narrow(libc::SEEK_SET)?;
+            lock.l_start = i64::try_from(offset).map_err(invalid)?;
+            lock.l_len = i64::try_from(len.get()).map_err(invalid)?;
+            // `l_pid` stays 0, as `F_OFD_SETLK` requires.
+            // SAFETY: `fd` is open for the call and `lock` is a live, fully
+            // initialised `struct flock` the kernel only reads.
+            let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_OFD_SETLK, &raw const lock) };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        LockRange::Bytes { .. } => Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(target_os = "solaris")]
+        LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
+    }
+}

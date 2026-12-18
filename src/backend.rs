@@ -280,6 +280,10 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         | K::SetXattr
         | K::FGetXattr
         | K::FSetXattr => URING_OR_POOL,
+        // A lock that fails at once runs inline; only `LockFileEx` on the
+        // port waits without a thread. `UnlockFileEx` never waits.
+        K::LockFile => B::INLINE.union(B::WIN_IOCP),
+        K::UnlockFile => B::INLINE.union(B::WIN_IOCP),
         K::WatchVnode => B::LINUX_IO_URING
             .union(B::LINUX_EPOLL) // inotify / fanotify fd
             .union(B::WIN_IOCP) // ReadDirectoryChangesW
@@ -311,6 +315,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_IOCP),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
+        // `ConnectNamedPipe` on the port; `DisconnectNamedPipe` cannot wait.
+        K::PipeConnect => B::WIN_IOCP,
+        K::PipeDisconnect => B::INLINE.union(B::WIN_IOCP),
 
         // Pipes and IPC.
         K::Splice | K::Tee => URING_OR_POOL.union(B::LINUX_EPOLL),

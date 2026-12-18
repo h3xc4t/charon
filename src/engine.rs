@@ -425,6 +425,10 @@ enum Held<S: KernelSource, P: Phase> {
     Listen,
     SetOption,
     Shutdown,
+    PipeConnect,
+    PipeDisconnect,
+    LockFile,
+    UnlockFile,
     WatchVnode,
     OpenAt {
         path: KernelPath,
@@ -621,6 +625,10 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::SetOption { .. } => Self::SetOption,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
+            SyscallOp::PipeConnect { .. } => Self::PipeConnect,
+            SyscallOp::PipeDisconnect { .. } => Self::PipeDisconnect,
+            SyscallOp::LockFile { .. } => Self::LockFile,
+            SyscallOp::UnlockFile { .. } => Self::UnlockFile,
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
@@ -745,6 +753,10 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::Listen { .. }
             | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
+            | SyscallOp::PipeConnect { .. }
+            | SyscallOp::PipeDisconnect { .. }
+            | SyscallOp::LockFile { .. }
+            | SyscallOp::UnlockFile { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -828,6 +840,10 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Listen => Held::Listen,
             Self::SetOption => Held::SetOption,
             Self::Shutdown => Held::Shutdown,
+            Self::PipeConnect => Held::PipeConnect,
+            Self::PipeDisconnect => Held::PipeDisconnect,
+            Self::LockFile => Held::LockFile,
+            Self::UnlockFile => Held::UnlockFile,
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
@@ -947,6 +963,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Listen
             | Self::SetOption
             | Self::Shutdown
+            | Self::PipeConnect
+            | Self::PipeDisconnect
+            | Self::LockFile
+            | Self::UnlockFile
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1022,6 +1042,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Listen => SyscallOpKind::Listen,
             Self::SetOption => SyscallOpKind::SetOption,
             Self::Shutdown => SyscallOpKind::Shutdown,
+            Self::PipeConnect => SyscallOpKind::PipeConnect,
+            Self::PipeDisconnect => SyscallOpKind::PipeDisconnect,
+            Self::LockFile => SyscallOpKind::LockFile,
+            Self::UnlockFile => SyscallOpKind::UnlockFile,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
@@ -1116,6 +1140,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Listen
             | Self::SetOption
             | Self::Shutdown
+            | Self::PipeConnect
+            | Self::PipeDisconnect
+            | Self::LockFile
+            | Self::UnlockFile
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1218,6 +1246,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Listen
             | Self::SetOption
             | Self::Shutdown
+            | Self::PipeConnect
+            | Self::PipeDisconnect
+            | Self::LockFile
+            | Self::UnlockFile
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1325,6 +1357,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Listen
             | Self::SetOption
             | Self::Shutdown
+            | Self::PipeConnect
+            | Self::PipeDisconnect
+            | Self::LockFile
+            | Self::UnlockFile
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1464,6 +1500,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Listen => Done::Listen,
             Self::SetOption => Done::SetOption,
             Self::Shutdown => Done::Shutdown,
+            Self::PipeConnect => Done::PipeConnect,
+            Self::PipeDisconnect => Done::PipeDisconnect,
+            Self::LockFile => Done::LockFile,
+            Self::UnlockFile => Done::UnlockFile,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
@@ -1955,6 +1995,10 @@ impl Expect {
             | Request::Listen { .. }
             | Request::SetOption { .. }
             | Request::Shutdown { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2457,6 +2501,10 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Listen { .. } => Done::Listen,
         SyscallOp::SetOption { .. } => Done::SetOption,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
+        SyscallOp::PipeConnect { .. } => Done::PipeConnect,
+        SyscallOp::PipeDisconnect { .. } => Done::PipeDisconnect,
+        SyscallOp::LockFile { .. } => Done::LockFile,
+        SyscallOp::UnlockFile { .. } => Done::UnlockFile,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
@@ -8035,6 +8083,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Listen
             | Done::SetOption
             | Done::Shutdown
+            | Done::PipeConnect
+            | Done::PipeDisconnect
+            | Done::LockFile
+            | Done::UnlockFile
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -8813,6 +8865,10 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::Listen { target, .. }
         | Request::SetOption { target, .. }
         | Request::Shutdown { target, .. }
+        | Request::PipeConnect { target }
+        | Request::PipeDisconnect { target }
+        | Request::LockFile { target, .. }
+        | Request::UnlockFile { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
@@ -9010,6 +9066,18 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
+        }
+        SyscallOp::PipeConnect { target } => {
+            Request::PipeConnect { target: resolve(files, target)? }
+        }
+        SyscallOp::PipeDisconnect { target } => {
+            Request::PipeDisconnect { target: resolve(files, target)? }
+        }
+        SyscallOp::LockFile { target, mode, range, wait } => {
+            Request::LockFile { target: resolve(files, target)?, mode, range, wait }
+        }
+        SyscallOp::UnlockFile { target, range } => {
+            Request::UnlockFile { target: resolve(files, target)?, range }
         }
         SyscallOp::WatchVnode { target, events } => {
             if events.is_empty() {
@@ -10227,6 +10295,10 @@ struct VectoredMember<'e, S: KernelSource> {
     len: u32,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+)]
 fn extract_vectored_member<'e, S: KernelSource>(
     mode: VectoredMode,
     sys_op: SyscallOp<'e, 'static, S>,
@@ -10291,6 +10363,10 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::Listen { .. }
             | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
+            | SyscallOp::PipeConnect { .. }
+            | SyscallOp::PipeDisconnect { .. }
+            | SyscallOp::LockFile { .. }
+            | SyscallOp::UnlockFile { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
