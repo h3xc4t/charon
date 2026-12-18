@@ -547,6 +547,25 @@ impl ConnectSetup {
 pub enum SocketOption {
     /// Enable or disable `TCP_NODELAY`.
     TcpNoDelay(bool),
+    /// Enable or disable keep-alive probes (`SO_KEEPALIVE`), with the
+    /// system's default timing.
+    KeepAlive(bool),
+    /// Close lingering (`SO_LINGER`).
+    Linger(Linger),
+    /// Kernel receive buffer size hint (`SO_RCVBUF`).
+    RecvBuffer(NonZeroU32),
+    /// Kernel send buffer size hint (`SO_SNDBUF`).
+    SendBuffer(NonZeroU32),
+    /// IPv4 unicast TTL (`IP_TTL`).
+    Ttl(u8),
+    /// IPv6 unicast hop limit (`IPV6_UNICAST_HOPS`); an IPv4 socket fails
+    /// with the kernel's error.
+    HopLimit(u8),
+    /// IPv4 type-of-service / DSCP byte (`IP_TOS`).
+    Tos(u8),
+    /// IPv6 traffic class (`IPV6_TCLASS`); an IPv4 socket fails with the
+    /// kernel's error.
+    TrafficClass(u8),
 }
 
 /// Validates and copies a short ASCII/UTF-8 option name into a fixed NUL-padded
@@ -1953,9 +1972,7 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
 /// The normalized `setsockopt` error.
 #[cfg(any(target_os = "linux", kqueue, windows))]
 pub(crate) fn set_option(fd: BorrowedDescriptor<'_>, option: SocketOption) -> Result<(), Error> {
-    match option {
-        SocketOption::TcpNoDelay(enable) => os::set_tcp_nodelay(fd, enable),
-    }
+    os::set_option(fd, option)
 }
 
 #[cfg(not(any(target_os = "linux", kqueue, windows)))]
@@ -2121,7 +2138,7 @@ mod os {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct SharedCommon {
         nodelay: bool,
         enable_keepalive: bool,
@@ -2427,8 +2444,24 @@ mod os {
     }
 
     #[cfg(any(target_os = "linux", kqueue))]
-    pub(super) fn set_tcp_nodelay(fd: BorrowedFd<'_>, enable: bool) -> Result<(), Error> {
-        Ok(sockopt::set_tcp_nodelay(fd, enable)?)
+    pub(super) fn set_option(fd: BorrowedFd<'_>, option: super::SocketOption) -> Result<(), Error> {
+        let mut opts = SharedCommon::default();
+        match option {
+            super::SocketOption::TcpNoDelay(enable) => {
+                return Ok(sockopt::set_tcp_nodelay(fd, enable)?);
+            }
+            super::SocketOption::KeepAlive(enable) => {
+                return Ok(sockopt::set_socket_keepalive(fd, enable)?);
+            }
+            super::SocketOption::Linger(linger) => opts.linger = Some(linger),
+            super::SocketOption::RecvBuffer(size) => opts.recv_buffer = Some(size),
+            super::SocketOption::SendBuffer(size) => opts.send_buffer = Some(size),
+            super::SocketOption::Ttl(ttl) => opts.ttl = Some(ttl),
+            super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
+            super::SocketOption::Tos(tos) => opts.tos = Some(tos),
+            super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
+        }
+        apply_shared_common(fd, opts)
     }
 
     pub(super) fn apply_common_connect(
@@ -3148,7 +3181,7 @@ mod os {
         Err(last_wsa_error())
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct SharedCommon {
         nodelay: bool,
         enable_keepalive: bool,
@@ -3335,8 +3368,28 @@ mod os {
         )
     }
 
-    pub(super) fn set_tcp_nodelay(fd: BorrowedHandle<'_>, enable: bool) -> Result<(), Error> {
-        setsockopt_val(socket_of(fd), W::IPPROTO_TCP, W::TCP_NODELAY, &i32::from(enable))
+    pub(super) fn set_option(
+        fd: BorrowedHandle<'_>,
+        option: super::SocketOption,
+    ) -> Result<(), Error> {
+        let sock = socket_of(fd);
+        let mut opts = SharedCommon::default();
+        match option {
+            super::SocketOption::TcpNoDelay(enable) => {
+                return setsockopt_val(sock, W::IPPROTO_TCP, W::TCP_NODELAY, &i32::from(enable));
+            }
+            super::SocketOption::KeepAlive(enable) => {
+                return setsockopt_val(sock, W::SOL_SOCKET, W::SO_KEEPALIVE, &i32::from(enable));
+            }
+            super::SocketOption::Linger(linger) => opts.linger = Some(linger),
+            super::SocketOption::RecvBuffer(size) => opts.recv_buffer = Some(size),
+            super::SocketOption::SendBuffer(size) => opts.send_buffer = Some(size),
+            super::SocketOption::Ttl(ttl) => opts.ttl = Some(ttl),
+            super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
+            super::SocketOption::Tos(tos) => opts.tos = Some(tos),
+            super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
+        }
+        apply_shared_common(sock, opts)
     }
 
     pub(super) fn apply_common_connect(

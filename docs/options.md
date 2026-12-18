@@ -8,8 +8,8 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned work includes additional connect fields, post-creation options, and
-non-IP family options. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: `SetOption` values for the tier 2 and tier 3 options, and non-IP
+family options alongside each family. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -90,8 +90,15 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly/NetBSD, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
-- **`SetOption`.** `SyscallOp::SetOption` applies one
-  `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
+- **`SetOption`.** `SyscallOp::SetOption` applies one `SocketOption`
+  during execution on Inline with one `setsockopt` call: `TcpNoDelay(bool)`
+  (`TCP_NODELAY`), `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's
+  default timing), `Linger(Linger)` (`SO_LINGER`), `RecvBuffer` (`SO_RCVBUF`),
+  `SendBuffer` (`SO_SNDBUF`), `Ttl` (`IP_TTL`), `HopLimit`
+  (`IPV6_UNICAST_HOPS`), `Tos` (`IP_TOS`) or `TrafficClass` (`IPV6_TCLASS`).
+  An IPv6-only option on an IPv4 socket fails with the kernel's error. Keep-alive timers take several calls and
+  a failure part-way would leave some applied, so only `ConnectSetup` and
+  `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
   checking the socket type, address family and TCP support. A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible
@@ -358,9 +365,10 @@ The file system checks alignment and keeps the file's logical length.
 
 ### Engine and backends (`Config`)
 
-Benchmark before exposing planned io_uring setup flags
-(`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`, `DEFER_TASKRUN`,
-`SINGLE_ISSUER`), each a `Config` field under `cfg(target_os = "linux")`.
+Planned: io_uring setup flags (`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`,
+`DEFER_TASKRUN`, `SINGLE_ISSUER`), each a `Config` field under
+`cfg(target_os = "linux")`, once a bare-metal benchmark measures each
+independently. A virtual machine's timing does not stand in for one.
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
 ### Processes (no operation yet)
