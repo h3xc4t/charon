@@ -78,6 +78,10 @@ impl Inline {
             Request::LockFile { wait, .. } => cfg!(unix) && matches!(wait, LockWait::Fail),
             Request::UnlockFile { .. } => true,
             Request::SerialControl { .. } => cfg!(unix),
+            // Queries and selection; a transaction drives the bus.
+            Request::I2cControl { control, .. } => {
+                cfg!(target_os = "linux") && !control.drives_bus()
+            }
             Request::PipeDisconnect { .. } => cfg!(windows),
             Request::PipeConnect { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
@@ -366,6 +370,13 @@ impl Driver for Inline {
             }
             #[cfg(not(unix))]
             Request::SerialControl { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::I2cControl { target, control } if !control.drives_bus() => {
+                let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
+            Request::I2cControl { .. } => return Start::Declined,
             Request::LockFile { .. } | Request::PipeConnect { .. } => return Start::Declined,
             #[cfg(unix)]
             Request::PipeDisconnect { .. } => return Start::Declined,

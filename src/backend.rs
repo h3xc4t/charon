@@ -286,6 +286,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::UnlockFile => B::INLINE.union(B::WIN_IOCP),
         // `tcsetattr` with `TCSANOW`, `tcflush` and `TIOCEXCL` never wait.
         K::SerialControl => B::INLINE,
+        // `I2C_FUNCS` and `I2C_SLAVE` never wait; an SMBus transaction waits
+        // on the bus up to the adapter's timeout and retries.
+        K::I2cControl => B::INLINE.union(B::BLOCKING_POOL),
         K::WatchVnode => B::LINUX_IO_URING
             .union(B::LINUX_EPOLL) // inotify / fanotify fd
             .union(B::WIN_IOCP) // ReadDirectoryChangesW
