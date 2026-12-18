@@ -20,9 +20,9 @@ fn worse_takes_the_tier_then_the_missing_one() {
     }
     assert_eq!(worse(None, None), None);
     // A transfer's opt-in is its routes' worst: on the pool, copying
-    // reads and writes and the user-space copy are planned T1.
+    // reads and writes and the user-space copy have built T1 gates.
     let cell = cell(SyscallOpKind::Transfer, Backend::BlockingPool, Os::Linux);
-    assert_eq!(cell.opt_in, Some(t1_planned));
+    assert_eq!(cell.opt_in, Some(t1));
 }
 
 /// The columns of the matrix: each backend with a driver, and the
@@ -138,11 +138,11 @@ fn named_opt_ins_are_classified() {
     );
     assert_eq!(
         at(K::SendZeroCopy, B::BlockingPool),
-        Cell { route: Route::Refused, opt_in: Some(planned(OptInTier::T1)) }
+        Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
     );
     assert_eq!(
         at(K::Recv, B::BlockingPool),
-        Cell { route: Route::Refused, opt_in: Some(planned(OptInTier::T1)) }
+        Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
     );
     assert_eq!(
         at(K::MemAdvise, B::BlockingPool),

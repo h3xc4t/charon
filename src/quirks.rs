@@ -240,6 +240,27 @@ bitflags! {
         /// Its granules cannot be taken, committed again, or unmapped on
         /// drop. Other systems keep their existing decommit semantics.
         const DECOMMIT_MAY_LOSE_GRANULES = 1 << 13;
+
+        /// Allow Linux io_uring to substitute its largest submission ring
+        /// for a request above 32768 entries (P10). The effective in-flight
+        /// capacity is still reported by `Engine::capacity`.
+        const CLAMP_RING_ENTRIES = 1 << 14;
+
+        /// Allow a copying send if the active backend or a known socket
+        /// family cannot send zero-copy (P10). The original buffer stays
+        /// held until completion; capacity and other errors never fall back.
+        const COPY_ZERO_COPY_SEND = 1 << 15;
+
+        /// Allow a short positional user-space copy of regular files when
+        /// Linux `copy_file_range` returns `EXDEV` (P10). Current-position,
+        /// direct and append transfers keep their original result.
+        const COPY_ACROSS_FILESYSTEMS = 1 << 16;
+
+        /// Allow selected peer-dependent operations on engine-local pool
+        /// workers (P8). Running work cannot be interrupted and scope
+        /// teardown waits for it; queued work can still be canceled.
+        const POOL_MAY_WAIT = 1 << 17;
+
     }
 }
 

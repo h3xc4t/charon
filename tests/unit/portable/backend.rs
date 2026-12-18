@@ -178,7 +178,6 @@ fn unroutable_operations_are_known() {
     assert_eq!(
         unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
         [
-            K::LockFile,
             K::UnlockFile,
             K::SerialControl,
             K::Listen,
@@ -190,31 +189,21 @@ fn unroutable_operations_are_known() {
             K::SetOption,
         ]
     );
-    // The pool alone: data transfer, metadata and DNS, but nothing that
-    // needs a poller or a kernel timer.
+    // The pool alone includes opt-in peer and timer routes.
+    // Multishot and primary-only mechanisms remain unroutable.
     assert_eq!(
         unroutable(B::BLOCKING_POOL),
         [
-            K::LockFile,
             K::UnlockFile,
             K::SerialControl,
             K::WatchVnode,
-            K::Accept,
             K::AcceptMultishot,
-            K::Connect,
             K::Listen,
-            K::Send,
-            K::SendMsg,
-            K::Recv,
-            K::RecvMsg,
             K::RecvMultishot,
             K::ReadMultishot,
             K::SendMsgZeroCopy,
-            K::SendHandles,
-            K::RecvHandles,
             K::PipeConnect,
             K::PipeDisconnect,
-            K::Timeout,
             K::LinkTimeout,
             K::SignalWait,
             K::WaitChild,
@@ -232,18 +221,10 @@ fn unroutable_operations_are_known() {
         unroutable(B::INLINE | B::BLOCKING_POOL),
         [
             K::WatchVnode,
-            K::Accept,
             K::AcceptMultishot,
-            K::Connect,
-            K::Send,
-            K::SendMsg,
-            K::Recv,
-            K::RecvMsg,
             K::RecvMultishot,
             K::ReadMultishot,
             K::SendMsgZeroCopy,
-            K::SendHandles,
-            K::RecvHandles,
             K::PipeConnect,
             K::LinkTimeout,
             K::SignalWait,

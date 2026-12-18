@@ -694,6 +694,38 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
     });
 }
 
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[test]
+fn copying_zero_copy_message_preserves_segments_and_metadata() {
+    for (backend, quirks) in [
+        (BACKEND, Quirks::COPY_ZERO_COPY_SEND),
+        (POOL, Quirks::COPY_ZERO_COPY_SEND | Quirks::POOL_MAY_WAIT),
+    ] {
+        let config = config(backend).with_quirks(quirks);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
+            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            let ticket = engine.submit(SyscallOp::SendMsgZeroCopy {
+                target: sender.as_fd().into(),
+                bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                destination: Some(receiver.local_addr().expect("address")),
+                packet_info: None,
+                segmentation: crate::net::SendSegmentation::Socket,
+                transmit_time: None,
+            }).expect("send");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(done.done, Done::SendMsgZeroCopy(bufs) if bufs.len() == 2 && bufs.first().expect("first").as_slice() == b"st" && bufs.last().expect("last").as_slice() == b"yx");
+            let mut out = [0; 8];
+            assert_eq!(receiver.recv(&mut out).expect("datagram"), 4);
+            assert_eq!(out.get(..4), Some(b"styx".as_slice()));
+            assert!(engine.wait().expect("wait").is_none());
+        }).expect("engine");
+    }
+}
+
 #[test]
 fn a_copying_backend_refuses_zero_copy_message_intact() {
     each(&[BACKEND], |engine| {

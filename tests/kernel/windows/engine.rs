@@ -160,6 +160,22 @@ fn the_pool_refuses_a_pipe_read() {
 }
 
 #[test]
+fn waiting_pool_reads_a_synchronous_pipe_when_enabled() {
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let id = engine.register(OwnedHandle::from(reader)).expect("register").id();
+        let ticket = engine.submit(read_op(id.into(), 8)).expect("pipe read");
+        std::io::Write::write_all(&mut writer, b"peer").expect("write");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"peer");
+    })
+    .expect("engine");
+}
+
+#[test]
 fn cancelled_pipe_read_returns_its_buffer() {
     each(&POLLERS, |engine| {
         let (server, _client) = pipe();

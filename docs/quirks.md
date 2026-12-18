@@ -28,22 +28,22 @@ pinning tests yet; until it lands, its route is refused as described.
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
-| A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
-| Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
-| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes, terminals and all socket families; terminal output drain and modem-line waits) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
+| Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned with [AF_XDP](https://github.com/h3xc4t/charon/pull/36) and [packet rings](https://github.com/h3xc4t/charon/pull/82) |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes. Windows Winsock pool routes and terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
 | Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
-| Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
-| `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
+| Rings over 32768 entries, clamped at the io_uring limit | T1 | P10 (a parameter substituted) | `Quirks::CLAMP_RING_ENTRIES` |
+| `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | `Quirks::COPY_ACROSS_FILESYSTEMS` on Linux, positional non-direct and non-append files |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | Planned |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | Planned |
 | `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
-| `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | Planned; a wiring shortage would report `LimitReached` and leave the reservation as it was |
+| `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD and DragonFly; a refused wiring reports `LimitReached` and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
@@ -251,6 +251,30 @@ closing the socket, connecting after registration, and teardown. See
 [RIOSend](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riosend)
 and
 [RIOCreateCompletionQueue](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riocreatecompletionqueue).
+
+## Copying sends and peer-dependent pool work
+
+A zero-copy send prefers its native route. With the copying gate, a probed
+missing opcode, a known unsupported Linux socket family, or a driver's
+side-effect-free decline permits the corresponding `Send` or `SendMsg`.
+The original operation owns the buffers through the one terminal event.
+A rejection, capacity limit or error from accepted kernel work is never
+retried. Linked native chains retain their native mechanism requirements.
+
+The waiting gate reserves the ordinary engine slot and queues work only to
+engine-local workers. A running job can outlive cancellation, so it reports
+its real result. A withdrawn queued job reports cancellation. Teardown
+drains and joins the workers, which may require the peer to act. A queued
+timer uses the deadline calculated at submission rather than restarting
+its duration on a worker. Unix readiness message paths reuse their normal
+transport validation and metadata decoding, including the separate late
+close-on-exec gate for Darwin descriptor receipt. Waiting locks require
+registered descriptors; synchronous Windows pipe transfers require a proven
+pipe and synchronous mode without an engine IOCP attachment. The pool
+continues to refuse Winsock peers, multishot streams, linked deadlines and
+unexposed terminal drain or modem waits.
+
+Remaining memory gates are tracked in [#110](https://github.com/h3xc4t/charon/pull/110).
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -492,18 +516,24 @@ notification, cancel) leave room for `Config::ring_entries` operations.
 Above 16384 entries the cap of 65536 applies and the in-flight limit,
 `(cq − 2) / 3`, falls below `ring_entries`; `Engine::capacity` reports the
 real limit. More than 32768 entries is rejected with `InvalidInput` by
-`Engine::scope` instead of being shrunk (`IORING_SETUP_CLAMP` is not used).
-Pinned by `oversized_rings_are_rejected_not_shrunk` (control: without the
-check the scope silently starts without io_uring) and, for every queue
-size, the Kani proof `capacity_leaves_room_for_every_entry`.
+`Engine::scope` by default. `Quirks::CLAMP_RING_ENTRIES` substitutes 32768
+before ring setup; the actual SQ and CQ limits govern admission and
+`Engine::capacity`. Tests `oversized_rings_are_rejected_not_shrunk` and
+`oversized_rings_can_be_clamped_explicitly` pin both settings. The Kani
+proof `capacity_leaves_room_for_every_entry` covers every queue size.
 
 ### File-range copies across file systems
 
 `copy_file_range(2)` copies between two file systems only when both are of
 one type that implements it (Linux 5.19 and later, and stable kernels the
 change was backported to); otherwise it fails with `EXDEV`, which charon
-reports as `ErrorKind::CrossesDevices` rather than copying through user
-space itself. A caller that wants the copy anyway reads and writes.
+reports as `ErrorKind::CrossesDevices` by default.
+`Quirks::COPY_ACROSS_FILESYSTEMS` permits one bounded positional read and
+write (up to 16 KiB) after `EXDEV`, returning the actual short count.
+Both offsets must be explicit, both descriptors regular files, neither
+in direct mode, and the output cannot use append. Refuse current-position
+fallback since a short write cannot safely roll back another alias's file
+position. The kernel copy is tried first.
 Between Linux 5.3 and 5.18 the kernel copied across file systems itself,
 and on some virtual file systems reported success without copying; charon
 cannot detect that and does not try. Pinned by
@@ -1195,9 +1225,9 @@ a stalled network file system holds the engine thread (P6). Windows
 IOCP cannot connect an unbound `AF_UNIX` socket with `ConnectEx`, so it
 runs a blocking `connect` during `submit`, waiting with `WSAPoll` on a
 nonblocking socket; the wait ends when the listener's backlog takes the
-connection. No backend
-connects off the engine thread: the pool's `Connect` is a planned T1 of
-its own. An abstract name has no path and is not affected.
+connection. The Unix pool can connect off the engine thread with
+`Quirks::POOL_MAY_WAIT`, including a path lookup; only local workers may
+wait. An abstract name has no path and is not affected.
 
 | Choice | Behaviour | Cost |
 |---|---|---|

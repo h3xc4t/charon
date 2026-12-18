@@ -249,13 +249,21 @@ bounded job queue, for every engine on it, when the first such engine
 starts, and joins them when it drops. Each job carries its engine's route:
 slot states, results channel and wakeup. An engine's `Pool` waits in `Drop`
 for every result it has not received, so buffers outlive the job either way.
-The shared workers never run work that may wait without bound (Q5, Q11).
+The shared workers never run work that may wait without bound (Q5, Q11,
+`Quirks::POOL_MAY_WAIT`).
 `Config::local_workers` gives an engine scoped threads of its own beside
 them, which take that work. All other pool work goes to the shared queue
 first; when it is full, the job goes to the engine's own threads, and only
 when there are none, or their queue is full too, is it rejected with
 `Busy`. Hardware capability probes
 record actual support. Protocol offloads also require per-descriptor checks.
+
+`Quirks::COPY_ZERO_COPY_SEND` allows ordinary sends when the native
+zero-copy route is unavailable, retaining the original operation and its
+completion cookie. `Quirks::COPY_ACROSS_FILESYSTEMS` allows a short,
+position-preserving user-space copy after Linux `EXDEV`. The waiting gate
+isolates peer work from shared workers, and ring clamping is explicit.
+See [these gates](quirks.md#copying-sends-and-peer-dependent-pool-work).
 
 ## Ownership and memory
 
@@ -515,8 +523,9 @@ settings back after `tcsetattr`, which succeeds when any change applied;
 on a mismatch it restores the saved settings and fails with
 `Unsupported`, or with an uncertain effect if the restore fails. Terminal
 bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
-pool refuses them, since a terminal read or write waits on the other side
-(P8). Windows communication ports, output drain (`tcdrain`) and line
+pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
+engine-local workers (P8). Windows communication ports, output drain
+(`tcdrain`) and line
 events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`

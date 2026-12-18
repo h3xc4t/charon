@@ -335,8 +335,9 @@ pub enum LockWait {
     /// (`LOCK_NB`, `F_OFD_SETLK`, `LOCKFILE_FAIL_IMMEDIATELY`).
     Fail,
     /// Wait until the lock is granted or the operation is cancelled. Only
-    /// the Windows completion port waits without a blocked thread; Unix
-    /// refuses it with [`ErrorKind::Unsupported`](crate::error::ErrorKind).
+    /// the Windows completion port waits without a blocked thread. Unix
+    /// requires a registered file and [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT);
+    /// cancellation of a running worker does not interrupt the lock.
     Wait,
 }
 
@@ -1503,7 +1504,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// locked-memory limit (`RLIMIT_MEMLOCK`, unless the process has
     /// `CAP_IPC_LOCK`) before anything is sent; past it the send fails
     /// with [`ErrorKind::LimitReached`] and
-    /// [`FailureEffect::NoEffect`]. Linux io_uring only.
+    /// [`FailureEffect::NoEffect`]. Linux io_uring is the native route.
+    /// [`Quirks::COPY_ZERO_COPY_SEND`](crate::quirks::Quirks::COPY_ZERO_COPY_SEND)
+    /// permits an ordinary send when a native route is unavailable.
     SendZeroCopy {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1516,7 +1519,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// kernel can copy internally if the transport cannot use the pages.
     ///
     /// A backend without this opcode or a timed ring wait refuses the
-    /// request with [`ErrorKind::Unsupported`] and returns it intact.
+    /// request with [`ErrorKind::Unsupported`] and returns it intact unless
+    /// [`Quirks::COPY_ZERO_COPY_SEND`](crate::quirks::Quirks::COPY_ZERO_COPY_SEND)
+    /// permits the ordinary message route.
     /// Locked-memory accounting depends on the Linux version. A kernel
     /// `ENOMEM` is reported as [`ErrorKind::OutOfMemory`].
     SendMsgZeroCopy {
@@ -2168,7 +2173,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// write, or `None` to use and advance the file's position. Completes
     /// with the bytes copied, which is zero at end of input. Files on two
     /// file systems fail with [`ErrorKind::CrossesDevices`] unless the file
-    /// system type supports copying between them. A failure may
+    /// system type supports copying between them. On Linux,
+    /// [`Quirks::COPY_ACROSS_FILESYSTEMS`](crate::quirks::Quirks::COPY_ACROSS_FILESYSTEMS)
+    /// permits a short positional user-space copy after `EXDEV`. A failure may
     /// have written part of the range (a server-side copy on a network
     /// file system reports no count), so its effect is `Uncertain`, except
     /// at the file-size limit (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]):

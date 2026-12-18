@@ -120,7 +120,8 @@ impl ProcessControlBlock {
     /// - The shared workers never run work that may wait without bound,
     ///   even under
     ///   [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
-    ///   or [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK):
+    ///   [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK),
+    ///   or [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT):
     ///   it would hold a thread the engines that did not opt in rely on.
     ///   An engine can keep threads of its own for it beside the shared
     ///   ones ([`Config::local_workers`](crate::engine::Config::local_workers));

@@ -123,7 +123,8 @@ pub struct Config {
     pub capacity: u32,
     /// Submission-queue entries for io_uring, at most 32768; more makes
     /// [`Engine::scope`] fail with [`ErrorKind::InvalidInput`] while io_uring
-    /// is allowed. The completion queue gets four times as many, capped at
+    /// is allowed, unless [`Quirks::CLAMP_RING_ENTRIES`] is set. The completion
+    /// queue gets four times as many, capped at
     /// the kernel's 65536, so above 16384 entries the in-flight limit
     /// ([`Engine::capacity`]) is below this number.
     pub ring_entries: u32,
@@ -136,8 +137,8 @@ pub struct Config {
     /// this engine starts for itself besides the process's (default zero).
     /// They take the work the process's workers decline, which may wait
     /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
-    /// and raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), and
-    /// any other pool work the process's queue rejects because it is full.
+    /// raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), peer
+    /// work under [`Quirks::POOL_MAY_WAIT`], and any other pool work the process's queue rejects because it is full.
     /// Other pool work goes to the process's queue first. Ignored on other
     /// blocks, where [`workers`](Self::workers) are the engine's own.
     pub local_workers: usize,
@@ -3081,7 +3082,8 @@ impl<S: KernelSource> Engine<'_, S> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] if [`Config::ring_entries`] exceeds
-    /// the ring maximum while io_uring is allowed or [`Config::handoff_buffers`]
+    /// the ring maximum while io_uring is allowed without the clamp opt-in,
+    /// or [`Config::handoff_buffers`]
     /// is non-zero with a zero [`Config::handoff_buffer_size`], or the error
     /// if a notifier or pool threads (the engine's, or the process's when
     /// it is the first to start them) could not be created, or (`rayon`
@@ -3095,7 +3097,10 @@ impl<S: KernelSource> Engine<'_, S> {
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
-        if allowed.contains(BackendMask::LINUX_IO_URING) && config.ring_entries > MAX_RING_ENTRIES {
+        if allowed.contains(BackendMask::LINUX_IO_URING)
+            && config.ring_entries > MAX_RING_ENTRIES
+            && !config.quirks.contains(Quirks::CLAMP_RING_ENTRIES)
+        {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
         if allowed.contains(BackendMask::WIN_RIO) && config.rio_queue_depth == 0 {
@@ -3151,8 +3156,8 @@ impl<S: KernelSource> Engine<'_, S> {
 }
 
 /// The most submission-queue entries io_uring accepts (`IORING_MAX_ENTRIES`).
-/// The engine rejects more instead of letting the kernel shrink the ring.
-const MAX_RING_ENTRIES: u32 = 32768;
+/// The engine rejects larger requests unless the clamp opt-in is set.
+pub(crate) const MAX_RING_ENTRIES: u32 = 32768;
 
 /// What [`Engine::scope`] hands into the thread scope.
 struct Parts<'env> {
@@ -3357,6 +3362,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 && self.drivers.primary().pbuf_bgid().is_some())
                 || (self.stream_pool.is_some()
                     && self.drivers.primary().supports(SyscallOpKind::Read));
+        }
+        if let Some(copy) = copying_send_kind(self.quirks, kind)
+            && self.supports(copy)
+        {
+            return true;
         }
         candidates(kind, self.active).any(|backend| {
             match Lane::of(backend, self.drivers.has_secondary(backend)) {
@@ -5745,8 +5755,22 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    fn has_candidate(&self, kind: SyscallOpKind) -> bool {
+        let active = if pool::waiting_kind(kind)
+            && !self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
+        {
+            self.active.difference(BackendMask::BLOCKING_POOL)
+        } else {
+            self.active
+        };
+        candidates(kind, active).next().is_some()
+            || copying_send_kind(self.quirks, kind).is_some_and(|copy| self.has_candidate(copy))
+    }
+
     fn ensure_routable(&self, kind: SyscallOpKind) -> Result<(), Error> {
-        candidates(kind, self.active).next().ok_or(Error::new(ErrorKind::Unsupported))?;
+        if !self.has_candidate(kind) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         Ok(())
     }
 
@@ -5877,7 +5901,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let kind = op.kind();
         // Checked before capacity, so a full engine still says "never"
         // rather than "retry" for an operation no backend takes.
-        if candidates(kind, self.active).next().is_none() {
+        if !self.has_candidate(kind) {
             return Err(Rejected { error: Error::new(ErrorKind::Unsupported), op });
         }
         // Alone, a link timeout has nothing to bound.
@@ -8719,20 +8743,84 @@ impl Lanes<'_, '_> {
             };
             *out = crate::sys::RawPipeOut::new(cell.get());
         }
-        let mut error = Error::new(ErrorKind::Unsupported);
-        let active = rio_route(&bound, active);
-        for backend in candidates(bound.kind(), active) {
-            match self.offer(backend, cookie, &bound, entry) {
-                Start::Accepted => return Ok(backend),
-                Start::Declined => {}
-                Start::Rejected(rejected) => {
-                    error = rejected;
-                    break;
-                }
+        let copying = copying_send_kind(self.quirks, bound.kind()).is_some();
+        if !copying || !known_copy_only(&bound)? {
+            match self.offer_candidates(active, cookie, &bound, entry) {
+                Ok(Some(backend)) => return Ok(backend),
+                Ok(None) => {}
+                Err(error) => return Err(error),
             }
         }
-        Err(error)
+        if copying {
+            let copy = if let Request::SendZeroCopy { target, buf } = bound {
+                Request::Send { target, buf }
+            } else if let Request::SendMsgZeroCopy { target, message } = bound {
+                Request::SendMsg { target, message }
+            } else {
+                return Err(Error::new(ErrorKind::Unsupported));
+            };
+            if let Some(backend) = self.offer_candidates(active, cookie, &copy, entry)? {
+                return Ok(backend);
+            }
+        }
+        Err(Error::new(ErrorKind::Unsupported))
     }
+
+    fn offer_candidates(
+        &mut self,
+        active: BackendMask,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+        entry: Entry,
+    ) -> Result<Option<Backend>, Error> {
+        let active = rio_route(request, active);
+        for backend in candidates(request.kind(), active) {
+            match self.offer(backend, cookie, request, entry) {
+                Start::Accepted => return Ok(Some(backend)),
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A copying send is an alternative only after the native route declines.
+const fn copying_send_kind(quirks: Quirks, kind: SyscallOpKind) -> Option<SyscallOpKind> {
+    if !quirks.contains(Quirks::COPY_ZERO_COPY_SEND) {
+        return None;
+    }
+    if matches!(kind, SyscallOpKind::SendZeroCopy) {
+        Some(SyscallOpKind::Send)
+    } else if matches!(kind, SyscallOpKind::SendMsgZeroCopy) {
+        Some(SyscallOpKind::SendMsg)
+    } else {
+        None
+    }
+}
+
+/// Linux has known socket families without zero-copy sends. Check before submitting
+/// anything so a known copying-only family can take the ordinary send path.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "Linux probes the descriptor"
+    )
+)]
+fn known_copy_only(request: &Request<'_>) -> Result<bool, Error> {
+    #[cfg(target_os = "linux")]
+    if let Request::SendZeroCopy { target, .. } = *request {
+        use rustix::net::{AddressFamily, sockopt};
+        let domain = sockopt::socket_domain(target.descriptor)?;
+        return Ok(matches!(
+            domain,
+            AddressFamily::UNIX | AddressFamily::CAN | AddressFamily::NETLINK
+        ) || i32::from(domain.as_raw()) == libc::AF_ALG);
+    }
+    let _ = request;
+    Ok(false)
 }
 
 /// The backends that may serve `request`. On a RIO socket `Send` and `Recv`

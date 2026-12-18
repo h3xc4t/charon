@@ -4585,6 +4585,65 @@ fn pool_refuses_descriptors_that_can_block_forever() {
     });
 }
 
+#[test]
+fn waiting_pool_bounds_workers_and_drains_a_stalled_peer() {
+    let config = config(POOL).with_workers(1).with_capacity(2).with_quirks(Quirks::POOL_MAY_WAIT);
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            // Release even if a test assertion unwinds through engine teardown.
+            receive.recv_timeout(Duration::from_secs(10)).ok();
+            std::io::Write::write_all(&mut writer, b"x").expect("write");
+        });
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let first = engine.submit(read_op(reader.as_fd().into(), 8)).expect("pipe read");
+            let started = Instant::now();
+            while !engine.pool.as_ref().expect("pool").running(first.cookie()) {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            let second = engine
+                .submit(SyscallOp::Timeout { duration: Duration::from_secs(60) })
+                .expect("queued timeout");
+            let rejected = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect_err("capacity");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            let _canceling = engine.cancel(second);
+            let _canceling = engine.cancel(first);
+            send.send(()).expect("release peer");
+            let read = only(engine);
+            assert_eq!(read.outcome, TerminalOutcome::Completed(1));
+            core::assert_matches!(read.done, Done::Read(buf) if buf.as_slice() == b"x");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+            assert!(engine.wait().expect("wait").is_none());
+        })
+        .expect("engine");
+    });
+}
+
+#[test]
+fn waiting_pool_receives_on_a_socket_when_enabled() {
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (left, mut right) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let ticket = engine
+            .submit(SyscallOp::Recv {
+                target: left.as_fd().into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+            })
+            .expect("receive");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        drop(left);
+        std::io::Write::write_all(&mut right, b"peer").expect("send");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(done.done, Done::Recv(buf) if buf.as_slice() == b"peer");
+    })
+    .expect("engine");
+}
+
 /// A transfer the engine cannot start comes back intact: a copy
 /// longer than either buffer, an offset past `i64::MAX`, an id no
 /// longer registered.
