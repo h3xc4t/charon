@@ -2391,11 +2391,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// them.
     ///
     /// On macOS, FreeBSD and DragonFly BSD, Q7 enables a shared fixed
-    /// mapping of a regular file into a `KernelOnly` reservation. The
-    /// pool checks that the file is open for reading and writing before
-    /// replacing the reservation. CPU-visible views and the default
-    /// configuration refuse the operation with [`ErrorKind::Unsupported`].
-    /// A failed replacement is `Uncertain` and poisons the granules.
+    /// mapping of a regular file into a `KernelOnly` reservation, or, on
+    /// the caller's word, into a `ReadWrite` one, whose pages are then
+    /// wired (`mlock(2)`) until unmap. The pool checks that the file is
+    /// open for reading and writing before replacing the reservation. A
+    /// refused wiring (`RLIMIT_MEMLOCK`, `vm.max_user_wired`) reserves the
+    /// granules again and fails with [`ErrorKind::LimitReached`]. A
+    /// `ReadOnly` reservation and the default configuration refuse the
+    /// operation with [`ErrorKind::Unsupported`]. A failed replacement is
+    /// `Uncertain` and poisons the granules.
+    ///
+    /// On Windows 10 1803 and later, where reservations are placeholders,
+    /// a view of the file replaces the granules' placeholder
+    /// (`MapViewOfFile3`), into a `KernelOnly` reservation, or into a
+    /// `ReadWrite` one on the caller's word; pages come from the file on
+    /// first touch. Every failure (a file opened without write access, a
+    /// view past the end of the file) leaves the granules reserved. A
+    /// `ReadOnly` reservation, or a system without placeholders, is
+    /// [`ErrorKind::Unsupported`].
+    ///
     /// Other platforms return [`ErrorKind::Unsupported`]. Cancellation
     /// takes effect only before a worker starts the operation.
     MemMap {
@@ -2423,7 +2437,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the Linux blocking pool. On macOS, FreeBSD and DragonFly BSD, Q7
     /// enables unmap by replacing the file mapping with inaccessible
     /// anonymous pages. A failed replacement is `Uncertain` and poisons
-    /// the granules.
+    /// the granules. On Windows each view in the range is taken out
+    /// whole, restoring its placeholder (`UnmapViewOfFile2`); a view
+    /// reaching outside the range is [`ErrorKind::InvalidInput`] with no
+    /// effect, the granules still mapped.
     MemUnmap {
         /// The granules.
         range: VmRange<'e>,

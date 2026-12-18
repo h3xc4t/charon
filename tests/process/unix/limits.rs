@@ -114,6 +114,55 @@ pub(super) fn run_kqueue() {
         failed_setups(name, backends);
         println!("limits: descriptor exhaustion and socket setup cleanup on {name} ... ok");
     }
+    wired_view_at_limit("pool", BackendMask::BLOCKING_POOL);
+}
+
+/// A vouched view wires its pages: at the locked-memory limit
+/// (`RLIMIT_MEMLOCK`) the map fails with `LimitReached` and `NoEffect`,
+/// its granule reserved again and mappable once the limit allows.
+#[cfg(kqueue)]
+fn wired_view_at_limit(name: &str, backends: BackendMask) {
+    use std::os::unix::fs::FileExt as _;
+
+    use charon::quirks::Quirks;
+    use charon::slab::GranuleOrder;
+    use charon::vm::{Reservation, VmRange, VmSlice, Vouch};
+
+    let order = GranuleOrder::new(16).expect("order");
+    let reservation = Reservation::new(order, 1).expect("reserve");
+    let path = std::env::temp_dir().join(format!("charon-wired-{}", std::process::id()));
+    let file =
+        File::options().read(true).write(true).create_new(true).open(&path).expect("scratch file");
+    std::fs::remove_file(&path).expect("unlink scratch file");
+    file.set_len(1 << 16).expect("length");
+    file.write_all_at(b"wired", 0).expect("seed");
+    let cfg = config(backends).with_quirks(Quirks::MAP_MAY_LOSE_GRANULES);
+    Engine::<VmSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        let region = engine.register_reservation(&reservation).expect("register");
+        let range = VmRange { region, first: 0, count: core::num::NonZeroU32::MIN };
+        let map = || SyscallOp::MemMap {
+            target: file.as_fd().into(),
+            offset: 0,
+            range,
+            // SAFETY: nothing else maps or truncates the file while the
+            // view lives.
+            vouch: Some(unsafe { Vouch::new() }),
+        };
+        let old = set_limit(libc::RLIMIT_MEMLOCK, 0);
+        let _ticket = engine.submit(map()).expect("submit map at the limit");
+        let outcome = engine.wait().expect("wait").expect("in flight").outcome;
+        set_limit(libc::RLIMIT_MEMLOCK, old);
+        assert!(limited(outcome), "{name}: wired view at the limit: {outcome:?}");
+        assert!(reservation.take(0).is_none(), "{name}: granule reserved again");
+        let _ticket = engine.submit(map()).expect("submit map once allowed");
+        let outcome = engine.wait().expect("wait").expect("in flight").outcome;
+        assert_eq!(outcome, TerminalOutcome::Completed(0), "{name}: wired view");
+        let mut view = IoBuf::new(reservation.take(0).expect("mapped"));
+        view.set_len(5);
+        assert_eq!(view.as_slice(), b"wired", "{name}: view bytes");
+    })
+    .expect("engine");
+    println!("limits: wired view at the locked-memory limit on {name} ... ok");
 }
 
 #[cfg(kqueue)]

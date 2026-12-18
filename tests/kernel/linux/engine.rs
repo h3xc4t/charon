@@ -1170,9 +1170,22 @@ struct Mapping {
 }
 
 impl Mapping {
+    /// Readable and writable address space charged no memory
+    /// (`MAP_NORESERVE`), so a guest smaller than `len` maps it.
     fn new(len: usize) -> Self {
-        let pages = crate::slab::PageSize::Base;
-        Self { base: crate::sys::os::map_anonymous(len, pages).expect("map"), len }
+        use rustix::mm::{MapFlags, ProtFlags};
+        let flags = MapFlags::PRIVATE | MapFlags::NORESERVE;
+        // SAFETY: a new mapping where the kernel chooses replaces nothing.
+        let base = unsafe {
+            rustix::mm::mmap_anonymous(
+                core::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                flags,
+            )
+        }
+        .expect("map");
+        Self { base: NonNull::new(base.cast()).expect("mapped"), len }
     }
 }
 

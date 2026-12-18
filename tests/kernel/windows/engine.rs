@@ -1946,6 +1946,8 @@ mod device_controls;
 mod handle_messages;
 #[path = "engine/ioring.rs"]
 mod ioring;
+#[path = "engine/placeholders.rs"]
+mod placeholders;
 #[path = "engine/rio.rs"]
 mod rio;
 #[path = "engine/tcp_setup.rs"]

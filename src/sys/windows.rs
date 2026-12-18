@@ -21,7 +21,7 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::core::BOOL;
 
-use super::{RawBuf, RawBufs, RawRange, Request};
+use super::{RawBuf, RawBufs, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
@@ -77,74 +77,22 @@ pub(crate) unsafe fn prefetch(buf: RawBuf) -> Result<u32, Error> {
     check(result).map(|()| 0).map_err(Error::from_win32)
 }
 
-/// Reserves `len` bytes of address space with no access, for a
-/// [`Reservation`](crate::vm::Reservation).
-pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
-    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
-    // SAFETY: a new reservation at an address the system chooses replaces
-    // nothing that exists.
-    let address = unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
-    NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
-}
+pub(crate) mod vm;
+pub(crate) use vm::{Left, commit, decommit, map_file, placeholders, reserve, unmap_file};
 
-/// Commits `range` of a reservation, readable and writable
-/// (`MEM_COMMIT`): the system charges the memory now, so a shortage fails
-/// here. Either kind of commit does the same.
-///
-/// # Errors
-///
-/// The system's error.
+/// Releases what [`map_anonymous`] committed or [`reserve`] reserved:
+/// every allocation, view and placeholder lying wholly inside the range
+/// ([`vm::release`]).
 ///
 /// # Safety
 ///
-/// `range` lies inside one reservation, whose granules in it are changing
-/// (no reference into them exists, and nothing else changes them).
-pub(crate) unsafe fn commit(
-    range: RawRange,
-    _commit: crate::vm::Commit,
-) -> Result<u32, (Error, super::Moved)> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-    // SAFETY: the caller's contract: the range is the reservation's own.
-    let address =
-        unsafe { VirtualAlloc(range.ptr.as_ptr().cast(), range.len, MEM_COMMIT, PAGE_READWRITE) };
-    if address.is_null() {
-        // Whether a failed commit committed part is not documented.
-        return Err((Error::from_win32(last_error()), super::Moved::Unknown));
-    }
-    Ok(0)
-}
-
-/// Decommits `range` of a reservation (`MEM_DECOMMIT`): its pages are
-/// freed, and it reads as zero when committed again.
-///
-/// # Errors
-///
-/// The system's error.
-///
-/// # Safety
-///
-/// As for [`commit`].
-pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, super::Moved)> {
-    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-    // SAFETY: the caller's contract.
-    check(unsafe { VirtualFree(range.ptr.as_ptr().cast(), range.len, MEM_DECOMMIT) })
-        .map_err(|code| (Error::from_win32(code), super::Moved::Unknown))?;
-    Ok(0)
-}
-
-/// Releases what [`map_anonymous`] committed or [`reserve`] reserved.
-///
-/// # Safety
-///
-/// `address` came from one `map_anonymous` or `reserve` call, is not
+/// `address` and `len` are what one `map_anonymous` or `reserve` call
+/// returned and was given, or a page-aligned range inside it, not
 /// released yet, and nothing (no reference, no in-flight operation) uses
-/// any of it any more: the whole allocation is released, whatever `len`
-/// says.
-pub(crate) unsafe fn unmap(address: NonNull<u8>, _len: usize) -> Result<(), Error> {
-    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    // SAFETY: the caller's contract; `MEM_RELEASE` takes size zero.
-    check(unsafe { VirtualFree(address.as_ptr().cast(), 0, MEM_RELEASE) })
-        .map_err(Error::from_win32)
+/// any of it any more.
+pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error> {
+    // SAFETY: the caller's contract.
+    unsafe { vm::release(address, len) }
 }
 
 /// The calling thread's last Win32 error code.
@@ -322,12 +270,34 @@ pub(crate) fn accepts(
     Ok(found == wanted)
 }
 
-/// Nothing is mapped on Windows (planned), so no file reaches a view.
-pub(crate) const fn reaches(_handle: BorrowedHandle<'_>, _end: u64) -> Result<(), Error> {
-    Err(Error::new(ErrorKind::Unsupported))
+/// Whether `handle` is a file on disk, not a directory, that reaches
+/// `end`: the check a view on the caller's word needs, whose word keeps
+/// it so.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if it is not, or the system's error.
+pub(crate) fn reaches(handle: BorrowedHandle<'_>, end: u64) -> Result<(), Error> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
+        GetFileSizeEx,
+    };
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    is_disk(handle)?.ok_or(invalid())?;
+    // SAFETY: an all-zero record is a valid value of this plain C struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
+    // SAFETY: the handle is open for the borrow and `info` is writable.
+    check(unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) })
+        .map_err(Error::from_win32)?;
+    (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0).ok_or(invalid())?;
+    let mut size = 0_i64;
+    // SAFETY: as above, for `size`.
+    check(unsafe { GetFileSizeEx(handle.as_raw_handle(), &raw mut size) })
+        .map_err(Error::from_win32)?;
+    if u64::try_from(size).is_ok_and(|size| size >= end) { Ok(()) } else { Err(invalid()) }
 }
 
-/// Nothing is mapped on Windows (planned), so no view is sealed.
+/// Windows has no sealed files, so no view is sealed.
 pub(crate) const fn sealed_for_reading(
     _handle: BorrowedHandle<'_>,
     _end: u64,

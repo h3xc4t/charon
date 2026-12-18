@@ -1310,8 +1310,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A map that left its granules unknown says so
             // (`Moved::Unknown`); any other failure reserved them again.
             // A commit or decommit that could not undo what it did says
-            // so too (`sys::os::commit`, `sys::os::decommit`).
+            // so too (`sys::os::commit`, `sys::os::decommit`), as does an
+            // unmap (`pool::unmap_granules`: always on Unix).
             | Self::MemMap(_)
+            | Self::MemUnmap(_)
             | Self::VmCommit(_)
             | Self::VmDecommit(_) => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
@@ -1322,8 +1324,6 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 FailureEffect::NoEffect
             }
             Self::MemAdvise { .. }
-            // A failed unmap could not reserve its granules again.
-            | Self::MemUnmap(_)
             | Self::FsSync
             | Self::Truncate
             | Self::SyncFileRange
@@ -11548,8 +11548,12 @@ fn map_request<'a>(
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
-    #[cfg(kqueue)]
-    if !matches!(granules.backs(), Backs::AnyFile) {
+    // A sealed `memfd` is Linux's.
+    #[cfg(any(kqueue, windows))]
+    if !matches!(
+        (granules.backs(), assurance),
+        (Backs::AnyFile, _) | (Backs::Anonymous, Assurance::Vouched)
+    ) {
         return Err(Error::new(ErrorKind::Unsupported));
     }
     // `off_t`, as for `Fallocate`.

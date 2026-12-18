@@ -152,8 +152,8 @@ operation's admission and routing as shown in the matrix.
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T1? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2? | R T2? | – | P T2? |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
 | `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
