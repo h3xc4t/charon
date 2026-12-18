@@ -15,18 +15,22 @@ fn stream(socket: OwnedDescriptor) -> std::net::TcpStream {
     std::net::TcpStream::from(raw)
 }
 
-/// A `SOL_SOCKET` option as the socket reports it.
-fn socket_option<T: Default>(socket: &std::net::TcpStream, name: i32) -> T {
+/// A socket option as the socket reports it.
+fn option_at<T: Default>(socket: &std::net::TcpStream, level: i32, name: i32) -> T {
     use std::os::windows::io::AsRawSocket as _;
-    use windows_sys::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, getsockopt};
+    use windows_sys::Win32::Networking::WinSock::{SOCKET, getsockopt};
     let mut value = T::default();
     let mut len = i32::try_from(size_of::<T>()).expect("option size");
     let socket = SOCKET::try_from(socket.as_raw_socket()).expect("SOCKET");
     // SAFETY: the socket is open and `value` is writable for `len` bytes.
-    let result =
-        unsafe { getsockopt(socket, SOL_SOCKET, name, (&raw mut value).cast(), &raw mut len) };
+    let result = unsafe { getsockopt(socket, level, name, (&raw mut value).cast(), &raw mut len) };
     assert_eq!(result, 0, "getsockopt");
     value
+}
+
+/// A `SOL_SOCKET` option as the socket reports it.
+fn socket_option<T: Default>(socket: &std::net::TcpStream, name: i32) -> T {
+    option_at(socket, WinSock::SOL_SOCKET, name)
 }
 
 /// `TCP_NODELAY` as a socket reports it.
@@ -290,8 +294,8 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
                 engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
             only(engine).outcome
         };
-        // Winsock keeps `SO_LINGER` per descriptor: the duplicate reads
-        // back `(0, 0)` after the registered socket set it.
+        // The duplicate reads `SO_LINGER` back as `(0, 0)` after the
+        // registered socket set it, so only completion is checked.
         let linger = Linger::Timeout(Duration::from_secs(3));
         assert_eq!(set(SocketOption::Linger(linger)), TerminalOutcome::Completed(0));
         assert_eq!(set(SocketOption::Linger(Linger::Disabled)), TerminalOutcome::Completed(0));
@@ -300,8 +304,11 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
         assert_eq!(socket_option::<i32>(&retained, WinSock::SO_RCVBUF), 65_536);
         assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
         assert_eq!(socket_option::<i32>(&retained, WinSock::SO_SNDBUF), 65_536);
-        assert_eq!(set(SocketOption::Ttl(17)), TerminalOutcome::Completed(0));
-        assert_eq!(retained.ttl().expect("IP_TTL"), 17);
+        // The stream is IPv6: the hop limit applies and the IPv4 TTL fails.
+        assert_eq!(set(SocketOption::HopLimit(17)), TerminalOutcome::Completed(0));
+        let hops: i32 = option_at(&retained, WinSock::IPPROTO_IPV6, WinSock::IPV6_UNICAST_HOPS);
+        assert_eq!(hops, 17);
+        core::assert_matches!(set(SocketOption::Ttl(17)), TerminalOutcome::Failed { .. });
         drop(engine.unregister(id).expect("unregister"));
         let rejected = engine
             .submit(SyscallOp::SetOption { target: id.into(), option })
