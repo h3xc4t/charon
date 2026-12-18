@@ -67,7 +67,7 @@ branch of the one below it, and the bottom one targets `main`. The
   `git rev-parse <old>^{tree}` with the new head's tree: evidence gathered
   on the old head carries over only when the trees match.
 - **Position line:** each body starts with
-  `Stack position i/n · Base <branch> · Next #<n>`.
+  `**Stack position i/n** · Base #<below> (or main) · Next #<above> (or Final PR) · [Roadmap](…)`.
 
 ## Coordinating agents
 
