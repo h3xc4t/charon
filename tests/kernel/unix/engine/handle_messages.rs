@@ -58,7 +58,12 @@ fn transfers_two_rights(sender: &impl AsFd, receiver: &impl AsFd) {
         let (second, mut second_writer) = std::io::pipe().expect("second pipe");
         let handles = [OwnedFd::from(first), OwnedFd::from(second)].into_iter().collect();
         let _ticket = engine
-            .submit(SyscallOp::SendHandles { target: sender.as_fd().into(), marker: 42, handles })
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: 42,
+                transfer: crate::op::HandleTransfer::Copy,
+                handles,
+            })
             .expect("send");
         let completion = only(engine);
         assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
@@ -89,6 +94,48 @@ fn sends_rights_over_unix_stream_and_datagram_socket_pairs() {
 
     let (datagram_tx, datagram_rx) = UnixDatagram::pair().expect("datagrams");
     transfers_two_rights(&datagram_tx, &datagram_rx);
+}
+
+#[test]
+fn move_on_success_closes_the_originals_after_a_completed_send() {
+    each(&ROUTES, |engine| {
+        let (sender, receiver) = UnixStream::pair().expect("streams");
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking reader");
+        let _ticket = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: 9,
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
+                handles: [OwnedFd::from(writer)].into_iter().collect(),
+            })
+            .expect("send");
+        let completion = only(engine);
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+        let Done::SendHandles(sent) = completion.done else { panic!("emptied list") };
+        assert!(sent.is_empty());
+
+        // Closing the receiver discards the queued copy inside the kernel.
+        // Receiving it instead would make a descriptor without
+        // close-on-exec on macOS, which a test spawning a child in
+        // parallel could inherit.
+        drop(receiver);
+        // With the original closed, no writer remains: the reader sees end
+        // of file. A forked child holds a copy until its `exec`, so allow
+        // a short wait before failing.
+        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+        let mut byte = [0_u8];
+        loop {
+            match rustix::io::read(&reader, &mut byte) {
+                Ok(0) => break,
+                Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("the original writer is still open: {other:?}"),
+            }
+        }
+        assert!(engine.reap().is_none());
+    });
 }
 
 #[test]
@@ -157,6 +204,7 @@ fn refuses_a_non_unix_transport_and_returns_the_handles() {
             .submit(SyscallOp::SendHandles {
                 target: socket.as_fd().into(),
                 marker: 7,
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
                 handles: [OwnedFd::from(reader)].into_iter().collect(),
             })
             .expect_err("this is an IP socket");
@@ -183,6 +231,7 @@ fn canceling_a_pending_handle_send_returns_the_originals() {
             .submit(SyscallOp::SendHandles {
                 target: sender.as_fd().into(),
                 marker: 17,
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
                 handles: [OwnedFd::from(reader)].into_iter().collect(),
             })
             .expect("send");
@@ -220,6 +269,7 @@ fn receive_adopts_rights_close_on_exec() {
             .submit(SyscallOp::SendHandles {
                 target: sender.as_fd().into(),
                 marker: 29,
+                transfer: crate::op::HandleTransfer::Copy,
                 handles: [OwnedFd::from(reader)].into_iter().collect(),
             })
             .expect("send");
@@ -304,6 +354,7 @@ fn descriptor_message_survives_sender_process_exit() {
                 .submit(SyscallOp::SendHandles {
                     target: transport.as_fd().into(),
                     marker: b'p',
+                    transfer: crate::op::HandleTransfer::Copy,
                     handles: [OwnedFd::from(reader)].into_iter().collect(),
                 })
                 .expect("send to parent");
@@ -450,8 +501,22 @@ fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
         }
         assert!(engine.reap().is_none());
         // Every copy is closed by now; a leaked one would keep this open.
+        // A child forked by a parallel test holds a copy until its `exec`,
+        // so allow a short wait before failing.
         witness.set_nonblocking(true).expect("nonblocking");
-        assert_eq!(witness.read(&mut [0]).expect("every copy closed"), 0);
+        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+        loop {
+            match witness.read(&mut [0]) {
+                Ok(0) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("a copy is still open: {other:?}"),
+            }
+        }
     });
 }
 
@@ -475,6 +540,7 @@ fn registered_transports_carry_rights_and_go_stale() {
             .submit(SyscallOp::SendHandles {
                 target: sender.into(),
                 marker: b's',
+                transfer: crate::op::HandleTransfer::Copy,
                 handles: [OwnedFd::from(reader)].into_iter().collect(),
             })
             .expect("send");

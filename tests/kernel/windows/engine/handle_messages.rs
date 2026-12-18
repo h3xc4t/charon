@@ -203,6 +203,8 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b'm',
+                // A refused move keeps the originals, as a refused copy does.
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
                 handles: crate::op::boxed_handles(originals).expect("allocate"),
                 process: wrong.as_handle(),
             })
@@ -215,6 +217,7 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b'm',
+                transfer: crate::op::HandleTransfer::Copy,
                 handles,
                 process: child.as_handle(),
             })
@@ -231,7 +234,7 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
 
         let source = FileRange(scratch_file_with_flags("handle-range", 0));
         assert_eq!(source.0.seek_write(b"abcdef", 0).expect("populate range"), 6);
-        let (op, range) = SyscallOp::send_handle_range_to_process(
+        let (op, range) = SyscallOp::<Heap>::send_handle_range_to_process(
             target.into(),
             child.as_handle(),
             b'r',
@@ -239,10 +242,22 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
         )
         .expect("build range transfer");
         assert_eq!(range, (2, 4));
+        // Move the duplicate the range transfer prepared: a completed send
+        // closes it here and returns an empty list.
+        let SyscallOp::SendHandles { target, marker, handles, process, .. } = op else {
+            unreachable!("handle message");
+        };
+        let op = SyscallOp::SendHandles {
+            target,
+            marker,
+            transfer: crate::op::HandleTransfer::MoveOnSuccess,
+            handles,
+            process,
+        };
         let _ticket = engine.submit(op).expect("send range");
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(1));
-        core::assert_matches!(done.done, Done::SendHandles(handles) if handles.len() == 1);
+        core::assert_matches!(done.done, Done::SendHandles(handles) if handles.is_empty());
     })
     .expect("parent engine");
     assert!(child.wait().expect("child exit").success());
@@ -381,6 +396,7 @@ fn iocp_socket_transfer_requires_q14_and_preserves_mixed_order() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b's',
+                transfer: crate::op::HandleTransfer::Copy,
                 handles: crate::op::boxed_handles(originals).expect("allocate"),
                 process: child.as_handle(),
             })
@@ -400,6 +416,7 @@ fn iocp_socket_transfer_requires_q14_and_preserves_mixed_order() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b's',
+                transfer: crate::op::HandleTransfer::Copy,
                 handles,
                 process: child.as_handle(),
             })

@@ -13,6 +13,9 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `SyscallOp::SendHandles` takes a `transfer: HandleTransfer`: `Copy`
+  returns the originals on every outcome; `MoveOnSuccess` closes them
+  after a completed send.
 - Fallible allocation throughout: engine, driver and task state is
   reserved with `try_reserve_exact`, so a refused allocation returns
   `ErrorKind::OutOfMemory` instead of aborting. `MetadataBuf`, `AddrBuf`,

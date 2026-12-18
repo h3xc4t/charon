@@ -96,6 +96,18 @@ pub const MAX_HANDLES: usize = 16;
 #[cfg(any(unix, windows))]
 pub type HandleList = heapless::Vec<OwnedDescriptor, MAX_HANDLES>;
 
+/// What [`SyscallOp::SendHandles`] does with the caller's originals.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleTransfer {
+    /// Send copies and return the originals on every outcome.
+    Copy,
+    /// Close the originals when the send completes; on rejection, failure
+    /// or cancellation return them unchanged. A completed send returns an
+    /// empty list.
+    MoveOnSuccess,
+}
+
 /// `handles` on the heap, for [`SyscallOp::SendHandles`] on Windows.
 ///
 /// # Errors
@@ -1441,12 +1453,15 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Send a marker and copies of the handles over a connected Unix socket.
     /// Windows requires a registered stream. Socket sources need
     /// `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
-    /// Returns the originals unchanged.
+    /// Returns the originals unchanged, or closes them after a completed
+    /// send under [`HandleTransfer::MoveOnSuccess`].
     SendHandles {
         /// Connected transport socket.
         target: TargetDescriptor<'e, 'fd>,
         /// One byte that carries the ancillary message.
         marker: u8,
+        /// Whether a completed send closes the originals.
+        transfer: HandleTransfer,
         #[cfg(unix)]
         /// One to `MAX_HANDLES` open descriptors.
         handles: HandleList,
@@ -2710,7 +2725,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     ) -> Result<(Self, (u64, u64)), Error> {
         let range = Self::checked_handle_range(source)?;
         let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
-        Ok((Self::SendHandles { target, marker, handles }, range))
+        Ok((Self::SendHandles { target, marker, transfer: HandleTransfer::Copy, handles }, range))
     }
 
     /// Prepare a Windows handle message for a descriptor-backed range.
@@ -2736,7 +2751,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         let slot = crate::fallible::uninit_box()?;
         let handle = OwnedDescriptor::Handle(source.descriptor().try_clone_to_owned()?);
         let handles = Box::write(slot, core::iter::once(handle).collect());
-        Ok((Self::SendHandles { target, marker, handles, process }, range))
+        Ok((
+            Self::SendHandles { target, marker, transfer: HandleTransfer::Copy, handles, process },
+            range,
+        ))
     }
 
     #[cfg(any(unix, windows))]
@@ -2865,6 +2883,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendHandles {
                 target,
                 marker,
+                transfer,
                 handles,
                 #[cfg(windows)]
                 process,
@@ -2873,6 +2892,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     return Err(Self::SendHandles {
                         target,
                         marker,
+                        transfer,
                         handles,
                         #[cfg(windows)]
                         process,
@@ -2881,6 +2901,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::SendHandles {
                     target: t,
                     marker,
+                    transfer,
                     handles,
                     #[cfg(windows)]
                     process,

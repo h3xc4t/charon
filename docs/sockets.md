@@ -213,9 +213,12 @@ refuse the operation intact.
 On Linux io_uring and epoll, FreeBSD kqueue and macOS kqueue
 (deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
 copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
-or datagram socket. The engine keeps the originals open and returns
-them on every terminal outcome. Closing the originals after success
-makes the transfer a move at the application level.
+or datagram socket. Under `HandleTransfer::Copy` the engine keeps the
+originals open and returns them on every terminal outcome. Under
+`HandleTransfer::MoveOnSuccess` a completed send closes them and returns
+an empty list; rejection, failure and cancellation return them
+unchanged. Windows behaves the same: an uncertain partial frame is a
+failure, so the originals come back.
 `RecvHandles` consumes one marker byte on Linux io_uring and epoll and
 FreeBSD kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
 macOS kqueue (deployment target 11 or newer) refuses reception before

@@ -411,9 +411,9 @@ enum Held<S: KernelSource, P: Phase> {
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     RecvZeroCopy(IoBuf<S, InFlight<P>>),
     #[cfg(unix)]
-    SendHandles(crate::op::HandleList),
+    SendHandles(crate::op::HandleList, crate::op::HandleTransfer),
     #[cfg(windows)]
-    SendHandles(Box<crate::op::HandleList>),
+    SendHandles(Box<crate::op::HandleList>, crate::op::HandleTransfer),
     #[cfg(any(unix, windows))]
     RecvHandles(crate::net::HandleBuf),
     Socket,
@@ -616,7 +616,9 @@ impl<S: KernelSource> Held<S, Running> {
             }
             SyscallOp::RecvZeroCopy { buf, .. } => Self::RecvZeroCopy(buf.submit()),
             #[cfg(any(unix, windows))]
-            SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
+            SyscallOp::SendHandles { handles, transfer, .. } => {
+                Self::SendHandles(handles, transfer)
+            }
             #[cfg(unix)]
             SyscallOp::RecvHandles { buf, .. } => Self::RecvHandles(buf),
             #[cfg(windows)]
@@ -840,7 +842,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             Self::RecvZeroCopy(buf) => Held::RecvZeroCopy(buf.cancel()),
             #[cfg(any(unix, windows))]
-            Self::SendHandles(handles) => Held::SendHandles(handles),
+            Self::SendHandles(handles, transfer) => Held::SendHandles(handles, transfer),
             #[cfg(any(unix, windows))]
             Self::RecvHandles(buf) => Held::RecvHandles(buf),
             Self::Socket => Held::Socket,
@@ -938,7 +940,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => None,
+            Self::SendHandles(..) | Self::RecvHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
             #[cfg(feature = "crypto")]
@@ -1046,7 +1048,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
             Self::RecvZeroCopy(_) => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) => SyscallOpKind::SendHandles,
+            Self::SendHandles(..) => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
             Self::RecvHandles(_) => SyscallOpKind::RecvHandles,
             Self::Socket => SyscallOpKind::Socket,
@@ -1124,7 +1126,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn creates_descriptor(&self) -> bool {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => false,
+            Self::SendHandles(..) | Self::RecvHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
             #[cfg(feature = "crypto")]
@@ -1220,7 +1222,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => FailureEffect::NoEffect,
+            Self::SendHandles(..) | Self::RecvHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
             #[cfg(feature = "crypto")]
@@ -1345,7 +1347,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => CancelEffect::NoEffect,
+            Self::SendHandles(..) | Self::RecvHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
             #[cfg(feature = "crypto")]
@@ -1509,7 +1511,16 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Done::RecvZeroCopy(unsafe { buf.complete_with_len(len) })
             }
             #[cfg(any(unix, windows))]
-            Self::SendHandles(handles) => Done::SendHandles(handles),
+            Self::SendHandles(mut handles, transfer) => {
+                // A completed send delivered every right; closing the
+                // originals turns the copy into a move.
+                if transfer == crate::op::HandleTransfer::MoveOnSuccess
+                    && matches!(outcome, TerminalOutcome::Completed(_))
+                {
+                    handles.clear();
+                }
+                Done::SendHandles(handles)
+            }
             #[cfg(any(unix, windows))]
             Self::RecvHandles(mut buf) => {
                 if !matches!(outcome, TerminalOutcome::Completed(_)) {
@@ -9136,15 +9147,17 @@ fn describe<'a, S: KernelSource>(
             }
         }
         #[cfg(unix)]
-        SyscallOp::SendHandles { target, marker, ref handles } => Request::SendHandles {
+        SyscallOp::SendHandles { target, marker, ref handles, .. } => Request::SendHandles {
             target: resolve(files, target)?,
             rights: crate::sys::unix::rights::Send::new(marker, handles)?,
         },
         #[cfg(windows)]
-        SyscallOp::SendHandles { target, marker, ref handles, process } => Request::SendHandles {
-            target: resolve(files, target)?,
-            message: crate::sys::windows::handles::SendInput::new(process, marker, handles)?,
-        },
+        SyscallOp::SendHandles { target, marker, ref handles, process, .. } => {
+            Request::SendHandles {
+                target: resolve(files, target)?,
+                message: crate::sys::windows::handles::SendInput::new(process, marker, handles)?,
+            }
+        }
         #[cfg(unix)]
         SyscallOp::RecvHandles { target, ref buf } => {
             Request::RecvHandles { target: resolve(files, target)?, buf: buf.raw() }
