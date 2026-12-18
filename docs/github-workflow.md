@@ -43,6 +43,15 @@ Dependent work forms one GitHub stack: each pull request's base is the
 branch of the one below it, and the bottom one targets `main`. The
 [roadmap](roadmap/README.md) lists the stack and the order of its work.
 
+A pull request that cannot merge for an external reason, such as missing
+hardware, leaves that stack for the hardware stack and is deferred. Rebase
+its commits onto `main` or the hardware pull request below it, so neither
+stack depends on the other; recreate both stacks without the gap. Label it
+`status:needs-hardware` (or `status:blocked`) and add its checklist line to
+#42. It merges from the hardware stack, or rejoins the main stack, once the
+blocker clears. GitHub stacks need two pull requests; a lone hardware pull
+request stays an unstacked draft based on `main`.
+
 - **Read the stack:** `gh api repos/h3xc4t/charon/stacks --jq '.[] | {number, prs: [.pull_requests[].number]}'`.
 - **Create:** `gh api -X POST repos/h3xc4t/charon/stacks --input -` with
   `{"pull_requests":[bottom, …, top]}`. Each base must equal the head
