@@ -50,7 +50,7 @@ pub(crate) fn ignore_file_size() -> Result<(), Error> {
 }
 
 /// Sets `signo`'s disposition to `SIG_IGN`, whatever it was.
-#[cfg(target_os = "netbsd")]
+#[cfg(any(target_os = "netbsd", target_os = "macos"))]
 pub(crate) fn ignore(signo: libc::c_int) -> Result<(), Error> {
     // SAFETY: all zero bytes are a valid `sigaction` with an empty mask.
     let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
@@ -63,7 +63,7 @@ pub(crate) fn ignore(signo: libc::c_int) -> Result<(), Error> {
 }
 
 /// The C library's number for a standard signal.
-const fn standard_number(signal: Signal) -> libc::c_int {
+pub(crate) const fn standard_number(signal: Signal) -> libc::c_int {
     match signal {
         Signal::Hangup => libc::SIGHUP,
         Signal::Interrupt => libc::SIGINT,

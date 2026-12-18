@@ -11645,6 +11645,10 @@ fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request
 /// ignored, or the kernel would discard them (`sys::signal::ignored`).
 #[cfg(kqueue)]
 fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
+    #[cfg(any(target_os = "netbsd", target_os = "macos"))]
+    if pcb.aio_signal_collides(buf.signals()) {
+        return Err(Error::new(ErrorKind::Busy));
+    }
     if !pcb.blocked(buf.signals())? || crate::sys::signal::ignored(buf.signals())? {
         return Err(Error::new(ErrorKind::InvalidInput));
     }

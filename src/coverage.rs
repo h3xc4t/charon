@@ -294,12 +294,19 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             ]))
         }
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
-        // FreeBSD and macOS 26 and later: positioned transfers and `fsync`
-        // on registered regular files. Other BSD and Apple builds have no
-        // driver, and older macOS fails its probe.
-        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => {
-            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::FsSync])
-        }
+        // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
+        // signal): positioned transfers, vectored direct transfers where
+        // `aio_readv`/`aio_writev` are present, and `fsync` on registered
+        // regular files.
+        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::ReadvDirect,
+            K::WritevDirect,
+            K::FsSync,
+        ]),
         // Positioned transfers on overlapped disk files registered without
         // completion-port association. A flush blocks inside `SubmitIoRing`,
         // so `FsSync` stays with the pool.

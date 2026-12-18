@@ -9,9 +9,9 @@ planned. The shipped route's contract is in
 | Interface | Availability | Engine wait group |
 | --- | --- | --- |
 | `aio_read`, `aio_write`, `aio_fsync` with `SIGEV_KEVENT` | macOS 26 and later. Shipped as `DarwinPosixAio`, probed with descriptor -1 at startup. | Registered. An AIO kqueue attached to the primary with `EVFILT_READ`. |
-| `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | Verified on macOS 27.2.1. Probe symbols and behavior independently. | Registered, using the same AIO kqueue. |
-| `lio_listio(LIO_NOWAIT)` with group `SIGEV_KEVENT` | Verified on macOS 27.2.1. Batch path with one result per request after the group finishes. | Registered via `EVFILT_LIO`. Probe separately and verify partial admission before routing batches. |
-| POSIX AIO with `SIGEV_SIGNAL` | Available on older macOS. Proposed default-off process-signal reservation. | Registered. Observe a reserved signal through `EVFILT_SIGNAL` without a waiting thread. |
+| `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | macOS 26 and later. Shipped for `ReadvDirect` and `WritevDirect` in `DarwinPosixAio`, probed by `dlsym` and descriptor -1 (`EBADF`); declined to the pool where missing. | Registered, using the same AIO kqueue. |
+| `lio_listio(LIO_NOWAIT)` with group `SIGEV_KEVENT` | Evaluated and not used. On macOS 27.3 `EVFILT_LIO` consumes all jobs in the group and reports only the last item's `(errno, bytes)` in `kevent64_s.ext[0..2]`, so `aio_return` returns `-1` (`EINVAL`) and individual byte counts are lost. | Not used; requests submit individually. |
+| POSIX AIO with `SIGEV_SIGNAL` | macOS before 26. Shipped behind `unsafe ProcessControlBlock::claim_aio_signal(Signal)` (T2, [quirks](quirks.md#kernel-aio)). | Registered. Observes the claimed ignored signal via `EVFILT_SIGNAL` plus an `EVFILT_USER` cancellation trigger and reaps finished requests with `aio_error` and `aio_return`. |
 | `aio_suspend` | Blocking wait over control blocks. | Requires a wait bridge if used. Prefer the registered paths. |
 
 The [mio-aio README](https://github.com/asomers/mio-aio/blob/master/README.md#platforms)
@@ -22,29 +22,31 @@ The filter number alone does not establish support. XNU executes the
 file requests on its AIO workers and publishes terminal status through
 the kernel interface.
 
-The first route ships as `DarwinPosixAio`: positioned reads and writes and
-`fsync` through `SIGEV_KEVENT` (see [quirks](quirks.md#kernel-aio)).
-Cancellation leaves an accepted request in flight until its normal event.
-Native macOS 27.3 arm64 verification passed in debug and release. The
-macOS 15 decline check remains open in the
-[native kernel checklist](native-kernel-verification.md). Planned:
-`aio_readv` and `aio_writev` for the vectored direct kinds, grouped
-`lio_listio` submission, and the older-macOS signal fallback below.
-The other interfaces are evaluated, not planned.
+`DarwinPosixAio` ships positioned reads and writes, `ReadvDirect` and
+`WritevDirect` (when `aio_readv` and `aio_writev` symbols and descriptor -1
+probes succeed), and `fsync` through `SIGEV_KEVENT` on macOS 26 and later
+(see [quirks](quirks.md#kernel-aio)). Cancellation under `SIGEV_KEVENT`
+leaves an accepted request in flight until its normal event. On macOS before
+26, where `SIGEV_KEVENT` returns `EINVAL`, `DarwinPosixAio` falls back to
+`SIGEV_SIGNAL` if the process claimed a signal with
+`unsafe ProcessControlBlock::claim_aio_signal(Signal)` (T2); otherwise the
+driver stays inactive and file I/O remains on the pool. The macOS 15 native
+check remains open in the
+[native kernel checklist](native-kernel-verification.md). The other
+interfaces below are evaluated, not planned.
 
-The signal fallback uses AIO's `SIGEV_SIGNAL`, including `SIGIO` if
-reserved. Descriptor readiness via `O_ASYNC` and `F_SETOWN` serves a
-different interface. Treat `EVFILT_SIGNAL` as a coalesced wake hint.
-Consume it first, scan every bounded live request using `aio_error`,
-and call `aio_return` once for each terminal request. Reserve an ignored
-signal across the process through the shared `ProcessControlBlock`,
-reject collisions with `SignalWait`, and leave the disposition alone.
-XNU can post a signal after the request has already been reaped. Keep the
-reservation for the process lifetime unless a barrier proves notification
-quiescence. A named T1 gate can cover the process signal behavior (P10) if
-the reservation and disposition are enforced. An API that relies on the
-caller to uphold an unenforceable process-wide state obligation requires
-unsafe T2. This wakeup path does not consume signals with `sigwait`.
+The signal fallback uses AIO's `SIGEV_SIGNAL` (such as `Signal::Io` /
+`SIGIO`). Descriptor readiness via `O_ASYNC` and `F_SETOWN` serves a
+different interface. `EVFILT_SIGNAL` is treated as a coalesced wake hint:
+each drain empties the signal and `EVFILT_USER` cancellation queue first,
+scans every bounded live request using `aio_error`, and calls `aio_return`
+once for each finished request. `claim_aio_signal` sets the signal's
+disposition to `SIG_IGN` and reserves it in the shared
+`ProcessControlBlock` for the process lifetime; `SignalWait` rejects any
+set containing the claimed signal with `Busy`. Because external code in the
+same process could still install a handler or call `sigwait`, the claim is
+an `unsafe` T2 opt-in matching NetBSD's `claim_aio_signal`. This wakeup
+path does not consume signals with `sigwait`.
 See [XNU AIO](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/kern/kern_aio.c)
 and [Apple's kqueue manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html).
 
@@ -69,7 +71,12 @@ Unprivileged probes on macOS 27.2.1, Darwin 27.2.0, XNU
 `13432.41.4`, arm64 exercised scalar and vectored file reads/writes,
 fsync, a short read, a nested kqueue, grouped list I/O and coalesced
 `SIGEV_SIGNAL` notifications. These establish mechanism feasibility.
-`tests/kernel/kqueue/engine/kernel_aio.rs` covers admission, EOF,
-declines, cancellation, teardown and the macOS 15 decline. Simultaneous
-engines still need verification. Test both states of any
-signal opt-in, including late notifications and reservation collisions.
+`tests/kernel/kqueue/engine/kernel_aio.rs` covers scalar and vectored
+(`ReadvDirect`/`WritevDirect`, `MAX_IOV`) transfers, short counts, EOF,
+declines, cancellation, capacity (`Busy` at the per-process limit),
+simultaneous engines, teardown, and the forced `SIGEV_SIGNAL` fallback path
+(both unclaimed and claimed states, cancellation via `aio_cancel` +
+`EVFILT_USER`, `SignalWait` collision refusal, and stray signal delivery)
+on macOS 27.3 arm64 in both profiles. Native macOS 15 verification of the
+natural `SIGEV_KEVENT` decline and fallback remains open in the
+[native kernel checklist](native-kernel-verification.md).
