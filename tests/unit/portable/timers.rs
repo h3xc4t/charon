@@ -9,7 +9,7 @@ fn cookie(slot: u32) -> CompletionCookie {
 
 #[test]
 fn fires_in_deadline_order_and_skips_cancelled() {
-    let mut timers = Timers::new(4);
+    let mut timers = Timers::new(4).expect("allocate");
     assert!(timers.add(cookie(1), Duration::from_millis(20)));
     assert!(timers.add(cookie(2), Duration::ZERO));
     assert!(timers.add(cookie(3), Duration::ZERO));
@@ -32,7 +32,7 @@ fn fires_in_deadline_order_and_skips_cancelled() {
 
 #[test]
 fn unrepresentable_deadline_never_fires() {
-    let mut timers = Timers::new(2);
+    let mut timers = Timers::new(2).expect("allocate");
     assert!(timers.add(cookie(1), Duration::MAX));
     assert_eq!(timers.next_timeout(), None);
     assert!(timers.cancel(cookie(1)));

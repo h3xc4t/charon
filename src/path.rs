@@ -160,10 +160,14 @@ unsafe impl Sync for MetadataBuf {}
 
 impl MetadataBuf {
     /// Allocates an empty buffer.
-    #[must_use]
-    pub fn new() -> Self {
-        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::<StatStorage>::uninit()));
-        Self { ptr }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the allocator refuses.
+    pub fn try_new() -> Result<Self, crate::error::Error> {
+        let ptr = Box::into_non_null(crate::fallible::uninit_box::<StatStorage>()?);
+        Ok(Self { ptr })
     }
 
     /// Where the kernel writes.
@@ -185,12 +189,6 @@ impl MetadataBuf {
         // SAFETY: the caller's contract: the kernel or a worker wrote the
         // native metadata value.
         unsafe { value.assume_init() }
-    }
-}
-
-impl Default for MetadataBuf {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -288,7 +286,7 @@ impl SignalBuf {
     #[cfg(target_os = "linux")]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         let fd = crate::sys::signal::open(signals)?;
-        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        let ptr = Box::into_non_null(crate::fallible::uninit_box()?);
         Ok(Self { fd, ptr, signals })
     }
 
@@ -302,7 +300,7 @@ impl SignalBuf {
     #[cfg(kqueue)]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         crate::sys::signal::check(signals)?;
-        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        let ptr = Box::into_non_null(crate::fallible::uninit_box()?);
         Ok(Self { ptr, signals })
     }
 
@@ -319,7 +317,7 @@ impl SignalBuf {
     #[cfg(windows)]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         crate::sys::signal::check(signals)?;
-        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        let ptr = Box::into_non_null(crate::fallible::uninit_box()?);
         Ok(Self { ptr, signals })
     }
 
@@ -468,10 +466,14 @@ impl AddrBuf {
     pub const CAPACITY: usize = 16;
 
     /// Allocates an empty buffer.
-    #[must_use]
-    pub fn new() -> Self {
-        let ptr = Box::into_non_null(Box::new(Addrs::default()));
-        Self { ptr }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the allocator refuses.
+    pub fn try_new() -> Result<Self, crate::error::Error> {
+        let ptr = Box::into_non_null(crate::fallible::boxed(Addrs::default())?);
+        Ok(Self { ptr })
     }
 
     const fn addrs(&self) -> &Addrs {
@@ -512,12 +514,6 @@ impl AddrBuf {
     /// Where a worker writes.
     pub(crate) const fn raw(&self) -> RawAddrs {
         RawAddrs(self.ptr)
-    }
-}
-
-impl Default for AddrBuf {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

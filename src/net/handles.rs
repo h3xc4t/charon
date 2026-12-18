@@ -53,9 +53,13 @@ unsafe impl Sync for HandleBuf {}
 
 impl HandleBuf {
     /// Allocate one empty result slot for reuse across receives.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { receipt: Box::into_non_null(Box::new(None)) }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the allocator refuses.
+    pub fn try_new() -> Result<Self, crate::error::Error> {
+        Ok(Self { receipt: Box::into_non_null(crate::fallible::boxed(None)?) })
     }
 
     /// Remove the most recent receipt, leaving the buffer empty.
@@ -66,12 +70,6 @@ impl HandleBuf {
 
     pub(crate) const fn raw(&self) -> RawHandleBuf {
         RawHandleBuf(self.receipt)
-    }
-}
-
-impl Default for HandleBuf {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

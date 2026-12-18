@@ -6,10 +6,12 @@ use crate::sys::signal::testing::{self, Thread};
 /// `delay`, so that the engine is waiting when it arrives.
 fn send_later(signal: Signal, delay: Duration) -> thread::JoinHandle<()> {
     let target = Thread::current();
-    thread::spawn(move || {
-        thread::sleep(delay);
-        target.send(signal);
-    })
+    thread::Builder::new()
+        .spawn(move || {
+            thread::sleep(delay);
+            target.send(signal);
+        })
+        .expect("spawn")
 }
 
 fn wait_op<'e>(signal: Signal) -> SyscallOp<'e, 'static, Heap> {
@@ -157,14 +159,16 @@ fn a_wait_outlasts_unwanted_signals() {
         testing::block_realtime();
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         let target = Thread::current();
-        let sender = thread::spawn(move || {
-            for _ in 0..300 {
-                target.send_realtime();
-                thread::sleep(Duration::from_micros(200));
-            }
-            thread::sleep(Duration::from_millis(20));
-            target.send(Signal::User1);
-        });
+        let sender = thread::Builder::new()
+            .spawn(move || {
+                for _ in 0..300 {
+                    target.send_realtime();
+                    thread::sleep(Duration::from_micros(200));
+                }
+                thread::sleep(Duration::from_millis(20));
+                target.send(Signal::User1);
+            })
+            .expect("spawn");
         let watchdog = engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(10) });
         let done = only(engine);
         sender.join().expect("sender");
@@ -277,12 +281,14 @@ fn a_wait_given_up_on_and_then_cancelled_ends() {
         testing::block_realtime();
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         let target = Thread::current();
-        let sender = thread::spawn(move || {
-            for _ in 0..300 {
-                target.send_realtime();
-                thread::sleep(Duration::from_micros(200));
-            }
-        });
+        let sender = thread::Builder::new()
+            .spawn(move || {
+                for _ in 0..300 {
+                    target.send_realtime();
+                    thread::sleep(Duration::from_micros(200));
+                }
+            })
+            .expect("spawn");
         sender.join().expect("sender");
         // The kernel's retries run on this thread; give it time to
         // post `EAGAIN` before the cancel is asked for.

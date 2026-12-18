@@ -87,12 +87,14 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
 
         // Post completion from another thread while the engine blocks in wait().
         let poster = ctrl.clone();
-        let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(15));
-            poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
-            // Immediately inject a duplicate completion for the same cookie.
-            poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
-        });
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+                // Immediately inject a duplicate completion for the same cookie.
+                poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+            })
+            .expect("spawn");
 
         let done = engine.wait().expect("wait").expect("completion");
         handle.join().expect("poster join");

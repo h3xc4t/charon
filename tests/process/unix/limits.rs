@@ -359,7 +359,10 @@ pub(super) fn rights_at_descriptor_limit(name: &str, backends: BackendMask) {
         );
         drop(exported);
         let packet = engine
-            .queue(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .queue(SyscallOp::RecvHandles {
+                target: receiver.into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
             .expect("arm the receive before lowering the limit");
 
         let spare = lowest_free_descriptor().checked_add(1).expect("one reserved entry");
@@ -452,7 +455,10 @@ pub(super) fn rights_at_system_file_limit(name: &str, backends: BackendMask, pas
         let before = descriptor_count();
         queue_two(&sender);
         let packet = engine
-            .queue(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .queue(SyscallOp::RecvHandles {
+                target: receiver.into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
             .expect("arm the receive before filling the file table");
 
         let mut filler = Vec::new();

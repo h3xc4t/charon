@@ -10,6 +10,11 @@
 //!
 //! TLS 1.3 only, for QUIC version 1: QUIC carries no TLS records, so the
 //! record encrypter and decrypter refuse every call.
+#![expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "rustls provider traits return `Box<dyn …>` and `CryptoProvider` holds `Vec`s, with no error channel, so these allocations cannot be fallible"
+)]
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -43,6 +48,23 @@ use crate::sys::windows::cng as os;
 pub(crate) struct OsFailure {
     pub(crate) step: &'static str,
     pub(crate) code: i32,
+}
+
+impl OsFailure {
+    /// The failure for a refused allocation; `code` is 0, as no OS call ran.
+    pub(crate) const OUT_OF_MEMORY: Self = Self { step: "buffer allocation", code: 0 };
+}
+
+/// `len` zero bytes, allocated fallibly.
+pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, OsFailure> {
+    let mut out = crate::fallible::vec(len).map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+/// A copy of `src`, allocated fallibly.
+pub(crate) fn copy<T: Clone>(src: &[T]) -> Result<Vec<T>, OsFailure> {
+    crate::fallible::to_vec(src).map_err(|_| OsFailure::OUT_OF_MEMORY)
 }
 
 impl fmt::Display for OsFailure {

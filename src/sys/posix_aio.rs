@@ -153,7 +153,7 @@ impl<'env> Driver<'env> {
         Ok(Self {
             kq,
             _primary: primary,
-            pending: BySlot::new(capacity),
+            pending: BySlot::new(capacity)?,
             #[cfg(target_os = "netbsd")]
             signal,
         })
@@ -477,7 +477,8 @@ unsafe fn take_result(cb: *mut libc::aiocb) -> (Result<i32, Error>, Option<u32>)
 #[cfg(target_vendor = "apple")]
 fn probe(kq: BorrowedFd<'_>) -> Result<(), Error> {
     // SAFETY: all zero bytes are the empty `aiocb`.
-    let mut request: Box<(libc::aiocb, u8)> = Box::new((unsafe { core::mem::zeroed() }, 0));
+    let mut request: Box<(libc::aiocb, u8)> =
+        crate::fallible::boxed((unsafe { core::mem::zeroed() }, 0))?;
     let (cb, byte) = &mut *request;
     cb.aio_fildes = -1;
     // XNU rejects a null buffer before checking the descriptor, even at length zero.

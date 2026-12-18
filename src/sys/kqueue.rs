@@ -325,19 +325,19 @@ impl<'env> Driver<'env> {
         capacity: usize,
         quirks: Quirks,
         modes: &'env super::modes::Lock,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        Ok(Self {
             kq,
-            pending: BySlot::new(capacity),
-            timers: BySlot::new(capacity),
-            waiters: BySlot::new(capacity),
-            watches: BySlot::new(capacity),
-            proc_waits: BySlot::new(capacity),
-            watched: vec![0; SIGNALS].into_boxed_slice(),
+            pending: BySlot::new(capacity)?,
+            timers: BySlot::new(capacity)?,
+            waiters: BySlot::new(capacity)?,
+            watches: BySlot::new(capacity)?,
+            proc_waits: BySlot::new(capacity)?,
+            watched: crate::fallible::boxed_slice(SIGNALS, |_| 0)?,
             quirks,
             modes,
-            ready: VecDeque::with_capacity(capacity),
-        }
+            ready: crate::fallible::deque(capacity)?,
+        })
     }
 
     fn register(&self, filter: EventFilter, cookie: CompletionCookie) -> Result<(), Errno> {

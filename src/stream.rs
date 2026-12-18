@@ -328,6 +328,8 @@ pub enum PbufError {
     AlreadyLeased,
     /// Attempted to release a buffer that is not currently leased.
     NotLeased,
+    /// The bookkeeping tables could not be allocated.
+    OutOfMemory,
 }
 
 impl fmt::Display for PbufError {
@@ -339,6 +341,7 @@ impl fmt::Display for PbufError {
             Self::OutOfRange => f.write_str("pbuf buffer ID out of range"),
             Self::AlreadyLeased => f.write_str("pbuf buffer is already leased"),
             Self::NotLeased => f.write_str("pbuf buffer is not currently leased"),
+            Self::OutOfMemory => f.write_str("pbuf bookkeeping could not be allocated"),
         }
     }
 }
@@ -352,6 +355,7 @@ impl From<PbufError> for Error {
             | PbufError::OutOfRange
             | PbufError::AlreadyLeased
             | PbufError::NotLeased => Self::new(ErrorKind::InvalidInput),
+            PbufError::OutOfMemory => Self::new(ErrorKind::OutOfMemory),
         }
     }
 }
@@ -397,27 +401,27 @@ impl PbufBook {
     /// # Errors
     ///
     /// Returns [`PbufError::InvalidCapacity`] if `capacity == 0`,
-    /// `capacity > MAX_CAPACITY`, or `!capacity.is_power_of_two()`.
+    /// `capacity > MAX_CAPACITY`, or `!capacity.is_power_of_two()`;
+    /// [`PbufError::OutOfMemory`] if the tables cannot be allocated.
     pub fn new(capacity: u16) -> Result<Self, PbufError> {
         (capacity <= Self::MAX_CAPACITY && capacity.is_power_of_two())
             .ok_or(PbufError::InvalidCapacity)?;
         let mask = capacity.saturating_sub(1);
         let cap_usize = usize::from(capacity);
-        let leased = vec![false; cap_usize].into_boxed_slice();
-        let mut free_queue = Vec::with_capacity(cap_usize);
-        let mut free_pos = Vec::with_capacity(cap_usize);
-        for id in 0..capacity {
-            free_queue.push(id);
-            free_pos.push(id);
-        }
+        let oom = |_| PbufError::OutOfMemory;
+        let leased = crate::fallible::boxed_slice(cap_usize, |_| false).map_err(oom)?;
+        let ids =
+            || crate::fallible::boxed_slice(cap_usize, |id| u16::try_from(id).unwrap_or(u16::MAX));
+        let free_queue = ids().map_err(oom)?;
+        let free_pos = ids().map_err(oom)?;
         Ok(Self {
             capacity,
             mask,
             leased_count: 0,
             ring_tail: capacity,
             leased,
-            free_queue: free_queue.into_boxed_slice(),
-            free_pos: free_pos.into_boxed_slice(),
+            free_queue,
+            free_pos,
             free_head: 0,
             free_len: capacity,
         })

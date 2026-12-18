@@ -790,30 +790,38 @@ impl<'env> Driver<'env> {
             inotify: None,
             inotify_armed: false,
             capacity: usize_from(capacity),
-            ready: VecDeque::new(),
-            timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
-            open_hows: (0..capacity).map(|_| UnsafeCell::default()).collect(),
-            // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
-            siginfos: (0..capacity)
-                .map(|_| UnsafeCell::new(unsafe { core::mem::zeroed() }))
-                .collect(),
-            futexes: BySlot::new(usize_from(capacity)),
-            addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
-            iovecs: (0..capacity)
-                .map(|_| {
-                    UnsafeCell::new(
-                        [const { iovec { iov_base: ptr::null_mut(), iov_len: 0 } }; MAX_IOV],
-                    )
-                })
-                .collect(),
-            messages: (0..capacity).map(|_| udp::Slot::new()).collect(),
-            rights: (0..capacity).map(|_| rights_linux::Slot::new()).collect(),
-            tls_slots: (0..capacity).map(|_| super::unix::tls::ring::Slot::new()).collect(),
-            tls_rx: BySlot::new(usize_from(capacity)),
-            dirs: BySlot::new(usize_from(capacity)),
-            sent: BySlot::new(usize_from(capacity)),
+            ready: crate::fallible::deque(usize_from(capacity))?,
+            timespecs: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                UnsafeCell::default()
+            })?,
+            open_hows: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                UnsafeCell::default()
+            })?,
+            siginfos: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+                UnsafeCell::new(unsafe { core::mem::zeroed() })
+            })?,
+            futexes: BySlot::new(usize_from(capacity))?,
+            addresses: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                UnsafeCell::new(MaybeUninit::uninit())
+            })?,
+            iovecs: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                UnsafeCell::new(
+                    [const { iovec { iov_base: ptr::null_mut(), iov_len: 0 } }; MAX_IOV],
+                )
+            })?,
+            messages: crate::fallible::boxed_slice(usize_from(capacity), |_| udp::Slot::new())?,
+            rights: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                rights_linux::Slot::new()
+            })?,
+            tls_slots: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                super::unix::tls::ring::Slot::new()
+            })?,
+            tls_rx: BySlot::new(usize_from(capacity))?,
+            dirs: BySlot::new(usize_from(capacity))?,
+            sent: BySlot::new(usize_from(capacity))?,
             unreleased: 0,
-            waits: BySlot::new(usize_from(capacity)),
+            waits: BySlot::new(usize_from(capacity))?,
             fixed_files,
             fixed_buffers: None,
             pbuf_ring: None,
@@ -845,7 +853,7 @@ impl<'env> Driver<'env> {
         {
             driver.fixed_buffers = Some(FixedBuffers {
                 size: buffers,
-                ranges: Vec::with_capacity(usize_from(buffers)),
+                ranges: crate::fallible::vec(usize_from(buffers))?,
             });
         }
         if stream_buffers > 0 && driver.opcode_supported(IoringOp::Recv) {

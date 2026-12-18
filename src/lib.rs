@@ -28,6 +28,13 @@
 //! See `docs/architecture.md` for the design and its open ends.
 //!
 #![doc = include_str!("../tests/doctest/examples/unix/lib/overview.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        reason = "tests may abort on allocation failure, so fixtures keep `vec!`"
+    )
+)]
 
 extern crate alloc;
 
@@ -51,6 +58,7 @@ pub mod crypto;
 pub mod direct;
 pub mod engine;
 pub mod error;
+mod fallible;
 pub mod graph;
 #[cfg(charon_hazmat)]
 pub mod hazmat;

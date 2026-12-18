@@ -5,7 +5,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 #[kani::proof]
 fn metadata_buffers_hold_what_was_written() {
-    let buf = MetadataBuf::new();
+    let buf = MetadataBuf::try_new().expect("allocate");
     let raw = buf.raw();
     let moved = buf;
     // SAFETY: every field of `struct statx` is an integer, for which

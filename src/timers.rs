@@ -29,8 +29,15 @@ pub(crate) struct Timers {
 )]
 impl Timers {
     /// Room for one timer per engine slot.
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { heap: BinaryHeap::with_capacity(capacity), live: BySlot::new(capacity) }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the tables cannot be allocated.
+    pub(crate) fn new(capacity: usize) -> Result<Self, crate::error::Error> {
+        let mut heap = BinaryHeap::new();
+        heap.try_reserve_exact(capacity)?;
+        Ok(Self { heap, live: BySlot::new(capacity)? })
     }
 
     /// Starts a timer that fires `duration` from now. Returns `false` if

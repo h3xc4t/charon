@@ -281,6 +281,14 @@ impl Error {
     }
 }
 
+impl From<alloc::collections::TryReserveError> for Error {
+    /// [`ErrorKind::OutOfMemory`]: the allocator refused, or the size
+    /// overflowed `isize`.
+    fn from(_: alloc::collections::TryReserveError) -> Self {
+        Self::new(ErrorKind::OutOfMemory)
+    }
+}
+
 impl From<std::io::Error> for Error {
     #[expect(
         clippy::wildcard_enum_match_arm,

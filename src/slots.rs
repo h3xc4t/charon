@@ -42,13 +42,21 @@ pub(crate) struct Slots<T> {
 
 impl<T> Slots<T> {
     /// A table that holds `capacity` values, at least one.
-    pub(crate) fn new(capacity: u32) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the table cannot be allocated.
+    pub(crate) fn new(capacity: u32) -> Result<Self, crate::error::Error> {
         let capacity = capacity.max(1);
-        Self {
-            entries: (0..capacity).map(|_| Entry { generation: 0, value: None }).collect(),
-            free: (0..capacity).rev().collect(),
+        let len = usize_from(capacity);
+        let mut free = crate::fallible::vec(len)?;
+        free.extend((0..capacity).rev());
+        Ok(Self {
+            entries: crate::fallible::boxed_slice(len, |_| Entry { generation: 0, value: None })?,
+            free,
             reserved: 0,
-        }
+        })
     }
 
     /// Maximum number of values the table can hold.
@@ -209,8 +217,13 @@ pub(crate) struct BySlot<T> {
 
 impl<T> BySlot<T> {
     /// Room for `capacity` operations, matching the engine's slot table.
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { entries: (0..capacity).map(|_| None).collect() }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the table cannot be allocated.
+    pub(crate) fn new(capacity: usize) -> Result<Self, crate::error::Error> {
+        Ok(Self { entries: crate::fallible::boxed_slice(capacity, |_| None)? })
     }
 
     /// How many slots it has room for.

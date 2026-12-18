@@ -6,6 +6,10 @@
 //! and FreeBSD). The one exception is the Retry integrity tag: rustls 0.23
 //! cannot build its 16-byte `AeadKey` outside the crate, so that tag calls
 //! OpenSSL directly. Only QUIC version 1 (RFC 9000) is accepted.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "quinn-proto `crypto` trait methods return `Box<dyn …>` with no error channel, so these boxes cannot be fallible"
+)]
 
 use alloc::boxed::Box;
 use alloc::format;

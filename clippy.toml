@@ -12,8 +12,9 @@ allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 
-# The engine is a host-side `std` crate: `Vec`, `Box` and `VecDeque` sized at
-# start-up are allowed (AGENTS.md §0). Per-operation hashing is not.
+# The engine is a host-side `std` crate: `Vec`, `Box` and `VecDeque` are
+# sized at start-up and created fallibly through `crate::fallible`
+# (AGENTS.md §0). Per-operation hashing is not allowed.
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
     { path = "std::collections::HashSet", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
@@ -25,9 +26,16 @@ disallowed-types = [
     { path = "core::sync::atomic::AtomicPtr", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
 ]
 disallowed-macros = [
+    { path = "alloc::vec", reason = "aborts on allocation failure: use crate::fallible::{vec, boxed_slice, to_vec}; tests may use it (lib.rs)" },
     { path = "std::thread_local", reason = "implicit global state: pass it explicitly (ProcessControlBlock, a worker's own state; AGENTS.md §11)" },
 ]
 disallowed-methods = [
+    { path = "alloc::vec::Vec::with_capacity", reason = "aborts on allocation failure: use crate::fallible::vec" },
+    { path = "alloc::collections::vec_deque::VecDeque::with_capacity", reason = "aborts on allocation failure: use crate::fallible::deque" },
+    { path = "alloc::collections::binary_heap::BinaryHeap::with_capacity", reason = "aborts on allocation failure: use BinaryHeap::new and try_reserve_exact" },
+    { path = "alloc::string::String::with_capacity", reason = "aborts on allocation failure: use String::new and try_reserve_exact" },
+    { path = "alloc::boxed::Box::new", reason = "aborts on allocation failure: use crate::fallible::{boxed, uninit_box, boxed_array}" },
+    { path = "std::thread::spawn", reason = "panics if the thread cannot start: use thread::Builder::spawn" },
     { path = "std::process::exit", reason = "skips destructors; return an error from main" },
     { path = "alloc::boxed::Box::leak", reason = "leaks; reserve statics instead" },
     { path = "charon::buf::Heap::new", reason = "aborts on allocation failure: use Heap::try_new or IoBuf::try_heap" },

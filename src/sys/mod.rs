@@ -1912,6 +1912,13 @@ impl<'env> Primary<'env> {
     /// seccomp, say) is skipped; [`Primary::None`] results if none works.
     /// Drivers keep per-operation state for `capacity` slots, the most the
     /// engine can use.
+    #[cfg_attr(
+        not(any(kqueue, windows)),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only the kqueue and IOCP drivers allocate here"
+        )
+    )]
     pub(crate) fn open(
         #[cfg_attr(
             not(any(target_os = "linux", kqueue, windows)),
@@ -1929,8 +1936,8 @@ impl<'env> Primary<'env> {
             expect(unused_variables, reason = "only IOCP and the readiness drivers serve it")
         )]
         pcb: &'env ProcessControlBlock,
-    ) -> Self {
-        match notifier {
+    ) -> Result<Self, Error> {
+        Ok(match notifier {
             Notifier::None => Self::None,
             #[cfg(target_os = "linux")]
             Notifier::EventFd(eventfd) => {
@@ -1950,7 +1957,7 @@ impl<'env> Primary<'env> {
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes()))
+                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
             }
             // An IoRing or RIO secondary alone also creates the port; both
             // need the IOCP primary.
@@ -1969,9 +1976,9 @@ impl<'env> Primary<'env> {
                     config.quirks,
                     pcb.console(),
                     pcb.winsock(),
-                ))
+                )?)
             }
-        }
+        })
     }
 
     /// io_uring if allowed and working, else epoll if allowed and working.

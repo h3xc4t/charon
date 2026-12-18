@@ -27,7 +27,7 @@ fn addresses_are_kept_in_order_and_all_counted() {
     if let Some(index) = kani::any::<Option<usize>>().filter(|&i| i < addrs.kept.len()) {
         assert_eq!(addrs.kept.get(index), Some(&address(index)));
     }
-    let buf = AddrBuf::new();
+    let buf = AddrBuf::try_new().expect("allocate");
     // SAFETY: nothing else accesses the buffer.
     unsafe { buf.raw().write(addrs) };
     assert_eq!(buf.found(), count);

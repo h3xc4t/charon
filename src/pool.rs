@@ -28,6 +28,7 @@
 #![allow(unsafe_code, reason = "jobs carry raw buffer pointers to worker threads")]
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
@@ -1102,8 +1103,11 @@ impl ProcessPool {
         if let Some(running) = running.as_ref() {
             return Some(Ok(running.jobs.clone()));
         }
+        let mut threads = match crate::fallible::vec(workers.get()) {
+            Ok(threads) => threads,
+            Err(error) => return Some(Err(error)),
+        };
         let (sender, queue) = crossbeam_channel::bounded::<Job>(jobs.get());
-        let mut threads = Vec::with_capacity(workers.get());
         let spawned = start_workers(workers.get(), &queue, |builder, worker| {
             threads.push(builder.spawn(move || worker.run())?);
             Ok(())
@@ -1137,6 +1141,16 @@ struct Worker {
     started: Sender<()>,
 }
 
+/// `charon-pool-<index>`, allocated fallibly: room for the prefix and any
+/// `usize`, so writing never grows it.
+fn thread_name(index: usize) -> Result<String, Error> {
+    use core::fmt::Write as _;
+    let mut name = String::new();
+    name.try_reserve_exact(32)?;
+    write!(name, "charon-pool-{index}").map_err(|_| Error::new(ErrorKind::Other))?;
+    Ok(name)
+}
+
 /// Spawns `count` workers on `queue` through `spawn` and waits until each
 /// runs: a spawn returns before the thread has set itself up (its signal
 /// stack, its `Local`), so without this a worker could still be starting,
@@ -1154,9 +1168,11 @@ fn start_workers(
     let mut spawned = 0_usize;
     for index in 0..count {
         let worker = Worker { queue: queue.clone(), started: started.clone() };
-        match spawn(thread::Builder::new().name(format!("charon-pool-{index}")), worker) {
+        let outcome = thread_name(index)
+            .and_then(|name| spawn(thread::Builder::new().name(name), worker).map_err(Error::from));
+        match outcome {
             Ok(()) => spawned = spawned.saturating_add(1_usize),
-            Err(error) if spawned == 0 => return Err(error.into()),
+            Err(error) if spawned == 0 => return Err(error),
             Err(_) => break,
         }
     }
@@ -1229,7 +1245,7 @@ impl Pool {
             (jobs.clone(), Some(jobs))
         };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
-        let states = (0..capacity).map(|_| AtomicU8::new(QUEUED)).collect();
+        let states = crate::fallible::boxed_slice(capacity, |_| AtomicU8::new(QUEUED))?;
         let (populates, names) = core::cfg_select! {
             all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
             // Miri runs no `madvise` and no test under it commits; nothing

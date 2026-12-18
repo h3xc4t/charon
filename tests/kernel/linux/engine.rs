@@ -1978,8 +1978,10 @@ fn a_peer_memfd_maps_read_only_only_when_sealed() {
     for backends in routes {
         let reservation = read_only();
         Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
-            let recv =
-                SyscallOp::RecvHandles { target: transport.as_fd().into(), buf: HandleBuf::new() };
+            let recv = SyscallOp::RecvHandles {
+                target: transport.as_fd().into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            };
             let _ticket = engine.submit(recv).expect("receive");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(1));
@@ -4973,11 +4975,13 @@ fn linux_pipe_wait_child_and_futex_round_trip() {
         let wait_t = engine
             .submit(SyscallOp::FutexWait { word: word.clone(), expected: 1 })
             .expect("submit FutexWait");
-        let waker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(15));
-            w.store(2, Ordering::Release);
-            crate::sys::unix::futex_wake(&w, 1).ok();
-        });
+        let waker = thread::Builder::new()
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                w.store(2, Ordering::Release);
+                crate::sys::unix::futex_wake(&w, 1).ok();
+            })
+            .expect("spawn");
         let done = only(engine);
         waker.join().expect("waker join");
         assert_eq!(done.cookie, wait_t.cookie());
@@ -5126,7 +5130,7 @@ fn epoll_secondary_wakes_io_uring_for_io_timers_and_remote() {
 
         // The task waiter only sees io_uring's fd. Its wakeup must still
         // carry the secondary's deadline with all other sources idle.
-        let driver = crate::task::Driver::new(engine);
+        let driver = crate::task::Driver::try_new(engine).expect("allocate");
         let timeout = driver.submit(SyscallOp::Timeout { duration: delay }).expect("submit");
         let mut readiness = driver.readiness().expect("register task readiness");
         let completion = crate::task::test_support::local(readiness.run(timeout)).expect("wait");

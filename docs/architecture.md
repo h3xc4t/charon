@@ -260,7 +260,19 @@ buffers with the fallible constructors, which return `OutOfMemory` or
 `InvalidInput`; the infallible `Heap::new` and `Heap::zeroed` abort on
 allocation failure and stay only for callers that accept that. Clippy
 (`disallowed-methods` in `clippy.toml`) bans them inside the crate,
-tests and examples included. `KernelSource`
+tests and examples included. Engine state follows the same rule:
+`crate::fallible` creates every `Vec`, `VecDeque` and `Box` through
+`try_reserve_exact` (a `Box<T>` is a reserved one-element boxed array
+reinterpreted, since stable Rust has no `Box::try_new`), so a refused
+allocation at startup or per operation is `OutOfMemory`. The public
+`MetadataBuf`, `AddrBuf`, `HandleBuf` and `task::Driver` constructors are
+`try_new`, and Windows `SendHandles` boxes its list with
+`op::boxed_handles`. Teardown snapshots running operations into
+startup-reserved scratch, so draining never allocates. Left infallible:
+`Rc::new`, `Arc::new` (no stable fallible constructor), the
+`crossbeam-channel` queues, and the `Box<dyn …>` and `Vec` values that
+quinn-proto and rustls trait methods return with no error channel.
+`KernelSource`
 provides a kernel address and protection. `HandleSource` names an object range
 by descriptor. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to

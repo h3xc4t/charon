@@ -60,8 +60,8 @@ impl Inotify {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         Ok(Self {
             fd,
-            buf: Box::new([0u8; EVENT_BUF_LEN]),
-            watches: BySlot::new(capacity),
+            buf: crate::fallible::boxed_array(|_| 0)?,
+            watches: BySlot::new(capacity)?,
             active: 0,
         })
     }

@@ -10,7 +10,7 @@ fn ring_cancellation_releases_the_slot_and_receive_retains_its_transport() {
         let pending = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         assert!(engine.reap().is_none());
@@ -89,7 +89,7 @@ fn receive_discards_kernel_process_descriptors() {
         let _pending = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let completion = only(engine);
@@ -118,7 +118,10 @@ fn ring_links_descriptor_messages_with_separate_slot_storage() {
                     marker: b'l',
                     handles: [OwnedFd::from(reader)].into_iter().collect(),
                 },
-                SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() },
+                SyscallOp::RecvHandles {
+                    target: receiver.into(),
+                    buf: HandleBuf::try_new().expect("allocate"),
+                },
             ])
             .expect("link send and receive");
 

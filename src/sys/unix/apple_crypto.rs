@@ -44,7 +44,7 @@ use security_framework_sys::key::{
 use security_framework_sys::random::{SecRandomCopyBytes, kSecRandomDefault};
 use zeroize::Zeroizing;
 
-use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind};
+use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind, copy, zeroed};
 
 /// `kCCEncrypt`, `kCCAlgorithmAES`, `kCCOptionECBMode` (`CommonCryptor.h`).
 const CC_ENCRYPT: u32 = 0;
@@ -242,8 +242,12 @@ pub(crate) fn hmac(
 ) -> Result<(), OsFailure> {
     // HMAC runs only for HKDF during the handshake and key updates, so these
     // two small vectors are not per-packet allocations.
-    let starts: Vec<*const u8> = parts.iter().map(|part| part.as_ptr()).collect();
-    let lens: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+    let mut starts: Vec<*const u8> =
+        crate::fallible::vec(parts.len()).map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+    starts.extend(parts.iter().map(|part| part.as_ptr()));
+    let mut lens: Vec<usize> =
+        crate::fallible::vec(parts.len()).map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+    lens.extend(parts.iter().map(|part| part.len()));
     // SAFETY: the key and `out` cover their lengths; both arrays hold
     // `parts.len()` entries, each start covering its length.
     let code = unsafe {
@@ -274,7 +278,7 @@ pub(crate) struct GcmKey(Zeroizing<Vec<u8>>);
 impl GcmKey {
     pub(crate) fn new(key: &[u8]) -> Result<Self, OsFailure> {
         aes_key_len("GCM key length", key)?;
-        Ok(Self(Zeroizing::new(key.to_vec())))
+        Ok(Self(Zeroizing::new(copy(key)?)))
     }
 
     /// Encrypt `buf` in place and write the tag.
@@ -338,7 +342,7 @@ pub(crate) struct BlockKey(Zeroizing<Vec<u8>>);
 impl BlockKey {
     pub(crate) fn new(key: &[u8]) -> Result<Self, OsFailure> {
         aes_key_len("AES key length", key)?;
-        Ok(Self(Zeroizing::new(key.to_vec())))
+        Ok(Self(Zeroizing::new(copy(key)?)))
     }
 
     pub(crate) fn encrypt(&self, block: &[u8; BLOCK]) -> Result<[u8; BLOCK], OsFailure> {
@@ -407,17 +411,17 @@ impl Cf {
         Self::owned("CFDataCreate", data.cast(), ptr::null_mut())
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    fn bytes(&self) -> Result<Vec<u8>, OsFailure> {
         let data: CFDataRef = self.0.cast();
         // SAFETY: `data` is a live CFData; its bytes stay valid while it lives.
         let len = usize::try_from(unsafe { CFDataGetLength(data) }).unwrap_or(0);
         // SAFETY: as above.
         let start = unsafe { CFDataGetBytePtr(data) };
         if start.is_null() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // SAFETY: CFData guarantees `len` readable bytes at `start`.
-        unsafe { core::slice::from_raw_parts(start, len) }.to_vec()
+        copy(unsafe { core::slice::from_raw_parts(start, len) })
     }
 }
 
@@ -510,8 +514,8 @@ impl EcdhKey {
     /// A fresh key pair and its public share: `04 || X || Y` on a NIST curve,
     /// the RFC 7748 u-coordinate for X25519.
     pub(crate) fn generate(group: Group) -> Result<(Self, Vec<u8>), OsFailure> {
-        let mut scalar = Zeroizing::new(alloc::vec![0_u8; scalar_len(group)]);
-        let mut share = alloc::vec![0_u8; share_len(group)];
+        let mut scalar = Zeroizing::new(zeroed(scalar_len(group))?);
+        let mut share = zeroed(share_len(group))?;
         // SAFETY: both buffers cover their lengths.
         let code = unsafe {
             charon_ecdh_generate(
@@ -550,7 +554,7 @@ impl EcdhKey {
                 &masked[..]
             }
         };
-        let mut secret = Zeroizing::new(alloc::vec![0_u8; scalar_len(self.group)]);
+        let mut secret = Zeroizing::new(zeroed(scalar_len(self.group))?);
         // SAFETY: the scalar, peer share and secret buffer cover their
         // lengths.
         let code = unsafe {
@@ -565,7 +569,7 @@ impl EcdhKey {
             )
         };
         status("ECDH agreement", code)?;
-        Ok(secret.to_vec())
+        copy(&secret)
     }
 }
 
@@ -577,7 +581,7 @@ impl EcdhKey {
         if d.len() != scalar_len(group) {
             return Err(OsFailure { step: "ECDH scalar length", code: 0 });
         }
-        Ok(Self { group, scalar: Zeroizing::new(d.to_vec()) })
+        Ok(Self { group, scalar: Zeroizing::new(copy(d)?) })
     }
 }
 
@@ -759,7 +763,7 @@ impl SignKey {
             charon_ecdsa_check(curve_code(curve), ec.private_key.as_ptr(), ec.private_key.len())
         };
         status("EC private key", code)?;
-        let scalar = Zeroizing::new(ec.private_key.to_vec());
+        let scalar = Zeroizing::new(copy(ec.private_key)?);
         Ok((Self(Signer::Ecdsa { curve, scalar }), KeyFamily::Ecdsa(curve)))
     }
 
@@ -815,7 +819,7 @@ fn rsa_sign(key: &Mutex<Cf>, digest: Digest, message: &[u8]) -> Result<Vec<u8>, 
     let signature = unsafe {
         SecKeyCreateSignature(key.0.cast_mut().cast(), algorithm, message.0.cast(), &raw mut error)
     };
-    Ok(Cf::owned("SecKeyCreateSignature", signature.cast(), error)?.bytes())
+    Cf::owned("SecKeyCreateSignature", signature.cast(), error)?.bytes()
 }
 
 /// Fill `buf` from the system random source.

@@ -5,7 +5,7 @@ Charon routes completion-based syscalls. Read [architecture](docs/architecture.m
 Prefer the language server (LSP) for code navigation, including definitions, references and symbol searches. When the LSP is unavailable or cannot answer the query, use `rg` for text or `rg --files` for paths. Skip `grep`.
 
 ## 0. Project overrides
-Use std for OS resources and threads, core/alloc paths where available. Size Box/Vec/VecDeque at engine startup; heapless for constant bounds. Create buffers fallibly (`Heap::try_new`, `IoBuf::try_heap*`, `try_reserve_exact`); Clippy bans `Heap::new` and `Heap::zeroed`. No hash collections for operation state. Arc only for shared descriptor lifetime, remote state or task wakers; single-thread task drivers may use Rc/RefCell. Unwind through scoped teardown. Use the crate's normalized Error. Stable rustfmt, Clippy nesting threshold four, scoped test expectations with reasons.
+Use std for OS resources and threads, core/alloc paths where available. Size Box/Vec/VecDeque at engine startup; heapless for constant bounds. Allocate fallibly wherever stable Rust allows: buffers through `Heap::try_new` and `IoBuf::try_heap*`, `Box`/`Vec`/`VecDeque`/`String` through `crate::fallible` or `try_reserve_exact`; Clippy bans `Heap::new`, `Heap::zeroed`, `Box::new`, `Vec::with_capacity`, `VecDeque::with_capacity`, `vec!` and `thread::spawn` outside tests. `Rc::new`, `Arc::new` and foreign trait signatures returning `Box<dyn …>` have no stable fallible form; keep those few. No hash collections for operation state. Arc only for shared descriptor lifetime, remote state or task wakers; single-thread task drivers may use Rc/RefCell. Unwind through scoped teardown. Use the crate's normalized Error. Stable rustfmt, Clippy nesting threshold four, scoped test expectations with reasons.
 
 ## 1. Enforcement
 Types > const assertions > lint > proof > unit test > debug assertion > runtime error. Justify weaker checks. Validate external data once at its boundary.
@@ -17,7 +17,7 @@ Seal capability traits with a public supertrait in a private module. Transitions
 Exhaustive matches for crate enums. Derive counts, indices and const tables from flat enums. Reference generic assertions from constructors. Prefer newtypes, NonZero, const fn and must_use. Use named modes for choices.
 
 ## 4. Failure
-Normalize OS errors at completion, preserve raw codes. Reject before side effects with ownership intact. Accepted work yields exactly one terminal outcome including any partial loss. Validate before committing. Document errors, ownership and cancellation. Panic only for broken invariants in cold, justified helpers.
+Normalize OS errors at completion, preserve raw codes. Reject before side effects with ownership intact. Accepted work yields exactly one terminal outcome including any partial loss. Validate before committing. Document errors, ownership and cancellation. Prefer the fallible form of every API (`try_*`, `get`, `checked_*`, `TryFrom`, `Builder::spawn`) and return the error; panic only for broken invariants in cold, justified helpers.
 
 ## 5. Control flow
 Use early returns, let-else, chains and exhaustive match guards. Keep mutation local. Use stable APIs through the declared MSRV.
@@ -57,7 +57,7 @@ Cargo.toml and clippy.toml set policy. Keep warnings at zero. Prefer narrow expe
 Test success, refusal, stale IDs, exhaustion, cancellation and teardown on each applicable primary. Pin table changes and transactional failures. Prove pure all-input invariants with Kani and a negative control. Measure optimization claims. Report native execution separately from cross-target checks. Put suites and harnesses under `tests/<type>/<platform>/` per [proofs and test layout](docs/verification.md#test-layout). Keep gated module declarations with their implementation.
 
 ## 16. Git
-Follow [GitHub workflow](docs/github-workflow.md) for rulesets, stacks, merging, labels, milestones, projects and coordination. Major features branch from main as feature/<slug>; only feature/* accepts direct and force pushes. Sign every commit and check GitHub shows it verified. Open PRs as drafts in the one stack, assign yourself, and put deferred native work in #42. Commit, push, mark ready and merge when requested, with a merge commit; GitHub deletes the merged branch. After a stacked merge, fetch and reset local branches to their restacked heads.
+Follow [GitHub workflow](docs/github-workflow.md) for rulesets, stacks, merging, labels, milestones, projects and coordination. Major features branch from main as feature/<slug>; only feature/* accepts direct and force pushes. Sign every commit and check GitHub shows it verified. Open PRs as drafts in the one stack, assign yourself, and put deferred native work in #42. Commit, push, mark ready and merge when requested, with a merge commit; GitHub deletes the merged branch. After a stacked merge, fetch, reset local branches to their restacked heads and re-sign them before the next merge.
 
 ## 17. Review
 Check types, error effects, buffer lifetime, syscall contracts, capacity, feature gates, tests and affected catalogues.

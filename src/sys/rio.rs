@@ -157,10 +157,14 @@ impl<'env> Driver<'env> {
         if table.RIODeregisterBuffer.is_none() {
             return Err(Error::new(ErrorKind::Unsupported));
         }
+        // Allocate before the queue exists, so a refusal leaks nothing.
+        let buffer_list = crate::fallible::vec(crate::num::usize_from(buffers))?;
+        let pending = BySlot::new(capacity)?;
         // A raw allocation: the kernel holds this address, so no `Box`
         // may assert uniqueness over it while the queue lives.
-        let overlapped = NonNull::new(Box::into_raw(Box::new(OVERLAPPED::default())))
-            .ok_or(Error::new(ErrorKind::Other))?;
+        let overlapped =
+            NonNull::new(Box::into_raw(crate::fallible::boxed(OVERLAPPED::default())?))
+                .ok_or(Error::new(ErrorKind::Other))?;
         let notification = RIO_NOTIFICATION_COMPLETION {
             Type: RIO_IOCP_COMPLETION,
             Anonymous: RIO_NOTIFICATION_COMPLETION_0 {
@@ -186,8 +190,8 @@ impl<'env> Driver<'env> {
             overlapped,
             _port: port,
             armed: false,
-            buffers: Vec::with_capacity(crate::num::usize_from(buffers)),
-            pending: BySlot::new(capacity),
+            buffers: buffer_list,
+            pending,
             in_flight: 0,
         })
     }

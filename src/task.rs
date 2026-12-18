@@ -50,6 +50,14 @@ struct Watch<S: KernelSource> {
     result: Option<Completion<S>>,
 }
 
+/// What [`Shared::next`] found.
+enum Next {
+    /// Nothing finished.
+    Idle,
+    /// One operation finished; wake its future's waker, if it has one.
+    Delivered(Option<Waker>),
+}
+
 #[derive(Debug)]
 struct Shared<'e, 'env, S: KernelSource> {
     engine: &'e mut Engine<'env, S>,
@@ -69,27 +77,18 @@ impl<S: KernelSource> Shared<'_, '_, S> {
         watch.waker.take()
     }
 
-    /// Takes finished operations from the engine and routes them. With
-    /// `wait`, blocks until at least one has finished, unless none is in
-    /// flight. Returns how many were delivered and whom to wake.
-    fn collect(&mut self, wait: bool) -> Result<(usize, Vec<Waker>), Error> {
-        let mut wakers = Vec::new();
-        let mut delivered = 0_usize;
-        loop {
-            let completion = if wait && delivered == 0 {
-                match self.engine.wait_or_wake()? {
-                    Wakeup::Completion(completion) => Some(completion),
-                    Wakeup::Remote | Wakeup::Idle => None,
-                }
-            } else {
-                self.engine.reap()
-            };
-            let Some(completion) = completion else {
-                return Ok((delivered, wakers));
-            };
-            delivered = delivered.saturating_add(1);
-            wakers.extend(self.dispatch(completion));
-        }
+    /// Takes one finished operation from the engine and routes it. With
+    /// `wait`, blocks until one has finished, unless none is in flight.
+    fn next(&mut self, wait: bool) -> Result<Next, Error> {
+        let completion = if wait {
+            match self.engine.wait_or_wake()? {
+                Wakeup::Completion(completion) => Some(completion),
+                Wakeup::Remote | Wakeup::Idle => None,
+            }
+        } else {
+            self.engine.reap()
+        };
+        Ok(completion.map_or(Next::Idle, |completion| Next::Delivered(self.dispatch(completion))))
     }
 }
 
@@ -108,10 +107,14 @@ impl<S: KernelSource> Clone for Driver<'_, '_, S> {
 
 impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     /// Wraps `engine`.
-    #[must_use]
-    pub fn new(engine: &'e mut Engine<'env, S>) -> Self {
-        let watches = BySlot::new(engine.capacity());
-        Self { shared: Rc::new(RefCell::new(Shared { engine, watches })) }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`] if
+    /// the per-slot watch table cannot be allocated.
+    pub fn try_new(engine: &'e mut Engine<'env, S>) -> Result<Self, Error> {
+        let watches = BySlot::new(engine.capacity())?;
+        Ok(Self { shared: Rc::new(RefCell::new(Shared { engine, watches })) })
     }
 
     /// Hands `op` to the kernel. The operation is in flight when this
@@ -156,11 +159,22 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
         self.collect(wait)
     }
 
+    /// Delivers every finished operation, blocking for the first one with
+    /// `wait`. Returns how many were delivered.
     fn collect(&self, wait: bool) -> Result<usize, Error> {
-        let (delivered, wakers) = self.shared.borrow_mut().collect(wait)?;
-        // Wake outside the borrow: a waker may re-enter the driver.
-        wakers.into_iter().for_each(Waker::wake);
-        Ok(delivered)
+        let mut delivered = 0_usize;
+        loop {
+            // The borrow ends with this statement: a waker may re-enter the
+            // driver.
+            let next = self.shared.borrow_mut().next(wait && delivered == 0)?;
+            let Next::Delivered(waker) = next else {
+                return Ok(delivered);
+            };
+            delivered = delivered.saturating_add(1);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
     }
 
     /// Attaches a native wait to this driver for a local executor.

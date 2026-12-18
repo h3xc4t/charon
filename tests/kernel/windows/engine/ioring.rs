@@ -185,7 +185,7 @@ fn a_task_awaits_ioring_reads() {
         assert!(on_ioring(engine, &ticket), "the same reads below take IoRing");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
 
-        let driver = crate::task::Driver::new(engine);
+        let driver = crate::task::Driver::try_new(engine).expect("allocate");
         let mut readiness = driver.readiness().expect("readiness");
         let waker = crate::task::test_support::thread_waker();
         // Park first, so the completion has to wake the registered waiter.

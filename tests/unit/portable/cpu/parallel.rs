@@ -1,5 +1,5 @@
 use super::*;
-use crate::buf::{Heap, IoBuf};
+use crate::buf::IoBuf;
 
 /// A copy many chunks long, split unevenly, lands byte for byte,
 /// and a split past its length is refused.

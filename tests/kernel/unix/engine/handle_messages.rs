@@ -213,7 +213,7 @@ fn receive_adopts_rights_close_on_exec() {
         let recv = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let send = engine
@@ -274,7 +274,7 @@ fn truncated_rights_close_every_delivered_copy() {
         let _recv = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let completion = only(engine);
@@ -317,7 +317,7 @@ fn descriptor_message_survives_sender_process_exit() {
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
                 target: transport.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("start receive");
         let status = Command::new(std::env::current_exe().expect("test executable"))
@@ -360,7 +360,7 @@ fn receive_refuses_a_non_unix_transport_before_reading() {
         let refused = engine
             .submit(SyscallOp::RecvHandles {
                 target: socket.as_fd().into(),
-                buf: crate::net::HandleBuf::new(),
+                buf: crate::net::HandleBuf::try_new().expect("allocate"),
             })
             .expect_err("this is an IP socket");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
@@ -383,7 +383,7 @@ fn a_canceled_receive_takes_no_message() {
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: crate::net::HandleBuf::new(),
+                buf: crate::net::HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let canceled = engine.cancel(ticket);
@@ -427,7 +427,7 @@ fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let canceled = engine.cancel(ticket);
@@ -466,7 +466,10 @@ fn registered_transports_carry_rights_and_go_stale() {
         let receiver = engine.register(OwnedFd::from(receiver)).expect("register receiver");
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let _recv = engine
-            .submit(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
             .expect("receive");
         let _send = engine
             .submit(SyscallOp::SendHandles {
@@ -488,7 +491,10 @@ fn registered_transports_carry_rights_and_go_stale() {
 
         drop(engine.unregister(receiver).expect("unregister"));
         let stale = engine
-            .submit(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
             .expect_err("stale registration");
         assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
         core::assert_matches!(stale.op, SyscallOp::RecvHandles { .. });

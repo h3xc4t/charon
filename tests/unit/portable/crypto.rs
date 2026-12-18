@@ -4,7 +4,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     let (pairs, rem) = bytes.as_chunks::<2>();
     assert!(rem.is_empty(), "even hex length");
-    let mut out = Vec::with_capacity(pairs.len());
+    let mut out = crate::fallible::vec(pairs.len()).expect("allocate");
     for &[hi, lo] in pairs {
         let hi = char::from(hi).to_digit(16).expect("hex digit");
         let lo = char::from(lo).to_digit(16).expect("hex digit");

@@ -41,8 +41,13 @@ pub(crate) struct Inline {
 impl Inline {
     /// Room for one finished operation per engine slot, so an accepted
     /// operation always has room for its result.
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { ready: VecDeque::with_capacity(capacity), local: sys::os::Local::new() }
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the queue cannot be allocated.
+    pub(crate) fn new(capacity: usize) -> Result<Self, crate::error::Error> {
+        Ok(Self { ready: crate::fallible::deque(capacity)?, local: sys::os::Local::new() })
     }
 
     /// Whether `Inline::start` claims `request` rather than declining it to the

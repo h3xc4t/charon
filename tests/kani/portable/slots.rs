@@ -69,7 +69,7 @@ fn live(slots: &Slots<u8>, (index, generation): (u32, u16)) -> Option<u8> {
 #[kani::unwind(4)]
 fn new_tables_are_valid() {
     for capacity in [0, 1, 3] {
-        let slots = Slots::<u8>::new(capacity);
+        let slots = Slots::<u8>::new(capacity).expect("allocate");
         check_free_list(&slots);
         assert_eq!(slots.len(), 0);
         assert_eq!(slots.capacity(), usize_from(capacity.max(1)));
@@ -191,7 +191,7 @@ fn by_slot_answers_only_its_cookie() {
     kani::assume(stored_slot <= 2 && other_slot <= 2);
     let stored = cookie(stored_slot, kani::any());
     let other = cookie(other_slot, kani::any());
-    let mut state = BySlot::new(2);
+    let mut state = BySlot::new(2).expect("allocate");
     let accepted = state.insert(stored, 7_u8).is_ok();
     assert_eq!(accepted, stored_slot < 2, "only in-range slots are accepted");
     let hits = accepted && other == stored;

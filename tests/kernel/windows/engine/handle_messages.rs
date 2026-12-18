@@ -135,7 +135,9 @@ fn receive_events(peer: OwnedSocket) {
         let target = engine.register(peer).expect("register transport");
         // SAFETY: this isolated connection is framed by the parent fixture.
         // It transfers only newly duplicated ordinary event handles.
-        let receive = unsafe { WinHandleReceive::new(target.into(), HandleBuf::new()) };
+        let receive = unsafe {
+            WinHandleReceive::new(target.into(), HandleBuf::try_new().expect("allocate"))
+        };
         let _ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(1));
@@ -201,7 +203,7 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b'm',
-                handles: Box::new(originals),
+                handles: crate::op::boxed_handles(originals).expect("allocate"),
                 process: wrong.as_handle(),
             })
             .expect_err("wrong peer");
@@ -260,7 +262,9 @@ fn iocp_handle_receive_cancels_and_rejects_a_partial_frame() {
     Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         let target = engine.register(peer).expect("register transport");
         // SAFETY: the private peer sends no handle values on this connection.
-        let receive = unsafe { WinHandleReceive::new(target.into(), HandleBuf::new()) };
+        let receive = unsafe {
+            WinHandleReceive::new(target.into(), HandleBuf::try_new().expect("allocate"))
+        };
         let ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
         assert!(engine.reap().is_none());
         let _ticket = engine.cancel(ticket);
@@ -297,7 +301,9 @@ fn receive_socket(peer: OwnedSocket, destination: &str) {
     let (peer, buf) = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         let target = engine.register(peer).expect("register transport");
         // SAFETY: the private, framed connection is to the trusted parent.
-        let receive = unsafe { WinHandleReceive::with_sockets(target.into(), HandleBuf::new()) };
+        let receive = unsafe {
+            WinHandleReceive::with_sockets(target.into(), HandleBuf::try_new().expect("allocate"))
+        };
         let refused =
             engine.submit(SyscallOp::RecvHandles { receive }).expect_err("Q14 defaults off");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
@@ -375,7 +381,7 @@ fn iocp_socket_transfer_requires_q14_and_preserves_mixed_order() {
             .submit(SyscallOp::SendHandles {
                 target: target.into(),
                 marker: b's',
-                handles: Box::new(originals),
+                handles: crate::op::boxed_handles(originals).expect("allocate"),
                 process: child.as_handle(),
             })
             .expect_err("Q14 defaults off");

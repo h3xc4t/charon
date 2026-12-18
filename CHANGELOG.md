@@ -13,6 +13,12 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Fallible allocation throughout: engine, driver and task state is
+  reserved with `try_reserve_exact`, so a refused allocation returns
+  `ErrorKind::OutOfMemory` instead of aborting. `MetadataBuf`, `AddrBuf`,
+  `HandleBuf` and `task::Driver` are created with `try_new`;
+  `op::boxed_handles` boxes a Windows `SendHandles` list;
+  `PbufError::OutOfMemory` reports a refused ring book.
 - The engine: a completion-based syscall router with typestated buffers,
   one completion per accepted operation, cancellation, staged and linked
   submission, registered descriptors, and a `Future` layer.

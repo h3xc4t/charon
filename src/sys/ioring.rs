@@ -312,7 +312,7 @@ impl<'env> Driver<'env> {
             wait: 0,
             _notifier: notifier,
             kinds: KindSet::of(&[]),
-            pending: BySlot::new(capacity),
+            pending: BySlot::new(capacity)?,
             in_flight: 0,
             limit,
             unsubmitted: false,

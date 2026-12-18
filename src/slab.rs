@@ -141,7 +141,7 @@ impl Slab {
             granule: order,
             pages,
             count,
-            regions: RefCell::new(Slots::new(count)),
+            regions: RefCell::new(Slots::new(count)?),
         })
     }
 
