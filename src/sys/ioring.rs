@@ -608,6 +608,8 @@ impl DriverTrait for Driver<'_> {
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
+            #[cfg(charon_hazmat)]
+            Request::DeviceIoControl { .. } => return Start::Declined,
         };
         let Some(file) = target.registered else {
             return Start::Declined;

@@ -525,6 +525,8 @@ impl DriverTrait for Driver<'_> {
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
+            #[cfg(charon_hazmat)]
+            Request::DeviceIoControl { .. } => return Start::Declined,
         };
         match target.registered.map(|registered| registered.attachment) {
             Some(Attachment::Rio(rq)) => self.submit(cookie, rq, buf, op),

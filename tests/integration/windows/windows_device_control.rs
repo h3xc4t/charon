@@ -69,6 +69,10 @@ fn baseline(file: &File) -> Result<[u8; 2], i32> {
     Ok(format)
 }
 
+#[expect(
+    clippy::disallowed_macros,
+    reason = "tests may abort on allocation failure, so fixtures keep `vec!`"
+)]
 fn control<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
     code: u32,

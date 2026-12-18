@@ -6,10 +6,6 @@
 //! and FreeBSD). The one exception is the Retry integrity tag: rustls 0.23
 //! cannot build its 16-byte `AeadKey` outside the crate, so that tag calls
 //! OpenSSL directly. Only QUIC version 1 (RFC 9000) is accepted.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "quinn-proto `crypto` trait methods return `Box<dyn …>` with no error channel, so these boxes cannot be fallible"
-)]
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -131,6 +127,10 @@ struct HeaderKey(Box<dyn tls::HeaderProtectionKey>);
 
 struct PacketKey(Box<dyn tls::PacketKey>);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "quinn-proto's `Keys` holds boxes and its callers give no error channel"
+)]
 fn keys(keys: tls::Keys) -> Keys {
     Keys {
         header: KeyPair {
@@ -266,6 +266,10 @@ impl crypto::Session for Session {
         keys(self.suites.initial.keys(dst_cid, tls_side(side), Version::V1))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
         self.got_handshake_data.then(|| -> Box<dyn Any> {
             Box::new(HandshakeData {
@@ -276,6 +280,10 @@ impl crypto::Session for Session {
     }
 
     /// The peer's chain as `Vec<CertificateDer<'static>>`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
         self.inner.peer_certificates().map(|chain| -> Box<dyn Any> {
             Box::new(
@@ -287,6 +295,10 @@ impl crypto::Session for Session {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn early_crypto(&self) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
         let keys = self.inner.zero_rtt_keys()?;
         Some((Box::new(HeaderKey(keys.header)), Box::new(PacketKey(keys.packet))))
@@ -346,6 +358,10 @@ impl crypto::Session for Session {
         Some(keys(current))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
         let keys = self.next_secrets.as_mut()?.next_packet_keys();
         Some(KeyPair {
@@ -403,6 +419,10 @@ impl ClientConfig {
 }
 
 impl crypto::ClientConfig for ClientConfig {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `ConnectError` has no out-of-memory variant"
+    )]
     fn start_session(
         self: Arc<Self>,
         version: u32,
@@ -465,6 +485,10 @@ impl crypto::ServerConfig for ServerConfig {
         retry_tag(orig_dst_cid, &[packet]).unwrap_or_else(|| crypto_step_failed("Retry tag"))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn start_session(
         self: Arc<Self>,
         _version: u32,
@@ -549,6 +573,10 @@ impl TokenKey {
 }
 
 impl crypto::HandshakeTokenKey for TokenKey {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
+    )]
     fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn crypto::AeadKey> {
         let expander =
             self.suites.initial.suite.hkdf_provider.extract_from_secret(None, &self.secret);

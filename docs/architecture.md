@@ -261,17 +261,24 @@ buffers with the fallible constructors, which return `OutOfMemory` or
 allocation failure and stay only for callers that accept that. Clippy
 (`disallowed-methods` in `clippy.toml`) bans them inside the crate,
 tests and examples included. Engine state follows the same rule:
-`crate::fallible` creates every `Vec`, `VecDeque` and `Box` through
+`crate::fallible` creates the crate's own `Vec`, `VecDeque`, `Box` and
+`String` values through
 `try_reserve_exact` (a `Box<T>` is a reserved one-element boxed array
 reinterpreted, since stable Rust has no `Box::try_new`), so a refused
 allocation at startup or per operation is `OutOfMemory`. The public
 `MetadataBuf`, `AddrBuf`, `HandleBuf` and `task::Driver` constructors are
 `try_new`, and Windows `SendHandles` boxes its list with
 `op::boxed_handles`. Teardown snapshots running operations into
-startup-reserved scratch, so draining never allocates. Left infallible:
-`Rc::new`, `Arc::new` (no stable fallible constructor), the
-`crossbeam-channel` queues, and the `Box<dyn …>` and `Vec` values that
-quinn-proto and rustls trait methods return with no error channel.
+startup-reserved scratch, so draining never allocates. Left infallible,
+for want of a stable fallible form: `Rc::new` and `Arc::new`
+(`Box::try_new`, `Rc::try_new` and `Arc::try_new` are unstable at the
+declared rust-version); of these only the per-future result cell in
+`task::Driver::submit` runs per operation, the rest at startup or
+configuration. Also left: the `crossbeam-channel` queues, the `Box<dyn …>`
+and `Vec` values that quinn-proto and rustls trait methods return with no
+error channel (each function carries its own `#[expect]`), and the
+`String` messages that `rustls::Error` and quinn-proto's `ConnectError`
+and `TransportError` carry.
 `KernelSource`
 provides a kernel address and protection. `HandleSource` names an object range
 by descriptor. Outbound operations read only `0..len` (always within

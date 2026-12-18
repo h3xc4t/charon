@@ -10,11 +10,6 @@
 //!
 //! TLS 1.3 only, for QUIC version 1: QUIC carries no TLS records, so the
 //! record encrypter and decrypter refuse every call.
-#![expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_macros,
-    reason = "rustls provider traits return `Box<dyn …>` and `CryptoProvider` holds `Vec`s, with no error channel, so these allocations cannot be fallible"
-)]
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -143,6 +138,10 @@ static SHA256: Hash = Hash(Digest::Sha256);
 static SHA384: Hash = Hash(Digest::Sha384);
 
 impl hash::Hash for Hash {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn start(&self) -> Box<dyn hash::Context> {
         let state = os::HashState::new(self.0).unwrap_or_else(|failure| os_call_failed(failure));
         Box::new(HashContext { digest: self.0, state })
@@ -188,6 +187,10 @@ impl hash::Context for HashContext {
         Self::finish_state(self.digest, copy)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn fork(&self) -> Box<dyn hash::Context> {
         let state = self.state.fork().unwrap_or_else(|failure| os_call_failed(failure));
         Box::new(Self { digest: self.digest, state })
@@ -210,6 +213,10 @@ static HMAC_SHA256: Hmac = Hmac(Digest::Sha256);
 static HMAC_SHA384: Hmac = Hmac(Digest::Sha384);
 
 impl hmac::Hmac for Hmac {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn with_key(&self, key: &[u8]) -> Box<dyn hmac::Key> {
         Box::new(HmacKey { digest: self.0, key: Zeroizing::new(key.to_vec()) })
     }
@@ -294,10 +301,18 @@ impl MessageDecrypter for NoRecords {
 }
 
 impl Tls13AeadAlgorithm for Aead {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn encrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageEncrypter> {
         Box::new(NoRecords)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn decrypter(&self, _key: AeadKey, _iv: Iv) -> Box<dyn MessageDecrypter> {
         Box::new(NoRecords)
     }
@@ -330,6 +345,10 @@ struct QuicAlgorithm {
 }
 
 impl quic::Algorithm for QuicAlgorithm {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn quic::PacketKey> {
         let gcm = os::GcmKey::new(key.as_ref()).unwrap_or_else(|failure| os_call_failed(failure));
         Box::new(PacketKey {
@@ -340,6 +359,10 @@ impl quic::Algorithm for QuicAlgorithm {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn header_protection_key(&self, key: AeadKey) -> Box<dyn quic::HeaderProtectionKey> {
         let block =
             os::BlockKey::new(key.as_ref()).unwrap_or_else(|failure| os_call_failed(failure));
@@ -528,6 +551,10 @@ const fn group_name(group: Group) -> NamedGroup {
 }
 
 impl SupportedKxGroup for KxGroup {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's `Error` has no out-of-memory variant that needs no allocation"
+    )]
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let (key, public) = os::EcdhKey::generate(self.0)?;
         Ok(Box::new(ActiveKx { group: self.0, key, public }))
@@ -713,6 +740,10 @@ impl fmt::Debug for LoadedKey {
 }
 
 impl SigningKey for LoadedKey {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rustls's provider trait returns `Box<dyn …>` with no error channel"
+    )]
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         let candidates: &[(SignatureScheme, SignKind)] = match self.family {
             os::KeyFamily::Ecdsa(Curve::P256) => {
@@ -774,6 +805,10 @@ impl SecureRandom for Random {
 
 /// The provider: TLS 1.3 AES-GCM suites; X25519, P-256 and P-384 key
 /// exchange.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "rustls's `CryptoProvider` holds `Vec`s, built once per configuration"
+)]
 pub(crate) fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![
