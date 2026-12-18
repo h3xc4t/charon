@@ -723,7 +723,9 @@ Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
 planned with a physical fixture. Windows communication ports
 (`SetCommState`, `WaitCommEvent`) are planned; the local Windows 11 arm64
 guest binds its PL011 UART as a SerCx2 controller without a
-communication port. Native tests cover configuration, rollback,
+communication port. The error a pending transfer and later controls see
+when a USB serial adapter is unplugged is planned with such an adapter.
+Native tests cover configuration, rollback,
 discarding, exclusive access, transfers, short writes, hangup, stale ids
 and refusals on pseudoterminals.
 [POSIX `tcsetattr`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tcsetattr.html) ·

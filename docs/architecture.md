@@ -474,9 +474,14 @@ transfer. The core's `adapter->timeout` bounds only retries after
 driver bounds its own transfer. Both waits end when the hardware answers
 or the driver gives up, so it is terminating work (P8). A running transaction cannot be cancelled. A read's byte or word is
 the outcome's count. A failed transaction may have reached the device, so
-its effect is uncertain. Combined messages (`I2C_RDWR`), SMBus block
-transfers and packet error checking are planned
-([I²C transactions](roadmap/i2c.md)).
+its effect is uncertain. Planned: combined messages (`I2C_RDWR`) with
+explicit repeated starts, validated 7- and 10-bit addresses
+(`I2C_FUNC_10BIT_ADDR`) and reported partial completion; SMBus block and
+I²C-block transfers; packet error checking (`I2C_PEC`); and the FreeBSD
+`iic(4)` `I2CRDWR` route. Each is probed separately and needs an adapter
+with `I2C_FUNC_I2C` and a controlled device to observe NACK, arbitration
+loss, timeouts and adapter removal; the local `i2c-stub` reports SMBus
+functions only.
 
 ## Graphs and streams
 

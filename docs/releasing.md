@@ -58,7 +58,10 @@ None of this is in the repository; set it in the web interfaces.
    `[Unreleased]` section to `## [X.Y.Z] - YYYY-MM-DD` (add a new empty
    `[Unreleased]` above it). Raising `rust-version` gets its own changelog
    line.
-2. Run the AGENTS.md command list locally, merge the pull request, then dispatch
+2. Check that the `X.Y.Z` milestone has no open items
+   (`gh api repos/h3xc4t/charon/milestones --jq '.[] | select(.title=="X.Y.Z") | .open_issues'`
+   prints `0`; see [GitHub workflow](github-workflow.md#coordinating-agents)).
+   Run the AGENTS.md command list locally, merge the pull request, then dispatch
    CI on `main` (`gh workflow run ci.yml --ref main`) and wait for it.
 3. Tag the merge commit and push the tag:
 
