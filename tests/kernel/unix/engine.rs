@@ -1172,6 +1172,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::PipeDisconnect
         | Done::LockFile
         | Done::UnlockFile
+        | Done::SerialControl
         | Done::ResolveDns { .. }
         | Done::Readv(_)
         | Done::Writev(_)
@@ -4085,6 +4086,8 @@ mod process_pool;
 mod raw_fcntl;
 #[path = "engine/repeaters.rs"]
 mod repeaters;
+#[path = "engine/serial.rs"]
+mod serial;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/signals.rs"]
 mod signals;

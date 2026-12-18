@@ -1922,6 +1922,7 @@ impl DriverTrait for Driver<'_> {
             | Request::FutexWake { .. }
             | Request::PipeDisconnect { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }

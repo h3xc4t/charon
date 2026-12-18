@@ -284,6 +284,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // port waits without a thread. `UnlockFileEx` never waits.
         K::LockFile => B::INLINE.union(B::WIN_IOCP),
         K::UnlockFile => B::INLINE.union(B::WIN_IOCP),
+        // `tcsetattr` with `TCSANOW`, `tcflush` and `TIOCEXCL` never wait.
+        K::SerialControl => B::INLINE,
         K::WatchVnode => B::LINUX_IO_URING
             .union(B::LINUX_EPOLL) // inotify / fanotify fd
             .union(B::WIN_IOCP) // ReadDirectoryChangesW

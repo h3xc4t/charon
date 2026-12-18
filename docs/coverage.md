@@ -121,6 +121,7 @@ operation's admission and routing as shown in the matrix.
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `LockFile` | N | P | – | – | – | – | – | – | – | – | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | N | – |
+| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
@@ -432,7 +433,8 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
-| `WaitCommEvent` | Planned [serial line events](https://github.com/h3xc4t/charon/pull/84) |
+| `SetCommState`, `PurgeComm` | Planned `SerialControl` on Windows ([serial devices](quirks.md#serial-devices)) |
+| `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
 | `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |

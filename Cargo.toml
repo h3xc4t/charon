@@ -283,9 +283,15 @@ windows-sys = { version = "0.101", default-features = false, features = ["Win32_
 # eventfd, mmap, send/recv. `std` feature: descriptors are the standard library's
 # `OwnedFd`/`BorrowedFd`. `try_close`: `close(2)` with its error, for the
 # `Close` operation (dropping an `OwnedFd` discards it). `param`: the page
-# size, which `MemAdvise` ranges must align to.
+# size, which `MemAdvise` ranges must align to. `termios`: `tcgetattr`,
+# `tcsetattr`, `tcflush` and `TIOCEXCL` for `SerialControl`.
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "param", "pipe", "net", "try_close"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "param", "pipe", "net", "try_close", "termios"] }
+
+# Pseudoterminal pairs (`openpt`, `grantpt`, `unlockpt`, `ptsname`), the
+# serial fixture the `SerialControl` tests run on.
+[target."cfg(unix)".dev-dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["pty"] }
 
 # The kernel's io_uring opcode list, which the coverage inventory test
 # checks itself against (`docs/coverage.md`); rustix's `IoringOp` cannot be
