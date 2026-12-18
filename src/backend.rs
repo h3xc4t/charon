@@ -282,7 +282,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         | K::FSetXattr => URING_OR_POOL,
         // A lock that fails at once runs inline; only `LockFileEx` on the
         // port waits without a thread. `UnlockFileEx` never waits.
-        K::LockFile => B::INLINE.union(B::WIN_IOCP),
+        K::LockFile => B::INLINE.union(B::WIN_IOCP).union(B::BLOCKING_POOL),
         K::UnlockFile => B::INLINE.union(B::WIN_IOCP),
         // `tcsetattr` with `TCSANOW`, `tcflush` and `TIOCEXCL` never wait.
         K::SerialControl => B::INLINE,
@@ -299,7 +299,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Networking.
         // `Inline` creates the sockets that come with a setup.
         K::Socket => URING_OR_POOL.union(B::INLINE),
-        K::Accept | K::AcceptMultishot | K::ReadMultishot | K::Connect => NET,
+        K::Accept | K::Connect => NET.union(B::BLOCKING_POOL),
+        K::AcceptMultishot | K::ReadMultishot => NET,
         // `bind` and `listen` on an IP or Unix-domain socket never wait,
         // so `Inline` runs them, except a bind that creates a socket file,
         // which the pool runs; `IORING_OP_BIND` and `IORING_OP_LISTEN`
@@ -307,8 +308,10 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::SetOption => B::INLINE,
-        K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
-        K::SendMsg | K::RecvMsg => NET.union(B::WIN_RIO),
+        K::Send | K::Recv | K::SendMsg | K::RecvMsg => {
+            NET.union(B::WIN_RIO).union(B::BLOCKING_POOL)
+        }
+        K::RecvMultishot => NET.union(B::WIN_RIO),
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
@@ -317,7 +320,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::LINUX_EPOLL)
             .union(B::DARWIN_KQUEUE)
             .union(B::BSD_KQUEUE)
-            .union(B::WIN_IOCP),
+            .union(B::WIN_IOCP)
+            .union(B::BLOCKING_POOL),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
         // `ConnectNamedPipe` on the port; `DisconnectNamedPipe` cannot wait.
@@ -352,7 +356,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
-            .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_TIMER
+            .union(B::SOLARIS_EVENT_PORTS) // PORT_SOURCE_TIMER
+            .union(B::BLOCKING_POOL),
         K::LinkTimeout => B::LINUX_IO_URING,
         // Memory: IORING_OP_MADVISE, or madvise(2) on a worker.
         K::MemAdvise => URING_OR_POOL,

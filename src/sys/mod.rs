@@ -847,7 +847,6 @@ pub(crate) enum Request<'a> {
     },
     SendZeroCopy {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
         buf: RawBuf,
     },
     SendMsgZeroCopy {
@@ -2051,7 +2050,7 @@ impl<'env> Primary<'env> {
         use crate::backend::BackendMask;
         if config.backends.contains(BackendMask::LINUX_IO_URING)
             && let Ok(driver) = uring::Driver::new(
-                config.ring_entries,
+                config.ring_entries.min(crate::engine::MAX_RING_ENTRIES),
                 config.registered_files,
                 config.registered_buffers,
                 config.stream_buffers,

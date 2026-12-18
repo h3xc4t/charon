@@ -156,6 +156,31 @@ fn remote_interrupts_a_blocked_wait() {
 }
 
 #[test]
+fn waiting_pool_uses_only_engine_local_workers() {
+    let pcb = ProcessControlBlock::new()
+        .with_shared_pool(core::num::NonZeroUsize::MIN, core::num::NonZeroUsize::MIN);
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&pcb, &config, |engine| {
+        assert!(!engine.supports(SyscallOpKind::Timeout));
+        let rejected = engine
+            .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+            .expect_err("shared workers cannot wait");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+    Engine::<Heap>::scope(&pcb, &config.with_local_workers(1), |engine| {
+        let started = Instant::now();
+        let ticket = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_millis(20) })
+            .expect("timeout");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    })
+    .expect("engine");
+}
+
+#[test]
 fn timeout_completes_without_a_descriptor() {
     each(&POLLERS, |engine| {
         let started = Instant::now();

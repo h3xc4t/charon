@@ -160,6 +160,22 @@ fn the_pool_refuses_a_pipe_read() {
 }
 
 #[test]
+fn waiting_pool_reads_a_synchronous_pipe_when_enabled() {
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let id = engine.register(OwnedHandle::from(reader)).expect("register").id();
+        let ticket = engine.submit(read_op(id.into(), 8)).expect("pipe read");
+        std::io::Write::write_all(&mut writer, b"peer").expect("write");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"peer");
+    })
+    .expect("engine");
+}
+
+#[test]
 fn cancelled_pipe_read_returns_its_buffer() {
     each(&POLLERS, |engine| {
         let (server, _client) = pipe();
@@ -642,6 +658,39 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
             assert_eq!(receiver.recv(&mut [0; 8]).expect("empty datagram"), 0);
             assert!(engine.reap().is_none());
         });
+    }
+}
+
+#[test]
+fn iocp_copying_zero_copy_sends_require_the_opt_in() {
+    for quirks in [Quirks::empty(), Quirks::COPY_ZERO_COPY_SEND] {
+        let config = config(IOCP).with_quirks(quirks);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let receiver = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("receiver");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            let sender = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("sender");
+            let id = engine.register(sender).expect("register").id();
+            let op = SyscallOp::SendMsgZeroCopy {
+                target: id.into(), bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                destination: Some(receiver.local_addr().expect("address")), packet_info: None,
+                segmentation: crate::net::SendSegmentation::Socket, transmit_time: None,
+            };
+            if quirks.is_empty() {
+                let rejected = engine.submit(op).expect_err("zero-copy mode is unavailable");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(rejected.op, SyscallOp::SendMsgZeroCopy { bufs, .. } if bufs.len() == 2);
+                return;
+            }
+            let ticket = engine.submit(op).expect("copying send");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::WinIocp));
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(done.done, Done::SendMsgZeroCopy(bufs) if bufs.len() == 2);
+            let mut out = [0; 8];
+            assert_eq!(receiver.recv(&mut out).expect("datagram"), 4);
+            assert_eq!(out.get(..4), Some(b"styx".as_slice()));
+            assert!(engine.wait().expect("wait").is_none());
+        }).expect("engine");
     }
 }
 

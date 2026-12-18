@@ -75,6 +75,36 @@ fn a_waiting_lock_is_refused_intact() {
     });
 }
 
+#[test]
+fn waiting_pool_locks_a_registered_file_after_the_holder_releases_it() {
+    use rustix::fs::{FlockOperation, flock};
+    let (first, second) = two_opens();
+    flock(&first, FlockOperation::LockExclusive).expect("hold lock");
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let id = engine.register(second).expect("register").id();
+        let ticket = engine
+            .submit(SyscallOp::LockFile {
+                target: id.into(),
+                mode: LockMode::Exclusive,
+                range: LockRange::WholeFile,
+                wait: LockWait::Wait,
+            })
+            .expect("wait for lock");
+        // Release before assertions so teardown cannot deadlock on a test failure.
+        flock(&first, FlockOperation::NonBlockingUnlock).expect("release lock");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        assert_eq!(
+            flock(&first, FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::AGAIN)
+        );
+        drop(engine.unregister(id).expect("unregister"));
+    })
+    .expect("engine");
+    flock(&first, FlockOperation::NonBlockingLockExclusive).expect("lock released on close");
+}
+
 const fn bytes(offset: u64, len: u64) -> LockRange {
     match NonZeroU64::new(len) {
         Some(len) => LockRange::Bytes { offset, len },

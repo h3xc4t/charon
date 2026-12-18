@@ -698,6 +698,31 @@ fn copy_file_range_reports_crossing_file_systems() {
 }
 
 #[test]
+fn copying_across_filesystems_is_positional_and_can_complete_short() {
+    let config = config(POOL).with_quirks(Quirks::COPY_ACROSS_FILESYSTEMS);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let source = memfd();
+        let input = vec![b'x'; 32 * 1024];
+        put(&source, &input);
+        let path = format!("/dev/shm/charon-copy-opt-in-{}", std::process::id());
+        let sink = File::options().read(true).write(true).create_new(true).open(&path).expect("create");
+        std::fs::remove_file(&path).expect("unlink");
+        let before = rustix::fs::seek(&source, rustix::fs::SeekFrom::Start(3)).expect("position");
+        let _ticket = engine.submit(copy(source.as_fd().into(), Some(0), sink.as_fd().into(), Some(0), 32 * 1024)).expect("copy");
+        let TerminalOutcome::Completed(n) = only(engine).outcome else { panic!("copy failed") };
+        assert_eq!(n, 16 * 1024);
+        let mut copied = vec![0; usize_from(n)];
+        sink.read_exact_at(&mut copied, 0).expect("read copied range");
+        assert_eq!(copied, input.get(..usize_from(n)).expect("copied range"));
+        assert_eq!(rustix::fs::seek(&source, rustix::fs::SeekFrom::Current(0)), Ok(before));
+        assert_eq!(rustix::fs::seek(&sink, rustix::fs::SeekFrom::Current(0)), Ok(0));
+        let _ticket = engine.submit(copy(source.as_fd().into(), None, sink.as_fd().into(), Some(0), 1)).expect("copy");
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::CrossesDevices);
+        assert!(engine.wait().expect("wait").is_none());
+    }).expect("engine");
+}
+
+#[test]
 fn copy_file_range_takes_no_pipe() {
     each(&ALL, |engine| {
         // A pipe could wait forever, so the pool declines it and no
@@ -2403,6 +2428,43 @@ fn oversized_rings_are_rejected_not_shrunk() {
         assert_eq!(engine.capacity(), 21844);
     })
     .expect("engine");
+}
+
+#[test]
+fn oversized_rings_can_be_clamped_explicitly() {
+    let config = config(URING)
+        .with_ring_entries(u32::MAX)
+        .with_capacity(1 << 16)
+        .with_quirks(Quirks::CLAMP_RING_ENTRIES);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        assert_eq!(engine.drivers.primary().max_chain_len(), usize_from(MAX_RING_ENTRIES));
+        assert_eq!(engine.drivers.primary().cq_entries(), Some(65536));
+        assert_eq!(engine.capacity(), 21844);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn copying_send_opt_in_handles_unsupported_socket_families() {
+    for backend in [URING, EPOLL] {
+        let config = config(backend).with_quirks(Quirks::COPY_ZERO_COPY_SEND);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let (left, mut right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            right.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            assert!(engine.supports(SyscallOpKind::SendZeroCopy));
+            let ticket = engine.submit(SyscallOp::SendZeroCopy { target: left.as_fd().into(), buf: filled(b"copy") }).expect("send");
+            drop(left);
+            let completion = only(engine);
+            assert_eq!(completion.cookie, ticket.cookie());
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(completion.done, Done::SendZeroCopy(buf) if buf.as_slice() == b"copy");
+            let mut out = [0; 4];
+            std::io::Read::read_exact(&mut right, &mut out).expect("receive");
+            assert_eq!(&out, b"copy");
+            assert!(engine.wait().expect("wait").is_none());
+        }).expect("engine");
+    }
 }
 
 #[test]

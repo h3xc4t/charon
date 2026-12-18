@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Explicit `Quirks` gates for oversized io_uring rings, copying sends,
+  bounded positional cross-filesystem copies and peer-dependent work on
+  engine-local blocking workers. Defaults retain the strict contracts.
+
 - Linux `vm::sparse::CpuMemory`: sparse CPU-backed granules with a private
   memfd and explicit host/device visibility transitions, staging,
   pre-execution cancellation and poisoned-span exclusion.

@@ -531,7 +531,8 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (kind, backend),
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
-    ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
+    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind))
+        || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
@@ -602,7 +603,16 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // received descriptors close-on-exec after `recvmsg` on macOS (P10).
         // Q14: Winsock transfer can temporarily create an inheritable
         // socket and strand it after an interrupted transfer (P10).
-        (K::SendZeroCopy | K::SendMsgZeroCopy, B::LinuxIoUring)
+        // Copying sends on other routes additionally relax P10.
+        (
+            K::SendZeroCopy | K::SendMsgZeroCopy,
+            B::LinuxIoUring
+            | B::LinuxEpoll
+            | B::DarwinKqueue
+            | B::BsdKqueue
+            | B::WinIocp
+            | B::WinRio,
+        )
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
         | (K::SendHandles, B::WinIocp)
@@ -624,27 +634,42 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
-        // A copying send where `SEND_ZC` is missing (P10); work that can
-        // wait on another party, on the pool (P8), and lookups on Windows'
-        // pool (Q5); copying across file systems through user space (P10).
+        // Waiting work runs only on scoped, engine-local workers (P8).
+        (K::Read | K::Write | K::Readv | K::Writev | K::Timeout, B::BlockingPool) => {
+            Some(built(OptInTier::T1))
+        }
+        (K::LockFile, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
         (
-            K::SendZeroCopy,
-            B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue | B::WinIocp | B::BlockingPool,
-        )
-        | (
-            K::Read
-            | K::Write
-            | K::Readv
-            | K::Writev
-            | K::Recv
+            K::Recv
             | K::Send
             | K::Accept
             | K::Connect
-            | K::Timeout
-            | K::CopyFileRange
-            | K::ResolveDns,
+            | K::SendMsg
+            | K::RecvMsg
+            | K::SendHandles
+            | K::RecvHandles
+            | K::SendZeroCopy
+            | K::SendMsgZeroCopy,
             B::BlockingPool,
-        ) => Some(planned(OptInTier::T1)),
+        ) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => Some(built(OptInTier::T1)),
+        // Windows peers require a separately verified blocking route.
+        (
+            K::Recv
+            | K::Send
+            | K::Accept
+            | K::Connect
+            | K::SendMsg
+            | K::RecvMsg
+            | K::SendHandles
+            | K::RecvHandles
+            | K::SendZeroCopy
+            | K::SendMsgZeroCopy,
+            B::BlockingPool,
+        ) if matches!(os, Os::Windows) => Some(planned(OptInTier::T1)),
+        // A bounded positional user-space copy after Linux EXDEV (P10).
+        (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+            Some(built(OptInTier::T1))
+        }
         // A file the CPU loads from and stores to, which another mapping
         // may write or a truncation take away, on the caller's word
         // (`vm::Vouch`, T2): built on Linux and Windows; granules poisoned
@@ -676,7 +701,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // advice beyond the buffer, or on part of a huge page, is T1.
         // Windows has no T2 case: `DontNeed` through `DiscardVirtualMemory`
         // and `Populate*` through `PrefetchVirtualMemory` are T1.
-        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Windows) => {
+        (K::MemAdvise | K::ResolveDns, B::BlockingPool) if matches!(os, Os::Windows) => {
             Some(planned(OptInTier::T1))
         }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {

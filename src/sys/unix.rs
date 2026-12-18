@@ -627,6 +627,12 @@ pub(crate) fn is_regular_file(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(file_type == FileType::RegularFile)
 }
 
+/// Peer-controlled descriptor types eligible for the waiting pool.
+pub(crate) fn pool_wait_descriptor(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
+    Ok(matches!(file_type, FileType::Fifo | FileType::Socket | FileType::CharacterDevice))
+}
+
 /// Checks that `fd` is a `memfd` a read-only view may map up to `end`:
 /// sealed against writing and shrinking (`F_SEAL_WRITE`,
 /// `F_SEAL_SHRINK`; `F_SEAL_FUTURE_WRITE` alone leaves writable mappings
@@ -1175,17 +1181,56 @@ pub(crate) fn copy_file_range(
     to: BorrowedFd<'_>,
     to_offset: Option<u64>,
     len: u32,
+    copying: bool,
 ) -> Result<u32, Error> {
-    let (mut from_offset, mut to_offset) = (from_offset, to_offset);
+    let (mut input, mut output) = (from_offset, to_offset);
     let copied = rustix::fs::copy_file_range(
         from,
-        from_offset.as_mut(),
+        input.as_mut(),
         to,
-        to_offset.as_mut(),
+        output.as_mut(),
         crate::num::usize_from(len),
-    )?;
+    );
+    if copying
+        && copied == Err(Errno::XDEV)
+        && let (Some(from_offset), Some(to_offset)) = (from_offset, to_offset)
+    {
+        return copy_across_filesystems(from, from_offset, to, to_offset, len);
+    }
     // At most `len`, which is a `u32`.
-    Ok(u32::try_from(copied).unwrap_or(u32::MAX))
+    Ok(u32::try_from(copied?).unwrap_or(u32::MAX))
+}
+
+/// One bounded positional read and write. A short result is valid for
+/// `CopyFileRange` and preserves both open-file positions even after a
+/// partial write. Never issue an ordinary write to a direct or append file.
+#[cfg(target_os = "linux")]
+fn copy_across_filesystems(
+    from: BorrowedFd<'_>,
+    from_offset: u64,
+    to: BorrowedFd<'_>,
+    to_offset: u64,
+    len: u32,
+) -> Result<u32, Error> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let (from_flags, to_flags) = (fcntl_getfl(from)?, fcntl_getfl(to)?);
+    if from_flags.contains(OFlags::DIRECT) || to_flags.intersects(OFlags::DIRECT | OFlags::APPEND) {
+        return Err(Errno::XDEV.into());
+    }
+    let (source, sink) = (rustix::fs::fstat(from)?, rustix::fs::fstat(to)?);
+    if source.st_dev == sink.st_dev && source.st_ino == sink.st_ino {
+        return Err(Errno::XDEV.into());
+    }
+    let mut buffer = [0; 16 * 1024];
+    let limit = crate::num::usize_from(len).min(buffer.len());
+    let bytes = buffer.get_mut(..limit).ok_or(Errno::INVAL)?;
+    let read = rustix::io::pread(from, &mut *bytes, from_offset)?;
+    if read == 0 {
+        return Ok(0);
+    }
+    let bytes = bytes.get(..read).ok_or(Errno::IO)?;
+    let written = rustix::io::pwrite(to, bytes, to_offset)?;
+    u32::try_from(written).map_err(|_| Errno::IO.into())
 }
 
 /// Copies up to `len` bytes from `from` to `to` (`copy_file_range(2)`),
@@ -1198,6 +1243,7 @@ pub(crate) fn copy_file_range(
     to: BorrowedFd<'_>,
     to_offset: Option<u64>,
     len: u32,
+    _copying: bool,
 ) -> Result<u32, Error> {
     use std::os::fd::AsRawFd;
     let offset =
@@ -2060,11 +2106,13 @@ pub(crate) enum Readiness<'m> {
 }
 
 /// Checks that a readiness driver can run `attempt` on `fd` without
-/// blocking. An accept or connect on a blocking socket is refused
+/// blocking when `modes` is supplied by a readiness driver. An accept or
+/// connect on a blocking socket is then refused
 /// ([`ErrorKind::InvalidInput`]); on a socket a registration made
 /// non-blocking, it counts in `modes` as one more registration until the
 /// [`Hold`] is released, so letting go of the registration meanwhile
-/// cannot make the socket block under it.
+/// cannot make the socket block under it. A local waiting worker passes
+/// `None` and may block without changing the socket's mode.
 ///
 /// # Errors
 ///
@@ -2074,7 +2122,7 @@ pub(crate) enum Readiness<'m> {
 pub(crate) fn ready_check<'m>(
     fd: BorrowedFd<'_>,
     attempt: &Attempt,
-    modes: &'m super::modes::Lock,
+    modes: Option<&'m super::modes::Lock>,
 ) -> Result<Readiness<'m>, Error> {
     match *attempt {
         Attempt::Transfer(transfer, _) => Ok(if allows(fd, transfer.direction())? {
@@ -2119,7 +2167,10 @@ pub(crate) fn ready_check<'m>(
         } else {
             Readiness::Forbidden
         }),
-        Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
+        Attempt::Accept | Attempt::Connect => match modes {
+            Some(modes) => hold_nonblocking(fd, modes).map(Readiness::Ready),
+            None => Ok(Readiness::Ready(None)),
+        },
     }
 }
 
@@ -2618,6 +2669,42 @@ pub(crate) fn start_connect(
     match address.connect(fd) {
         Err(Errno::INTR) => Err(Errno::INPROGRESS),
         other => other,
+    }
+}
+
+/// Runs an admitted peer attempt on a local worker. The peer can stall
+/// indefinitely, including between readiness and the syscall. No descriptor
+/// mode is changed. Connection setup runs once before waiting for its result.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn wait_peer(
+    fd: BorrowedFd<'_>,
+    attempt: &Attempt,
+    connect: Option<crate::net::SocketAddress<'_>>,
+) -> Result<Ready, Error> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    if let Some(address) = connect {
+        match start_connect(fd, &address) {
+            Ok(()) => return Ok(Ready::from(0)),
+            Err(Errno::INPROGRESS) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let events = match attempt.direction() {
+        Direction::Read => PollFlags::IN,
+        Direction::Write => PollFlags::OUT,
+    };
+    loop {
+        // Try the syscall before waiting. A bad descriptor or socket state
+        // must report its error even when it would never become ready.
+        match attempt_ready(attempt, fd, None) {
+            Err(Errno::AGAIN) => {}
+            other => return other.map_err(Error::from),
+        }
+        let mut fds = [PollFd::new(&fd, events)];
+        match poll(&mut fds, None) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -3429,6 +3516,16 @@ pub(crate) fn lock_file_now(
     mode: Option<crate::op::LockMode>,
     range: crate::op::LockRange,
 ) -> Result<u32, Error> {
+    lock_file(fd, mode, range, false)
+}
+
+/// The waiting variant is used only by the engine's local workers.
+pub(crate) fn lock_file(
+    fd: BorrowedFd<'_>,
+    mode: Option<crate::op::LockMode>,
+    range: crate::op::LockRange,
+    wait: bool,
+) -> Result<u32, Error> {
     use crate::op::{LockMode, LockRange};
     check_lock_range(range)?;
     match range {
@@ -3436,6 +3533,8 @@ pub(crate) fn lock_file_now(
         LockRange::WholeFile => {
             use rustix::fs::FlockOperation as F;
             let operation = match mode {
+                Some(LockMode::Shared) if wait => F::LockShared,
+                Some(LockMode::Exclusive) if wait => F::LockExclusive,
                 Some(LockMode::Shared) => F::NonBlockingLockShared,
                 Some(LockMode::Exclusive) => F::NonBlockingLockExclusive,
                 None => F::NonBlockingUnlock,
@@ -3462,9 +3561,10 @@ pub(crate) fn lock_file_now(
             lock.l_start = i64::try_from(offset).map_err(invalid)?;
             lock.l_len = i64::try_from(len.get()).map_err(invalid)?;
             // `l_pid` stays 0, as `F_OFD_SETLK` requires.
+            let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
             // SAFETY: `fd` is open for the call and `lock` is a live, fully
             // initialised `struct flock` the kernel only reads.
-            let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_OFD_SETLK, &raw const lock) };
+            let result = unsafe { libc::fcntl(fd.as_raw_fd(), command, &raw const lock) };
             if result < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }

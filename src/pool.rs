@@ -105,19 +105,70 @@ impl Route {
     }
 }
 
+/// Kinds whose only pool route is behind the waiting opt-in.
+pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
+    use SyscallOpKind as K;
+    matches!(
+        kind,
+        K::Timeout
+            | K::LockFile
+            | K::Recv
+            | K::Send
+            | K::SendMsg
+            | K::RecvMsg
+            | K::SendHandles
+            | K::RecvHandles
+            | K::Accept
+            | K::Connect
+    )
+}
+
+/// The address of a connect must outlive the submission's borrow.
+#[cfg(any(target_os = "linux", kqueue))]
+#[derive(Debug, Clone, Copy)]
+enum PeerAddress {
+    Ip(core::net::SocketAddr),
+    Unix(crate::net::UnixAddress),
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+impl PeerAddress {
+    const fn borrow(&self) -> crate::net::SocketAddress<'_> {
+        match self {
+            Self::Ip(address) => crate::net::SocketAddress::Ip(*address),
+            Self::Unix(address) => crate::net::SocketAddress::Unix(address),
+        }
+    }
+}
+
 /// What a worker does. The buffer belongs to the engine's slot until the
 /// result has been reported.
 #[derive(Debug)]
 enum Work {
+    Sleep(std::time::Instant),
+    #[cfg(any(target_os = "linux", kqueue))]
+    Peer {
+        descriptor: HeldDescriptor,
+        attempt: sys::Attempt,
+        connect: Option<PeerAddress>,
+    },
+    #[cfg(unix)]
+    Lock {
+        descriptor: HeldDescriptor,
+        mode: crate::op::LockMode,
+        range: crate::op::LockRange,
+    },
     Read {
         descriptor: HeldDescriptor,
         buf: RawBuf,
         offset: Option<u64>,
+        may_wait: bool,
     },
     Write {
         descriptor: HeldDescriptor,
         buf: RawBuf,
         offset: Option<u64>,
+        may_wait: bool,
     },
     ReadDirect {
         descriptor: HeldDescriptor,
@@ -143,11 +194,13 @@ enum Work {
         descriptor: HeldDescriptor,
         bufs: RawBufs,
         offset: Option<u64>,
+        may_wait: bool,
     },
     Writev {
         descriptor: HeldDescriptor,
         bufs: RawBufs,
         offset: Option<u64>,
+        may_wait: bool,
     },
     FsSync {
         descriptor: HeldDescriptor,
@@ -211,6 +264,7 @@ enum Work {
         to: HeldDescriptor,
         to_offset: Option<u64>,
         len: u32,
+        copying: bool,
     },
     /// `madvise(2)` on the operation's buffer. It touches only that memory:
     /// populating faults in the same pages a `Read` into the buffer would,
@@ -410,6 +464,15 @@ impl Work {
     /// Whether the work may wait without bound (Q5, Q11).
     const fn may_wait(&self) -> bool {
         match *self {
+            Self::Sleep(_) => true,
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Peer { .. } => true,
+            #[cfg(unix)]
+            Self::Lock { .. } => true,
+            Self::Read { may_wait, .. }
+            | Self::Write { may_wait, .. }
+            | Self::Readv { may_wait, .. }
+            | Self::Writev { may_wait, .. } => may_wait,
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { .. } => true,
             Self::RawFcntl { may_block, .. } => may_block,
@@ -462,6 +525,16 @@ impl Work {
     )]
     fn run(&self, local: &sys::os::Local) -> Result<u32, Error> {
         match *self {
+            Self::Sleep(deadline) => {
+                thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                Ok(0)
+            }
+            #[cfg(unix)]
+            Self::Lock { ref descriptor, mode, range } => {
+                sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
+            }
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
             Self::Pipe { setup, out } => {
@@ -532,8 +605,15 @@ impl Work {
                 sys::os::unlink_at(dir.borrow(), path, kind).map(|()| 0)
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
-                sys::os::copy_file_range(from.borrow(), from_offset, to.borrow(), to_offset, len)
+            Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len, copying } => {
+                sys::os::copy_file_range(
+                    from.borrow(),
+                    from_offset,
+                    to.borrow(),
+                    to_offset,
+                    len,
+                    copying,
+                )
             }
             #[cfg(any(target_os = "linux", kqueue))]
             Self::MemAdvise { buf, advice } => {
@@ -671,16 +751,21 @@ impl Work {
     fn run_on_descriptor(&self, local: &sys::os::Local) -> Result<u32, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (descriptor, request) = match *self {
-            Self::Read { ref descriptor, buf, offset } => {
+            Self::Sleep(_) => return Err(invalid()),
+            #[cfg(unix)]
+            Self::Lock { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Peer { .. } => return Err(invalid()),
+            Self::Read { ref descriptor, buf, offset, .. } => {
                 (descriptor, Request::Read { target: target(descriptor), buf, offset })
             }
-            Self::Write { ref descriptor, buf, offset } => {
+            Self::Write { ref descriptor, buf, offset, .. } => {
                 (descriptor, Request::Write { target: target(descriptor), buf, offset })
             }
-            Self::Readv { ref descriptor, bufs, offset } => {
+            Self::Readv { ref descriptor, bufs, offset, .. } => {
                 (descriptor, Request::Readv { target: target(descriptor), bufs, offset })
             }
-            Self::Writev { ref descriptor, bufs, offset } => {
+            Self::Writev { ref descriptor, bufs, offset, .. } => {
                 (descriptor, Request::Writev { target: target(descriptor), bufs, offset })
             }
             Self::ReadDirect { ref descriptor, buf, offset } => {
@@ -1035,12 +1120,13 @@ fn copy_work(
     to: Target<'_>,
     to_offset: Option<u64>,
     len: u32,
+    copying: bool,
 ) -> Result<Option<Work>, Error> {
     if !(sys::os::is_regular_file(from.descriptor)? && sys::os::is_regular_file(to.descriptor)?) {
         return Ok(None);
     }
     let (from, to) = (from.persist()?, to.persist()?);
-    Ok(Some(Work::CopyFileRange { from, from_offset, to, to_offset, len }))
+    Ok(Some(Work::CopyFileRange { from, from_offset, to, to_offset, len, copying }))
 }
 
 #[cfg(windows)]
@@ -1377,6 +1463,90 @@ impl Pool {
         cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && self.local.is_some()
     }
 
+    #[cfg(all(test, unix, not(miri)))]
+    pub(crate) fn running(&self, cookie: CompletionCookie) -> bool {
+        self.route.state(cookie).is_some_and(|state| state.load(Ordering::Acquire) == RUNNING)
+    }
+
+    const fn may_wait(&self) -> bool {
+        self.quirks.contains(Quirks::POOL_MAY_WAIT) && self.local.is_some()
+    }
+
+    const fn supports_wait(&self, kind: SyscallOpKind) -> bool {
+        use SyscallOpKind as K;
+        if !self.may_wait() {
+            return false;
+        }
+        matches!(kind, K::Timeout)
+            || (cfg!(all(unix, not(target_os = "solaris"))) && matches!(kind, K::LockFile))
+            || (cfg!(any(target_os = "linux", kqueue))
+                && matches!(kind, K::Recv | K::Accept | K::Connect))
+            || (cfg!(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            )) && matches!(kind, K::Send | K::SendHandles | K::RecvHandles))
+            || (cfg!(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))
+                && matches!(kind, K::SendMsg))
+            || (cfg!(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))
+                && matches!(kind, K::RecvMsg))
+    }
+
+    fn waiting_work(&self, request: &Request<'_>) -> Result<Option<Work>, Error> {
+        if !self.supports_wait(request.kind()) {
+            return Ok(None);
+        }
+        if let Request::Timeout { duration } = *request {
+            let deadline = std::time::Instant::now()
+                .checked_add(duration)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            return Ok(Some(Work::Sleep(deadline)));
+        }
+        #[cfg(unix)]
+        if let Request::LockFile { target, mode, range, wait: crate::op::LockWait::Wait } = *request
+        {
+            if target.registered.is_none() {
+                return Ok(None);
+            }
+            sys::os::check_lock_range(range)?;
+            return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
+        }
+        #[cfg(any(target_os = "linux", kqueue))]
+        if !matches!(request.kind(), SyscallOpKind::LockFile) {
+            return self.peer_work(request);
+        }
+        Ok(None)
+    }
+
+    #[cfg(any(target_os = "linux", kqueue))]
+    fn peer_work(&self, request: &Request<'_>) -> Result<Option<Work>, Error> {
+        if cfg!(target_vendor = "apple")
+            && matches!(request, Request::RecvHandles { .. })
+            && !self.quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
+        {
+            return Ok(None);
+        }
+        let Some((target, attempt)) = request.readiness() else { return Ok(None) };
+        let descriptor = target.persist()?;
+        match sys::os::ready_check(descriptor.borrow(), &attempt, None)? {
+            sys::os::Readiness::Ready(None) => {}
+            sys::os::Readiness::Ready(Some(hold)) => {
+                hold.release(descriptor.borrow())?;
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            sys::os::Readiness::Forbidden => return Err(rustix::io::Errno::BADF.into()),
+        }
+        let connect = if let Request::Connect { address, .. } = *request {
+            Some(match address {
+                crate::net::SocketAddress::Ip(address) => PeerAddress::Ip(address),
+                crate::net::SocketAddress::Unix(address) => PeerAddress::Unix(*address),
+            })
+        } else {
+            None
+        };
+        Ok(Some(Work::Peer { descriptor, attempt, connect }))
+    }
+
     /// The descriptor for a raw control (`fcntl(2)`, `ioctl(2)`), or `None`
     /// where the pool does not run it: one that can wait without
     /// [`raw_may_block`](Self::raw_may_block), and any on a borrowed
@@ -1467,6 +1637,23 @@ impl Pool {
 }
 
 fn run_worker_job(cookie: CompletionCookie, work: &Work, local: &sys::os::Local) -> Event {
+    #[cfg(any(target_os = "linux", kqueue))]
+    if let Work::Peer { descriptor, attempt, connect } = work {
+        return match catch_unwind(AssertUnwindSafe(|| {
+            sys::os::wait_peer(
+                descriptor.borrow(),
+                attempt,
+                connect.as_ref().map(PeerAddress::borrow),
+            )
+        })) {
+            Ok(result) => Event::readiness(cookie, result),
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
+
     #[cfg(feature = "crypto")]
     if let Work::Crypto(job) = work {
         return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
@@ -1547,6 +1734,7 @@ impl Driver for Pool {
                 && self.maps())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
             || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
+            || self.supports_wait(kind)
     }
 
     #[expect(
@@ -1554,6 +1742,9 @@ impl Driver for Pool {
         reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        if waiting_kind(request.kind()) {
+            return self.offer(cookie, self.waiting_work(request).transpose());
+        }
         let (target, offset) = match *request {
             #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
@@ -1615,7 +1806,15 @@ impl Driver for Pool {
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
-                let work = copy_work(from, from_offset, to, to_offset, len).transpose();
+                let work = copy_work(
+                    from,
+                    from_offset,
+                    to,
+                    to_offset,
+                    len,
+                    self.quirks.contains(Quirks::COPY_ACROSS_FILESYSTEMS),
+                )
+                .transpose();
                 return self.offer(cookie, work);
             }
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -1694,8 +1893,8 @@ impl Driver for Pool {
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
             }
-            // Transfers on sockets, and waiting for a connection, can block
-            // forever; the pool takes none. Nor a lookup, without Q5.
+            // Peer-dependent operations require the local waiting opt-in.
+            // Lookups have their own gate (Q5).
             // `RawUringCmd` is io_uring's only.
             Request::RawUringCmd { .. }
             | Request::Timeout { .. }
@@ -1725,11 +1924,32 @@ impl Driver for Pool {
                 return Start::Declined;
             }
         };
-        match sys::os::is_disk(target.descriptor) {
-            Ok(true) => {}
+        let may_wait = match sys::os::is_disk(target.descriptor) {
+            Ok(true) => false,
+            Ok(false)
+                if self.may_wait()
+                    && offset.is_none()
+                    && matches!(
+                        request.kind(),
+                        SyscallOpKind::Read
+                            | SyscallOpKind::Write
+                            | SyscallOpKind::Readv
+                            | SyscallOpKind::Writev
+                    ) =>
+            {
+                #[cfg(windows)]
+                if target.registered.is_some_and(|file| file.attachment != sys::Attachment::Plain) {
+                    return Start::Declined;
+                }
+                match sys::os::pool_wait_descriptor(target.descriptor) {
+                    Ok(true) => true,
+                    Ok(false) => return Start::Declined,
+                    Err(error) => return Start::Rejected(error),
+                }
+            }
             Ok(false) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
-        }
+        };
         if let Err(error) = sys::os::pool_position_ok(target.descriptor, offset) {
             return Start::Rejected(error);
         }
@@ -1740,8 +1960,8 @@ impl Driver for Pool {
         let work = match *request {
             #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
-            Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
-            Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
+            Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset, may_wait },
+            Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset, may_wait },
             Request::ReadDirect { buf, offset, .. } => Work::ReadDirect { descriptor, buf, offset },
             Request::WriteDirect { buf, offset, .. } => {
                 Work::WriteDirect { descriptor, buf, offset }
@@ -1752,10 +1972,14 @@ impl Driver for Pool {
             Request::WritevDirect { bufs, offset, .. } => {
                 Work::WritevDirect { descriptor, bufs, offset }
             }
-            Request::Readv { bufs, offset, .. } => Work::Readv { descriptor, bufs, offset },
+            Request::Readv { bufs, offset, .. } => {
+                Work::Readv { descriptor, bufs, offset, may_wait }
+            }
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => return Start::Declined,
-            Request::Writev { bufs, offset, .. } => Work::Writev { descriptor, bufs, offset },
+            Request::Writev { bufs, offset, .. } => {
+                Work::Writev { descriptor, bufs, offset, may_wait }
+            }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]

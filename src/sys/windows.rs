@@ -313,6 +313,23 @@ pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
 }
 
+/// Only proven synchronous pipe handles can wait on a pool worker.
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]
+pub(crate) fn pool_wait_descriptor(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeInfo;
+    // SAFETY: the handle is live and every output is optional.
+    let pipe = unsafe {
+        GetNamedPipeInfo(
+            handle.as_raw_handle(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    Ok(pipe != 0 && is_synchronous(handle.as_raw_handle()) == Some(true))
+}
+
 /// A single Windows child name, in UTF-8 and at most 255 UTF-16 units.
 fn child_name(path: &core::ffi::CStr) -> Result<&str, Error> {
     let invalid = Error::new(ErrorKind::InvalidInput);

@@ -26,8 +26,7 @@ An opt-in tier may follow: `T1` to `T4`, the worst tier among the cell's
 opt-ins, with `?` while that opt-in is planned rather than built. A
 refused cell always has one, an absent cell never. For example, `N T2?`
 on `MemAdvise` is a native route whose planned `DontNeed` opt-ins are T2,
-and `R T1?` on `Recv` for the pool is a route that only a planned T1
-opt-in will open.
+and `R T1` on `Recv` for the Unix pool requires its built T1 waiting opt-in.
 
 Each column is the backend as built for the system named. Native tests exercise
 Linux, macOS, FreeBSD and Windows. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
@@ -50,7 +49,13 @@ macOS and FreeBSD.
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
-descriptors close-on-exec after `recvmsg`.
+descriptors close-on-exec after `recvmsg`. Pool descriptor receipt on
+Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
+Unix peer operations and portable timers, and sequential transfers on
+Unix peer descriptors and synchronous Windows pipes. Windows Winsock
+pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
+and retain native priority; a copying pool send also requires
+`POOL_MAY_WAIT`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -94,10 +99,10 @@ operation's admission and routing as shown in the matrix.
 <!-- matrix:begin -->
 | Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | IOCP | pool (Windows) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | N T1? |
-| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | N T1? |
+| `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 |
+| `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | – | N T1 |
 | `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
@@ -119,42 +124,42 @@ operation's admission and routing as shown in the matrix.
 | `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `LockFile` | N | P | – | – | – | – | – | – | – | – | N | – |
+| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – |
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
-| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | N T1 | R T1? |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | R T1? |
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | N |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `SendMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `RecvMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
+| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
+| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
 | `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | R T1? | R T1? |
-| `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
-| `SendHandles` | – | – | N | N | – | – | N | N | – | – | N T1 | – |
-| `RecvHandles` | – | – | N | N | – | – | R T1 | N | – | – | N T2 | – |
+| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1? |
+| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1? |
+| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N T1 | R T1? |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | N T2 | R T1? |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | N | – |
 | `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – |
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | R T1? | N T1? | – | R T1? |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
-| `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
+| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T1? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | N T2 |
 | `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
-| `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N |
