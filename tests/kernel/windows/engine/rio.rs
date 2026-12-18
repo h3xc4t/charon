@@ -13,8 +13,9 @@ use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
 
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
-    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_FLAG_REGISTERED_IO, WSASocketW, connect,
+    AF_INET, INVALID_SOCKET, IP_PKTINFO, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM,
+    SOCK_STREAM, SOCKADDR, SOCKADDR_IN, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    WSA_FLAG_REGISTERED_IO, WSASocketW, bind, connect, getsockname, listen, setsockopt,
 };
 
 use super::*;
@@ -244,7 +245,7 @@ fn a_full_request_queue_is_busy() {
     with_rio(|engine, slab| {
         let (socket, mut peer) = rio_pair();
         let id = engine.register_for_rio(socket).expect("register").id();
-        for _ in 0..crate::sys::rio::QUEUE_DEPTH {
+        for _ in 0..Config::default().rio_queue_depth {
             let ticket = engine
                 .submit(SyscallOp::Recv {
                     target: id.into(),
@@ -454,4 +455,511 @@ fn register_once_freed<'e>(
             }
         }
     }
+}
+
+/// A flagged IPv4 TCP listener bound to loopback and listening, plus its address.
+fn flagged_listener() -> (OwnedSocket, SocketAddr) {
+    use std::os::windows::io::AsRawSocket as _;
+    let socket = flagged(RIO_FLAGS);
+    let raw = usize::try_from(socket.as_raw_socket()).expect("fits");
+    let mut addr = SOCKADDR_IN { sin_family: AF_INET, sin_port: 0, ..Default::default() };
+    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut len = i32::try_from(size_of::<SOCKADDR_IN>()).expect("fits");
+    // SAFETY: `socket` is live and `addr` is valid for `len`.
+    assert_eq!(unsafe { bind(raw, (&raw const addr).cast::<SOCKADDR>(), len) }, 0, "bind");
+    // SAFETY: `socket` is bound; `addr` is writable for `len`.
+    assert_eq!(unsafe { getsockname(raw, (&raw mut addr).cast::<SOCKADDR>(), &raw mut len) }, 0);
+    // SAFETY: `socket` is bound.
+    assert_eq!(unsafe { listen(raw, 8) }, 0, "listen");
+    let local = SocketAddr::from(([127, 0, 0, 1], u16::from_be(addr.sin_port)));
+    (socket, local)
+}
+
+/// A flagged IPv4 UDP socket bound to loopback, plus its local address.
+fn flagged_udp() -> (OwnedSocket, SocketAddr) {
+    use std::os::windows::io::AsRawSocket as _;
+    drop(TcpListener::bind("127.0.0.1:0").expect("winsock"));
+    // SAFETY: a new UDP socket this function owns.
+    let raw = unsafe {
+        WSASocketW(i32::from(AF_INET), SOCK_DGRAM, IPPROTO_UDP, core::ptr::null(), 0, RIO_FLAGS)
+    };
+    assert_ne!(raw, INVALID_SOCKET, "WSASocketW udp");
+    // SAFETY: `raw` is a new socket nothing else owns.
+    let socket = unsafe { OwnedSocket::from_raw_socket(u64::try_from(raw).expect("fits")) };
+    let raw_usize = usize::try_from(socket.as_raw_socket()).expect("fits");
+    let mut addr = SOCKADDR_IN { sin_family: AF_INET, sin_port: 0, ..Default::default() };
+    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut len = i32::try_from(size_of::<SOCKADDR_IN>()).expect("fits");
+    // SAFETY: `socket` is live and `addr` is valid for `len`.
+    assert_eq!(unsafe { bind(raw_usize, (&raw const addr).cast::<SOCKADDR>(), len) }, 0, "bind");
+    // SAFETY: `socket` is bound and `addr` is writable.
+    let rc = unsafe { getsockname(raw_usize, (&raw mut addr).cast::<SOCKADDR>(), &raw mut len) };
+    assert_eq!(rc, 0);
+    let one: i32 = 1;
+    // SAFETY: enables IP_PKTINFO on this live IPv4 UDP socket.
+    let rc = unsafe { setsockopt(raw_usize, IPPROTO_IP, IP_PKTINFO, (&raw const one).cast(), 4) };
+    assert_eq!(rc, 0);
+    let local = SocketAddr::from(([127, 0, 0, 1], u16::from_be(addr.sin_port)));
+    (socket, local)
+}
+
+#[test]
+fn accept_on_flagged_listener_hands_back_rio_ready_socket() {
+    with_rio(|engine, slab| {
+        let (listener, addr) = flagged_listener();
+        let lid = engine.register(listener).expect("register flagged listener").id();
+        let _accept =
+            engine.submit(SyscallOp::Accept { target: lid.into(), setup: None }).expect("accept");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::Accept(Some(accepted)) = done.done else { panic!("expected Accept") };
+        let id = engine.register_for_rio(accepted).expect("register accepted for rio").id();
+        let ticket = engine
+            .submit(SyscallOp::Send { target: id.into(), buf: slice(slab, b"ferry") })
+            .expect("send");
+        assert!(on_rio(engine, &ticket));
+        assert_eq!(peer_reads(&mut client, 5), b"ferry");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+        engine.unregister_rio(id).expect("unregister");
+
+        // An unflagged listener still hands back an ordinary IOCP socket.
+        let plain_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let plain_addr = plain_listener.local_addr().expect("addr");
+        let plain_lid = engine.register(plain_listener).expect("register plain").id();
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: plain_lid.into(), setup: None })
+            .expect("accept plain");
+        let _client2 = TcpStream::connect(plain_addr).expect("connect plain");
+        let Done::Accept(Some(plain_accepted)) = only(engine).done else {
+            panic!("expected Accept");
+        };
+        let (err, _back) = engine.register_for_rio(plain_accepted).expect_err("unflagged");
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    });
+}
+
+#[test]
+fn configurable_queue_depth_controls_request_and_completion_limits() {
+    let invalid = config(RIO).with_rio_queue_depth(0);
+    assert_eq!(
+        Engine::<Heap>::scope(&PCB, &invalid, |_| ()).expect_err("zero depth").kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let slab = new_slab();
+    let cfg = config(RIO).with_capacity(8).with_rio_queue_depth(2);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        engine.register_slab(&slab).expect("register slab");
+        // CQ size is 16; depth 2 reserves 4 entries per socket -> 4 sockets fit.
+        let mut pairs = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let (sock, peer) = rio_pair();
+            let id = engine.register_for_rio(sock).expect("register within depth").id();
+            ids.push(id);
+            pairs.push(peer);
+        }
+        let (fifth, _peer5) = rio_pair();
+        let (err, _back) = engine.register_for_rio(fifth).expect_err("CQ full");
+        assert_eq!(err.kind(), ErrorKind::Busy);
+
+        // Request queue depth is 2: 2 receives succeed, 3rd is Busy.
+        for _ in 0..2 {
+            let ticket = engine
+                .submit(SyscallOp::Recv {
+                    target: ids[0].into(),
+                    buf: IoBuf::new(slab.take().expect("granule")),
+                })
+                .expect("recv");
+            assert!(on_rio(engine, &ticket));
+        }
+        let rejected = engine
+            .submit(SyscallOp::Recv {
+                target: ids[0].into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+            })
+            .expect_err("rq depth 2 full");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn disjoint_slices_and_separate_registrations_enforce_send_exclusion() {
+    let (slab_a, slab_b) = (new_slab(), new_slab());
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(RIO), |engine| {
+        engine.register_slab(&slab_a).expect("slab_a");
+        engine.register_slab(&slab_b).expect("slab_b");
+        let (socket, mut peer) = rio_pair();
+        let id = engine.register_for_rio(socket).expect("register").id();
+
+        // Two concurrent receives on disjoint slices of one registration succeed.
+        let r1 = engine
+            .submit(SyscallOp::Recv {
+                target: id.into(),
+                buf: IoBuf::new(slab_a.take().expect("granule")),
+            })
+            .expect("recv 1");
+        let r2 = engine
+            .submit(SyscallOp::Recv {
+                target: id.into(),
+                buf: IoBuf::new(slab_a.take().expect("granule")),
+            })
+            .expect("recv 2");
+        assert!(on_rio(engine, &r1) && on_rio(engine, &r2));
+
+        // While receives are on slab_a, a send on separate slab_b succeeds concurrently!
+        let s_other = engine
+            .submit(SyscallOp::Send { target: id.into(), buf: slice(&slab_b, b"coin") })
+            .expect("send on separate slab");
+        assert!(on_rio(engine, &s_other));
+        assert_eq!(peer_reads(&mut peer, 4), b"coin");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+
+        // Finish the two receives.
+        peer.write_all(b"ab").expect("peer write");
+        let mut got = 0;
+        while got < 2 {
+            let TerminalOutcome::Completed(n) = only(engine).outcome else { panic!("recv failed") };
+            got += n;
+        }
+        // Drain any remaining receive by shutting down peer write side.
+        if engine.in_flight() > 0 {
+            peer.shutdown(std::net::Shutdown::Write).expect("shutdown");
+            while engine.wait().expect("wait").is_some() {}
+        }
+
+        // Now test: while a send is in flight on slab_a, a receive on a disjoint
+        // slice of slab_a is refused with Busy (and ownership preserved).
+        let (socket2, mut peer2) = rio_pair();
+        let id2 = engine.register_for_rio(socket2).expect("register 2").id();
+        let send = engine
+            .submit(SyscallOp::Send { target: id2.into(), buf: slice(&slab_a, b"obol") })
+            .expect("send");
+        assert!(on_rio(engine, &send));
+        let rejected = engine
+            .submit(SyscallOp::Recv {
+                target: id2.into(),
+                buf: IoBuf::new(slab_a.take().expect("granule")),
+            })
+            .expect_err("receive on slab with send in flight");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(peer_reads(&mut peer2, 4), b"obol");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+    })
+    .expect("engine");
+}
+
+#[test]
+fn rio_udp_send_msg_and_recv_msg_with_control() {
+    use crate::net::{ReceiveControl, ReceivedControl, SendPacketInfo, SendSegmentation};
+    use core::net::{IpAddr, Ipv4Addr};
+
+    let (slab_tx, slab_rx) = (new_slab(), new_slab());
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(RIO), |engine| {
+        assert!(!engine.supports(SyscallOpKind::RecvZeroCopy));
+        engine.register_slab(&slab_tx).expect("slab_tx");
+        engine.register_slab(&slab_rx).expect("slab_rx");
+        let (tx_sock, tx_addr) = flagged_udp();
+        let (rx_sock, rx_addr) = flagged_udp();
+        let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
+        let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
+
+        let mut rbufs = heapless::Vec::new();
+        rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
+        let r_ticket = engine
+            .submit(SyscallOp::RecvMsg {
+                target: rx_id.into(),
+                bufs: rbufs,
+                control: ReceiveControl::PacketInfo,
+            })
+            .expect("recv_msg");
+        assert!(on_rio(engine, &r_ticket));
+
+        let mut sbufs = heapless::Vec::new();
+        sbufs.push(slice(&slab_tx, b"drachma")).expect("push");
+        let s_ticket = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: sbufs,
+                destination: Some(rx_addr),
+                packet_info: Some(SendPacketInfo {
+                    source: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    interface: None,
+                }),
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect("send_msg");
+        assert!(on_rio(engine, &s_ticket));
+
+        let (mut saw_send, mut saw_recv) = (false, false);
+        while !(saw_send && saw_recv) {
+            let done = only(engine);
+            if let Done::SendMsg(_) = done.done {
+                assert_eq!(done.outcome, TerminalOutcome::Completed(7));
+                saw_send = true;
+            } else if let Done::RecvMsg { bufs, message } = done.done {
+                let message = message.expect("received message");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(7));
+                assert_eq!(bufs[0].as_slice(), b"drachma");
+                assert_eq!(message.source, Some(tx_addr));
+                assert!(!message.payload_truncated);
+                assert!(
+                    matches!(
+                        message.control,
+                        ReceivedControl::Complete(Some(info))
+                            if info.destination == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    ),
+                    "expected IPv4 packet info, got {:?}",
+                    message.control
+                );
+                saw_recv = true;
+            } else {
+                panic!("unexpected completion: {:?}", done.done);
+            }
+        }
+    })
+    .expect("engine");
+}
+
+#[test]
+fn rio_udp_empty_and_truncated_datagrams() {
+    use crate::net::{ReceiveControl, SendSegmentation};
+
+    let slab_tx = new_slab();
+    let slab_rx =
+        Slab::new(GranuleOrder::new(6).expect("order"), 8, PageSize::Base).expect("small slab");
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(RIO), |engine| {
+        engine.register_slab(&slab_tx).expect("slab_tx");
+        engine.register_slab(&slab_rx).expect("slab_rx");
+        let (tx_sock, _tx_addr) = flagged_udp();
+        let (rx_sock, rx_addr) = flagged_udp();
+        let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
+        let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
+
+        let mut rbufs = heapless::Vec::new();
+        rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
+        let _r = engine
+            .submit(SyscallOp::RecvMsg {
+                target: rx_id.into(),
+                bufs: rbufs,
+                control: ReceiveControl::Ignore,
+            })
+            .expect("recv empty");
+        let _s = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: heapless::Vec::new(),
+                destination: Some(rx_addr),
+                packet_info: None,
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect("send empty");
+        for _ in 0..2 {
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+
+        let mut rbufs = heapless::Vec::new();
+        rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
+        let _r = engine
+            .submit(SyscallOp::RecvMsg {
+                target: rx_id.into(),
+                bufs: rbufs,
+                control: ReceiveControl::Ignore,
+            })
+            .expect("recv trunc");
+        let payload = [b'Z'; 80];
+        let mut sbufs = heapless::Vec::new();
+        sbufs.push(slice(&slab_tx, &payload)).expect("push");
+        let _s = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: sbufs,
+                destination: Some(rx_addr),
+                packet_info: None,
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect("send trunc");
+        let mut got_trunc = false;
+        for _ in 0..2 {
+            let done = only(engine);
+            if let Done::RecvMsg { bufs, message } = done.done {
+                let message = message.expect("received message");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(64));
+                assert_eq!(bufs[0].as_slice(), &[b'Z'; 64]);
+                assert!(message.payload_truncated);
+                got_trunc = true;
+            }
+        }
+        assert!(got_trunc);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn rio_udp_refuses_invalid_and_unsupported_requests() {
+    use crate::net::{RecvZeroCopyMode, SendPacketInfo, SendSegmentation};
+    use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+    let (slab_tx, slab_rx, unregistered) = (new_slab(), new_slab(), new_slab());
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(RIO), |engine| {
+        engine.register_slab(&slab_tx).expect("slab_tx");
+        engine.register_slab(&slab_rx).expect("slab_rx");
+        let (tx_sock, _tx_addr) = flagged_udp();
+        let (rx_sock, rx_addr) = flagged_udp();
+        let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
+        let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
+
+        let mut bad_dest = heapless::Vec::new();
+        bad_dest.push(slice(&slab_tx, b"x")).expect("push");
+        let err = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: bad_dest,
+                destination: Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9)),
+                packet_info: None,
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect_err("v6 dest on v4 socket");
+        assert_eq!(err.error.kind(), ErrorKind::InvalidInput);
+
+        let mut bad_pkt = heapless::Vec::new();
+        bad_pkt.push(slice(&slab_tx, b"x")).expect("push");
+        let err = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: bad_pkt,
+                destination: Some(rx_addr),
+                packet_info: Some(SendPacketInfo {
+                    source: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    interface: None,
+                }),
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect_err("v6 pktinfo on v4 socket");
+        assert_eq!(err.error.kind(), ErrorKind::InvalidInput);
+
+        let mut multi = heapless::Vec::new();
+        multi.push(slice(&slab_tx, b"a")).expect("push");
+        multi.push(slice(&slab_tx, b"b")).expect("push");
+        let err = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: multi,
+                destination: Some(rx_addr),
+                packet_info: None,
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect_err("multi-slice RIO send");
+        assert_eq!(err.error.kind(), ErrorKind::Unsupported);
+
+        let mut unreg = heapless::Vec::new();
+        unreg.push(slice(&unregistered, b"u")).expect("push");
+        let err = engine
+            .submit(SyscallOp::SendMsg {
+                target: tx_id.into(),
+                bufs: unreg,
+                destination: Some(rx_addr),
+                packet_info: None,
+                segmentation: SendSegmentation::Socket,
+                transmit_time: None,
+            })
+            .expect_err("unregistered slab");
+        assert_eq!(err.error.kind(), ErrorKind::Unsupported);
+
+        let err = engine
+            .submit(SyscallOp::RecvZeroCopy {
+                target: rx_id.into(),
+                buf: IoBuf::new(slab_rx.take().expect("rx")),
+                mode: RecvZeroCopyMode::WinRio,
+            })
+            .expect_err("WinRio does not advertise RecvZeroCopy");
+        assert_eq!(err.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn rio_udp_queue_saturation_cancel_and_teardown() {
+    use crate::net::ReceiveControl;
+
+    let slab = new_slab();
+    let cfg = config(RIO).with_rio_queue_depth(2);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        engine.register_slab(&slab).expect("slab");
+        let (rx_sock, _rx_addr) = flagged_udp();
+        let rx_id = engine.register_for_rio(rx_sock).expect("register udp").id();
+
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            let mut bufs = heapless::Vec::new();
+            bufs.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
+            let ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: rx_id.into(),
+                    bufs,
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("recv_msg");
+            assert!(on_rio(engine, &ticket));
+            tickets.push(ticket);
+        }
+        // 3rd exceeds queue depth 2 -> Busy.
+        let mut extra = heapless::Vec::new();
+        extra.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: rx_id.into(),
+                bufs: extra,
+                control: ReceiveControl::Ignore,
+            })
+            .expect_err("udp queue full");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+
+        // Cancel first closes socket, cancels 1st and fails 2nd.
+        let first = tickets.remove(0);
+        let canceling = engine.cancel(first);
+        let mut outcomes = [None, None];
+        for _ in 0..2 {
+            let done = only(engine);
+            let idx = usize::from(done.cookie != canceling.cookie());
+            assert!(outcomes[idx].replace(done.outcome).is_none());
+        }
+        assert!(matches!(outcomes[0], Some(TerminalOutcome::Canceled(_))), "{outcomes:?}");
+        // Closing a UDP RIO socket aborts pending `RIOReceiveEx` with
+        // `WSA_OPERATION_ABORTED` (`Canceled`), unlike TCP's `WSAECONNABORTED`.
+        assert!(
+            matches!(
+                outcomes[1],
+                Some(TerminalOutcome::Canceled(_) | TerminalOutcome::Failed { .. })
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            engine.unregister_rio(rx_id).expect_err("stale").kind(),
+            ErrorKind::BadDescriptor
+        );
+
+        // Pending UDP receive at teardown drains cleanly.
+        let (rx2, _addr2) = flagged_udp();
+        let rx2_id = engine.register_for_rio(rx2).expect("register udp 2").id();
+        let mut bufs = heapless::Vec::new();
+        bufs.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
+        let _pending = engine
+            .submit(SyscallOp::RecvMsg {
+                target: rx2_id.into(),
+                bufs,
+                control: ReceiveControl::Ignore,
+            })
+            .expect("pending teardown recv_msg");
+    })
+    .expect("engine");
 }

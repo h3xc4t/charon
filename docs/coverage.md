@@ -232,16 +232,23 @@ whose IoRing probe fails keep the IOCP routes. Native runs cover Windows
 Server 2025 (build 26100, IoRing version 4) and Windows 11 ARM64 (build
 26200, IoRing version 4).
 
-Windows Registered I/O is a secondary beside the IOCP primary, for TCP
-sockets created with `WSA_FLAG_REGISTERED_IO` and registered with
-`Engine::register_for_rio`. `WinRio` runs `Send` and `Recv` whose
-buffers lie in a slab registered with `Engine::register_slab`. Such a
-socket refuses ordinary transfers, so the engine routes its `Connect`,
-`Shutdown`, `SetOption` and `Bind` to IOCP and `Inline` and refuses every
-other kind, `RecvMultishot` and receive streams included, before any
-syscall. RIO cannot cancel a request, so cancelling closes the socket
-([RIO](quirks.md#windows-rio)). Other sockets keep the IOCP routes.
-Native runs cover Windows Server 2025 (build 26100).
+Windows Registered I/O is a secondary beside the IOCP primary, for IPv4 and
+IPv6 TCP stream and UDP datagram sockets created with `WSA_FLAG_REGISTERED_IO`
+and registered with `Engine::register_for_rio`. `Accept` on a flagged TCP
+listener accepts into a flagged socket ready for `register_for_rio`. `WinRio`
+runs `Send`, `Recv`, `SendMsg` (`RIOSendEx`) and `RecvMsg` (`RIOReceiveEx`,
+single payload slice with driver-registered message metadata buffers) whose
+payload buffers lie in a slab registered with `Engine::register_slab`.
+`Config::rio_queue_depth` sets each socket's per-direction request-queue depth.
+`WinRio` does not advertise `RecvZeroCopy` because Winsock/AFD copies from
+NDIS buffers into the registered user buffer rather than guaranteeing NIC-to-user
+zero-copy receive (P10). Such a socket refuses ordinary transfers, so the engine
+routes its `Connect`, `Shutdown`, `SetOption` and `Bind` to IOCP and `Inline`
+and refuses every other kind, `RecvMultishot` and receive streams included,
+before any syscall. RIO cannot cancel a request, so cancelling closes the
+socket ([RIO](quirks.md#windows-rio)). Other sockets keep the IOCP routes.
+Native runs cover Windows Server 2025 (build 26100) and Windows 11 ARM64
+(build 26200).
 
 Both secondaries run in one engine with IOCP. Neither takes a descriptor
 by default: a file opts in with `register_for_ioring` and a socket with
@@ -406,9 +413,9 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | Function | Disposition |
 |---|---|
 | `RIOReceive` | `Recv` |
-| `RIOReceiveEx` | Planned `RecvMsg` route |
+| `RIOReceiveEx` | `RecvMsg` |
 | `RIOSend` | `Send` |
-| `RIOSendEx` | Planned `SendMsg` route |
+| `RIOSendEx` | `SendMsg` |
 | `RIOCloseCompletionQueue` | Internal queue management |
 | `RIOCreateCompletionQueue` | Internal queue management |
 | `RIOCreateRequestQueue` | Internal queue management |

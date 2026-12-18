@@ -1491,11 +1491,37 @@ pub(crate) fn new_socket(
     domain: crate::op::SocketDomain,
     kind: crate::op::SocketType,
 ) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
+    use windows_sys::Win32::Networking::WinSock::{
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    };
+    new_socket_with_flags(domain, kind, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)
+}
+
+/// A socket of `domain` and `kind` flagged for Windows Registered I/O
+/// (`WSA_FLAG_REGISTERED_IO`), for `AcceptEx` on a flagged listener.
+pub(crate) fn new_rio_socket(
+    domain: crate::op::SocketDomain,
+    kind: crate::op::SocketType,
+) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
+    use windows_sys::Win32::Networking::WinSock::{
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_FLAG_REGISTERED_IO,
+    };
+    new_socket_with_flags(
+        domain,
+        kind,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+    )
+}
+
+fn new_socket_with_flags(
+    domain: crate::op::SocketDomain,
+    kind: crate::op::SocketType,
+    flags: u32,
+) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
     use crate::op::{SocketDomain, SocketType};
     use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM,
-        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSASocketW,
+        AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSASocketW,
     };
     // Windows `AF_UNIX` takes no protocol and has only stream sockets.
     let (family, protocol) = match (domain, kind) {
@@ -1505,21 +1531,25 @@ pub(crate) fn new_socket(
         (_, SocketType::Datagram) => return None,
     };
     // SAFETY: no protocol info is passed; the arguments are plain values.
-    let raw = unsafe {
-        WSASocketW(
-            family.into(),
-            SOCK_STREAM,
-            protocol,
-            ptr::null(),
-            0,
-            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-        )
-    };
+    let raw = unsafe { WSASocketW(family.into(), SOCK_STREAM, protocol, ptr::null(), 0, flags) };
     if raw == INVALID_SOCKET {
         return Some(Err(wsa_error()));
     }
     // SAFETY: `WSASocketW` returned a new socket that nothing else owns.
     Some(Ok(unsafe { OwnedSocket::from_raw_socket(crate::num::u64_from_usize(raw)) }))
+}
+
+/// Whether a listening IP TCP socket was created with
+/// `WSA_FLAG_REGISTERED_IO`. On a listening socket, a zero-byte `MSG_PEEK`
+/// `recv` never blocks or mutates state: Winsock rejects an unflagged
+/// listener with `WSAENOTCONN` and a flagged one with `WSAENOTSOCK`.
+pub(crate) fn is_rio_flagged_listener(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{MSG_PEEK, WSAENOTSOCK, WSAGetLastError, recv};
+    let mut byte = 0_u8;
+    // SAFETY: `handle` is a live listening socket; zero-byte peek reads nothing.
+    let code = unsafe { recv(handle.as_raw_handle().addr(), (&raw mut byte).cast(), 0, MSG_PEEK) };
+    // SAFETY: reads Winsock's thread-local last error.
+    code < 0 && unsafe { WSAGetLastError() } == WSAENOTSOCK
 }
 
 /// Winsock's last error on this thread.
@@ -1612,7 +1642,7 @@ fn socket_protocol(
 }
 
 /// A socket address in Winsock's layout, and its length.
-fn sockaddr(address: core::net::SocketAddr) -> (SOCKADDR_INET, i32) {
+pub(crate) fn sockaddr(address: core::net::SocketAddr) -> (SOCKADDR_INET, i32) {
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
         SOCKADDR_IN6_0,

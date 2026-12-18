@@ -42,6 +42,9 @@ const VALUE_SPACE: usize = (HEADER + size_of::<i32>()).next_multiple_of(ALIGN);
 /// every receive supplies it, so the segment size of a coalesced receive
 /// is never lost. A send writes the first two records.
 const CONTROL_SPACE: usize = V6_SPACE + SEGMENT_SPACE + 2 * VALUE_SPACE;
+/// RIO `pControlContext` prefixes the `CMSGHDR` records with a `usize` total
+/// byte length (including the prefix itself).
+pub(crate) const RIO_CONTROL_SPACE: usize = size_of::<usize>() + CONTROL_SPACE;
 const LEVEL: usize = offset_of!(CMSGHDR, cmsg_level);
 const KIND: usize = offset_of!(CMSGHDR, cmsg_type);
 const I32_BYTES: usize = size_of::<i32>();
@@ -65,6 +68,59 @@ const _: () = {
     assert!(HEADER.is_multiple_of(ALIGN));
     assert!(size_of::<IN_PKTINFO>() == 8 && size_of::<IN6_PKTINFO>() == 20);
 };
+
+/// `usize`-aligned buffer for RIO `pControlContext` (`[total_len: usize, cmsg...]`).
+#[repr(C)]
+pub(crate) struct RioControl {
+    alignment: [usize; 0],
+    bytes: [u8; RIO_CONTROL_SPACE],
+}
+
+impl Default for RioControl {
+    fn default() -> Self {
+        Self { alignment: [], bytes: [0; RIO_CONTROL_SPACE] }
+    }
+}
+
+const _: () = {
+    assert!(offset_of!(RioControl, bytes) == 0);
+    assert!(align_of::<RioControl>() >= align_of::<CMSGHDR>());
+};
+
+impl RioControl {
+    /// Encodes `message`'s control records with the RIO length prefix,
+    /// returning the total byte length (`0` when no records are needed).
+    pub(crate) fn encode_send(&mut self, message: &SendMsg) -> Option<usize> {
+        let mut control = Control::default();
+        let used = control.send(message)?;
+        if used == 0 {
+            return Some(0);
+        }
+        let prefix = size_of::<usize>();
+        let total = prefix.checked_add(used)?;
+        self.bytes.get_mut(..prefix)?.copy_from_slice(&total.to_ne_bytes());
+        self.bytes.get_mut(prefix..total)?.copy_from_slice(control.bytes.get(..used)?);
+        Some(total)
+    }
+
+    /// Decodes a `RIOReceiveEx` control buffer written into `self`.
+    pub(in crate::sys) fn decode_received(&self, truncated: bool) -> crate::sys::control::Decoded {
+        let prefix = size_of::<usize>();
+        let Some(head) = self.bytes.first_chunk::<{ size_of::<usize>() }>() else {
+            return (ReceivedControl::Malformed, ReceivedSegments::Unknown, Values::default());
+        };
+        let total = usize::from_ne_bytes(*head);
+        if total == 0 {
+            return crate::sys::control::decode(&[], truncated, true, record);
+        }
+        if total < prefix || (total > RIO_CONTROL_SPACE && !truncated) {
+            return (ReceivedControl::Malformed, ReceivedSegments::Unknown, Values::default());
+        }
+        let end = total.min(RIO_CONTROL_SPACE);
+        let payload = self.bytes.get(prefix..end).unwrap_or(&[]);
+        crate::sys::control::decode(payload, truncated, true, record)
+    }
+}
 
 impl Control {
     /// Writes a send's records and returns the bytes they occupy.
@@ -352,6 +408,20 @@ impl Room {
             },
         ))
     }
+}
+
+/// Decodes a `SOCKADDR_INET` written by `RIOReceiveEx`, where the address
+/// family selects the active union member.
+pub(crate) fn source_inet(address: SOCKADDR_INET) -> Option<SocketAddr> {
+    // SAFETY: the whole room was initialized. The first integer is common
+    // to both sockaddr variants.
+    let family = unsafe { address.si_family };
+    let len = match family {
+        AF_INET => i32::try_from(size_of::<SOCKADDR_IN>()).ok()?,
+        AF_INET6 => i32::try_from(size_of::<SOCKADDR_IN6>()).ok()?,
+        _ => return None,
+    };
+    source(address, len)
 }
 
 fn source(address: SOCKADDR_INET, len: i32) -> Option<SocketAddr> {

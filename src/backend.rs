@@ -308,7 +308,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::SetOption => B::INLINE,
         K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
-        K::SendMsg | K::RecvMsg => NET,
+        K::SendMsg | K::RecvMsg => NET.union(B::WIN_RIO),
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets

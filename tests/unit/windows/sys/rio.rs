@@ -27,3 +27,58 @@ fn a_send_reserves_the_whole_registration() {
     *buffer.count(Op::Send) += 1;
     assert!(!buffer.admits(Op::Send) && !buffer.admits(Op::Recv));
 }
+
+#[test]
+fn recv_msg_completion_handles_truncation_malformed_address_and_control() {
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // Valid IPv4 source + truncated payload via WSAEMSGSIZE + MSG_TRUNC.
+    let mut meta = RecvMeta::default();
+    let expected_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4242);
+    meta.address = super::super::windows::sockaddr(expected_addr).0;
+    meta.flags = MSG_TRUNC;
+    let (res, msg) = recv_msg_completion(WSAEMSGSIZE, 16, 4, false, &meta, true);
+    assert_eq!(res, Ok(4));
+    let msg = msg.expect("message");
+    assert_eq!(msg.source, Some(expected_addr));
+    assert!(msg.payload_truncated);
+    assert_eq!(msg.control, ReceivedControl::Complete(None));
+
+    // Malformed address family decodes to `source == None`.
+    let mut bad_addr = RecvMeta::default();
+    bad_addr.address.si_family = 0xFFFF;
+    let (res, msg) = recv_msg_completion(0, 2, 8, false, &bad_addr, false);
+    assert_eq!(res, Ok(2));
+    let msg = msg.expect("message");
+    assert_eq!(msg.source, None);
+    assert_eq!(msg.control, ReceivedControl::NotRequested);
+
+    // Malformed control prefix (total < size_of::<usize>()) reports Malformed.
+    let mut bad_ctrl = RecvMeta::default();
+    // SAFETY: `RioControl` is a plain byte array prefixed by `usize`.
+    let ctrl_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&raw mut bad_ctrl.control).cast::<u8>(),
+            message::RIO_CONTROL_SPACE,
+        )
+    };
+    ctrl_bytes[..size_of::<usize>()].copy_from_slice(&1_usize.to_ne_bytes());
+    let (res, msg) = recv_msg_completion(0, 4, 8, false, &bad_ctrl, true);
+    assert_eq!(res, Ok(4));
+    let msg = msg.expect("message");
+    assert_eq!(msg.control, ReceivedControl::Malformed);
+    assert_eq!(msg.segments, crate::net::ReceivedSegments::Unknown);
+
+    // Control truncation (`MSG_CTRUNC`) reports Truncated.
+    let trunc_ctrl = RecvMeta { flags: MSG_CTRUNC, ..Default::default() };
+    let (res, msg) = recv_msg_completion(0, 4, 8, false, &trunc_ctrl, true);
+    assert_eq!(res, Ok(4));
+    let msg = msg.expect("message");
+    assert_eq!(msg.control, ReceivedControl::Truncated(None));
+
+    // Cancellation maps abort status to Canceled with no message.
+    let aborted = windows_sys::Win32::Networking::WinSock::WSAECONNABORTED;
+    let (res, msg) = recv_msg_completion(aborted, 0, 8, true, &RecvMeta::default(), true);
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Canceled);
+    assert!(msg.is_none());
+}

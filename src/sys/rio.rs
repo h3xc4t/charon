@@ -1,4 +1,5 @@
-//! Windows Registered I/O (RIO) for `Send` and `Recv` on TCP sockets
+//! Windows Registered I/O (RIO) for `Send` and `Recv` on TCP sockets and
+//! `SendMsg` / `RecvMsg` (plus connected `Send` / `Recv`) on UDP sockets
 //! registered with [`Engine::register_for_rio`](crate::Engine::register_for_rio).
 //!
 //! A socket created with `WSA_FLAG_REGISTERED_IO` refuses ordinary
@@ -19,39 +20,50 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
+use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, INVALID_SOCKET, IPPROTO_TCP, RIO_BUF, RIO_BUFFERID, RIO_CORRUPT_CQ, RIO_CQ,
-    RIO_EXTENSION_FUNCTION_TABLE, RIO_IOCP_COMPLETION, RIO_MAX_CQ_SIZE,
+    AF_INET, INVALID_SOCKET, IPPROTO_TCP, MSG_CTRUNC, MSG_TRUNC, RIO_BUF, RIO_BUFFERID,
+    RIO_CORRUPT_CQ, RIO_CQ, RIO_EXTENSION_FUNCTION_TABLE, RIO_IOCP_COMPLETION, RIO_MAX_CQ_SIZE,
     RIO_NOTIFICATION_COMPLETION, RIO_NOTIFICATION_COMPLETION_0, RIO_NOTIFICATION_COMPLETION_0_1,
-    RIO_RQ, RIORESULT, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, SOCK_STREAM, SOCKET,
-    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_FLAG_REGISTERED_IO, WSAEALREADY,
-    WSAENOBUFS, WSAGetLastError, WSAID_MULTIPLE_RIO, WSAIoctl, WSASocketW, closesocket,
+    RIO_RQ, RIORESULT, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, SOCK_STREAM, SOCKADDR_INET,
+    SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_FLAG_REGISTERED_IO, WSAEALREADY,
+    WSAEMSGSIZE, WSAENOBUFS, WSAGetLastError, WSAID_MULTIPLE_RIO, WSAIoctl, WSASocketW,
+    closesocket,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-use super::{Attachment, Driver as DriverTrait, Event, RawBuf, Request, Start, Wait};
+use super::windows::message::{self, RioControl};
+use super::{
+    Attachment, Driver as DriverTrait, Event, RawBuf, RecvMsg, Request, SendMsg, Start, Target,
+    Wait,
+};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
+use crate::net::{ReceiveControl, ReceivedControl, ReceivedMessage};
 use crate::op::{OwnedDescriptor, SyscallOpKind};
+use crate::resource::ResourceKind;
 use crate::slots::BySlot;
 
 /// `RIO_INVALID_BUFFERID` from `mswsockdef.h`; `windows-sys` omits it.
 const INVALID_BUFFERID: RIO_BUFFERID = 0xFFFF_FFFF;
-/// Receives and sends each request queue may hold at once. Each socket
-/// reserves twice this in the completion queue when registered.
-// shortcut: a fixed depth per socket, upgrade to a `Config` field when a
-// caller needs deeper per-socket pipelines.
-pub(crate) const QUEUE_DEPTH: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Send,
     Recv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    Stream,
+    SendMsg,
+    RecvMsg { wants_control: bool },
 }
 
 /// A slab registered with `RIORegisterBuffer`, and what is outstanding on it.
@@ -82,16 +94,102 @@ impl Buffer {
     }
 }
 
+/// Per-slot registered metadata for `RIOSendEx` (separate registration from
+/// receives so concurrent sends and receives never share a `RIO_BUFFERID`).
+#[repr(C)]
+#[derive(Default)]
+struct SendMeta {
+    control: RioControl,
+    address: SOCKADDR_INET,
+}
+
+/// Per-slot registered metadata for `RIOReceiveEx`.
+#[repr(C)]
+#[derive(Default)]
+struct RecvMeta {
+    control: RioControl,
+    address: SOCKADDR_INET,
+    flags: u32,
+}
+
+/// Driver-owned per-slot array registered once with `RIORegisterBuffer`.
+/// Kept as a raw pointer so no `Box` asserts uniqueness while the kernel
+/// reads or writes an active slot.
+struct RegisteredMeta<T> {
+    ptr: NonNull<T>,
+    len: usize,
+    id: RIO_BUFFERID,
+}
+
+impl<T: Default> RegisteredMeta<T> {
+    fn new(
+        capacity: usize,
+        register: unsafe extern "system" fn(*const u8, u32) -> RIO_BUFFERID,
+    ) -> Result<Self, Error> {
+        let byte_len = capacity
+            .checked_mul(size_of::<T>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let mut items = crate::fallible::vec(capacity)?;
+        for _ in 0..capacity {
+            items.push(T::default());
+        }
+        let raw = Box::into_raw(items.into_boxed_slice()).cast::<T>();
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(Error::new(ErrorKind::Other));
+        };
+        // SAFETY: `ptr` owns `capacity` initialized `T` values (`byte_len`
+        // bytes) and stays allocated until `destroy` deregisters `id`.
+        let id = unsafe { register(ptr.as_ptr().cast(), byte_len) };
+        if id == INVALID_BUFFERID {
+            let error = last_wsa_error();
+            // SAFETY: registration failed, so nothing else holds `ptr`.
+            drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), capacity)) });
+            return Err(error);
+        }
+        Ok(Self { ptr, len: capacity, id })
+    }
+
+    fn slot_ptr(&self, slot: usize) -> Option<*mut T> {
+        (slot < self.len).then(|| self.ptr.as_ptr().wrapping_add(slot))
+    }
+
+    fn field_buf(&self, slot: usize, field_offset: usize, field_len: u32) -> Option<RIO_BUF> {
+        if slot >= self.len {
+            return None;
+        }
+        let offset = slot
+            .checked_mul(size_of::<T>())?
+            .checked_add(field_offset)
+            .and_then(|off| u32::try_from(off).ok())?;
+        Some(RIO_BUF { BufferId: self.id, Offset: offset, Length: field_len })
+    }
+
+    /// # Safety
+    ///
+    /// No in-flight RIO request references this buffer registration.
+    unsafe fn destroy(self, deregister: Option<unsafe extern "system" fn(RIO_BUFFERID)>) {
+        if let Some(deregister) = deregister {
+            // SAFETY: caller guarantees no in-flight request uses `self.id`.
+            unsafe { deregister(self.id) };
+        }
+        // SAFETY: allocated by `Box::into_raw(vec.into_boxed_slice())` with
+        // length `self.len`, and deregistered above.
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len)) });
+    }
+}
+
 #[derive(Debug)]
 struct Pending {
-    buffer: usize,
+    buffer: Option<usize>,
     op: Op,
+    kind: TransferKind,
     len: u32,
     canceling: bool,
 }
 
-/// What a completion reports for one transfer. `status` is a Winsock error
-/// code, zero on success.
+/// What a completion reports for one stream transfer or datagram send.
+/// `status` is a Winsock error code, zero on success.
 pub(crate) fn completion_result(
     status: i32,
     bytes: u32,
@@ -110,15 +208,56 @@ pub(crate) fn completion_result(
     Ok(bytes)
 }
 
+/// Decodes one `RIOReceiveEx` completion from its status, byte count, and
+/// slot-owned metadata (after the kernel has released the slot).
+fn recv_msg_completion(
+    status: i32,
+    bytes: u32,
+    len: u32,
+    canceling: bool,
+    meta: &RecvMeta,
+    wants_control: bool,
+) -> (Result<u32, Error>, Option<ReceivedMessage>) {
+    let payload_truncated = meta.flags & MSG_TRUNC != 0;
+    let control_truncated = meta.flags & MSG_CTRUNC != 0;
+    if status != 0 {
+        if canceling {
+            return (Err(Error::with_os_code(ErrorKind::Canceled, status)), None);
+        }
+        let more_data = i32::try_from(ERROR_MORE_DATA).unwrap_or(i32::MAX);
+        if !((status == WSAEMSGSIZE || status == more_data)
+            && (payload_truncated || control_truncated))
+        {
+            return (Err(Error::from_win32(status.cast_unsigned())), None);
+        }
+    }
+    let (decoded, segments, values) = meta.control.decode_received(control_truncated);
+    let control = if wants_control { decoded } else { ReceivedControl::NotRequested };
+    let message = ReceivedMessage {
+        source: message::source_inet(meta.address),
+        payload_truncated,
+        control,
+        segments,
+        timestamp: values.timestamp,
+        hop_limit: values.hop_limit,
+        traffic_class: values.traffic_class,
+        transmit: values.transmit,
+    };
+    (Ok(bytes.min(len)), Some(message))
+}
+
 /// Registered secondary driver. The IOCP primary owns the wait; the
 /// completion queue posts its notification to the primary's port.
 pub(crate) struct Driver<'env> {
     table: RIO_EXTENSION_FUNCTION_TABLE,
     cq: RIO_CQ,
+    queue_depth: u32,
     /// The completion queue's notification `OVERLAPPED`, freed after the
     /// queue closes. A packet still queued on the port may carry its
     /// address; the primary ignores wake-key packets without reading it.
     overlapped: NonNull<OVERLAPPED>,
+    send_meta: Option<RegisteredMeta<SendMeta>>,
+    recv_meta: Option<RegisteredMeta<RecvMeta>>,
     _port: &'env OwnedHandle,
     armed: bool,
     buffers: Vec<Buffer>,
@@ -132,17 +271,18 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         capacity: usize,
         buffers: u32,
+        queue_depth: u32,
         port: &'env OwnedHandle,
         winsock: &crate::sys::lookup::Winsock,
     ) -> Result<Self, Error> {
-        if capacity == 0 {
+        if capacity == 0 || queue_depth == 0 {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         winsock.start()?;
         let table = load_table()?;
         let size =
             u32::try_from(capacity).unwrap_or(u32::MAX).saturating_mul(2).min(RIO_MAX_CQ_SIZE);
-        let (Some(create), Some(_), Some(_), Some(_), Some(_), Some(_), Some(_), Some(_)) = (
+        let (Some(create), Some(_), Some(_), Some(_), Some(_), Some(_), Some(_), Some(register)) = (
             table.RIOCreateCompletionQueue,
             table.RIOCloseCompletionQueue,
             table.RIOCreateRequestQueue,
@@ -160,11 +300,27 @@ impl<'env> Driver<'env> {
         // Allocate before the queue exists, so a refusal leaks nothing.
         let buffer_list = crate::fallible::vec(crate::num::usize_from(buffers))?;
         let pending = BySlot::new(capacity)?;
+        let send_meta = RegisteredMeta::<SendMeta>::new(capacity, register)?;
+        let recv_meta = match RegisteredMeta::<RecvMeta>::new(capacity, register) {
+            Ok(meta) => meta,
+            Err(error) => {
+                // SAFETY: `send_meta` was never passed to any RIO request.
+                unsafe { send_meta.destroy(table.RIODeregisterBuffer) };
+                return Err(error);
+            }
+        };
         // A raw allocation: the kernel holds this address, so no `Box`
         // may assert uniqueness over it while the queue lives.
-        let overlapped =
-            NonNull::new(Box::into_raw(crate::fallible::boxed(OVERLAPPED::default())?))
-                .ok_or(Error::new(ErrorKind::Other))?;
+        let Some(overlapped) = crate::fallible::boxed(OVERLAPPED::default())
+            .ok()
+            .and_then(|boxed| NonNull::new(Box::into_raw(boxed)))
+        else {
+            // SAFETY: neither metadata registration was ever used.
+            unsafe { send_meta.destroy(table.RIODeregisterBuffer) };
+            // SAFETY: neither metadata registration was ever used.
+            unsafe { recv_meta.destroy(table.RIODeregisterBuffer) };
+            return Err(Error::new(ErrorKind::OutOfMemory));
+        };
         let notification = RIO_NOTIFICATION_COMPLETION {
             Type: RIO_IOCP_COMPLETION,
             Anonymous: RIO_NOTIFICATION_COMPLETION_0 {
@@ -176,18 +332,25 @@ impl<'env> Driver<'env> {
             },
         };
         // SAFETY: `notification` names a live port and an `OVERLAPPED` that
-        // is never freed.
+        // stays allocated until the queue closes.
         let cq = unsafe { create(size, &raw const notification) };
         if cq == 0 {
             let error = last_wsa_error();
             // SAFETY: no queue was created, so nothing else holds it.
             drop(unsafe { Box::from_raw(overlapped.as_ptr()) });
+            // SAFETY: no queue was created, so no request uses `send_meta`.
+            unsafe { send_meta.destroy(table.RIODeregisterBuffer) };
+            // SAFETY: no queue was created, so no request uses `recv_meta`.
+            unsafe { recv_meta.destroy(table.RIODeregisterBuffer) };
             return Err(error);
         }
         Ok(Self {
             table,
             cq,
+            queue_depth,
             overlapped,
+            send_meta: Some(send_meta),
+            recv_meta: Some(recv_meta),
             _port: port,
             armed: false,
             buffers: buffer_list,
@@ -196,9 +359,17 @@ impl<'env> Driver<'env> {
         })
     }
 
-    /// Whether `descriptor` is an IPv4 or IPv6 TCP socket RIO may serve.
-    pub(crate) fn eligible(descriptor: &OwnedDescriptor) -> bool {
-        super::windows::ip_tcp_stream(descriptor.as_handle())
+    /// The expected resource kind if `descriptor` is an IPv4 or IPv6 TCP
+    /// stream or UDP datagram socket RIO may serve.
+    pub(crate) fn eligible(descriptor: &OwnedDescriptor) -> Option<ResourceKind> {
+        let handle = descriptor.as_handle();
+        if super::windows::ip_tcp_stream(handle) {
+            Some(ResourceKind::Sequential)
+        } else if message::udp_domain(handle).is_some() {
+            Some(ResourceKind::Datagram)
+        } else {
+            None
+        }
     }
 
     /// Creates the socket's request queue: the last step of registration,
@@ -213,7 +384,7 @@ impl<'env> Driver<'env> {
         // SAFETY: `socket` is the live socket `descriptor` owns; the queue
         // posts to this driver's completion queue, which outlives it.
         let rq = unsafe {
-            create(socket, QUEUE_DEPTH, 1, QUEUE_DEPTH, 1, self.cq, self.cq, ptr::null())
+            create(socket, self.queue_depth, 1, self.queue_depth, 1, self.cq, self.cq, ptr::null())
         };
         if rq == 0 {
             // SAFETY: reads this thread's last Winsock error.
@@ -294,21 +465,65 @@ impl<'env> Driver<'env> {
         })
     }
 
-    fn submit(&mut self, cookie: CompletionCookie, rq: RIO_RQ, buf: RawBuf, op: Op) -> Start {
+    /// Resolves `buf` to a registered `RIO_BUF` and its registration index,
+    /// enforcing registration-wide exclusion during sends.
+    fn resolve_registered(&self, buf: RawBuf, op: Op) -> Result<(usize, RIO_BUF), Error> {
         let Some((index, offset)) = self.locate(buf) else {
-            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+            return Err(Error::new(ErrorKind::Unsupported));
         };
         let Some(buffer) = self.buffers.get(index) else {
-            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+            return Err(Error::new(ErrorKind::Unsupported));
         };
         if !buffer.admits(op) {
-            return Start::Rejected(Error::new(ErrorKind::Busy));
+            return Err(Error::new(ErrorKind::Busy));
         }
+        Ok((index, RIO_BUF { BufferId: buffer.id, Offset: offset, Length: buf.len }))
+    }
+
+    fn finish_post(
+        &mut self,
+        cookie: CompletionCookie,
+        posted: i32,
+        buffer: Option<usize>,
+        op: Op,
+        in_flight: usize,
+    ) -> Start {
+        if posted == 0 {
+            self.pending.remove(cookie);
+            // SAFETY: reads this thread's last Winsock error.
+            let code = unsafe { WSAGetLastError() };
+            return Start::Rejected(if code == WSAENOBUFS {
+                Error::with_os_code(ErrorKind::Busy, code)
+            } else {
+                Error::from_win32(code.cast_unsigned())
+            });
+        }
+        if let Some(index) = buffer
+            && let Some(entry) = self.buffers.get_mut(index)
+        {
+            let count = entry.count(op);
+            *count = count.saturating_add(1);
+        }
+        self.in_flight = in_flight;
+        self.arm();
+        Start::Accepted
+    }
+
+    fn submit(&mut self, cookie: CompletionCookie, rq: RIO_RQ, buf: RawBuf, op: Op) -> Start {
+        let (index, rio_buf) = match self.resolve_registered(buf, op) {
+            Ok(resolved) => resolved,
+            Err(error) => return Start::Rejected(error),
+        };
         let Some(in_flight) = self.in_flight.checked_add(1) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
-        let rio_buf = RIO_BUF { BufferId: buffer.id, Offset: offset, Length: buf.len };
-        let pending = Pending { buffer: index, op, len: buf.len, canceling: false };
+        let pending = Pending {
+            buffer: Some(index),
+            op,
+            kind: TransferKind::Stream,
+            len: buf.len,
+            canceling: false,
+        };
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
@@ -329,23 +544,193 @@ impl<'env> Driver<'env> {
         // and the buffer lies in a registered slab the engine slot holds
         // until this request's completion is dequeued.
         let posted = unsafe { call(rq, &raw const rio_buf, 1, 0, context) };
-        if posted == 0 {
+        self.finish_post(cookie, posted, Some(index), op, in_flight)
+    }
+
+    fn submit_send_msg(
+        &mut self,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        rq: RIO_RQ,
+        msg: &SendMsg,
+    ) -> Start {
+        let Some(domain) = message::udp_domain(target.descriptor) else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        if let Err(error) = message::Operation::Send(msg).check(target.descriptor, domain) {
+            return Start::Rejected(error);
+        }
+        let Some(send_ex) = self.table.RIOSendEx else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        let slot = crate::num::usize_from(cookie.slot().value());
+        let Some(send_meta) = self.send_meta.as_ref() else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        let (payload_reg, data_buf, len) = match msg.bufs.as_ref() {
+            None => match send_meta.field_buf(slot, 0, 0) {
+                Some(empty) => (None, empty, 0),
+                None => return Start::Rejected(Error::new(ErrorKind::Busy)),
+            },
+            Some(bufs) if bufs.count() == 1 => {
+                let Some(buf) = bufs.iter().next() else {
+                    return Start::Rejected(Error::new(ErrorKind::Unsupported));
+                };
+                match self.resolve_registered(*buf, Op::Send) {
+                    Ok((index, rio_buf)) => (Some(index), rio_buf, buf.len),
+                    Err(error) => return Start::Rejected(error),
+                }
+            }
+            Some(_) => return Start::Rejected(Error::new(ErrorKind::Unsupported)),
+        };
+        let Some(in_flight) = self.in_flight.checked_add(1) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        let Some(meta_ptr) = send_meta.slot_ptr(slot) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        // SAFETY: `slot` is idle and uniquely owned by this submission until
+        // `RIOSendEx` is called below.
+        let meta = unsafe { &mut *meta_ptr };
+        *meta = SendMeta::default();
+        let remote_buf = msg.destination.and_then(|address| {
+            meta.address = super::windows::sockaddr(address).0;
+            let addr_len = u32::try_from(size_of::<SOCKADDR_INET>()).ok()?;
+            send_meta.field_buf(slot, offset_of!(SendMeta, address), addr_len)
+        });
+        let Some(ctrl_len) = meta.control.encode_send(msg) else {
+            return Start::Rejected(Error::new(ErrorKind::Other));
+        };
+        let ctrl_buf = if ctrl_len > 0 {
+            let Ok(ctrl_len) = u32::try_from(ctrl_len) else {
+                return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+            };
+            send_meta.field_buf(slot, offset_of!(SendMeta, control), ctrl_len)
+        } else {
+            None
+        };
+        let pending = Pending {
+            buffer: payload_reg,
+            op: Op::Send,
+            kind: TransferKind::SendMsg,
+            len,
+            canceling: false,
+        };
+        if self.pending.insert(cookie, pending).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let Ok(context) = usize::try_from(cookie.raw_value()) else {
             self.pending.remove(cookie);
-            // SAFETY: reads this thread's last Winsock error.
-            let code = unsafe { WSAGetLastError() };
-            return Start::Rejected(if code == WSAENOBUFS {
-                Error::with_os_code(ErrorKind::Busy, code)
-            } else {
-                Error::from_win32(code.cast_unsigned())
-            });
+            return Start::Declined;
+        };
+        let context = ptr::without_provenance::<c_void>(context);
+        let remote_ptr = remote_buf.as_ref().map_or(ptr::null(), ptr::from_ref);
+        let ctrl_ptr = ctrl_buf.as_ref().map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: `rq` is the live request queue of the registered socket,
+        // and all `RIO_BUF` descriptors point into registered memory retained
+        // until completion is dequeued.
+        let posted = unsafe {
+            send_ex(
+                rq,
+                &raw const data_buf,
+                1,
+                ptr::null(),
+                remote_ptr,
+                ctrl_ptr,
+                ptr::null(),
+                0,
+                context,
+            )
+        };
+        self.finish_post(cookie, posted, payload_reg, Op::Send, in_flight)
+    }
+
+    fn submit_recv_msg(
+        &mut self,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        rq: RIO_RQ,
+        msg: &RecvMsg,
+    ) -> Start {
+        if message::udp_domain(target.descriptor).is_none()
+            || msg.bufs.count() != 1
+            || msg.control == ReceiveControl::TransmitTimestamps
+        {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
-        if let Some(buffer) = self.buffers.get_mut(index) {
-            let count = buffer.count(op);
-            *count = count.saturating_add(1);
+        let Some(recv_ex) = self.table.RIOReceiveEx else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        let Some(buf) = msg.bufs.iter().next() else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        let (index, data_buf) = match self.resolve_registered(*buf, Op::Recv) {
+            Ok(resolved) => resolved,
+            Err(error) => return Start::Rejected(error),
+        };
+        let Some(in_flight) = self.in_flight.checked_add(1) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        let slot = crate::num::usize_from(cookie.slot().value());
+        let Some(recv_meta) = self.recv_meta.as_ref() else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        let (Some(meta_ptr), Some(remote_buf), Some(ctrl_buf), Some(flags_buf)) = (
+            recv_meta.slot_ptr(slot),
+            recv_meta.field_buf(
+                slot,
+                offset_of!(RecvMeta, address),
+                u32::try_from(size_of::<SOCKADDR_INET>()).unwrap_or(u32::MAX),
+            ),
+            recv_meta.field_buf(
+                slot,
+                offset_of!(RecvMeta, control),
+                u32::try_from(message::RIO_CONTROL_SPACE).unwrap_or(u32::MAX),
+            ),
+            recv_meta.field_buf(
+                slot,
+                offset_of!(RecvMeta, flags),
+                u32::try_from(size_of::<u32>()).unwrap_or(u32::MAX),
+            ),
+        ) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        // SAFETY: `slot` is idle and uniquely owned until `RIOReceiveEx`.
+        unsafe { *meta_ptr = RecvMeta::default() };
+        let pending = Pending {
+            buffer: Some(index),
+            op: Op::Recv,
+            kind: TransferKind::RecvMsg {
+                wants_control: msg.control == ReceiveControl::PacketInfo,
+            },
+            len: buf.len,
+            canceling: false,
+        };
+        if self.pending.insert(cookie, pending).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        self.in_flight = in_flight;
-        self.arm();
-        Start::Accepted
+        let Ok(context) = usize::try_from(cookie.raw_value()) else {
+            self.pending.remove(cookie);
+            return Start::Declined;
+        };
+        let context = ptr::without_provenance::<c_void>(context);
+        // SAFETY: `rq` is the live request queue of the registered socket,
+        // and all `RIO_BUF` descriptors point into registered memory retained
+        // until completion is dequeued.
+        let posted = unsafe {
+            recv_ex(
+                rq,
+                &raw const data_buf,
+                1,
+                ptr::null(),
+                &raw const remote_buf,
+                &raw const ctrl_buf,
+                &raw const flags_buf,
+                0,
+                context,
+            )
+        };
+        self.finish_post(cookie, posted, Some(index), Op::Recv, in_flight)
     }
 
     /// Asks for a notification packet when the completion queue is not
@@ -367,17 +752,39 @@ impl<'env> Driver<'env> {
         let cookie = CompletionCookie::new_with_raw_value(result.RequestContext);
         let pending = self.pending.remove(cookie)?;
         self.in_flight = self.in_flight.checked_sub(1)?;
-        if let Some(buffer) = self.buffers.get_mut(pending.buffer) {
+        if let Some(index) = pending.buffer
+            && let Some(buffer) = self.buffers.get_mut(index)
+        {
             let count = buffer.count(pending.op);
             *count = count.saturating_sub(1);
         }
-        let outcome = completion_result(
-            result.Status,
-            result.BytesTransferred,
-            pending.len,
-            pending.canceling,
-        );
-        Some(Event::new(cookie, outcome))
+        match pending.kind {
+            TransferKind::Stream | TransferKind::SendMsg => {
+                let outcome = completion_result(
+                    result.Status,
+                    result.BytesTransferred,
+                    pending.len,
+                    pending.canceling,
+                );
+                Some(Event::new(cookie, outcome))
+            }
+            TransferKind::RecvMsg { wants_control } => {
+                let slot = crate::num::usize_from(cookie.slot().value());
+                let meta_ptr = self.recv_meta.as_ref()?.slot_ptr(slot)?;
+                // SAFETY: the kernel completed this request and released
+                // `slot`'s metadata before dequeueing `result`.
+                let meta = unsafe { &*meta_ptr };
+                let (outcome, received) = recv_msg_completion(
+                    result.Status,
+                    result.BytesTransferred,
+                    pending.len,
+                    pending.canceling,
+                    meta,
+                    wants_control,
+                );
+                Some(Event { message: received, ..Event::new(cookie, outcome) })
+            }
+        }
     }
 
     fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
@@ -407,6 +814,7 @@ impl core::fmt::Debug for Driver<'_> {
         // The function table has no `Debug`.
         f.debug_struct("Driver")
             .field("cq", &self.cq)
+            .field("queue_depth", &self.queue_depth)
             .field("armed", &self.armed)
             .field("buffers", &self.buffers)
             .field("pending", &self.pending)
@@ -473,11 +881,33 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let (target, buf, op) = match *request {
-            Request::Send { target, buf } => (target, buf, Op::Send),
-            Request::Recv { target, buf } => (target, buf, Op::Recv),
+        match *request {
+            Request::Send { target, buf } => {
+                match target.registered.map(|registered| registered.attachment) {
+                    Some(Attachment::Rio(rq)) => self.submit(cookie, rq, buf, Op::Send),
+                    _ => Start::Declined,
+                }
+            }
+            Request::Recv { target, buf } => {
+                match target.registered.map(|registered| registered.attachment) {
+                    Some(Attachment::Rio(rq)) => self.submit(cookie, rq, buf, Op::Recv),
+                    _ => Start::Declined,
+                }
+            }
+            Request::SendMsg { target, ref message } => {
+                match target.registered.map(|registered| registered.attachment) {
+                    Some(Attachment::Rio(rq)) => self.submit_send_msg(cookie, target, rq, message),
+                    _ => Start::Declined,
+                }
+            }
+            Request::RecvMsg { target, ref message } => {
+                match target.registered.map(|registered| registered.attachment) {
+                    Some(Attachment::Rio(rq)) => self.submit_recv_msg(cookie, target, rq, message),
+                    _ => Start::Declined,
+                }
+            }
             #[cfg(feature = "crypto")]
-            Request::Crypto(_) => return Start::Declined,
+            Request::Crypto(_) => Start::Declined,
             Request::Read { .. }
             | Request::Write { .. }
             | Request::ReadDirect { .. }
@@ -486,8 +916,6 @@ impl DriverTrait for Driver<'_> {
             | Request::Writev { .. }
             | Request::ReadvDirect { .. }
             | Request::WritevDirect { .. }
-            | Request::SendMsg { .. }
-            | Request::RecvMsg { .. }
             | Request::SendHandles { .. }
             | Request::RecvHandles { .. }
             | Request::SendZeroCopy { .. }
@@ -543,13 +971,9 @@ impl DriverTrait for Driver<'_> {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
-            | Request::ResolveDns { .. } => return Start::Declined,
+            | Request::ResolveDns { .. } => Start::Declined,
             #[cfg(charon_hazmat)]
-            Request::DeviceIoControl { .. } => return Start::Declined,
-        };
-        match target.registered.map(|registered| registered.attachment) {
-            Some(Attachment::Rio(rq)) => self.submit(cookie, rq, buf, op),
-            _ => Start::Declined,
+            Request::DeviceIoControl { .. } => Start::Declined,
         }
     }
 
@@ -574,7 +998,7 @@ impl Drop for Driver<'_> {
         if self.in_flight > 0 {
             // Engine teardown closes every RIO socket and drains first. If
             // it could not, the kernel may still write through a buffer:
-            // leak the queue and the buffer registrations.
+            // leak the queue, metadata buffers and slab registrations.
             self.pending.leak();
             return;
         }
@@ -583,6 +1007,14 @@ impl Drop for Driver<'_> {
                 // SAFETY: no request names the buffer any more.
                 unsafe { deregister(buffer.id) };
             }
+        }
+        if let Some(send_meta) = self.send_meta.take() {
+            // SAFETY: nothing is in flight.
+            unsafe { send_meta.destroy(self.table.RIODeregisterBuffer) };
+        }
+        if let Some(recv_meta) = self.recv_meta.take() {
+            // SAFETY: nothing is in flight.
+            unsafe { recv_meta.destroy(self.table.RIODeregisterBuffer) };
         }
         if let Some(close) = self.table.RIOCloseCompletionQueue {
             // SAFETY: nothing is in flight; sockets registered here closed

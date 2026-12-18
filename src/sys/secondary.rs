@@ -741,8 +741,13 @@ impl<'env> Drivers<'env> {
         if primary_is_port
             && config.backends.contains(Backend::WinRio.mask())
             && let Notifier::Port(port) = notifier
-            && let Ok(driver) =
-                super::rio::Driver::new(capacity, config.registered_buffers, port, pcb.winsock())
+            && let Ok(driver) = super::rio::Driver::new(
+                capacity,
+                config.registered_buffers,
+                config.rio_queue_depth,
+                port,
+                pcb.winsock(),
+            )
         {
             registered
                 .push(DriverEntry::Rio(crate::fallible::boxed(driver)?))
