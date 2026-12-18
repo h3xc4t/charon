@@ -313,9 +313,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::WinIoRing, Os::Windows) => {
             KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect])
         }
-        // `Send` and `Recv` from registered slabs on TCP sockets registered
-        // with `register_for_rio`, which refuse ordinary transfers.
-        (Backend::WinRio, Os::Windows) => KindSet::of(&[K::Send, K::Recv]),
+        // `Send` and `Recv` (plus UDP `SendMsg` and `RecvMsg`) from registered
+        // slabs on sockets registered with `register_for_rio`, which refuse
+        // ordinary transfers.
+        (Backend::WinRio, Os::Windows) => KindSet::of(&[K::Send, K::Recv, K::SendMsg, K::RecvMsg]),
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -498,6 +499,7 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         (kind, backend),
         (SyscallOpKind::SendZeroCopy | SyscallOpKind::RecvZeroCopy, Backend::BlockingPool)
             | (SyscallOpKind::SendZeroCopy, Backend::WinIocp)
+            | (SyscallOpKind::RecvZeroCopy, Backend::WinRio)
     ) || (matches!(
         (kind, backend),
         (SyscallOpKind::Splice | SyscallOpKind::Tee, Backend::BlockingPool)

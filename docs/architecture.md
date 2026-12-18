@@ -140,15 +140,21 @@ Its completion event wakes a thread-pool wait, whose callback posts the
 primary's wakeup packet; the engine thread drains the ring. `FsSync` and
 every other kind on such a file go to the pool
 ([IoRing](quirks.md#windows-ioring)).
-Windows RIO serves `Send` and `Recv` from registered slabs on TCP sockets
-registered with `register_for_rio`. Its completion queue posts the
-primary's wake key to the port, and the engine thread drains it. Such a
-socket refuses ordinary transfers, so `offer_all` narrows its candidates
-first: RIO alone for `Send` and `Recv`, the others for `Connect`,
-`Shutdown`, `SetOption` and `Bind`, none for anything else. RIO
-operations hold no reference to the registration, so cancelling one
-removes the registration and its last reference closes the socket, the
-only way to end a RIO request ([RIO](quirks.md#windows-rio)).
+Windows RIO serves `Send` and `Recv` on TCP sockets and `SendMsg`, `RecvMsg`
+(single payload slice, using driver-registered metadata buffers for
+`RIOSendEx`/`RIOReceiveEx`) and connected `Send`/`Recv` on UDP sockets
+registered with `register_for_rio`. `Accept` (`AcceptEx`) on a listener
+created with `WSA_FLAG_REGISTERED_IO` creates an accepted socket with the
+same flag so it can be registered directly with `register_for_rio`.
+`Config::rio_queue_depth` configures each socket's per-direction request-queue
+depth. Its completion queue posts the primary's wake key to the port, and the
+engine thread drains it. Such a socket refuses ordinary transfers, so
+`offer_all` narrows its candidates first: RIO alone for `Send`, `Recv`,
+`SendMsg` and `RecvMsg`, the others for `Connect`, `Shutdown`, `SetOption`
+and `Bind`, none for anything else. RIO operations hold no reference to the
+registration, so cancelling one removes the registration and its last
+reference closes the socket, the only way to end a RIO request
+([RIO](quirks.md#windows-rio)).
 IoRing and RIO run together beside IOCP. Each serves only the descriptors
 opted in to it, so their routes never overlap; start and cancel find the
 driver by backend. Both wake the port with the primary's wake key, and

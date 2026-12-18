@@ -1115,7 +1115,14 @@ impl<'env> Driver<'env> {
             Ok(found) => found,
             Err(start) => return start,
         };
-        let socket = match super::windows::new_socket(domain, crate::op::SocketType::Stream) {
+        let socket = if domain != crate::op::SocketDomain::Unix
+            && super::windows::is_rio_flagged_listener(target.descriptor)
+        {
+            super::windows::new_rio_socket(domain, crate::op::SocketType::Stream)
+        } else {
+            super::windows::new_socket(domain, crate::op::SocketType::Stream)
+        };
+        let socket = match socket {
             Some(Ok(socket)) => socket,
             Some(Err(error)) => return Start::Rejected(error),
             None => return Start::Declined,

@@ -46,9 +46,9 @@ macro_rules! rio_ops {
 fn the_rio_inventory_in_the_docs_is_current() {
     let ops = rio_ops![
         RIOReceive => "`Recv`",
-        RIOReceiveEx => "Planned `RecvMsg` route",
+        RIOReceiveEx => "`RecvMsg`",
         RIOSend => "`Send`",
-        RIOSendEx => "Planned `SendMsg` route",
+        RIOSendEx => "`SendMsg`",
         RIOCloseCompletionQueue => "Internal queue management",
         RIOCreateCompletionQueue => "Internal queue management",
         RIOCreateRequestQueue => "Internal queue management",

@@ -202,35 +202,50 @@ The `WinRio` secondary reads the RIO function table at engine startup
 creates one completion queue that posts to the IOCP primary's port with
 the ordinary wake key, so the engine drains it on its next turn. It serves
 only sockets registered with `Engine::register_for_rio`: IPv4 or IPv6 TCP
-streams created with `WSA_FLAG_REGISTERED_IO`.
+streams and UDP datagrams created with `WSA_FLAG_REGISTERED_IO`. `AcceptEx`
+on a flagged IP TCP listener (detected via a non-mutating zero-byte
+`MSG_PEEK` `recv` returning `WSAENOTSOCK` instead of `WSAENOTCONN`) accepts
+into a flagged socket ready for `register_for_rio`.
 
 Windows Server 2025 (build 26100) showed these conflicts with the IOCP
 route:
 
 | Behaviour | Effect | Default | Alternative |
 |---|---|---|---|
-| A socket needs `WSA_FLAG_REGISTERED_IO` for a request queue (`WSAEOPNOTSUPP` without it), and with it `WSASend`, `WSARecv` and `send` fail with `WSAENOTSOCK`. `ConnectEx`, `setsockopt` and `shutdown` still work | One socket cannot use both routes | `register` keeps every socket on IOCP | `register_for_rio`: RIO serves `Send` and `Recv`; IOCP, `Inline` and the pool serve `Connect`, `Shutdown`, `SetOption` and `Bind`; every other kind is `Unsupported` before any syscall |
+| A socket needs `WSA_FLAG_REGISTERED_IO` for a request queue (`WSAEOPNOTSUPP` without it), and with it `WSASend`, `WSARecv` and `send` fail with `WSAENOTSOCK`. `ConnectEx`, `setsockopt` and `shutdown` still work | One socket cannot use both routes | `register` keeps every socket on IOCP | `register_for_rio`: RIO serves `Send`, `Recv`, `SendMsg` and `RecvMsg`; IOCP, `Inline` and the pool serve `Connect`, `Shutdown`, `SetOption` and `Bind`; every other kind is `Unsupported` before any syscall |
 | A request queue cannot be replaced or removed (a second one fails with `WSAEFAULT`); a queue whose completion queue closed still accepts sends and loses their completions | The socket cannot go back to IOCP or move to another engine | — | `unregister` and `detach` are `Unsupported`; `unregister_rio` closes the socket |
-| A pending receive ignores `CancelIoEx` (`ERROR_NOT_FOUND`) and `shutdown(SD_BOTH)`; only `closesocket` ends it (`WSAECONNABORTED`) | No request can be cancelled alone | — | Any cancel of a RIO operation (explicit, a dropped task future, teardown) closes the socket; the cancelled operation ends `Canceled`, its siblings with `ConnectionAborted`, and the id goes stale. Deadlines and kernel links, which cancel elsewhere, do not exist on Windows |
+| A pending receive ignores `CancelIoEx` (`ERROR_NOT_FOUND`) and `shutdown(SD_BOTH)`; only `closesocket` ends it (`WSAECONNABORTED` on TCP, `WSA_OPERATION_ABORTED` on UDP) | No request can be cancelled alone | — | Any cancel of a RIO operation (explicit, a dropped task future, teardown) closes the socket; the cancelled operation ends `Canceled`, its siblings with `ConnectionAborted` (TCP) or `Canceled` (UDP), and the id goes stale. Deadlines and kernel links, which cancel elsewhere, do not exist on Windows |
 | On loopback a send completes only once the peer reads, about 1 s later with an idle peer | Completion order follows the peer | — | none |
 
 The opt-in keeps P1–P10 for the kinds it serves; the cost is the
-lifetime above. Buffers must lie in a slab registered with
-`Engine::register_slab`; others are `Unsupported`. A send reserves its
+lifetime above. Payload buffers must lie in a slab registered with
+`Engine::register_slab`; others are `Unsupported`. `RIOSendEx` and
+`RIOReceiveEx` support at most one payload slice (Windows fixes
+`MaxSendDataBuffers` and `MaxReceiveDataBuffers` at 1; multi-slice
+messages are `Unsupported`) and use driver-owned registered metadata
+buffers (separate `RIO_BUFFERID`s for sends and receives) with the RIO
+`usize`-length-prefixed control buffer layout. A send reserves its
 whole slab registration: it is `Busy` while any receive or send is
-outstanding on that slab, and a receive is `Busy` while a send is.
-Each socket's request queue holds 4 receives and 4 sends; past that, or
+outstanding on that slab, and a receive on a disjoint slice is `Busy`
+while a send is outstanding; use separate registered slabs for concurrent
+sends and receives. Each socket's request queue holds
+`Config::rio_queue_depth` (default 4) receives and sends; past that, or
 when the completion queue has no room for another socket, the result is
-`Busy`. Each socket takes 8 of the completion queue's entries, which
-number twice the engine's capacity. A closed socket's entries come back
-shortly after the close, not at once: on Server 2025 a registration
-right after a close was `Busy` in 6 of 400 rounds, for at most four
-thread yields. While a `Connect` holds the socket, a cancel closes it
-only once the connect ends. `tests/kernel/windows/engine/rio.rs` covers
-transfers, the slab reservation, refusals, a full request queue, a full
-completion queue and its room coming back, cancel and unregister
-closing the socket, connecting after registration, and teardown.
-`AcceptEx` into a flagged socket is not verified. See
+`Busy`. Each socket takes `2 * Config::rio_queue_depth` of the completion
+queue's entries, which number twice the engine's capacity. A closed
+socket's entries come back shortly after the close, not at once: on Server
+2025 a registration right after a close was `Busy` in 6 of 400 rounds, for
+at most four thread yields. While a `Connect` holds the socket, a cancel
+closes it only once the connect ends. `WinRio` does not advertise
+`RecvZeroCopy`: `RIOReceive` avoids per-I/O page-locking and IRPs, but
+Winsock/AFD still copies from NDIS buffers into the registered user
+buffer rather than guaranteeing NIC-to-user zero-copy receive (P10).
+`tests/kernel/windows/engine/rio.rs` covers TCP and UDP transfers,
+flagged `AcceptEx` handoff, configurable queue depth, disjoint slices and
+separate registrations, `IP_PKTINFO` control data, empty and truncated
+datagrams (`WSAEMSGSIZE` + `MSG_TRUNC`), refusals, a full request queue,
+a full completion queue and its room coming back, cancel and unregister
+closing the socket, connecting after registration, and teardown. See
 [RIOSend](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riosend)
 and
 [RIOCreateCompletionQueue](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riocreatecompletionqueue).
@@ -920,7 +935,9 @@ it supports (`docs/sockets.md`):
   steering, `DevmemTcp` for Linux 6.12+ `MSG_SOCK_DEVMEM` / `SCM_DEVMEM_DMABUF`,
   `TcpMmap` for legacy synchronous `TCP_ZEROCOPY_RECEIVE`, and `WinRio` for
   Windows `RIOReceive`). Linux `ZCRX_REG_NODEV` always copies in software and
-  is excluded. Because no active driver implements an RX zero-copy kernel
+  is excluded; Windows `WinRio` (`RIOReceive`) avoids per-I/O page-locking
+  but does not guarantee NIC-to-user zero-copy receive and is likewise
+  absent. Because no active driver implements an RX zero-copy kernel
   primitive yet, `Engine::supports(SyscallOpKind::RecvZeroCopy)` returns
   `false` and every submission returns `Unsupported` intact without degrading
   to a copying `Recv` (P10).

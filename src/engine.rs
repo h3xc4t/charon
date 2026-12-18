@@ -188,6 +188,12 @@ pub struct Config {
     /// take about 35 KiB. Zero disables them (each is refused with
     /// [`ErrorKind::Busy`]).
     pub repeaters: u32,
+    /// Per-socket receive and send request-queue depth for Windows Registered
+    /// I/O ([`Backend::WinRio`], default 4). Each socket registered with
+    /// `Engine::register_for_rio` reserves twice this many entries in the
+    /// RIO completion queue. Zero fails [`Engine::scope`] with
+    /// [`ErrorKind::InvalidInput`] while [`BackendMask::WIN_RIO`] is allowed.
+    pub rio_queue_depth: u32,
 }
 
 impl Default for Config {
@@ -210,6 +216,7 @@ impl Default for Config {
             stream_buffer_size: 4096,
             stream_cq_reserve: 0,
             repeaters: 4,
+            rio_queue_depth: 4,
         }
     }
 }
@@ -261,6 +268,13 @@ impl Config {
     #[must_use]
     pub const fn with_registered_buffers(mut self, buffers: u32) -> Self {
         self.registered_buffers = buffers;
+        self
+    }
+
+    /// Sets [`rio_queue_depth`](Self::rio_queue_depth).
+    #[must_use]
+    pub const fn with_rio_queue_depth(mut self, depth: u32) -> Self {
+        self.rio_queue_depth = depth;
         self
     }
 
@@ -3084,6 +3098,9 @@ impl<S: KernelSource> Engine<'_, S> {
         if allowed.contains(BackendMask::LINUX_IO_URING) && config.ring_entries > MAX_RING_ENTRIES {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        if allowed.contains(BackendMask::WIN_RIO) && config.rio_queue_depth == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
         if config.handoff_buffers > 0 && config.handoff_buffer_size == 0 {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
@@ -3502,18 +3519,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.register_owned(descriptor, None, attach).map(|(id, kind)| Resource::new(id, kind))
     }
 
-    /// Registers a TCP stream socket created with `WSA_FLAG_REGISTERED_IO`,
-    /// connected or not, so that its `Send` and `Recv` run through
-    /// Registered I/O ([`Backend::WinRio`]).
+    /// Registers an IPv4 or IPv6 TCP stream or UDP datagram socket created
+    /// with `WSA_FLAG_REGISTERED_IO`, connected or not, so that its
+    /// transfers run through Registered I/O ([`Backend::WinRio`]).
     ///
     /// The socket is associated with the completion port, which serves its
-    /// `Connect` (`ConnectEx`) and `Shutdown`. RIO serves `Send` and `Recv`
-    /// whose buffers lie in a slab registered with
-    /// [`register_slab`](Self::register_slab); anything else on the socket
-    /// is [`ErrorKind::Unsupported`], since such a socket refuses ordinary
-    /// transfers. A send reserves its whole slab: it waits, with
-    /// [`ErrorKind::Busy`], until nothing else is in flight on that slab,
-    /// and a receive waits for sends.
+    /// `Connect` (`ConnectEx`), `Shutdown`, `SetOption` and `Bind`. RIO
+    /// serves `Send` and `Recv` (and `SendMsg` / `RecvMsg` on UDP sockets
+    /// with at most one payload slice) whose buffers lie in a slab
+    /// registered with [`register_slab`](Self::register_slab); anything else
+    /// on the socket is [`ErrorKind::Unsupported`], since such a socket
+    /// refuses ordinary transfers. A send reserves its whole slab
+    /// registration: it waits, with [`ErrorKind::Busy`], until nothing else
+    /// is in flight on that slab, and a receive waits for sends. Use
+    /// separate registered slabs for concurrent sends and receives.
     ///
     /// The registration cannot be undone: [`unregister`](Self::unregister)
     /// and [`detach`](Self::detach) are [`ErrorKind::Unsupported`], and
@@ -3527,24 +3546,27 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// Returns the descriptor, unchanged, if the engine runs no RIO driver,
-    /// the socket is not an IPv4 or IPv6 TCP stream, or it lacks
-    /// `WSA_FLAG_REGISTERED_IO` ([`ErrorKind::Unsupported`]); if it listens
-    /// ([`ErrorKind::InvalidInput`]); if the table or the completion queue
-    /// is full ([`ErrorKind::Busy`]: each socket takes 8 entries of a queue
-    /// twice the engine's capacity, and a closed socket's entries come
-    /// back shortly after the close); or as for
-    /// [`register`](Self::register).
+    /// the socket is not an IPv4 or IPv6 TCP stream or UDP datagram socket,
+    /// or it lacks `WSA_FLAG_REGISTERED_IO` ([`ErrorKind::Unsupported`]); if
+    /// it listens ([`ErrorKind::InvalidInput`]); if the table or the
+    /// completion queue is full ([`ErrorKind::Busy`]: each socket takes
+    /// `2 * Config::rio_queue_depth` entries of a queue twice the engine's
+    /// capacity, and a closed socket's entries come back shortly after the
+    /// close); or as for [`register`](Self::register).
     #[cfg(windows)]
     pub fn register_for_rio(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
         let descriptor = descriptor.into();
-        if !self.drivers.has_secondary(Backend::WinRio)
-            || !crate::sys::rio::Driver::eligible(&descriptor)
-        {
+        let Some(expected) = self
+            .drivers
+            .has_secondary(Backend::WinRio)
+            .then(|| crate::sys::rio::Driver::eligible(&descriptor))
+            .flatten()
+        else {
             return Err((Error::new(ErrorKind::Unsupported), descriptor));
-        }
+        };
         let attach = |drivers: &mut Drivers<'env>, slot, descriptor: &OwnedDescriptor| {
             let associated = drivers.primary_mut().register(slot, descriptor)?;
             let created = drivers
@@ -3557,7 +3579,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 drivers.primary_mut().unregister(associated, descriptor).ok();
             })
         };
-        let (id, kind) = self.register_owned(descriptor, Some(ResourceKind::Sequential), attach)?;
+        let (id, kind) = self.register_owned(descriptor, Some(expected), attach)?;
         Ok(Resource::new(id, kind))
     }
 
@@ -8725,7 +8747,7 @@ fn rio_route(request: &Request<'_>, active: BackendMask) -> BackendMask {
         use SyscallOpKind as K;
         let rio = Backend::WinRio.mask();
         let kind = request.kind();
-        if matches!(kind, K::Send | K::Recv) {
+        if matches!(kind, K::Send | K::Recv | K::SendMsg | K::RecvMsg) {
             return active.intersection(rio);
         }
         if matches!(kind, K::Connect | K::Shutdown | K::SetOption | K::Bind) {
