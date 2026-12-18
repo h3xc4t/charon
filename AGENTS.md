@@ -5,7 +5,7 @@ Charon routes completion-based syscalls. Read [architecture](docs/architecture.m
 Prefer the language server (LSP) for code navigation, including definitions, references and symbol searches. When the LSP is unavailable or cannot answer the query, use `rg` for text or `rg --files` for paths. Skip `grep`.
 
 ## 0. Project overrides
-Use std for OS resources and threads, core/alloc paths where available. Size Box/Vec/VecDeque at engine startup; heapless for constant bounds. No hash collections for operation state. Arc only for shared descriptor lifetime, remote state or task wakers; single-thread task drivers may use Rc/RefCell. Unwind through scoped teardown. Use the crate's normalized Error. Stable rustfmt, Clippy nesting threshold four, scoped test expectations with reasons.
+Use std for OS resources and threads, core/alloc paths where available. Size Box/Vec/VecDeque at engine startup; heapless for constant bounds. Create buffers fallibly (`Heap::try_new`, `IoBuf::try_heap*`, `try_reserve_exact`); Clippy bans `Heap::new` and `Heap::zeroed`. No hash collections for operation state. Arc only for shared descriptor lifetime, remote state or task wakers; single-thread task drivers may use Rc/RefCell. Unwind through scoped teardown. Use the crate's normalized Error. Stable rustfmt, Clippy nesting threshold four, scoped test expectations with reasons.
 
 ## 1. Enforcement
 Types > const assertions > lint > proof > unit test > debug assertion > runtime error. Justify weaker checks. Validate external data once at its boundary.

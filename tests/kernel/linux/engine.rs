@@ -756,7 +756,7 @@ fn transfer_lowers_by_kind_and_medium() {
         let null = File::open("/dev/null").expect("/dev/null");
         let device = engine.register_as::<Sequential>(OwnedFd::from(null)).expect("reg");
 
-        let buffer = || Endpoint::<Heap>::Buffer(IoBuf::new(Heap::new(8)));
+        let buffer = || Endpoint::<Heap>::Buffer(IoBuf::try_heap(8).expect("heap"));
         let at = |file, offset| Endpoint::<Heap>::Seekable { file, offset };
         let lower = |from: &Endpoint<'_, Heap>,
                      to: &Endpoint<'_, Heap>,
@@ -1380,7 +1380,7 @@ fn buffer_sets_carry_every_member() {
         rustix::fs::ftruncate(&file, size).expect("size");
         let window = FileWindow::new(&file, len);
         Engine::<Buffers<'_>>::scope(&PCB, &config(backends), |engine| {
-            let mut buf = IoBuf::new(Heap::new(8));
+            let mut buf = IoBuf::try_heap(8).expect("heap");
             buf.fill_from(b"obol");
             let buf = buf.widen::<Buffers<'_>, _>();
             let op = SyscallOp::Write { target: other.as_fd().into(), buf, offset: Some(0) };
@@ -2452,7 +2452,7 @@ fn chains_run_in_order() {
                 SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(4)),
+                    buf: IoBuf::try_heap(4).expect("heap"),
                     offset: Some(0),
                 },
             ])
@@ -2546,7 +2546,11 @@ fn a_link_timeout_cancels_a_slow_operation() {
         let started = std::time::Instant::now();
         let tickets = engine
             .submit_chain([
-                SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None },
+                SyscallOp::Read {
+                    target: id.into(),
+                    buf: IoBuf::try_heap(8).expect("heap"),
+                    offset: None,
+                },
                 SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
             ])
             .expect("chain");
@@ -2570,7 +2574,11 @@ fn a_link_timeout_is_cancelled_when_its_operation_finishes_first() {
         let started = std::time::Instant::now();
         let tickets = engine
             .submit_chain([
-                SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None },
+                SyscallOp::Read {
+                    target: id.into(),
+                    buf: IoBuf::try_heap(8).expect("heap"),
+                    offset: None,
+                },
                 SyscallOp::LinkTimeout { duration: Duration::from_secs(10) },
             ])
             .expect("chain");
@@ -2681,7 +2689,11 @@ fn the_chain_goes_on_after_a_bounded_operation_in_time() {
         let out = engine.register(file.try_clone().expect("dup")).expect("register");
         let tickets = engine
             .submit_chain([
-                SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None },
+                SyscallOp::Read {
+                    target: id.into(),
+                    buf: IoBuf::try_heap(8).expect("heap"),
+                    offset: None,
+                },
                 SyscallOp::LinkTimeout { duration: Duration::from_secs(10) },
                 SyscallOp::Write { target: out.into(), buf: filled(b"obol"), offset: Some(0) },
             ])
@@ -2707,7 +2719,11 @@ fn an_expired_link_timeout_ends_the_chain() {
         let out = engine.register(file.try_clone().expect("dup")).expect("register");
         let tickets = engine
             .submit_chain([
-                SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None },
+                SyscallOp::Read {
+                    target: id.into(),
+                    buf: IoBuf::try_heap(8).expect("heap"),
+                    offset: None,
+                },
                 SyscallOp::LinkTimeout { duration: Duration::from_millis(10) },
                 SyscallOp::Write { target: out.into(), buf: filled(b"obol"), offset: Some(0) },
             ])
@@ -2738,8 +2754,11 @@ fn a_link_timeout_must_follow_an_operation() {
 
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let id = engine.register(reader).expect("register");
-        let read =
-            || SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None };
+        let read = || SyscallOp::Read {
+            target: id.into(),
+            buf: IoBuf::try_heap(8).expect("heap"),
+            offset: None,
+        };
         let first = engine.submit_chain([timeout(), read()]).expect_err("first");
         assert_eq!(first.error.kind(), ErrorKind::InvalidInput);
         let twice = engine.submit_chain([read(), timeout(), timeout()]).expect_err("twice");
@@ -2762,8 +2781,11 @@ fn cancelling_either_end_of_a_bounded_operation() {
     each(&[URING], |engine| {
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let id = engine.register(reader).expect("register");
-        let read =
-            || SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: None };
+        let read = || SyscallOp::Read {
+            target: id.into(),
+            buf: IoBuf::try_heap(8).expect("heap"),
+            offset: None,
+        };
         let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_secs(10) };
 
         // Cancelling the operation cancels its link timeout as well.
@@ -2811,7 +2833,7 @@ fn a_short_receive_does_not_end_the_chain() {
         let id = engine.register(file.try_clone().expect("dup")).expect("register");
         let _tickets = engine
             .submit_chain([
-                SyscallOp::Recv { target: socket.into(), buf: IoBuf::new(Heap::new(8)) },
+                SyscallOp::Recv { target: socket.into(), buf: IoBuf::try_heap(8).expect("heap") },
                 SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
             ])
             .expect("chain");
@@ -2836,7 +2858,7 @@ fn linked_targets_stay_registered_until_they_run() {
                 // Exactly one byte, so the read is not short.
                 SyscallOp::Read {
                     target: gate.into(),
-                    buf: IoBuf::new(Heap::new(1)),
+                    buf: IoBuf::try_heap(1).expect("heap"),
                     offset: None,
                 },
                 SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
@@ -3265,7 +3287,7 @@ fn a_pending_operation_keeps_its_file_when_the_slot_is_reused() {
         let _ticket = engine
             .submit(SyscallOp::Read {
                 target: id.into(),
-                buf: IoBuf::new(Heap::new(1)),
+                buf: IoBuf::try_heap(1).expect("heap"),
                 offset: None,
             })
             .expect("submit");
@@ -3746,7 +3768,10 @@ fn graph_handoff_cancel_and_teardown_release_buffers() {
         // Cancel pending producer gated behind another operation.
         let g2 = OpGraph::build(|g| {
             let gate = g
-                .add(SyscallOp::Recv { target: sock.into(), buf: IoBuf::new(Heap::new(1)) }, &[])
+                .add(
+                    SyscallOp::Recv { target: sock.into(), buf: IoBuf::try_heap(1).expect("heap") },
+                    &[],
+                )
                 .map_err(|rejected| rejected.error)?;
             let r = g.read_seekable(dst, 0, 4, &[gate])?;
             g.write_seekable(dst, 0, r, &[])?;
@@ -4220,7 +4245,7 @@ fn graph_lowers_linear_chains_to_io_uring_links() {
             g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(2)),
+                    buf: IoBuf::try_heap(2).expect("heap"),
                     offset: Some(0),
                 },
                 &[w2],

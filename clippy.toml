@@ -30,4 +30,6 @@ disallowed-macros = [
 disallowed-methods = [
     { path = "std::process::exit", reason = "skips destructors; return an error from main" },
     { path = "alloc::boxed::Box::leak", reason = "leaks; reserve statics instead" },
+    { path = "charon::buf::Heap::new", reason = "aborts on allocation failure: use Heap::try_new or IoBuf::try_heap" },
+    { path = "charon::buf::Heap::zeroed", reason = "aborts on allocation failure: use Heap::try_zeroed or IoBuf::try_heap_zeroed" },
 ]

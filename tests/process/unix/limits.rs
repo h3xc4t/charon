@@ -250,7 +250,7 @@ pub(super) fn write_at_limit(
     target: &File,
     name: &str,
 ) -> IoBuf<Heap, Completed> {
-    let mut buf = IoBuf::new(Heap::new(8));
+    let mut buf = IoBuf::try_heap(8).expect("heap");
     buf.fill_from(b"abcdefgh");
     let _ticket = engine
         .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })

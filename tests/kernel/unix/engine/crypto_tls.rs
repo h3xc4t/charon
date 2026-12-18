@@ -66,7 +66,7 @@ fn standalone_aead_and_hash_across_backends() {
                     nonce,
                     aad: aad.clone(),
                     src: filled(&plain),
-                    dst: IoBuf::new(Heap::new(payload_len + AEAD_TAG_LEN)),
+                    dst: IoBuf::try_heap(payload_len + AEAD_TAG_LEN).expect("heap"),
                 })
                 .expect("seal submit");
             let sealed = only(engine);
@@ -85,7 +85,7 @@ fn standalone_aead_and_hash_across_backends() {
                     nonce,
                     aad: aad.clone(),
                     src: filled(&ct_bytes),
-                    dst: IoBuf::new(Heap::new(payload_len)),
+                    dst: IoBuf::try_heap(payload_len).expect("heap"),
                 })
                 .expect("open submit");
             let opened = only(engine);
@@ -100,7 +100,7 @@ fn standalone_aead_and_hash_across_backends() {
 
             // Open (tampered tag -> InvalidData, NoEffect, dst wiped & empty)
             ct_bytes[0] ^= 0x01;
-            let mut poisoned_dst = IoBuf::new(Heap::new(payload_len));
+            let mut poisoned_dst = IoBuf::try_heap(payload_len).expect("heap");
             poisoned_dst.fill_from(&vec![0xAA; payload_len]);
             let _t = engine
                 .submit(SyscallOp::AeadOpen {
@@ -129,7 +129,7 @@ fn standalone_aead_and_hash_across_backends() {
                     nonce,
                     aad,
                     src: filled(&plain),
-                    dst: IoBuf::new(Heap::new(payload_len)),
+                    dst: IoBuf::try_heap(payload_len).expect("heap"),
                 })
                 .expect_err("short dst rejected");
             assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
@@ -194,7 +194,7 @@ fn graph_tls_record_round_trip_buf_and_handoff() {
                     .tls_decrypt(
                         recv,
                         Arc::clone(&rx_cipher),
-                        IoBuf::new(Heap::new(payload.len() + 16)),
+                        IoBuf::try_heap(payload.len() + 16).expect("heap"),
                         &[],
                     )
                     .map_err(|(e, _)| e)?;
@@ -245,7 +245,7 @@ fn graph_tls_record_round_trip_buf_and_handoff() {
                 .tls_decrypt(
                     recv,
                     Arc::clone(&rx_cipher),
-                    IoBuf::new(Heap::new(file_bytes.len() + 16)),
+                    IoBuf::try_heap(file_bytes.len() + 16).expect("heap"),
                     &[],
                 )
                 .map_err(|(e, _)| e)?;
@@ -274,7 +274,10 @@ fn graph_tls_record_round_trip_buf_and_handoff() {
 
         // 3. enable_ktls is refused with Busy while an operation is in flight.
         let pending = engine
-            .submit(SyscallOp::Recv { target: server.into(), buf: IoBuf::new(Heap::new(16)) })
+            .submit(SyscallOp::Recv {
+                target: server.into(),
+                buf: IoBuf::try_heap(16).expect("heap"),
+            })
             .expect("recv");
         let key = test_traffic_key(AeadAlgorithm::Aes128Gcm, 0x33, None);
         let err = engine.enable_ktls(server, TlsDirection::Rx, &key).expect_err("busy");
@@ -326,7 +329,7 @@ fn graph_tls_auth_failure_preserves_state_and_cancels_dependents() {
                 .tls_decrypt(
                     recv,
                     Arc::clone(&rx_cipher),
-                    IoBuf::new(Heap::new(msg.len() + 16)),
+                    IoBuf::try_heap(msg.len() + 16).expect("heap"),
                     &[],
                 )
                 .map_err(|(e, _)| e)?;
@@ -368,7 +371,7 @@ fn graph_tls_auth_failure_preserves_state_and_cancels_dependents() {
                 .tls_decrypt(
                     recv,
                     Arc::clone(&rx_cipher),
-                    IoBuf::new(Heap::new(msg.len() + 16)),
+                    IoBuf::try_heap(msg.len() + 16).expect("heap"),
                     &[],
                 )
                 .map_err(|(e, _)| e)?;
@@ -423,7 +426,7 @@ fn graph_tls_partial_io_truncation_and_close_cancel_ordering() {
                 .tls_decrypt(
                     recv,
                     Arc::clone(&rx_cipher),
-                    IoBuf::new(Heap::new(msg.len() + 16)),
+                    IoBuf::try_heap(msg.len() + 16).expect("heap"),
                     &[],
                 )
                 .map_err(|(e, _)| e)?;
@@ -450,7 +453,7 @@ fn graph_tls_partial_io_truncation_and_close_cancel_ordering() {
         let cancel_graph = OpGraph::<Heap>::build(|g| {
             let recv = g.recv_sequential(server, 64, &[])?;
             let dec = g
-                .tls_decrypt(recv, Arc::clone(&rx_cipher), IoBuf::new(Heap::new(64)), &[])
+                .tls_decrypt(recv, Arc::clone(&rx_cipher), IoBuf::try_heap(64).expect("heap"), &[])
                 .map_err(|(e, _)| e)?;
             let _close =
                 g.add(SyscallOp::Close { descriptor: keep_open }, &[dec]).map_err(|r| r.error)?;
@@ -640,7 +643,7 @@ fn ktls_independent_directional_fallback_and_offload() {
                 let send = g.send_sequential(client, enc, &[])?;
                 let recv = g.recv_sequential(server, wire_len, &[send])?;
                 let _dec = g
-                    .tls_decrypt(recv, Arc::clone(&sw_rx), IoBuf::new(Heap::new(64)), &[])
+                    .tls_decrypt(recv, Arc::clone(&sw_rx), IoBuf::try_heap(64).expect("heap"), &[])
                     .map_err(|(e, _)| e)?;
                 Ok::<_, Error>(())
             })
@@ -679,7 +682,12 @@ fn ktls_independent_directional_fallback_and_offload() {
                 let send = g.send_sequential(client, enc, &[])?;
                 let recv = g.recv_sequential(server, len_u32 + 64, &[send])?;
                 let _dec = g
-                    .tls_decrypt(recv, Arc::clone(&dummy_rx), IoBuf::new(Heap::new(128)), &[])
+                    .tls_decrypt(
+                        recv,
+                        Arc::clone(&dummy_rx),
+                        IoBuf::try_heap(128).expect("heap"),
+                        &[],
+                    )
                     .map_err(|(e, _)| e)?;
                 Ok::<_, Error>(())
             })
@@ -723,7 +731,7 @@ fn ktls_independent_directional_fallback_and_offload() {
             let send = g.send_sequential(server, enc, &[])?;
             let recv = g.recv_sequential(client, rev_wire, &[send])?;
             let _dec = g
-                .tls_decrypt(recv, Arc::clone(&s2c_rx), IoBuf::new(Heap::new(128)), &[])
+                .tls_decrypt(recv, Arc::clone(&s2c_rx), IoBuf::try_heap(128).expect("heap"), &[])
                 .map_err(|(e, _)| e)?;
             Ok::<_, Error>(())
         })
@@ -798,7 +806,7 @@ fn ktls_all_ciphers_interop_and_rx_auth_failure() {
                 let send = g.send_sequential(client, enc, &[])?;
                 let recv = g.recv_sequential(server, msg_len + 64, &[send])?;
                 let _dec = g
-                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::new(Heap::new(128)), &[])
+                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::try_heap(128).expect("heap"), &[])
                     .map_err(|(e, _)| e)?;
                 Ok::<_, Error>(())
             })
@@ -827,7 +835,7 @@ fn ktls_all_ciphers_interop_and_rx_auth_failure() {
                 let send = g.send_sequential(server, enc, &[])?;
                 let recv = g.recv_sequential(client, sw_len + 64, &[send])?;
                 let _dec = g
-                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::new(Heap::new(128)), &[])
+                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::try_heap(128).expect("heap"), &[])
                     .map_err(|(e, _)| e)?;
                 Ok::<_, Error>(())
             })
@@ -866,7 +874,7 @@ fn ktls_all_ciphers_interop_and_rx_auth_failure() {
 
         let dummy_rx =
             Arc::new(TlsRecordCipher::new(test_traffic_key(AeadAlgorithm::Aes128Gcm, 0xEE, None)));
-        let mut prefilled = IoBuf::new(Heap::new(64));
+        let mut prefilled = IoBuf::try_heap(64).expect("heap");
         prefilled.fill_from(&[0xA5_u8; 64]);
         let bad_graph = OpGraph::<Heap>::build(|g| {
             let send = g
@@ -987,21 +995,21 @@ fn measure_crypto_dispatch_thresholds() {
                     nonce,
                     aad: aad.clone(),
                     src: filled(&payload),
-                    dst: IoBuf::new(Heap::new(size + AEAD_TAG_LEN)),
+                    dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),
                 },
                 1 => SyscallOp::AeadSeal {
                     key: Arc::clone(&key256),
                     nonce,
                     aad: aad.clone(),
                     src: filled(&payload),
-                    dst: IoBuf::new(Heap::new(size + AEAD_TAG_LEN)),
+                    dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),
                 },
                 2 => SyscallOp::AeadSeal {
                     key: Arc::clone(&keycha),
                     nonce,
                     aad: aad.clone(),
                     src: filled(&payload),
-                    dst: IoBuf::new(Heap::new(size + AEAD_TAG_LEN)),
+                    dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),
                 },
                 _ => SyscallOp::Hash { algorithm: HashAlgorithm::Sha256, buf: filled(&payload) },
             };

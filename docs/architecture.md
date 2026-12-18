@@ -255,7 +255,12 @@ through the buffer return `capacity`). `Heap` backs allocations with a raw `NonN
 length (never `Box`, keeping kernel pointers valid across moves), offers fallible uninitialised
 and zero-initialised constructors (`try_new`, `try_zeroed`, `try_aligned`,
 `try_aligned_zeroed`, and matching `IoBuf::try_heap*` helpers) plus in-place
-`zero_init` / `zero_fill`, and starts uninitialised by default. `KernelSource`
+`zero_init` / `zero_fill`, and starts uninitialised by default. Create
+buffers with the fallible constructors, which return `OutOfMemory` or
+`InvalidInput`; the infallible `Heap::new` and `Heap::zeroed` abort on
+allocation failure and stay only for callers that accept that. Clippy
+(`disallowed-methods` in `clippy.toml`) bans them inside the crate,
+tests and examples included. `KernelSource`
 provides a kernel address and protection. `HandleSource` names an object range
 by descriptor. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to

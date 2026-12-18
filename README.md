@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
     std::fs::remove_file(path)?;
     Engine::<Heap>::scope(&pcb, &Config::default(), |engine| {
-        let mut buf = IoBuf::new(Heap::new(16));
+        let mut buf = IoBuf::try_heap(16)?;
         buf.fill_from(b"obol");
         let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
         let ticket = engine.submit(op).map_err(|rejected| rejected.error)?;

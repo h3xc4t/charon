@@ -112,7 +112,7 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
         let read = driver
             .submit(SyscallOp::Read {
                 target: id.into(),
-                buf: IoBuf::new(Heap::new(4)),
+                buf: IoBuf::try_heap(4).expect("heap"),
                 offset: Some(0),
             })
             .expect("read");

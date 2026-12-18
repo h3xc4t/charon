@@ -72,7 +72,7 @@ pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>
 }
 
 pub(super) fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {
-    let mut buf = IoBuf::new(Heap::new(bytes.len()));
+    let mut buf = IoBuf::try_heap(bytes.len()).expect("heap");
     buf.fill_from(bytes);
     buf
 }
@@ -85,7 +85,7 @@ pub(super) fn read_op<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
     len: usize,
 ) -> SyscallOp<'e, 'fd, Heap> {
-    SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
+    SyscallOp::Read { target, buf: IoBuf::try_heap(len).expect("heap"), offset: None }
 }
 
 /// The bytes of a transfer's buffer end.
@@ -247,7 +247,7 @@ fn a_full_engine_is_busy() {
 fn portable_copy<'e>(bytes: &[u8]) -> SyscallOp<'e, 'static, Heap> {
     SyscallOp::Transfer {
         from: Endpoint::Buffer(filled(bytes)),
-        to: Endpoint::Buffer(IoBuf::new(Heap::new(bytes.len()))),
+        to: Endpoint::Buffer(IoBuf::try_heap(bytes.len()).expect("heap")),
         len: u32::try_from(bytes.len()).expect("small test copy"),
     }
 }

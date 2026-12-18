@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn fill_and_read_back() {
-    let mut buf = IoBuf::new(Heap::new(8));
+    let mut buf = IoBuf::try_heap(8).expect("heap");
     assert!(buf.is_empty());
     assert_eq!(buf.fill_from(b"0123456789"), 8);
     assert_eq!(buf.as_slice(), b"01234567");
@@ -13,7 +13,7 @@ fn fill_and_read_back() {
 
 #[test]
 fn full_lifecycle_keeps_the_same_memory() {
-    let mut buf = IoBuf::new(Heap::new(16));
+    let mut buf = IoBuf::try_heap(16).expect("heap");
     buf.fill_from(b"charon");
     let address = buf.as_slice().as_ptr();
 
@@ -31,7 +31,7 @@ fn full_lifecycle_keeps_the_same_memory() {
 
 #[test]
 fn zero_capacity() {
-    let mut buf = IoBuf::new(Heap::new(0));
+    let mut buf = IoBuf::try_heap(0).expect("heap");
     assert_eq!(buf.fill_from(b"abc"), 0);
     assert_eq!(buf.capacity_mut().len(), 0);
 }
@@ -39,13 +39,13 @@ fn zero_capacity() {
 #[test]
 #[should_panic(expected = "exceeds initialized")]
 fn set_len_is_bounded_by_initialized_prefix() {
-    IoBuf::new(Heap::new(2)).set_len(1);
+    IoBuf::try_heap(2).expect("heap").set_len(1);
 }
 
 #[test]
 #[should_panic(expected = "exceeds initialized")]
 fn set_len_cannot_exceed_partial_initialized_prefix() {
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     buf.fill_from(b"ab");
     buf.set_len(3);
 }
@@ -53,7 +53,7 @@ fn set_len_cannot_exceed_partial_initialized_prefix() {
 #[test]
 #[should_panic(expected = "exceeds capacity")]
 fn assume_init_to_is_bounded_by_capacity() {
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     // SAFETY: deliberately out of bounds to test the panic guard.
     unsafe { buf.assume_init_to(5) };
 }
@@ -61,7 +61,7 @@ fn assume_init_to_is_bounded_by_capacity() {
 #[test]
 #[should_panic(expected = "exceeds remaining capacity")]
 fn advance_mut_is_bounded_by_remaining_capacity() {
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     buf.fill_from(b"ab");
     // SAFETY: deliberately out of bounds to test the panic guard.
     unsafe { buf.advance_mut(3) };
@@ -70,7 +70,7 @@ fn advance_mut_is_bounded_by_remaining_capacity() {
 #[test]
 #[should_panic(expected = "exceeds remaining capacity")]
 fn advance_mut_rejects_overflow() {
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     buf.fill_from(b"a");
     // SAFETY: deliberately overflowing to test the panic guard.
     unsafe { buf.advance_mut(usize::MAX) };
@@ -154,7 +154,7 @@ unsafe impl CpuWritable for Empty {}
 
 #[test]
 fn sets_forward_to_their_member() {
-    let mut head = IoBuf::new(Heap::new(8));
+    let mut head = IoBuf::try_heap(8).expect("heap");
     head.fill_from(b"head");
     let address = head.as_slice().as_ptr();
     let head = head.widen::<Three, _>();
@@ -164,7 +164,7 @@ fn sets_forward_to_their_member() {
     assert_eq!(head.source.page_size(), PageSize::Base);
     assert_eq!(head.protection(), Protection::ReadWrite);
 
-    let mut middle = IoBuf::new(Huge(Heap::new(16)));
+    let mut middle = IoBuf::new(Huge(Heap::try_new(16).expect("heap")));
     middle.fill_from(b"middle");
     let middle = middle.widen::<Three, _>();
     assert_eq!((middle.len(), middle.capacity()), (6, 16));
@@ -178,7 +178,7 @@ fn sets_forward_to_their_member() {
 
 #[test]
 fn narrowing_returns_the_member_or_the_set_unchanged() {
-    let mut buf = IoBuf::new(Huge(Heap::new(16)));
+    let mut buf = IoBuf::new(Huge(Heap::try_new(16).expect("heap")));
     buf.fill_from(b"middle");
     let address = buf.as_slice().as_ptr();
     let buf = buf.widen::<Three, _>();
@@ -221,7 +221,7 @@ fn sets_carry_memory_with_no_address() {
     assert_eq!(buf.len(), 512);
     assert_eq!(buf.into_source().0, 4096);
 
-    let mut heap = IoBuf::new(Heap::new(8));
+    let mut heap = IoBuf::try_heap(8).expect("heap");
     heap.fill_from(b"obol");
     let Ok(heap) = heap.widen::<Mixed, _>().narrow::<Heap, _>() else {
         panic!("a `Heap` is a `Heap`")
@@ -231,7 +231,7 @@ fn sets_carry_memory_with_no_address() {
 
 #[test]
 fn sets_keep_len_through_the_lifecycle() {
-    let mut buf = IoBuf::new(Heap::new(8)).widen::<Three, _>();
+    let mut buf = IoBuf::try_heap(8).expect("heap").widen::<Three, _>();
     buf.fill_from(b"charon");
     // SAFETY: no kernel is involved in this test.
     let done = unsafe { buf.submit().complete_with_len(4) };
@@ -311,7 +311,7 @@ fn zero_init_and_zero_fill_initialize_full_capacity() {
     assert_eq!((buf.len(), buf.initialized(), buf.capacity()), (0, 4, 4));
     assert_eq!(buf.initialized_slice(), &[0_u8; 4]);
 
-    let buf = IoBuf::new(Heap::zeroed(4));
+    let buf = IoBuf::try_heap_zeroed(4).expect("heap");
     assert_eq!((buf.len(), buf.initialized()), (0, 4));
     assert_eq!(buf.initialized_slice(), &[0_u8; 4]);
 

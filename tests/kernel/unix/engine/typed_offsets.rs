@@ -14,8 +14,9 @@ fn typed_explicit_offsets_preserve_the_file_cursor() {
             .register_as::<Seekable>(original.try_clone().expect("share cursor"))
             .expect("seekable");
         let at = |offset| IoPosition::At { file, offset: FileOffset::new(offset).expect("offset") };
-        let _ticket =
-            engine.submit(SyscallOp::read(at(0), IoBuf::new(Heap::new(1)))).expect("explicit read");
+        let _ticket = engine
+            .submit(SyscallOp::read(at(0), IoBuf::try_heap(1).expect("heap")))
+            .expect("explicit read");
         let completion = only(engine);
         assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
         core::assert_matches!(completion.done, Done::Read(buf) if buf.as_slice() == b"a");
@@ -28,7 +29,7 @@ fn typed_explicit_offsets_preserve_the_file_cursor() {
         assert_eq!(original.stream_position().expect("cursor"), 2);
 
         let _ticket = engine
-            .submit(SyscallOp::read(IoPosition::Current(file), IoBuf::new(Heap::new(1))))
+            .submit(SyscallOp::read(IoPosition::Current(file), IoBuf::try_heap(1).expect("heap")))
             .expect("read current cursor");
         let completion = only(engine);
         assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
@@ -65,7 +66,7 @@ fn oversized_explicit_offsets_are_refused_before_submission() {
         let rejected = engine
             .queue(SyscallOp::Readv {
                 target: file.into(),
-                bufs: [IoBuf::new(Heap::new(1))].into_iter().collect(),
+                bufs: [IoBuf::try_heap(1).expect("heap")].into_iter().collect(),
                 offset: Some(u64::MAX),
             })
             .expect_err("large staged offset");
@@ -92,7 +93,7 @@ fn an_invalid_graph_offset_keeps_the_predecessor_from_writing() {
             let _read = graph.add(
                 SyscallOp::Read {
                     target: file.into(),
-                    buf: IoBuf::new(Heap::new(1)),
+                    buf: IoBuf::try_heap(1).expect("heap"),
                     offset: Some(u64::MAX),
                 },
                 &[write],
