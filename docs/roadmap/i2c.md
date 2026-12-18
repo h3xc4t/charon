@@ -1,11 +1,13 @@
 # Typed I²C and SMBus transactions
 
+`I2cControl` covers adapter functions, address selection and SMBus quick, byte, byte-data and word-data transactions on Linux ([architecture](../architecture.md)). The rest needs an adapter with plain I²C messages and a controlled device; the local `i2c-stub` fixture has neither.
+
 ## Planned work
 
-- [ ] Define I2C transactions as bounded ordered read and write messages with validated addresses. Probe 7-bit, 10-bit and SMBus capabilities separately. Keep repeated starts and final stop semantics explicit.
-- [ ] Start with Linux i2c-dev I2C_FUNCS and I2C_RDWR. Preserve combined transfers in one submission. Reject unsupported flags and avoid forced claims of devices owned by kernel drivers. Probe equivalent routes independently on other targets.
-- [ ] Keep synchronous adapter calls off the engine thread. Retain all messages and buffers through return. Report completed messages and valid read prefixes, including ambiguous write effects. Avoid automatic replay after cancellation or failure.
-- [ ] Test a known register read on a controlled fixture, including repeated-start observation, NACK, arbitration loss, timeout, partial completion, adapter removal, exhaustion and teardown. Verify SMBus block lengths and packet error checking separately.
+- [ ] Combined transfers through `I2C_RDWR`: bounded ordered read and write messages in one submission, with repeated starts and the final stop explicit. Validate addresses, including 10-bit addresses where `I2C_FUNC_10BIT_ADDR` reports them. Reject unsupported flags. Retain every message and buffer until return, and report completed messages and valid read prefixes.
+- [ ] SMBus block and I²C-block transfers with engine-owned buffers, and packet error checking (`I2C_PEC`), each probed separately.
+- [ ] Probe equivalent routes on other targets independently, such as FreeBSD `iic(4)` `I2CRDWR`.
+- [ ] Test on a controlled fixture: observe a repeated start, NACK, arbitration loss, timeout, partial completion and adapter removal.
 
 [Linux I²C userspace API](https://docs.kernel.org/i2c/dev-interface.html)
 

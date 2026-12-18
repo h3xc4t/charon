@@ -277,6 +277,13 @@ enum Work {
         descriptor: HeldDescriptor,
         address: crate::net::UnixAddress,
     },
+    /// `I2C_SMBUS` waits on the bus, up to the adapter's timeout and
+    /// retries.
+    #[cfg(target_os = "linux")]
+    I2cControl {
+        descriptor: HeldDescriptor,
+        control: crate::op::I2cControl,
+    },
     /// `shutdown(2)` returns at once; lingering applies to `close`.
     #[cfg(unix)]
     Shutdown {
@@ -648,6 +655,8 @@ impl Work {
             Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
             Self::Bind { .. } | Self::Shutdown { .. } => self.run_on_descriptor(local),
+            #[cfg(target_os = "linux")]
+            Self::I2cControl { .. } => self.run_on_descriptor(local),
             Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
         }
     }
@@ -725,6 +734,10 @@ impl Work {
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
+            }
+            #[cfg(target_os = "linux")]
+            Self::I2cControl { ref descriptor, control } => {
+                (descriptor, Request::I2cControl { target: target(descriptor), control })
             }
             Self::RawFcntl { ref descriptor, call, may_block } => {
                 (descriptor, Request::RawFcntl { target: target(descriptor), call, may_block })
@@ -874,6 +887,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Shutdown { target, how } => {
             target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
         }
+        #[cfg(target_os = "linux")]
+        Request::I2cControl { target, control } => {
+            target.persist().map(|descriptor| Work::I2cControl { descriptor, control })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Request::I2cControl { .. } => return None,
         // `Inline` binds anywhere else, during `submit`.
         Request::Bind { target, address: crate::net::SocketAddress::Unix(address) }
             if !address.is_abstract() =>
@@ -1614,6 +1633,7 @@ impl Driver for Pool {
             | Request::Listen { .. }
             | Request::SetOption { .. }
             | Request::Shutdown { .. }
+            | Request::I2cControl { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
             | Request::Statx { .. }
@@ -1757,6 +1777,7 @@ impl Driver for Pool {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::I2cControl { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
