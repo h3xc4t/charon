@@ -16,8 +16,9 @@ listens on IP and Unix-domain sockets, except a bind to a Unix-domain
 path, which creates a file and runs on the pool. The primary connects
 to an abstract name by default and to a path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
-kernel looks the path up during `submit`. Every listed
-family/type pair is valid, so no compile-time pairing is needed yet.
+kernel looks the path up during `submit`. Pairs are checked at run
+time; sealed family and type combinations are planned
+([typed socket families](roadmap/typed-socket-families.md)).
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
 listens on an unregistered one, since a registered socket keeps its
