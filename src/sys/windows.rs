@@ -1132,10 +1132,18 @@ pub(crate) fn dissociate(handle: BorrowedHandle<'_>) -> Result<(), Error> {
 #[cfg(charon_hazmat)]
 pub(crate) const COMPRESSION_SIZE: u32 = 2;
 
-/// Whether an immediate success still posts a completion packet: false
-/// once `SetFileCompletionNotificationModes` set
-/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, which cannot be cleared.
+/// Whether an immediate success certainly posts a completion packet:
+/// false if `SetFileCompletionNotificationModes` set
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, which cannot be cleared, or the
+/// query failed.
+#[cfg(charon_hazmat)]
 pub(super) fn posts_control_completion(handle: HANDLE) -> bool {
+    skips_port_on_success(handle) == Some(false)
+}
+
+/// Whether the file skips the port when a call succeeds at once, or `None`
+/// if the query failed.
+pub(super) fn skips_port_on_success(handle: HANDLE) -> Option<bool> {
     use windows_sys::Wdk::Storage::FileSystem::{
         FileIoCompletionNotificationInformation, NtQueryInformationFile,
     };
@@ -1156,7 +1164,7 @@ pub(super) fn posts_control_completion(handle: HANDLE) -> bool {
             FileIoCompletionNotificationInformation,
         )
     };
-    result == 0 && info.Flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS == 0
+    (result == 0).then_some(info.Flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0)
 }
 
 /// Whether the pool may run a transfer with this position: "the current

@@ -437,11 +437,18 @@ can wait without a thread and is cancellable. `UnlockFileEx` never waits;
 it runs on `Inline`, or at once in the IOCP driver on a registered handle. `PipeConnect` issues `ConnectNamedPipe` on
 a registered server end. A client that connected first completes it at
 once. `PipeDisconnect` runs `DisconnectNamedPipe` the same way as `UnlockFileEx`. A disconnected
-instance takes no client until the next `PipeConnect`. A handle that
-already had `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` set when registered
-gets no packet when either call succeeds at once. The driver asks the
-file after such a success and completes the operation itself. See
+instance takes no client until the next `PipeConnect`. See
 [file locks](quirks.md#file-locks) for how lock semantics differ.
+
+A registered handle may already have `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
+set, which no call can clear. Such a handle gets no packet when a lock,
+pipe connect, read or write succeeds at once. After such a success the
+IOCP driver asks the file (`NtQueryInformationFile`) and completes the
+operation itself, with the byte count the `OVERLAPPED` holds. If the
+query fails, the driver waits for the packet, since completing early
+would let a late packet end whatever reuses the slot. `WatchVnode`
+refuses such a handle (`Unsupported`), because the driver decodes change
+records only from a packet.
 
 `SerialControl` runs on `Inline` on Unix and never waits for the line:
 `Configure` (`tcsetattr` with `TCSANOW` in raw mode), `Discard`

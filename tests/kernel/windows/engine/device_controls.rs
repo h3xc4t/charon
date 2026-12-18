@@ -2,6 +2,8 @@
 //! `Inline` for the calls that cannot wait.
 
 use core::num::NonZeroU64;
+use core::time::Duration;
+use std::time::Instant;
 
 use super::*;
 use crate::op::{LockMode, LockRange, LockWait};
@@ -91,14 +93,11 @@ fn locks_conflict_wait_and_cancel_on_the_port() {
     .expect("engine");
 }
 
-/// The pool has no lock route: refused intact.
-/// A handle that skips the port on success gets no packet for a lock taken
-/// at once; the lock still completes, once.
+/// A handle that skips the port on success gets no packet for a lock or a
+/// transfer that finishes at once; each still completes, once.
 #[test]
-fn locks_complete_on_handles_that_skip_the_port() {
-    use core::time::Duration;
+fn calls_complete_on_handles_that_skip_the_port() {
     use std::os::windows::io::AsRawHandle as _;
-    use std::time::Instant;
     use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
     use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
 
@@ -112,24 +111,40 @@ fn locks_complete_on_handles_that_skip_the_port() {
             let range = bytes(0, 10);
             let _t =
                 engine.submit(lock_op(id.into(), LockMode::Exclusive, range, wait)).expect("lock");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let done = loop {
-                if let Some(done) = engine.reap() {
-                    break done;
-                }
-                assert!(Instant::now() < deadline, "no completion for {wait:?}");
-                thread::sleep(Duration::from_millis(10));
-            };
+            let done = reap_within(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
             let _t =
                 engine.submit(SyscallOp::UnlockFile { target: id.into(), range }).expect("unlock");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         }
+        // Transfers that finish at once complete with their byte count.
+        let _t = engine.submit(write_at(id.into(), b"abc", 0)).expect("write");
+        assert_eq!(reap_within(engine).outcome, TerminalOutcome::Completed(3));
+        let read =
+            SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: Some(0) };
+        let _t = engine.submit(read).expect("read");
+        let done = reap_within(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+        let Done::Read(buf) = done.done else { panic!("a read, got {:?}", done.done) };
+        assert_eq!(buf.as_slice(), b"abc");
         assert!(engine.reap().is_none(), "one outcome each");
     })
     .expect("engine");
 }
 
+/// The next completion, failing after five seconds rather than hanging.
+fn reap_within(engine: &mut Engine<'_, Heap>) -> Completion<Heap> {
+    let deadline = Instant::now().checked_add(Duration::from_secs(5)).expect("deadline");
+    loop {
+        if let Some(done) = engine.reap() {
+            return done;
+        }
+        assert!(Instant::now() < deadline, "no completion");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pool has no lock route: refused intact.
 #[test]
 fn locks_need_the_port_or_inline() {
     Engine::scope(&PCB, &config(POOL), |engine: &mut Engine<'_, Heap>| {
