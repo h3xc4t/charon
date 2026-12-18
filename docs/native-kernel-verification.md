@@ -74,6 +74,16 @@ summary checklist in the PR body to record sign-off.
   hosted images, then AF_XDP and RDMA capability and refusal on their scoped
   hardware. Record each probe and run independently.
   [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
+- [x] Verify typed file locks (`locks::*`: whole-file and byte-range
+  conflicts, shared holders, refused waits and ranges past `off_t`,
+  registered and stale ids) and the process, pipe and futex operations
+  (`wait_child`, `pipe`, `futex` filters) on io_uring, epoll and pool-only.
+  Done on Linux 6.8.0-151 arm64 (ext4) at `0bf7fb4` in debug and release:
+  634 library, 12 integration and 81 doc tests, and with the `quic`
+  feature native Clippy, rustdoc and 647 library tests. `mem_advise_rejects_more_than_u32_bytes`
+  needs `vm.overcommit_memory=1` in the 4 GiB guest: with the heuristic
+  default its mapping of more than 4 GiB fails with `ENOMEM`, at `015717f`
+  (main) too. Hosted x64 remains open with the workstation item above.
 
 ## NT
 
@@ -96,6 +106,14 @@ summary checklist in the PR body to record sign-off.
   Verify that an in-flight RIO send excludes disjoint slices of its own
   registration until terminal completion.
   [IoRing](https://github.com/h3xc4t/charon/pull/33) · [RIO](https://github.com/h3xc4t/charon/pull/35)
+- [x] Verify `LockFileEx` waits, cancellation, fail-immediately conflicts
+  without a stray packet and whole-file locks; `ConnectNamedPipe` before and
+  after a client, cancel and reuse; `DisconnectNamedPipe` and `UnlockFileEx`
+  with and without `Inline`; exhaustion, stale ids and teardown with eight
+  waits pending; and message-mode `Write`/`Read` round trips
+  (`device_controls::*`). Done on Windows 11 Pro 25H2 arm64 (10.0.26200,
+  NTFS) at `0bf7fb4` in debug and release: 338 library, 11 integration and
+  81 doc tests. Windows Server and x64 remain open.
 
 ## XNU
 
@@ -115,6 +133,10 @@ summary checklist in the PR body to record sign-off.
   [recorded runs](native-runs.md#recorded-runs).
 - [ ] On macOS 15, run the same filter in both profiles with the driver
   inactive.
+- [x] Verify `flock` locks and refusals (`locks::*`) with kqueue and
+  pool-only. Done on macOS 27.3 arm64 (APFS) at `0bf7fb4` with every local
+  gate in AGENTS.md except Kani, which passed all 90 harnesses at
+  `d8643c1`.
 
 ## FreeBSD
 
@@ -132,6 +154,11 @@ summary checklist in the PR body to record sign-off.
   amd64, ZFS and UFS. [AIO](https://github.com/h3xc4t/charon/pull/34)
 - [ ] Repeat kernel AIO on arm64. Check native close-on-exec and
   descriptor cleanup for handle receipt. [Handles](https://github.com/h3xc4t/charon/pull/24)
+- [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite,
+  on kqueue, kqueue with kernel AIO and pool-only. Done on FreeBSD
+  15.2-RELEASE arm64 (UFS) at `0bf7fb4` in debug and release (482 library,
+  12 integration and 81 doc tests), plus `quic` Clippy, rustdoc and both test profiles (495 library
+  tests).
 
 ## NetBSD
 
@@ -147,6 +174,9 @@ summary checklist in the PR body to record sign-off.
 - [x] Run `test --lib -- kernel_aio` with a claimed signal in both
   profiles: `BsdKernelAio` activates and passes transfers, EOF, declines,
   cancellation and teardown.
+- [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
+  Done on NetBSD 11.1 amd64 (TCG) at `0bf7fb4` with Rust 1.100.1 in debug
+  and release: 443 library (10 ignored), 12 integration and 81 doc tests.
 
 ## OpenBSD
 
@@ -154,6 +184,10 @@ summary checklist in the PR body to record sign-off.
   Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
   `raw_fcntl` and the resolver codes pass.
 - [ ] Repeat at the MSRV once OpenBSD packages it.
+- [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
+  Done on OpenBSD 8.0 arm64 at `0bf7fb4` with Rust 1.98.1
+  (`--ignore-rust-version`, `box_vec_non_null` enabled) in debug and
+  release: 429 library (10 ignored), 12 integration and 81 doc tests.
 
 ## DragonFly BSD
 
@@ -175,8 +209,17 @@ summary checklist in the PR body to record sign-off.
   mapping, with mapped I/O and concurrent mappings or fixed replacements
   on other threads, did not fail in 50,000 rounds, and no failure
   occurred in 30 runs under `ktrace`. Reproduce
-  `a_cancelled_close_hands_the_descriptor_back` (not seen in 25 runs).
+  `a_cancelled_close_hands_the_descriptor_back`: it failed once in a full
+  debug run at `0bf7fb4`, and in none of 25 earlier runs or 20 isolated
+  runs each at `0bf7fb4` and `015717f`.
   Repeat at the MSRV once DragonFly packages it.
+- [ ] Pin kqueue vnode behaviour on DragonFly 6.4.2 (HAMMER2) and add the
+  quirk. At `015717f` (main) and `0bf7fb4`, `vnode::each_change_reports_its_event`
+  sees `WRITE | EXTEND`, not `ATTRIB`, when `set_len` grows the file;
+  unlinking one of two names ends no watch, so the test waits forever;
+  and `vnode::refusals_return_the_watch_intact` gets `Unsupported`, not
+  `InvalidInput`, for a pipe. The rest of the suite passes in both
+  profiles (427 library tests).
 
 ## illumos
 
@@ -190,6 +233,10 @@ summary checklist in the PR body to record sign-off.
   cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
   separately from event ports.
   [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
+- [x] Build and run the pool-only engine with the lock, process, pipe and
+  futex operations. Done on OmniOS r151060 amd64 at `d8643c1` in debug and
+  release: 211 library, 12 integration and 81 doc tests, and native
+  Clippy with `--all-targets -D warnings`.
 
 ## Oracle Solaris
 
