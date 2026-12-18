@@ -614,6 +614,23 @@ refused (`ERROR_INVALID_ADDRESS`), and a view past the end of the file
 refused (`ERROR_ACCESS_DENIED`). Pinned by
 `windows_placeholder_reservations_split_commit_and_map`.
 
+### Sparse CPU memory (Linux)
+
+`vm::sparse::CpuMemory` requires named reservations and population support.
+Its private memfd is sealed against growth and shrinkage. A bind populates
+shared pages before exposing them. Unbind replaces the mapping with a
+reservation, then punches the file blocks. A failed bind with a known
+reservation attempts to release any blocks allocated during population.
+Failed cleanup, partial transfers and uncertain flush or invalidate
+poison the span. Mapping ownership is tracked separately: teardown
+releases known mappings and retains any whose ownership is uncertain.
+
+The host mapping and positional I/O path are CPU-coherent; `msync(MS_SYNC)`
+and `madvise(MADV_DONTNEED)` delimit the explicit visibility transitions.
+This contract covers Linux shared file pages. Device-specific DMA and
+cache maintenance require hardware verification (#42). Constructor file
+size limits follow the existing [file-size rules](#file-size).
+
 ### Link timeouts on worker-only operations
 
 The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it

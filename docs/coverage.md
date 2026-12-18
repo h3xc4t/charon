@@ -281,6 +281,16 @@ The Solaris pool accepts stream-position vectored transfers on regular
 files. It declines positioned vectored transfers before submission to
 support Solaris releases without the corresponding libc entry points.
 
+## Sparse memory
+
+| Route | Implementation | Scope |
+|---|---|---|
+| `vm::sparse::CpuMemory` | Linux memfd, shared mapping, `msync`, `MADV_DONTNEED`, hole punching | Native CPU-backed spans; synchronous completion and cancellation before execution |
+| Hardware sparse binding | Planned | Device-specific granularity, visibility, DMA ownership and cancellation require a native fixture (#42) |
+
+Other targets have no `CpuMemory` route. These operations have their own
+staged interface and do not enter the syscall operation matrix.
+
 ## Inventory
 
 The inventory classifies platform interfaces by caller-visible contract.

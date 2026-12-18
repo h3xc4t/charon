@@ -65,3 +65,34 @@ fn sparse_pending_and_poisoned_granules_refuse_every_operation() {
     assert_eq!(pending.admit(op, host_visible), Err(ErrorKind::Busy));
     assert_eq!(Granule::Poisoned.admit(op, host_visible), Err(ErrorKind::InvalidInput));
 }
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn sparse_disjoint_spans_settle_independently() {
+    let mut table = [
+        Granule::Stable(Stable::Unbound),
+        Granule::Stable(kani::any()),
+        Granule::Stable(Stable::Unbound),
+    ];
+    let middle = table[1];
+    let first = CompletionCookie::new_with_raw_value(kani::any());
+    let second = CompletionCookie::new_with_raw_value(first.raw_value() ^ (1 << 48));
+    let left = Transaction::begin(&mut table, 0, NonZeroU32::MIN, Operation::Bind, true, first)
+        .expect("unbound left");
+    let right = Transaction::begin(&mut table, 2, NonZeroU32::MIN, Operation::Bind, true, second)
+        .expect("unbound right");
+    let right_pending = table[2];
+    let ended = match kani::any::<u8>() {
+        0 => Ended::Done,
+        1 => Ended::Undone,
+        _ => Ended::Unknown,
+    };
+    assert_eq!(left.finish(&mut table, second, ended), Err(ErrorKind::BadDescriptor));
+    assert_eq!(left.finish(&mut table, first, ended), Ok(()));
+    assert_eq!(table[1], middle);
+    assert_eq!(table[2], right_pending);
+    let left_done = table[0];
+    assert_eq!(right.finish(&mut table, second, ended), Ok(()));
+    assert_eq!(table[0], left_done);
+    assert_eq!(table[1], middle);
+}

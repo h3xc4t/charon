@@ -821,7 +821,9 @@ unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 // which ends the process: no memory is touched).
 unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 
-#[cfg(any(test, kani))]
+#[cfg(target_os = "linux")]
+pub mod sparse;
+#[cfg(all(not(target_os = "linux"), any(test, kani)))]
 mod sparse;
 
 #[cfg(test)]

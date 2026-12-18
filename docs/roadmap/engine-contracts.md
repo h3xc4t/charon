@@ -1,7 +1,6 @@
-# Setup hooks, graph ports and sparse memory
+# Setup hooks and graph ports
 
-Three engine contracts are modelled but not complete. Each slice ships
-only once its platform behaviour can be verified natively.
+Remaining engine contracts need native verification.
 
 ## Implementation and acceptance
 
@@ -19,10 +18,6 @@ only once its platform behaviour can be verified natively.
   consumers, and a descriptor whose consumer ended first is closed when
   the producer completes. Pin cancellation at each edge, partial graphs
   and teardown.
-- [ ] **Sparse memory:** connect a driver to `vm::sparse` once its native
-  binding, flush and invalidate calls and their visibility guarantees can
-  be verified. Hold each span through cancellation and teardown, including
-  failed or partial native updates.
 - [ ] Test success, refusal, exhaustion, cancellation and teardown for
   each slice on every applicable primary.
 

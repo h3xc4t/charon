@@ -39,6 +39,15 @@ to verify native I/O wakes. On Windows, run `cargo test --lib -- readiness_regis
 `cargo test --lib -- registration_is_forgotten` to check recovery of a staged
 IOCP packet at release and scope teardown.
 
+## Sparse memory
+
+Run `cargo test --lib sparse` on Linux in both profiles. The native tests
+cover file-block allocation and release, host and device visibility,
+range refusal, cancellation, forgotten staging, failed positional writes,
+and injected `msync` and `mremap` failures. The portable tests and Kani
+harnesses cover stale completion cookies, atomic admission, partial and
+uncertain effects, and exclusion of pending and poisoned ranges.
+
 ## What charon needs from it
 
 Charon's soundness rests on three kinds of claim, and each needs a
@@ -184,6 +193,7 @@ The module column names the implementation under proof. Run
 | `vm/sparse.rs` | `sparse_reads_require_current_initialized_bytes` | Host reads require a host-visible mapping and current initialized bytes. Device reads require data visible to both sides. |
 | | `sparse_range_admission_and_completion_are_atomic` | For two granules and every initial stable state and operation, admission preserves the table on refusal. A stale terminal event leaves it intact. A matching event commits both granules, restores both, or poisons both. |
 | | `sparse_pending_and_poisoned_granules_refuse_every_operation` | A pending granule refuses every operation as `Busy`, and a poisoned one as `InvalidInput`, whatever its states and owner. Negative control: admitting on a pending granule. |
+| | `sparse_disjoint_spans_settle_independently` | A stale cookie cannot settle its neighbour, and terminal settlement of one span preserves disjoint pending and stable granules. |
 | `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it (only `FusedCpuTransform` and kTLS-RX `RecvSequential` keep a buffer output) |
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
 | | `vectored_outcomes_conserve_bytes_and_bounds` | For merged vectored chains up to `MAX_IOV` segments, per-member outcomes conserve transferred bytes without overflow or negative/out-of-bounds splits |
