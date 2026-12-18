@@ -556,6 +556,16 @@ pub enum SocketOption {
     RecvBuffer(NonZeroU32),
     /// Kernel send buffer size hint (`SO_SNDBUF`).
     SendBuffer(NonZeroU32),
+    /// IPv4 unicast TTL (`IP_TTL`).
+    Ttl(u8),
+    /// IPv6 unicast hop limit (`IPV6_UNICAST_HOPS`); an IPv4 socket fails
+    /// with the kernel's error.
+    HopLimit(u8),
+    /// IPv4 type-of-service / DSCP byte (`IP_TOS`).
+    Tos(u8),
+    /// IPv6 traffic class (`IPV6_TCLASS`); an IPv4 socket fails with the
+    /// kernel's error.
+    TrafficClass(u8),
 }
 
 /// Validates and copies a short ASCII/UTF-8 option name into a fixed NUL-padded
@@ -2446,6 +2456,10 @@ mod os {
             super::SocketOption::Linger(linger) => opts.linger = Some(linger),
             super::SocketOption::RecvBuffer(size) => opts.recv_buffer = Some(size),
             super::SocketOption::SendBuffer(size) => opts.send_buffer = Some(size),
+            super::SocketOption::Ttl(ttl) => opts.ttl = Some(ttl),
+            super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
+            super::SocketOption::Tos(tos) => opts.tos = Some(tos),
+            super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
         }
         apply_shared_common(fd, opts)
     }
@@ -3370,6 +3384,10 @@ mod os {
             super::SocketOption::Linger(linger) => opts.linger = Some(linger),
             super::SocketOption::RecvBuffer(size) => opts.recv_buffer = Some(size),
             super::SocketOption::SendBuffer(size) => opts.send_buffer = Some(size),
+            super::SocketOption::Ttl(ttl) => opts.ttl = Some(ttl),
+            super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
+            super::SocketOption::Tos(tos) => opts.tos = Some(tos),
+            super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
         }
         apply_shared_common(sock, opts)
     }

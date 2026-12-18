@@ -302,6 +302,8 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
         assert_eq!(socket_option::<i32>(&retained, WinSock::SO_RCVBUF), 65_536);
         assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
         assert_eq!(socket_option::<i32>(&retained, WinSock::SO_SNDBUF), 65_536);
+        assert_eq!(set(SocketOption::Ttl(17)), TerminalOutcome::Completed(0));
+        assert_eq!(retained.ttl().expect("IP_TTL"), 17);
         drop(engine.unregister(id).expect("unregister"));
         let rejected = engine
             .submit(SyscallOp::SetOption { target: id.into(), option })
