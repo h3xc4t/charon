@@ -338,6 +338,7 @@ fn truncated_rights_close_every_delivered_copy() {
 
 /// A leaked descriptor keeps the peer open. A child forked by a parallel
 /// test may hold a copy until exec, so allow a bounded wait before failing.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
 #[expect(clippy::expect_used, reason = "test witness and checked deadline must be valid")]
 fn expect_every_copy_closed(witness: &mut UnixStream) {
     witness.set_nonblocking(true).expect("nonblocking");
