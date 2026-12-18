@@ -246,6 +246,9 @@ impl Error {
             F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
             F::ERROR_INVALID_PARAMETER | WSAEAFNOSUPPORT | WSAEINVAL => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,
+            // A lock that would wait, asked to fail at once
+            // (`LOCKFILE_FAIL_IMMEDIATELY`), as `EWOULDBLOCK` from `flock`.
+            F::ERROR_LOCK_VIOLATION => ErrorKind::WouldBlock,
             F::ERROR_NOT_ENOUGH_MEMORY | F::ERROR_OUTOFMEMORY | F::ERROR_COMMITMENT_LIMIT => {
                 ErrorKind::OutOfMemory
             }

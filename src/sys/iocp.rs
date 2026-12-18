@@ -778,6 +778,91 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
+    /// Issues one overlapped call on the slot's `OVERLAPPED`, holding the
+    /// registered handle until the packet arrives. `immediate` names the
+    /// one failure code that means the call finished at once without a
+    /// packet (as success); any other synchronous failure queues no packet
+    /// and completes here.
+    fn issue_overlapped(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        offset: u64,
+        immediate: Option<u32>,
+        issue: impl FnOnce(
+            windows_sys::Win32::Foundation::HANDLE,
+            *mut OVERLAPPED,
+        ) -> windows_sys::core::BOOL,
+    ) -> Start {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Start::Declined;
+        };
+        let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let mut overlapped = OVERLAPPED::default();
+        let (low, high) = split_offset(offset);
+        overlapped.Anonymous.Anonymous.Offset = low;
+        overlapped.Anonymous.Anonymous.OffsetHigh = high;
+        // SAFETY: the reserved slot's OVERLAPPED is idle and in the array.
+        unsafe { entry.write(overlapped) };
+        if let Err(code) = check(issue(target.descriptor.as_raw_handle(), entry))
+            && code != ERROR_IO_PENDING
+        {
+            self.pending.remove(cookie);
+            let result = if Some(code) == immediate { Ok(0) } else { Err(Error::from_win32(code)) };
+            self.ready.push_back(Event::new(cookie, result));
+        }
+        Start::Accepted
+    }
+
+    /// `LockFileEx` on a registered file. The packet arrives when the lock
+    /// is granted, or when a waiting lock is cancelled (`CancelIoEx`) with
+    /// no lock taken.
+    fn start_lock(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        mode: crate::op::LockMode,
+        range: crate::op::LockRange,
+        wait: crate::op::LockWait,
+    ) -> Start {
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        let mut flags = 0;
+        if matches!(mode, crate::op::LockMode::Exclusive) {
+            flags |= LOCKFILE_EXCLUSIVE_LOCK;
+        }
+        if matches!(wait, crate::op::LockWait::Fail) {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        let (offset, len) = super::windows::lock_span(range);
+        let (len_low, len_high) = split_offset(len);
+        self.issue_overlapped(cookie, target, offset, None, |handle, entry| {
+            // SAFETY: the handle and the slot's OVERLAPPED stay live until
+            // the packet arrives or this call fails without one.
+            unsafe { LockFileEx(handle, flags, 0, len_low, len_high, entry) }
+        })
+    }
+
+    /// `ConnectNamedPipe` on a registered server end. A client that opened
+    /// the pipe first makes the call fail with `ERROR_PIPE_CONNECTED` and
+    /// no packet: that is this operation's success.
+    fn start_pipe_connect(&mut self, cookie: CompletionCookie, target: super::Target<'_>) -> Start {
+        use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+        use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+        self.issue_overlapped(cookie, target, 0, Some(ERROR_PIPE_CONNECTED), |handle, entry| {
+            // SAFETY: as for `LockFileEx`.
+            unsafe { ConnectNamedPipe(handle, entry) }
+        })
+    }
+
     #[cfg(charon_hazmat)]
     fn start_device_control(
         &mut self,
@@ -1756,6 +1841,10 @@ impl DriverTrait for Driver<'_> {
         coverage::native(Backend::WinIocp, Os::Windows).contains(kind)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         match *request {
             Request::SendHandles { target, message } => {
@@ -1808,6 +1897,22 @@ impl DriverTrait for Driver<'_> {
             }
             Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
             Request::WaitChild { handle, .. } => self.start_wait_child(cookie, handle),
+            Request::LockFile { target, mode, range, wait } => {
+                self.start_lock(cookie, target, mode, range, wait)
+            }
+            Request::PipeConnect { target } => self.start_pipe_connect(cookie, target),
+            // Neither call waits or queues a packet: run them here, as
+            // `shutdown`, for an engine without `Inline`.
+            Request::UnlockFile { target, range } if target.registered.is_some() => {
+                let result = super::windows::unlock_file(target.descriptor, range);
+                self.ready.push_back(Event::new(cookie, result));
+                Start::Accepted
+            }
+            Request::PipeDisconnect { target } if target.registered.is_some() => {
+                let result = super::windows::disconnect_pipe(target.descriptor);
+                self.ready.push_back(Event::new(cookie, result));
+                Start::Accepted
+            }
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
@@ -1815,6 +1920,8 @@ impl DriverTrait for Driver<'_> {
             Request::Pipe { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::UnlockFile { .. }
             | Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }

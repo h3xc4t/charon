@@ -415,6 +415,31 @@ handle must post completion packets even on immediate success. IOCP holds
 the handle, output and `OVERLAPPED` until terminal completion, including
 after a cancel request. See [raw controls](options.md#raw-controls).
 
+## Processes, pipes and locks
+
+`Pipe` creates two owned endpoints, close-on-exec (non-inheritable) unless
+`PipeSetup` asks otherwise. `WaitChild` takes the `ChildHandle` for the
+flight and returns it in `Done::WaitChild`. `WaitMode::Observe` waits
+without reaping, so a later wait or reap still works. `WaitMode::Reap`
+reaps once, and a later wait on that handle is refused. On Linux the
+handle holds a pidfd opened at adoption, so PID reuse cannot redirect a
+wait. io_uring waits with `IORING_OP_WAITID`, epoll polls the pidfd,
+kqueue uses `EVFILT_PROC` with `NOTE_EXIT`, and IOCP uses a registered
+wait on the process handle. `FutexWait` and `FutexWake` act on a
+heap-pinned `FutexWord`; the engine keeps a clone until terminal
+completion, so the address outlives a cancelled wait. Wakers store with
+`Release` and waiters load with `Acquire` after completion.
+
+`LockFile` and `UnlockFile` take each system's own lock. Unix locks that
+fail at once run inline: `flock(2)` for the whole file, and Linux open
+file description locks for byte ranges. IOCP issues `LockFileEx`, which
+can wait without a thread and is cancellable. `UnlockFileEx` never waits;
+it runs on `Inline`, or at once in the IOCP driver on a registered handle. `PipeConnect` issues `ConnectNamedPipe` on
+a registered server end. A client that connected first completes it at
+once. `PipeDisconnect` runs `DisconnectNamedPipe` the same way as `UnlockFileEx`. A disconnected
+instance takes no client until the next `PipeConnect`. See
+[file locks](quirks.md#file-locks) for how lock semantics differ.
+
 ## Graphs and streams
 
 A branded builder produces a bounded DAG. Separate its topological shape from

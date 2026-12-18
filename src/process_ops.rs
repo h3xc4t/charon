@@ -99,6 +99,10 @@ impl ExitStatus {
     /// Encodes `self` into the completion outcome's `u32` payload for transport
     /// between driver and engine.
     #[must_use]
+    #[cfg_attr(
+        any(target_os = "illumos", target_os = "solaris"),
+        expect(dead_code, reason = "illumos and Solaris have no wait route yet")
+    )]
     pub(crate) const fn encode(self) -> u32 {
         match self {
             Self::Exited(code) => code.cast_unsigned() & 0x7fff_ffff,
