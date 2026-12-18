@@ -332,24 +332,28 @@ fn truncated_rights_close_every_delivered_copy() {
         let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
         core::assert_matches!(buf.take(), Some(HandleReceipt::Truncated { marker: Some(b'x') }));
 
-        // Any leaked descriptor would keep the other end open. A child forked
-        // by a parallel test holds a copy until its `exec`, so allow a short
-        // wait before failing.
-        witness.set_nonblocking(true).expect("nonblocking");
-        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
-        loop {
-            match witness.read(&mut [0]) {
-                Ok(0) => break,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                other => panic!("every copy closed: {other:?}"),
-            }
-        }
+        expect_every_copy_closed(&mut witness);
     });
+}
+
+/// A leaked descriptor keeps the peer open. A child forked by a parallel
+/// test may hold a copy until exec, so allow a bounded wait before failing.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+#[expect(clippy::expect_used, reason = "test witness and checked deadline must be valid")]
+fn expect_every_copy_closed(witness: &mut UnixStream) {
+    witness.set_nonblocking(true).expect("nonblocking");
+    let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+    loop {
+        match witness.read(&mut [0]) {
+            Ok(0) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            other => panic!("every copy closed: {other:?}"),
+        }
+    }
 }
 
 /// An unexpected `SCM_CREDENTIALS` record (`SO_PASSCRED`) beside the
@@ -399,9 +403,7 @@ fn credentials_beside_rights_are_skipped_and_overflow_closes_every_copy() {
                 Some(HandleReceipt::Truncated { marker: Some(b'x') }) if count == MAX_HANDLES => {}
                 other => panic!("{count} rights beside credentials: {other:?}"),
             }
-            // Any leaked descriptor would keep the other end open.
-            witness.set_nonblocking(true).expect("nonblocking");
-            assert_eq!(witness.read(&mut [0]).expect("every copy closed"), 0);
+            expect_every_copy_closed(&mut witness);
         }
     });
 }

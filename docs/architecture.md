@@ -338,10 +338,22 @@ for decommit requires the [Q15 opt-in](quirks.md#q15-fixed-decommit-may-lose-its
 Mapping and unmapping regular files in `KernelOnly` reservations on kqueue
 systems use fixed replacement under [Q7](quirks.md#q7-file-map-or-unmap-may-lose-granules).
 
-Planned: `vm::sparse` models sparse binding, flush and invalidate, but no
-driver routes it. A driver connects to it once its native bindings and
-visibility guarantees can be verified. It must hold each span through
-cancellation and teardown, including failed or partial native updates.
+Linux `vm::sparse::CpuMemory` reserves whole granules and backs bound
+spans with a private size-sealed memfd. Its host path accesses shared
+mappings and its second path uses positional file I/O. Both paths use CPU
+memory. A bind starts logically uninitialized; only a whole-span write
+initializes it. Host writes require `Flush` before device reads, and
+device writes require `Invalidate` before host reads. Unbinding requires
+a clean or uninitialized span and punches its backing-file blocks.
+
+`CpuMemory::submit` stages an exclusive `Pending` transaction of at most
+`u32::MAX` bytes. It retains
+the entire span and any buffer until `complete`, `cancel` or drop.
+`complete` executes the native calls synchronously. Cancellation before
+execution restores the previous state. Partial or uncertain native
+results poison the span; an uncertain mapping also preserves the address
+space from release. Hardware sparse bindings, DMA visibility and
+asynchronous device completions require a native device fixture (#42).
 
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
@@ -675,6 +687,6 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket
-  and pipe creation, sparse memory driver bindings (`vm::sparse`) and
-  operation routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
+  and pipe creation, hardware sparse memory driver bindings and operation
+  routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

@@ -1,5 +1,10 @@
-//! Host-side model for future sparse memory routes. An operation owns
-//! every granule in its span until a matching terminal completion.
+//! Sparse binding and visibility. An operation owns every granule in its
+//! span until a matching terminal completion.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{CpuMemory, CpuOperation, Pending};
 
 use core::num::NonZeroU32;
 

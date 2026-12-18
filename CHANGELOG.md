@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux `vm::sparse::CpuMemory`: sparse CPU-backed granules with a private
+  memfd and explicit host/device visibility transitions, staging,
+  pre-execution cancellation and poisoned-span exclusion.
+
 - Windows `MemMap` and `MemUnmap` on the blocking pool (Windows 10 1803
   and later): reservations are placeholders, a view of the file replaces
   the granules' placeholder, and unmapping restores it. Into a
