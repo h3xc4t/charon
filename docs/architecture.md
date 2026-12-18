@@ -181,10 +181,12 @@ header after the terminal packet and bounds control data by the
 capacity supplied to Winsock.
 On Linux and Windows the control buffer is always supplied so a
 coalesced receive keeps its segment-size record; the decoder reports
-the batch layout in `ReceivedMessage::segments` and, on Linux, the
-software receive time in `ReceivedMessage::timestamp`. A send packs its
-records (segment size, transmit time, packet info) in that order, each
-at its aligned control space, into one bounded buffer.
+the batch layout in `ReceivedMessage::segments`. Linux and the supported
+BSD and macOS message routes report software receive time in
+`ReceivedMessage::timestamp` using the Unix realtime clock. A send packs
+its records (segment size, transmit time, packet info) in that order, each
+at its aligned control space, into one bounded buffer. See
+[socket message controls](sockets.md) for transmit scheduling and clock domains.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.
