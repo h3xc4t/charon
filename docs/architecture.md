@@ -490,11 +490,17 @@ properties for copy/splice fusion and compatible vectored chains. Map fused
 byte counts and outcomes back to each original node. Preserve Inline priority
 and split io_uring links at the supported chain length.
 
-An operation graph can hand one descriptor from `OpBuilder::open_seekable`
-to `OpBuilder::read_opened`. The open uses read-only cached access. The
-graph owns the descriptor through the read's terminal event, and the open
-completion returns the path. A failed open cancels the dependent read and
-returns its buffer. If the reader ends before the open, close the descriptor
+An operation graph can hand one descriptor from an open to one positional
+consumer. `OpBuilder::open_seekable` opens an existing file read-only;
+`OpBuilder::open_seekable_for` takes any `FileAccess` and `Disposition`.
+Both use cached access. `OpBuilder::read_opened` or `OpBuilder::write_opened`
+consumes the descriptor. `OpBuilder::accept_sequential` hands an accepted
+socket to `OpBuilder::recv_accepted` or `OpBuilder::send_accepted` the same
+way; Windows refuses that graph with `Unsupported`, because the accepted
+socket is not registered with the completion port. The graph owns the
+descriptor through the consumer's terminal event, and the producer's
+completion leaves its descriptor field empty. A failed or cancelled producer
+cancels the dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
 when the open completes. Descriptor edges wait for userspace completion
 before the consumer can enter a backend.
 
@@ -619,7 +625,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement tier 2 and tier 3 `SetOption` values, descriptor-producing graph ports, sparse
-  memory driver bindings (`vm::sparse`) and operation routes as their
-  platform contracts become verifiable. The [coverage matrix](coverage.md)
+- Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket
+  and pipe creation, sparse memory driver bindings (`vm::sparse`) and
+  operation routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

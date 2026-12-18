@@ -2449,6 +2449,9 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
             unstarted_syscall(op)
         }
         PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Done::Read(buf.unread()),
+        PlannedOp::Direct(GraphOp::WriteOpened { buf, .. }) => Done::Write(buf.unsent()),
+        PlannedOp::Direct(GraphOp::RecvAccepted { buf }) => Done::Recv(buf.unread()),
+        PlannedOp::Direct(GraphOp::SendAccepted { buf }) => Done::Send(buf.unsent()),
         #[cfg(feature = "crypto")]
         PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), .. })
         | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Buf(buf), .. } => {
@@ -5452,6 +5455,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.supports(SyscallOpKind::Read).ok_or(Error::new(ErrorKind::Unsupported))?;
                 raw(buf, Flow::In)?;
             }
+            GraphOp::WriteOpened { buf, .. } => {
+                self.supports(SyscallOpKind::Write).ok_or(Error::new(ErrorKind::Unsupported))?;
+                raw(buf, Flow::Out)?;
+            }
+            // The accepted socket is not registered with the completion port.
+            #[cfg(windows)]
+            GraphOp::RecvAccepted { .. } | GraphOp::SendAccepted { .. } => {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            #[cfg(not(windows))]
+            GraphOp::RecvAccepted { buf } => {
+                self.supports(SyscallOpKind::Recv).ok_or(Error::new(ErrorKind::Unsupported))?;
+                raw(buf, Flow::In)?;
+            }
+            #[cfg(not(windows))]
+            GraphOp::SendAccepted { buf } => {
+                self.supports(SyscallOpKind::Send).ok_or(Error::new(ErrorKind::Unsupported))?;
+                raw(buf, Flow::Out)?;
+            }
             GraphOp::ReadSeekable { file, offset, len } => {
                 self.check_handoff_read(file.id(), *offset, *len, true)?;
                 *buffers_needed = buffers_needed.saturating_add(1);
@@ -8030,6 +8052,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
                 descriptor.file = file;
             }
+        } else if member.node == descriptor.producer
+            && let Done::Accept(socket) = done
+        {
+            let socket = socket.take();
+            if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
+                descriptor.file = socket;
+            }
         }
     }
 
@@ -9626,6 +9655,9 @@ fn vectored_member_meta<'e, S: KernelSource>(
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. }
         | GraphOp::WriteSeekable { .. }
@@ -9804,42 +9836,46 @@ fn node_splice_flags<S: KernelSource>(
         }
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => (false, false),
-        GraphOp::ReadOpened { .. } | GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => {
-            (false, false)
-        }
+        GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
+        | GraphOp::StreamItem { .. }
+        | GraphOp::Syscall(_) => (false, false),
     }
 }
 
-/// An open with a typed descriptor output must have exactly one consumer.
+/// An open or accept with a typed descriptor output must have exactly one
+/// consumer ([`steps::pair_handoff`]).
 fn graph_descriptor_plan<S: KernelSource>(
     graph: &OpGraph<'_, S>,
     planned: &PlannedGraph,
 ) -> Result<Option<GraphDescriptor>, Error> {
-    let mut producer = None;
-    let mut consumer = None;
-    let invalid = || Error::new(ErrorKind::InvalidInput);
-    for (idx, (shape, op)) in graph.shape().nodes().iter().zip(graph.ops()).enumerate() {
-        let slot = if shape.output_port == crate::graph::Port::Seekable {
-            &mut producer
-        } else if matches!(op, GraphOp::ReadOpened { .. }) {
-            &mut consumer
-        } else {
-            continue;
-        };
-        let Some(OutcomeTarget::Direct(index)) = planned.outcome_map().get(idx) else {
-            return Err(invalid());
-        };
-        if slot.replace(usize::from(*index)).is_some() {
-            return Err(invalid());
-        }
-    }
-    match (producer, consumer) {
-        (None, None) => Ok(None),
-        (Some(producer), Some(consumer)) => {
-            Ok(Some(GraphDescriptor { producer, consumer, file: None }))
-        }
-        _ => Err(invalid()),
-    }
+    let roles =
+        graph.shape().nodes().iter().zip(graph.ops()).enumerate().map(|(idx, (shape, op))| {
+            let accepts = shape.output_port == crate::graph::Port::Sequential
+                && matches!(op, GraphOp::Syscall(SyscallOp::Accept { .. }));
+            let role = if shape.output_port == crate::graph::Port::Seekable || accepts {
+                steps::HandoffRole::Producer
+            } else if matches!(
+                op,
+                GraphOp::ReadOpened { .. }
+                    | GraphOp::WriteOpened { .. }
+                    | GraphOp::RecvAccepted { .. }
+                    | GraphOp::SendAccepted { .. }
+            ) {
+                steps::HandoffRole::Consumer
+            } else {
+                steps::HandoffRole::Neither
+            };
+            let index = match planned.outcome_map().get(idx) {
+                Some(OutcomeTarget::Direct(index)) => Some(usize::from(*index)),
+                _ => None,
+            };
+            (role, index)
+        });
+    let pair = steps::pair_handoff(roles).map_err(|()| Error::new(ErrorKind::InvalidInput))?;
+    Ok(pair.map(|(producer, consumer)| GraphDescriptor { producer, consumer, file: None }))
 }
 
 fn planned_sources(planned: &PlannedGraph) -> PlanSources {
@@ -10018,6 +10054,9 @@ fn record_buffer_holder<S: KernelSource>(
         #[cfg(feature = "crypto")]
         GraphOp::TlsDecrypt { .. } => {}
         GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. }
         | GraphOp::Syscall(_) => {}
@@ -10266,6 +10305,9 @@ const fn handoff_in_end<'e, S: KernelSource>(
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. } => None,
     }
@@ -10282,6 +10324,9 @@ const fn handoff_out_end<'e, S: KernelSource>(
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -10526,6 +10571,9 @@ const fn handoff_source_mut<'a, S: KernelSource>(
         GraphOp::Syscall(_)
         | GraphOp::StreamItem { .. }
         | GraphOp::ReadOpened { .. }
+        | GraphOp::WriteOpened { .. }
+        | GraphOp::RecvAccepted { .. }
+        | GraphOp::SendAccepted { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -10769,6 +10817,47 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::StreamItem { .. }) => Err(Error::new(ErrorKind::Unsupported)),
+        PlannedOp::Direct(GraphOp::RecvAccepted { buf } | GraphOp::SendAccepted { buf }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let socket = graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.descriptor.as_ref())
+                .filter(|descriptor| descriptor.consumer == member.node)
+                .and_then(|descriptor| descriptor.file.as_ref())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let descriptor = core::cfg_select! {
+                unix => { std::os::fd::AsFd::as_fd(socket) }
+                windows => { socket.as_handle() }
+            };
+            let target = Target { descriptor, registered: None };
+            let request = if matches!(op, PlannedOp::Direct(GraphOp::RecvAccepted { .. })) {
+                Request::Recv { target, buf: raw(buf, Flow::In)? }
+            } else {
+                Request::Send { target, buf: raw(buf, Flow::Out)? }
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::Direct(GraphOp::WriteOpened { offset, buf }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let file = graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.descriptor.as_ref())
+                .filter(|descriptor| descriptor.consumer == member.node)
+                .and_then(|descriptor| descriptor.file.as_ref())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let descriptor = core::cfg_select! {
+                unix => { std::os::fd::AsFd::as_fd(file) }
+                windows => { file.as_handle() }
+            };
+            let request = Request::Write {
+                target: Target { descriptor, registered: None },
+                buf: raw(buf, Flow::Out)?,
+                offset: Some(offset.get()),
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
         PlannedOp::Direct(GraphOp::ReadOpened { offset, buf }) => {
             let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
             let file = graphs
@@ -11075,6 +11164,9 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
         PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
         PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Held::Read(buf.submit()),
+        PlannedOp::Direct(GraphOp::WriteOpened { buf, .. }) => Held::Write(buf.submit()),
+        PlannedOp::Direct(GraphOp::RecvAccepted { buf }) => Held::Recv(buf.submit()),
+        PlannedOp::Direct(GraphOp::SendAccepted { buf }) => Held::Send(buf.submit()),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
         PlannedOp::Direct(GraphOp::StreamItem { .. } | GraphOp::RecvSequential { .. }) => {
             Held::HandoffRecv
@@ -11129,6 +11221,9 @@ fn handoff_producer_len<S: KernelSource>(
         Some(
             GraphOp::Syscall(_)
             | GraphOp::ReadOpened { .. }
+            | GraphOp::WriteOpened { .. }
+            | GraphOp::RecvAccepted { .. }
+            | GraphOp::SendAccepted { .. }
             | GraphOp::WriteSeekable { .. }
             | GraphOp::SendSequential { .. },
         )
