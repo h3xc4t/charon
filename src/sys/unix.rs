@@ -25,9 +25,10 @@ use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
+use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue))]
-use crate::op::{FileKind, Symlinks, Timestamp};
+use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;

@@ -47,7 +47,7 @@ use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(any(target_os = "linux", kqueue))]
 use crate::op::IpFamily;
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(unix, windows))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(any(unix, windows))]
