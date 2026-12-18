@@ -46,6 +46,7 @@ fn zero_copy_message_returns_segments_after_the_release_notification() {
                 destination: Some(destination),
                 packet_info: Some(SendPacketInfo { source: ip, interface: None }),
                 segmentation: crate::net::SendSegmentation::Socket,
+                transmit_time: None,
             };
             if !engine.supports(SyscallOpKind::SendMsgZeroCopy) {
                 let rejected = engine.submit(op).expect_err("no zero-copy opcode");
@@ -92,6 +93,7 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
                     destination: Some(destination),
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time: None,
                 },
                 SyscallOp::Timeout { duration: Duration::ZERO },
             ])
@@ -107,5 +109,110 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
             std::io::ErrorKind::WouldBlock
         );
         assert!(engine.reap().is_none());
+    });
+}
+
+/// With `LinuxFlags::RX_TIMESTAMP` (`SO_TIMESTAMPNS`) the receive reports the kernel's software receive
+/// time on `CLOCK_REALTIME`; without it, none.
+#[test]
+fn receive_reports_the_software_receive_time_only_when_enabled() {
+    each(MESSAGE_BACKENDS, |engine| {
+        for enabled in [true, false] {
+            let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+            let socket = UdpSocket::bind(local).expect("receive socket");
+            let peer = UdpSocket::bind(local).expect("peer");
+            if enabled {
+                let mut setup = SocketSetup::default();
+                setup.linux.flags = crate::options::linux::LinuxFlags::RX_TIMESTAMP;
+                crate::options::apply_socket(socket.as_fd(), &setup).expect("receive timestamps");
+            }
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            let before = epoch.elapsed().expect("clock after epoch");
+            assert_eq!(
+                peer.send_to(b"obol", socket.local_addr().expect("address")).expect("send"),
+                4
+            );
+            let after = epoch.elapsed().expect("clock after epoch");
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: socket.as_fd().into(),
+                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            let Done::RecvMsg { message: Some(message), .. } = done.done else {
+                panic!("receive completion");
+            };
+            let Some(time) = message.timestamp else {
+                assert!(!enabled, "an enabled socket reports its receive time");
+                continue;
+            };
+            assert!(enabled, "a socket without SO_TIMESTAMPNS reports no time");
+            let slack = Duration::from_millis(50);
+            assert!(
+                time + slack >= before && time <= after + slack,
+                "{time:?} outside {before:?}..{after:?}"
+            );
+        }
+    });
+}
+
+/// A transmit time needs `SO_TXTIME`: without it the kernel refuses the
+/// send and nothing leaves; with it the datagram is sent. A time past
+/// `u64::MAX` nanoseconds is refused at admission.
+#[test]
+fn transmit_time_needs_so_txtime() {
+    each(MESSAGE_BACKENDS, |engine| {
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let receiver = UdpSocket::bind(local).expect("receiver");
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
+        let destination = receiver.local_addr().expect("address");
+        let sender = UdpSocket::bind(local).expect("sender");
+        let send_at = |time| SyscallOp::SendMsg {
+            target: sender.as_fd().into(),
+            bufs: [filled(b"lethe")].into_iter().collect(),
+            destination: Some(destination),
+            packet_info: None,
+            segmentation: crate::net::SendSegmentation::Socket,
+            transmit_time: Some(time),
+        };
+        let send = || send_at(Duration::ZERO);
+        // A time past u64::MAX nanoseconds is refused before sending.
+        let rejected = engine.submit(send_at(Duration::MAX)).expect_err("time out of range");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::SendMsg { transmit_time: Some(Duration::MAX), .. }
+        );
+        let _ticket = engine.submit(send()).expect("submit");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { ref error, .. } if error.kind() == ErrorKind::InvalidInput
+        );
+        receiver.set_nonblocking(true).expect("nonblocking");
+        let error = receiver.recv(&mut [0]).expect_err("nothing sent");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        receiver.set_nonblocking(false).expect("blocking");
+
+        let config = libc::sock_txtime { clockid: libc::CLOCK_MONOTONIC, flags: 0 };
+        let len = libc::socklen_t::try_from(size_of_val(&config)).expect("option length");
+        // SAFETY: the live socket and the sock_txtime value are borrowed for this call.
+        let result = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&sender),
+                libc::SOL_SOCKET,
+                libc::SO_TXTIME,
+                (&raw const config).cast(),
+                len,
+            )
+        };
+        assert_eq!(result, 0);
+        let _ticket = engine.submit(send()).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+        let mut buf = [0; 8];
+        assert_eq!(receiver.recv(&mut buf).expect("datagram"), 5);
+        assert_eq!(&buf[..5], b"lethe");
     });
 }

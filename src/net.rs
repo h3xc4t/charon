@@ -69,6 +69,9 @@ pub enum NetOp<'e, S: KernelSource> {
         packet_info: Option<SendPacketInfo>,
         /// Socket-default segmentation or an explicit kernel offload.
         segmentation: SendSegmentation,
+        /// Earliest transmit time, as for
+        /// [`SyscallOp::SendMsg`].
+        transmit_time: Option<core::time::Duration>,
     },
     /// Receive UDP data and its datagram boundaries.
     ReceiveDatagram {
@@ -93,13 +96,14 @@ impl<'e, S: KernelSource> NetOp<'e, S> {
             Self::Accept { socket } => SyscallOp::Accept { target: socket.into(), setup: None },
             Self::Send { socket, buf } => SyscallOp::Send { target: socket.into(), buf },
             Self::Receive { socket, buf } => SyscallOp::Recv { target: socket.into(), buf },
-            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation } => {
+            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation, transmit_time } => {
                 SyscallOp::SendMsg {
                     target: socket.into(),
                     bufs,
                     destination: peer,
                     packet_info,
                     segmentation,
+                    transmit_time,
                 }
             }
             Self::ReceiveDatagram { socket, bufs, control } => {
@@ -180,6 +184,11 @@ pub struct ReceivedMessage {
     pub control: ReceivedControl,
     /// How the payload divides into datagrams.
     pub segments: ReceivedSegments,
+    /// The kernel's software receive time, as time since the Unix epoch on
+    /// `CLOCK_REALTIME`, when the socket enabled
+    /// `options::linux::LinuxFlags::RX_TIMESTAMP`
+    /// and the `SCM_TIMESTAMPNS` record arrived complete. `None` elsewhere.
+    pub timestamp: Option<core::time::Duration>,
 }
 
 impl ReceivedMessage {

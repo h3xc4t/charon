@@ -16,3 +16,22 @@ fn control_record_progress_and_bounds() {
         assert!(next.saturating_sub(declared) < CONTROL_ALIGN);
     }
 }
+
+/// A send record lands at an aligned space inside the buffer, with a
+/// length field that covers its header and data, or the push is refused.
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[kani::proof]
+fn send_record_bounds() {
+    let mut control = SendControl { alignment: [], bytes: [0; SEND_CONTROL_BYTES] };
+    let start: usize = kani::any();
+    let data = [0_u8; 20];
+    let len: usize = kani::any();
+    kani::assume(len <= data.len());
+    kani::assume(start.is_multiple_of(CONTROL_ALIGN) && start <= SEND_CONTROL_BYTES);
+    if let Ok(end) = control.push(start, kani::any(), kani::any(), &data[..len]) {
+        assert!(start < end && end <= SEND_CONTROL_BYTES);
+        assert!(end.is_multiple_of(CONTROL_ALIGN));
+        assert!(end - start - HEADER - len < CONTROL_ALIGN);
+        assert_eq!(record_size(&control.bytes[start..]), Some(HEADER + len));
+    }
+}

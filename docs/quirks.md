@@ -769,6 +769,26 @@ it supports (`docs/sockets.md`):
   `datagram_messages`, and `iocp_offloaded_udp_message_splits_into_datagrams`.
   A Windows build without send offload is *unverified*.
   [Linux `udp(7)`](https://man7.org/linux/man-pages/man7/udp.7.html)
+- **UDP transmit time:** Linux `__sock_cmsg_send` refuses an
+  `SCM_TXTIME` record with `EINVAL` unless the socket enabled
+  `SO_TXTIME`, and no option reports whether it did:
+  `getsockopt(SO_TXTIME)` reads clock 0 and no flags both on a fresh
+  socket and on one enabled on `CLOCK_REALTIME` (kernel 6.8 guest). So
+  the engine cannot refuse earlier: `SendMsg::transmit_time` on such a socket
+  fails with `InvalidInput` and sends nothing. Other systems have no
+  per-send transmit time and refuse it with `Unsupported` before
+  sending. Tests: `datagram_messages::linux::transmit_time_needs_so_txtime`,
+  `datagram_messages::transmit_time_is_refused_off_linux`.
+  [Linux `net/core/sock.c`](https://github.com/torvalds/linux/blob/master/net/core/sock.c)
+  (`__sock_cmsg_send`, `sk_getsockopt`)
+- **UDP receive timestamps:** Linux sends `SCM_TIMESTAMPNS` with the
+  old 32-bit or the 64-bit `timespec`, whichever matches the option
+  number; the libc crate selects `SO_TIMESTAMPNS` to match its own
+  `timespec`, and the decoder reads the fields by that layout's offsets
+  and widths. Tests: `message::tests::receive_timestamp_is_decoded_and_bad_times_are_malformed`,
+  `datagram_messages::linux::receive_reports_the_software_receive_time_only_when_enabled`.
+  32-bit Linux is *unverified*.
+  [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four

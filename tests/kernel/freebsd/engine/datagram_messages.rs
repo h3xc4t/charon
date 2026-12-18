@@ -17,6 +17,7 @@ fn freebsd_ipv4_message_refuses_an_interface_intact() {
                 destination: Some(destination),
                 packet_info: Some(packet_info),
                 segmentation: crate::net::SendSegmentation::Socket,
+                transmit_time: None,
             })
             .expect_err("unsupported packet info");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);

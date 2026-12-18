@@ -102,12 +102,13 @@ impl Control {
         if reported > CONTROL_SPACE && !truncated {
             return (ReceivedControl::Malformed, ReceivedSegments::Unknown);
         }
-        crate::sys::control::decode(
+        let (control, segments, _) = crate::sys::control::decode(
             self.bytes.get(..reported).unwrap_or(&self.bytes),
             truncated,
             true,
             record,
-        )
+        );
+        (control, segments)
     }
 }
 
@@ -183,6 +184,10 @@ impl Operation<'_> {
         domain: SocketDomain,
     ) -> Result<(), Error> {
         let Self::Send(message) = self else { return Ok(()) };
+        // Winsock has no per-send transmit time.
+        if message.transmit_time.is_some() {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         let v4 = domain == SocketDomain::Ipv4;
         if message.destination.is_some_and(|address| address.is_ipv4() != v4)
             || message.packet_info.is_some_and(|info| info.source.is_ipv4() != v4)
@@ -331,6 +336,7 @@ impl Room {
                 payload_truncated,
                 control,
                 segments,
+                timestamp: None,
             },
         ))
     }

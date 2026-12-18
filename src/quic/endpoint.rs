@@ -512,6 +512,7 @@ impl<'e> Endpoint<'e> {
                 .src_ip
                 .map(|source| SendPacketInfo { source, interface: None }),
             segmentation,
+            transmit_time: None,
         };
         match engine.submit(op.lower()) {
             Ok(ticket) => {

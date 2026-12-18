@@ -1107,6 +1107,10 @@ pub mod linux {
             /// Use linear retransmission timeouts on thin streams
             /// (`TCP_THIN_LINEAR_TIMEOUTS`).
             const THIN_LINEAR_TIMEOUTS = 1 << 1;
+            /// Report each received datagram's software receive time
+            /// (`SO_TIMESTAMPNS`) in
+            /// [`ReceivedMessage::timestamp`](crate::net::ReceivedMessage::timestamp).
+            const RX_TIMESTAMP = 1 << 2;
         }
     }
 
@@ -2815,6 +2819,9 @@ mod os {
         }
         if opts.flags.contains(super::linux::LinuxFlags::PREFER_BUSY_POLL) {
             setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_PREFER_BUSY_POLL, 1)?;
+        }
+        if opts.flags.contains(super::linux::LinuxFlags::RX_TIMESTAMP) {
+            setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1)?;
         }
         if let Some(budget) = opts.busy_poll_budget {
             let val =

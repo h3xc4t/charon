@@ -1448,6 +1448,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
+        /// Earliest transmit time on the clock chosen by
+        /// `options::linux::LinuxSocketSetup::txtime`,
+        /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
+        /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
+        /// without `SO_TXTIME` fails with [`ErrorKind::InvalidInput`], sending nothing.
+        transmit_time: Option<Duration>,
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
@@ -1524,6 +1530,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
+        /// Earliest transmit time on the clock chosen by
+        /// `options::linux::LinuxSocketSetup::txtime`,
+        /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
+        /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
+        /// without `SO_TXTIME` fails with [`ErrorKind::InvalidInput`], sending nothing.
+        transmit_time: Option<Duration>,
     },
     /// Receive on a socket without copying out of kernel buffers using the
     /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
@@ -2849,7 +2861,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RecvMsg { target: t, bufs, control }
             }
-            Self::SendMsg { target, bufs, destination, packet_info, segmentation } => {
+            Self::SendMsg {
+                target,
+                bufs,
+                destination,
+                packet_info,
+                segmentation,
+                transmit_time,
+            } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsg {
                         target,
@@ -2857,11 +2876,26 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                         destination,
                         packet_info,
                         segmentation,
+                        transmit_time,
                     });
                 };
-                SyscallOp::SendMsg { target: t, bufs, destination, packet_info, segmentation }
+                SyscallOp::SendMsg {
+                    target: t,
+                    bufs,
+                    destination,
+                    packet_info,
+                    segmentation,
+                    transmit_time,
+                }
             }
-            Self::SendMsgZeroCopy { target, bufs, destination, packet_info, segmentation } => {
+            Self::SendMsgZeroCopy {
+                target,
+                bufs,
+                destination,
+                packet_info,
+                segmentation,
+                transmit_time,
+            } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsgZeroCopy {
                         target,
@@ -2869,6 +2903,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                         destination,
                         packet_info,
                         segmentation,
+                        transmit_time,
                     });
                 };
                 SyscallOp::SendMsgZeroCopy {
@@ -2877,6 +2912,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     destination,
                     packet_info,
                     segmentation,
+                    transmit_time,
                 }
             }
             #[cfg(any(unix, windows))]

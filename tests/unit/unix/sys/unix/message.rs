@@ -65,11 +65,11 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
     let coalesced = ReceivedSegments::Coalesced(NonZeroU16::new(1200).expect("nonzero"));
     assert_eq!(
         decode_control(&storage[..len], false),
-        (ReceivedControl::Complete(None), coalesced)
+        (ReceivedControl::Complete(None), coalesced, None)
     );
     assert_eq!(
         decode_control(&storage[..len], true),
-        (ReceivedControl::Truncated(None), coalesced)
+        (ReceivedControl::Truncated(None), coalesced, None)
     );
     // No record: one datagram, unless truncation could have dropped it.
     assert_eq!(decode_control(&[], false).1, ReceivedSegments::Single);
@@ -79,11 +79,103 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
         storage[HEADER..len].copy_from_slice(&raw.to_ne_bytes());
         assert_eq!(
             decode_control(&storage[..len], false),
-            (ReceivedControl::Malformed, ReceivedSegments::Unknown)
+            (ReceivedControl::Malformed, ReceivedSegments::Unknown, None)
         );
     }
     set_header(&mut storage, len_u32 - 2, libc::SOL_UDP, libc::UDP_GRO);
     assert_eq!(decode_control(&storage[..len - 2], false).1, ReceivedSegments::Unknown);
+}
+
+#[cfg(target_os = "linux")]
+fn timespec_record(storage: &mut [u8], seconds: libc::time_t, nanos: libc::c_long) -> usize {
+    let len = HEADER.checked_add(size_of::<libc::timespec>()).expect("record length");
+    set_header(
+        storage,
+        u32::try_from(len).expect("record length"),
+        libc::SOL_SOCKET,
+        libc::SCM_TIMESTAMPNS,
+    );
+    // SAFETY: timespec contains only integer fields.
+    let mut time: libc::timespec = unsafe { core::mem::zeroed() };
+    time.tv_sec = seconds;
+    time.tv_nsec = nanos;
+    // SAFETY: `time` is a fully initialized timespec, read as its bytes.
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&raw const time).cast::<u8>(), size_of::<libc::timespec>())
+    };
+    storage[HEADER..len].copy_from_slice(bytes);
+    len
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_timestamp_is_decoded_and_bad_times_are_malformed() {
+    let mut storage = [0_u8; CONTROL_BYTES];
+    let len = timespec_record(&mut storage, 5, 7);
+    assert_eq!(
+        decode_control(&storage[..len], false),
+        (
+            ReceivedControl::Complete(None),
+            ReceivedSegments::Single,
+            Some(core::time::Duration::new(5, 7))
+        )
+    );
+    for (seconds, nanos) in [(5, 1_000_000_000), (-1, 0), (0, -1)] {
+        let len = timespec_record(&mut storage, seconds, nanos);
+        assert_eq!(decode_control(&storage[..len], false).0, ReceivedControl::Malformed);
+    }
+}
+
+/// Every send record sits at its aligned space, in order, and the length
+/// covers exactly those spaces.
+#[cfg(target_os = "linux")]
+#[test]
+fn send_records_pack_in_order() {
+    use core::net::Ipv6Addr;
+    use core::num::NonZeroU16;
+
+    let message = SendMsg {
+        bufs: None,
+        destination: None,
+        packet_info: Some(SendPacketInfo {
+            source: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            interface: None,
+        }),
+        segmentation: SendSegmentation::Offload(NonZeroU16::new(1200).expect("nonzero")),
+        transmit_time: Some(core::time::Duration::new(1, 2)),
+    };
+    let (control, len) = SendControl::new(&message).expect("fits").expect("records");
+    let mut offset = 0;
+    let mut found = [(0, 0); 3];
+    for slot in &mut found {
+        let rest = &control.bytes[offset..];
+        let size = record_size(rest).expect("length");
+        let level = i32::from_ne_bytes(field(rest, LEVEL_OFFSET).expect("level"));
+        let kind = i32::from_ne_bytes(field(rest, KIND_OFFSET).expect("kind"));
+        *slot = (level, kind);
+        if kind == libc::SCM_TXTIME {
+            assert_eq!(size, HEADER + 8);
+            assert_eq!(rest[HEADER..HEADER + 8], 1_000_000_002_u64.to_ne_bytes());
+        }
+        offset += size.next_multiple_of(CONTROL_ALIGN);
+    }
+    assert_eq!(
+        found,
+        [
+            (libc::SOL_UDP, libc::UDP_SEGMENT),
+            (libc::SOL_SOCKET, libc::SCM_TXTIME),
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+        ]
+    );
+    assert_eq!(crate::num::usize_from(len), offset);
+    assert_eq!(len, SEND_SEGMENT_SPACE + TXTIME_SPACE + IPV6_SPACE);
+    let empty = SendMsg {
+        packet_info: None,
+        segmentation: SendSegmentation::Socket,
+        transmit_time: None,
+        ..message
+    };
+    assert!(SendControl::new(&empty).expect("fits").is_none());
 }
 
 /// A socket whose kernel has no `UDP_SEGMENT` option refuses offload

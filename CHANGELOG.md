@@ -13,6 +13,12 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux UDP transmit time and receive timestamps:
+  `SyscallOp::SendMsg`, `SendMsgZeroCopy` and `NetOp::SendDatagram`
+  take `transmit_time: Option<Duration>` (an `SCM_TXTIME` record;
+  refused with `Unsupported` elsewhere), and
+  `ReceivedMessage::timestamp` reports the software receive time of a
+  socket created with `LinuxFlags::RX_TIMESTAMP` (`SO_TIMESTAMPNS`).
 - `SyscallOp::SendHandles` takes a `transfer: HandleTransfer`: `Copy`
   returns the originals on every outcome; `MoveOnSuccess` closes them
   after a completed send.

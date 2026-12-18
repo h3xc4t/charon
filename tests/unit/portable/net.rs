@@ -8,6 +8,7 @@ fn message(segments: ReceivedSegments) -> ReceivedMessage {
         payload_truncated: false,
         control: ReceivedControl::NotRequested,
         segments,
+        timestamp: None,
     }
 }
 

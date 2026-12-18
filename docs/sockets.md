@@ -58,6 +58,15 @@ datagram socket counts as UDP, the only datagram protocol both kernels
 offer in those families.
 Windows requires a registered overlapped UDP socket.
 
+`transmit_time` sets the earliest transmit time of one send as an
+`SCM_TXTIME` record, on the clock the socket chose with `SO_TXTIME`
+(`LinuxSocketSetup::txtime`). Only Linux has it: other systems refuse
+it with `Unsupported` before sending, and a Linux socket without
+`SO_TXTIME` fails with `InvalidInput`, sending nothing
+([quirks](quirks.md)). A time past `u64::MAX` nanoseconds is refused
+with `InvalidInput`. Pacing takes effect only under a qdisc that
+honours it, such as ETF.
+
 `NetOp::lower` preserves stream byte counts and datagram boundaries in
 the engine's ordinary completions. It also accepts registered listeners
 for `Accept` and IP peers for `Connect`. Use the lowered operation
@@ -78,8 +87,8 @@ report the destination only. Native NetBSD 11.1 and OpenBSD 8.0 snapshot
 runs pass the datagram message tests. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
-control buffer holds one packet-info record and, on Linux and Windows,
-one segment-size record. Other controls may fill it and cause truncation.
+control buffer holds one packet-info record, on Linux and Windows one
+segment-size record, and on Linux one receive timestamp. Other controls may fill it and cause truncation.
 The engine rejects Unix datagram sockets before reading, so it cannot
 install queued descriptor rights.
 
@@ -96,6 +105,16 @@ A coalesced receive larger than the buffers sets `payload_truncated`: the
 last range is cut short and later datagrams are discarded, as one
 terminal outcome. Size the buffers for the coalescing limit to avoid it.
 Other systems never coalesce and report `Single`.
+
+On Linux, a socket created with `LinuxFlags::RX_TIMESTAMP` (or with
+`SO_TIMESTAMPNS` set by the caller) carries the kernel's software
+receive time in `ReceivedMessage::timestamp`, as time since the Unix
+epoch on `CLOCK_REALTIME`. The record is decoded whatever
+`ReceiveControl` says. A truncated record leaves it `None`; a time
+before the epoch or a nanosecond field of a second or more makes the
+control `Malformed`. Other systems report `None`. Hardware and transmit
+timestamps (`SO_TIMESTAMPING`, read from the error queue), BSD
+`SO_TIMESTAMP` and Windows `SIO_TIMESTAMPING` are planned.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can
@@ -178,8 +197,8 @@ refuse the operation intact.
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. Planned:
     RIO `RIOSendEx`/`RIOReceiveEx` routes and typed control messages
-    (`SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
-    decoded through integer layouts (`AGENTS.md` §10). Descriptor
+    (`SIO_TIMESTAMPING`, `AF_ALG` headers), decoded through integer
+    layouts (`AGENTS.md` §10). Descriptor
     rights travel only through `SendHandles` and `RecvHandles`.
   - `Bind` and `Listen` run `Inline` only where provably O(1) and
     non-blocking (`AF_INET`/`AF_INET6`, `AF_UNIX` abstract names and

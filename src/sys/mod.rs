@@ -352,6 +352,7 @@ pub(crate) struct SendMsg {
     pub(crate) destination: Option<core::net::SocketAddr>,
     pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
     pub(crate) segmentation: crate::net::SendSegmentation,
+    pub(crate) transmit_time: Option<Duration>,
 }
 
 /// The buffers and control selection for a datagram receive.

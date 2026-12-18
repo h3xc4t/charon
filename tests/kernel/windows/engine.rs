@@ -612,6 +612,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                         destination,
                         packet_info: Some(info),
                         segmentation: crate::net::SendSegmentation::Socket,
+                        transmit_time: None,
                     })
                     .expect("submit");
                 let done = only(engine);
@@ -632,6 +633,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                     destination: None,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time: None,
                 })
                 .expect("submit empty");
             let done = only(engine);
@@ -662,6 +664,7 @@ fn iocp_offloaded_udp_message_splits_into_datagrams() {
                     destination: Some(receiver.local_addr().expect("address")),
                     packet_info: Some(crate::net::SendPacketInfo { source: ip, interface: None }),
                     segmentation: crate::net::SendSegmentation::Offload(size),
+                    transmit_time: None,
                 })
                 .expect("submit");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
@@ -684,9 +687,11 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
         let source = udp.local_addr().expect("source address");
         let udp_id = engine.register(udp).expect("register").id();
         let wrong_family = SocketAddr::new(LOOPBACKS[1], 9);
-        for (id, peer, error) in [
-            (wrong_socket, source, ErrorKind::Unsupported),
-            (udp_id, wrong_family, ErrorKind::InvalidInput),
+        // Winsock has no per-send transmit time.
+        for (id, peer, transmit_time, error) in [
+            (wrong_socket, source, None, ErrorKind::Unsupported),
+            (udp_id, wrong_family, None, ErrorKind::InvalidInput),
+            (udp_id, source, Some(Duration::ZERO), ErrorKind::Unsupported),
         ] {
             let refused = engine
                 .submit(SyscallOp::SendMsg {
@@ -695,6 +700,7 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
                     destination: Some(peer),
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time,
                 })
                 .expect_err("wrong datagram target");
             assert_eq!(refused.error.kind(), error);

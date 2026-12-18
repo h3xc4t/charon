@@ -546,6 +546,7 @@ fn locked_message() {
             destination,
             packet_info: None,
             segmentation: charon::net::SendSegmentation::Socket,
+            transmit_time: None,
         });
         let result = ticket.map(|_| engine.wait());
         set_limit(libc::RLIMIT_MEMLOCK, old);

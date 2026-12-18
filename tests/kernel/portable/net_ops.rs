@@ -68,6 +68,7 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
                         peer: Some(peer),
                         packet_info: None,
                         segmentation: SendSegmentation::Socket,
+                        transmit_time: None,
                     }
                     .lower(),
                     &[],
