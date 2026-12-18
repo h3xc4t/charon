@@ -2,7 +2,7 @@
 
 ## Implementation and acceptance
 
-- [ ] Add local and peer address queries, accept peer addresses and explicit move-on-success ownership.
+- [ ] Add explicit move-on-success ownership for `SendHandles`: close the originals when the transfer succeeds.
 - [ ] Route Windows addressed datagrams through SendMsg and RecvMsg. Add timestamps, transmit time and family-specific controls. Keep descriptor rights under SendHandles and RecvHandles.
 - [ ] Test truncated and unexpected rights cleanup, malformed control lengths, address round trips, refusal before mutation and duplicated socket mode restoration.
 

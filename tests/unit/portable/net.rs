@@ -31,3 +31,33 @@ fn datagrams_split_coalesced_payloads_and_keep_empty_single_datagrams() {
         Some(Some((u32::MAX - 65_535, u32::MAX)))
     );
 }
+
+/// A reported `sun_path` ends at its first NUL, as OpenBSD reports the
+/// whole field; nothing, or only NULs off Linux, is unnamed; a name too
+/// long for this system is the caller's input.
+#[test]
+fn a_reported_sun_path_ends_at_its_nul() {
+    assert_eq!(SocketName::from_sun_path(&[]), Ok(SocketName::Unnamed));
+    let path = UnixAddress::from_path_bytes(b"/tmp/x").expect("path");
+    assert_eq!(SocketName::from_sun_path(b"/tmp/x\0\0\0"), Ok(SocketName::Unix(path)));
+    assert_eq!(SocketName::from_sun_path(b"/tmp/x"), Ok(SocketName::Unix(path)));
+    assert_eq!(path.name(), b"/tmp/x");
+    assert!(!path.is_abstract());
+    let long = [b'a'; UnixAddress::CAPACITY];
+    let error = SocketName::from_sun_path(&long).expect_err("too long");
+    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+}
+
+/// On Linux a leading NUL marks an abstract name whose every byte counts;
+/// elsewhere it is an empty path.
+#[test]
+fn a_leading_nul_is_abstract_only_on_linux() {
+    let reported = SocketName::from_sun_path(b"\0name\0").expect("decoded");
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        let SocketName::Unix(name) = reported else { panic!("{reported:?}") };
+        assert!(name.is_abstract());
+        assert_eq!(name.name(), b"name\0");
+    } else {
+        assert_eq!(reported, SocketName::Unnamed);
+    }
+}

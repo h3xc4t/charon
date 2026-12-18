@@ -3849,6 +3849,48 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 }
 
 impl<'env, S: KernelSource> Engine<'env, S> {
+    /// The address the socket `target` is bound to (`getsockname`): an IP
+    /// address and port, a Unix-domain path or Linux abstract name, or
+    /// [`SocketName::Unnamed`](crate::net::SocketName::Unnamed) for a
+    /// Unix-domain socket never bound. On Unix an IP socket never bound
+    /// reports the wildcard address and port 0, and a Unix-domain one
+    /// `Unnamed`; on Windows a socket neither bound nor connected has no
+    /// name. Never waits, and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] for an id that is not registered (any
+    /// more); the system's error for a descriptor that is not a socket; on
+    /// Windows [`ErrorKind::InvalidInput`] (`WSAEINVAL`) for a socket
+    /// neither bound nor connected; [`ErrorKind::InvalidInput`] for a Unix-domain name too long
+    /// for this system's `sun_path`; [`ErrorKind::Unsupported`] for a
+    /// family other than IPv4, IPv6 and Unix-domain.
+    pub fn local_address<'fd>(
+        &self,
+        target: impl Into<TargetDescriptor<'env, 'fd>>,
+    ) -> Result<crate::net::SocketName, Error> {
+        let target = resolve(&self.files, target.into())?;
+        crate::sys::os::socket_name(target.descriptor, crate::sys::NameSide::Local)
+    }
+
+    /// The address of the socket `target` is connected to
+    /// (`getpeername`), as for [`local_address`](Self::local_address). An
+    /// accepted socket names the client that connected, which is
+    /// [`SocketName::Unnamed`](crate::net::SocketName::Unnamed) for a
+    /// Unix-domain client never bound. Never waits, and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for [`local_address`](Self::local_address), and
+    /// [`ErrorKind::NotConnected`] for a socket with no peer.
+    pub fn peer_address<'fd>(
+        &self,
+        target: impl Into<TargetDescriptor<'env, 'fd>>,
+    ) -> Result<crate::net::SocketName, Error> {
+        let target = resolve(&self.files, target.into())?;
+        crate::sys::os::socket_name(target.descriptor, crate::sys::NameSide::Peer)
+    }
+
     /// Takes a registered descriptor back.
     ///
     /// # Errors

@@ -1239,7 +1239,12 @@ pub(crate) const fn is_inline_device(_handle: BorrowedHandle<'_>) -> Result<bool
 }
 
 /// Performs `request` on `handle`, blocking until it is done. Used by pool
-/// workers, which only receive disk handles.
+/// workers, which receive disk handles and, for a bind to a Unix-domain
+/// path, registered sockets.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per request kind: exhaustive match (AGENTS.md §3)"
+)]
 pub(crate) fn perform_blocking(
     request: &Request<'_>,
     handle: BorrowedHandle<'_>,
@@ -1850,6 +1855,56 @@ pub(crate) fn bind(
     // `raw` holds `len` initialized bytes of socket address.
     let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+/// Room for any socket address Winsock reports, aligned for the
+/// structures read out of it.
+#[repr(C, align(8))]
+struct NameRoom([u8; size_of::<windows_sys::Win32::Networking::WinSock::SOCKADDR_STORAGE>()]);
+
+/// `getsockname` or `getpeername` on `handle`, decoded as integers
+/// (AGENTS §10). Never waits.
+///
+/// # Errors
+///
+/// The call's error: `InvalidInput` (`WSAEINVAL`) for the local name of
+/// a socket neither bound nor connected, `NotConnected` for an unconnected peer. Also
+/// `InvalidInput` for a Unix-domain name too long for `sun_path`, and
+/// `Unsupported` for another family or a length that does not fit it.
+pub(crate) fn socket_name(
+    handle: BorrowedHandle<'_>,
+    side: super::NameSide,
+) -> Result<crate::net::SocketName, Error> {
+    use crate::net::SocketName;
+    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, getpeername, getsockname};
+    let mut room = NameRoom([0; size_of::<NameRoom>()]);
+    let mut len =
+        i32::try_from(size_of::<NameRoom>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let socket = handle.as_raw_handle().addr();
+    let raw = (&raw mut room).cast();
+    let rc = match side {
+        // SAFETY: the handle is valid for the borrow; `room` is writable
+        // for `len` bytes, which the call does not exceed, and `len` is
+        // writable.
+        super::NameSide::Local => unsafe { getsockname(socket, raw, &raw mut len) },
+        // SAFETY: as for `getsockname`.
+        super::NameSide::Peer => unsafe { getpeername(socket, raw, &raw mut len) },
+    };
+    if rc != 0 {
+        return Err(wsa_error());
+    }
+    let len = usize::try_from(len).unwrap_or(0).min(size_of::<NameRoom>());
+    let bytes = room.0.get(..len).unwrap_or_default();
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let family = bytes.get(..2).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
+    let family = u16::from_ne_bytes(*family);
+    if family == AF_UNIX {
+        return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
+    }
+    let port = bytes.get(2..4).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
+    super::lookup::address(i32::from(family), bytes, u16::from_be_bytes(*port))
+        .map(SocketName::Ip)
+        .ok_or_else(unsupported)
 }
 
 /// `bind` to a Unix-domain path, which creates the socket file.

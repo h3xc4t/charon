@@ -28,6 +28,19 @@ because `ConnectEx` needs a bound socket and `AF_UNIX` has no automatic
 bind; on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
 names. All other families and socket types below are planned.
 
+`Engine::local_address` and `Engine::peer_address` read a socket's own
+and its peer's name (`getsockname`, `getpeername`) as a
+`net::SocketName`: an IP address and port, a `UnixAddress`, or
+`Unnamed` for a Unix-domain socket never bound. They take a borrowed or
+registered target, never wait and change nothing. An accepted socket's
+peer is read the same way after `Accept`; the completion carries only
+the socket. The kernel's bytes are decoded as integers: the family
+first, then only the reported length, a path up to its first NUL
+(OpenBSD reports the whole `sun_path`), and on Linux a leading NUL as
+an abstract name. On Windows a socket neither bound nor connected has
+no local name (`InvalidInput`, `WSAEINVAL`); on Unix an unbound IP
+socket reports the wildcard address.
+
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
 `SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
 Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue on a macOS

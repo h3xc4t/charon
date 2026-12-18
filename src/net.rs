@@ -308,6 +308,46 @@ impl SocketAddress<'_> {
     }
 }
 
+/// A socket's own or its peer's address, as the system reports it:
+/// [`Engine::local_address`](crate::engine::Engine::local_address) and
+/// [`Engine::peer_address`](crate::engine::Engine::peer_address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SocketName {
+    /// An IPv4 or IPv6 address and port.
+    Ip(core::net::SocketAddr),
+    /// A Unix-domain path or Linux abstract name.
+    Unix(UnixAddress),
+    /// A Unix-domain socket without a name: one never bound, as most
+    /// clients are, or the peer of a server-side connection to one.
+    Unnamed,
+}
+
+impl SocketName {
+    /// The name in the `sun_path` bytes a system call reported, `path`
+    /// being the reported length less the family's. On Linux and Android
+    /// a leading NUL marks an abstract name, all of whose bytes count;
+    /// otherwise the path ends at the first NUL, since some systems
+    /// (OpenBSD) report the whole `sun_path`. No bytes, or a path that is
+    /// only NULs, is [`Unnamed`](Self::Unnamed).
+    ///
+    /// # Errors
+    ///
+    /// A name too long for this system's `sun_path`:
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind).
+    pub(crate) fn from_sun_path(path: &[u8]) -> Result<Self, Error> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some((&0, name)) = path.split_first() {
+            return UnixAddress::abstract_name(name).map(Self::Unix);
+        }
+        let end = path.iter().position(|&byte| byte == 0).unwrap_or(path.len());
+        match path.get(..end) {
+            None | Some([]) => Ok(Self::Unnamed),
+            Some(path) => UnixAddress::from_path_bytes(path).map(Self::Unix),
+        }
+    }
+}
+
 /// A Unix-domain socket address (`AF_UNIX`): a filesystem path, or on
 /// Linux and Android an abstract name.
 ///
@@ -353,10 +393,7 @@ impl UnixAddress {
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
         #[cfg(not(unix))]
         let bytes = path.to_str().ok_or_else(|| invalid(()))?.as_bytes();
-        if bytes.is_empty() || bytes.len() >= Self::SUN_PATH || bytes.contains(&0) {
-            return Err(invalid(()));
-        }
-        Self::copy(bytes, false)
+        Self::from_path_bytes(bytes)
     }
 
     /// A Linux abstract name: `name` without the leading NUL. Every byte
@@ -374,6 +411,15 @@ impl UnixAddress {
         Self::copy(name, true)
     }
 
+    /// A path's bytes, checked as [`path`](Self::path) checks them,
+    /// without asking that they be UTF-8 on Windows.
+    fn from_path_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() || bytes.len() >= Self::SUN_PATH || bytes.contains(&0) {
+            return Err(invalid(()));
+        }
+        Self::copy(bytes, false)
+    }
+
     fn copy(name: &[u8], is_abstract: bool) -> Result<Self, Error> {
         let mut bytes = [0; Self::CAPACITY];
         let len = u8::try_from(name.len()).map_err(invalid)?;
@@ -381,11 +427,16 @@ impl UnixAddress {
         Ok(Self { bytes, len, is_abstract })
     }
 
-    pub(crate) const fn is_abstract(&self) -> bool {
+    /// Whether this is a Linux abstract name rather than a path.
+    #[must_use]
+    pub const fn is_abstract(&self) -> bool {
         self.is_abstract
     }
 
-    fn name(&self) -> &[u8] {
+    /// The path's bytes, without a terminating NUL, or the abstract name's
+    /// bytes, without the leading NUL.
+    #[must_use]
+    pub fn name(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 

@@ -2,7 +2,7 @@
 //! the completion port connects under Q12 and accepts with `AcceptEx`.
 
 use super::*;
-use crate::net::UnixAddress;
+use crate::net::{SocketName, UnixAddress};
 use crate::quirks::Quirks;
 use crate::resource::ResourceId;
 
@@ -70,6 +70,18 @@ fn a_unix_stream_binds_a_path_and_connects() {
         assert_eq!(accepted.outcome, TerminalOutcome::Completed(0), "{accepted:?}");
         let Done::Accept(Some(server)) = accepted.done else { panic!("no socket") };
         let server = engine.register(server).expect("register accepted").id();
+        let named = SocketName::Unix(address);
+        assert_eq!(engine.local_address(listener).expect("listener"), named);
+        assert_eq!(engine.peer_address(client).expect("client's peer"), named);
+        assert_eq!(engine.local_address(server).expect("server"), named);
+        assert_eq!(engine.peer_address(server).expect("server's peer"), SocketName::Unnamed);
+        assert_eq!(engine.local_address(client).expect("client"), SocketName::Unnamed);
+        // A Unix-domain socket neither bound nor connected has no name.
+        let fresh = unix_socket(engine);
+        let error = engine.local_address(fresh).expect_err("never bound");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = engine.peer_address(listener).expect_err("no peer");
+        assert_eq!(error.kind(), ErrorKind::NotConnected);
         let send = SyscallOp::Send { target: client.into(), buf: filled(b"styx") };
         assert_eq!(run(engine, send), TerminalOutcome::Completed(4));
         let _ticket = engine
@@ -134,5 +146,27 @@ fn a_unix_datagram_socket_is_refused() {
             })
             .expect_err("no AF_UNIX datagrams");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// IPv4 and IPv6 names come back with their ports; a socket never bound has no local name on Windows.
+#[test]
+fn ip_addresses_name_each_end() {
+    each(&IOCP_INLINE, |engine| {
+        for ip in LOOPBACKS {
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let client = std::net::TcpStream::connect(address).expect("connect");
+            let local = client.local_addr().expect("client address");
+            let listener =
+                engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+            assert_eq!(engine.local_address(listener).expect("listener"), SocketName::Ip(address));
+            let client = engine.register(client).expect("register").id();
+            assert_eq!(engine.peer_address(client).expect("peer"), SocketName::Ip(address));
+            assert_eq!(engine.local_address(client).expect("client"), SocketName::Ip(local));
+            let fresh = unbound(engine, ip);
+            let error = engine.local_address(fresh).expect_err("never bound");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
     });
 }

@@ -27,6 +27,14 @@ use crate::op::{
 use crate::process::ProcessControlBlock;
 use crate::resource::ResourceKind;
 
+/// Which end of a socket a name query reads: `getsockname` or
+/// `getpeername`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameSide {
+    Local,
+    Peer,
+}
+
 /// A descriptor's number, owned elsewhere.
 #[cfg(unix)]
 pub(crate) type RawDescriptor = std::os::fd::RawFd;

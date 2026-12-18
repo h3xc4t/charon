@@ -312,3 +312,61 @@ fn an_address_of_the_other_family_fails() {
 #[cfg(target_os = "linux")]
 #[path = "../../linux/engine/unix_domain.rs"]
 mod linux;
+
+/// The local and peer queries name a bound path, an unnamed client and
+/// the unnamed client an accepted socket faces, on borrowed and
+/// registered descriptors; a listener has no peer, and a stale id is
+/// refused.
+#[test]
+fn local_and_peer_addresses_name_each_end() {
+    use crate::net::SocketName;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    each(&with_inline(), |engine| {
+        let scratch = Scratch::new("unix-names");
+        let path = scratch.path.join("names.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let client = UnixStream::connect(&path).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let named = SocketName::Unix(UnixAddress::path(&path).expect("address"));
+        assert_eq!(engine.local_address(listener.as_fd()).expect("listener"), named);
+        assert_eq!(engine.peer_address(client.as_fd()).expect("client's peer"), named);
+        assert_eq!(engine.local_address(client.as_fd()).expect("client"), SocketName::Unnamed);
+        assert_eq!(
+            engine.peer_address(server.as_fd()).expect("server's peer"),
+            SocketName::Unnamed
+        );
+        let error = engine.peer_address(listener.as_fd()).expect_err("no peer");
+        assert_eq!(error.kind(), ErrorKind::NotConnected);
+        let id = engine.register(OwnedFd::from(server)).expect("register").id();
+        assert_eq!(engine.local_address(id).expect("registered"), named);
+        drop(engine.unregister(id).expect("unregister"));
+        let error = engine.local_address(id).expect_err("stale");
+        assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// IPv4 and IPv6 names come back with their ports; a descriptor that is
+/// not a socket is the system's error.
+#[test]
+fn ip_addresses_name_each_end() {
+    use crate::net::SocketName;
+    each(&with_inline(), |engine| {
+        for ip in [core::net::IpAddr::from([127, 0, 0, 1]), core::net::Ipv6Addr::LOCALHOST.into()] {
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let client = std::net::TcpStream::connect(address).expect("connect");
+            let local = client.local_addr().expect("client address");
+            assert_eq!(
+                engine.local_address(listener.as_fd()).expect("listener"),
+                SocketName::Ip(address)
+            );
+            assert_eq!(engine.peer_address(client.as_fd()).expect("peer"), SocketName::Ip(address));
+            assert_eq!(
+                engine.local_address(client.as_fd()).expect("client"),
+                SocketName::Ip(local)
+            );
+        }
+        let (read, _write) = rustix::pipe::pipe().expect("pipe");
+        engine.local_address(read.as_fd()).expect_err("not a socket");
+    });
+}
