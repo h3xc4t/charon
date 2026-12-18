@@ -547,6 +547,9 @@ impl ConnectSetup {
 pub enum SocketOption {
     /// Enable or disable `TCP_NODELAY`.
     TcpNoDelay(bool),
+    /// Enable or disable keep-alive probes (`SO_KEEPALIVE`), with the
+    /// system's default timing.
+    KeepAlive(bool),
 }
 
 /// Validates and copies a short ASCII/UTF-8 option name into a fixed NUL-padded
@@ -1955,6 +1958,7 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
 pub(crate) fn set_option(fd: BorrowedDescriptor<'_>, option: SocketOption) -> Result<(), Error> {
     match option {
         SocketOption::TcpNoDelay(enable) => os::set_tcp_nodelay(fd, enable),
+        SocketOption::KeepAlive(enable) => os::set_keepalive(fd, enable),
     }
 }
 
@@ -2429,6 +2433,10 @@ mod os {
     #[cfg(any(target_os = "linux", kqueue))]
     pub(super) fn set_tcp_nodelay(fd: BorrowedFd<'_>, enable: bool) -> Result<(), Error> {
         Ok(sockopt::set_tcp_nodelay(fd, enable)?)
+    }
+
+    pub(super) fn set_keepalive(fd: BorrowedFd<'_>, enable: bool) -> Result<(), Error> {
+        Ok(sockopt::set_socket_keepalive(fd, enable)?)
     }
 
     pub(super) fn apply_common_connect(
@@ -3337,6 +3345,10 @@ mod os {
 
     pub(super) fn set_tcp_nodelay(fd: BorrowedHandle<'_>, enable: bool) -> Result<(), Error> {
         setsockopt_val(socket_of(fd), W::IPPROTO_TCP, W::TCP_NODELAY, &i32::from(enable))
+    }
+
+    pub(super) fn set_keepalive(fd: BorrowedHandle<'_>, enable: bool) -> Result<(), Error> {
+        setsockopt_val(socket_of(fd), W::SOL_SOCKET, W::SO_KEEPALIVE, &i32::from(enable))
     }
 
     pub(super) fn apply_common_connect(

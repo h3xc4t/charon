@@ -13,6 +13,21 @@ fn stream(socket: OwnedDescriptor) -> std::net::TcpStream {
 }
 
 /// `TCP_NODELAY` as a socket reports it.
+/// `SO_KEEPALIVE` as the socket reports it.
+fn keepalive(socket: &std::net::TcpStream) -> bool {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{SO_KEEPALIVE, SOCKET, SOL_SOCKET, getsockopt};
+    let mut value = 0_i32;
+    let mut len = i32::try_from(size_of::<i32>()).expect("int size");
+    let socket = SOCKET::try_from(socket.as_raw_socket()).expect("SOCKET");
+    // SAFETY: the socket is open and `value` is writable for `len` bytes.
+    let result = unsafe {
+        getsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, (&raw mut value).cast(), &raw mut len)
+    };
+    assert_eq!(result, 0, "getsockopt");
+    value != 0
+}
+
 fn nodelay(socket: OwnedDescriptor) -> bool {
     stream(socket).nodelay().expect("nodelay")
 }
@@ -259,6 +274,13 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
             assert_eq!((done.cookie, done.outcome), (cookie, TerminalOutcome::Completed(0)));
             core::assert_matches!(done.done, Done::SetOption);
             assert_eq!(retained.nodelay().expect("nodelay"), enabled);
+        }
+        for enabled in [true, false] {
+            let option = SocketOption::KeepAlive(enabled);
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(keepalive(&retained), enabled);
         }
         drop(engine.unregister(id).expect("unregister"));
         let rejected = engine

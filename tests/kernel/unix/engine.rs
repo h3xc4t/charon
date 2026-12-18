@@ -1556,6 +1556,13 @@ fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
             core::assert_matches!(done.done, Done::SetOption);
             assert_eq!(sockopt::tcp_nodelay(&retained), Ok(enabled));
         }
+        for enabled in [true, false] {
+            let option = SocketOption::KeepAlive(enabled);
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(sockopt::socket_keepalive(&retained), Ok(enabled));
+        }
         for _ in 0..engine.capacity() {
             let _ticket = engine
                 .submit(SyscallOp::Timeout { duration: Duration::ZERO })
