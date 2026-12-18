@@ -91,8 +91,12 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   on Linux/FreeBSD/DragonFly/NetBSD, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** `SyscallOp::SetOption` applies one `SocketOption`
-  during execution on Inline: `TcpNoDelay(bool)` (`TCP_NODELAY`) or
-  `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's default timing). Linux,
+  during execution on Inline with one `setsockopt` call: `TcpNoDelay(bool)`
+  (`TCP_NODELAY`), `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's
+  default timing), `Linger(Linger)` (`SO_LINGER`), `RecvBuffer` (`SO_RCVBUF`)
+  or `SendBuffer` (`SO_SNDBUF`). Keep-alive timers take several calls and
+  a failure part-way would leave some applied, so only `ConnectSetup` and
+  `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
   checking the socket type, address family and TCP support. A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible

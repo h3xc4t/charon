@@ -3,7 +3,10 @@
 #![expect(clippy::result_large_err, reason = "graph builders propagate rejected operations intact")]
 
 use super::*;
-use crate::options::{CommonConnectSetup, ConnectFlags, ConnectSetup, KeepAlive, SocketOption};
+use crate::options::{
+    CommonConnectSetup, ConnectFlags, ConnectSetup, KeepAlive, Linger, SocketOption,
+};
+use windows_sys::Win32::Networking::WinSock;
 
 /// The TCP stream a socket descriptor holds.
 #[expect(clippy::panic, reason = "test helper: another descriptor fails the test")]
@@ -12,22 +15,21 @@ fn stream(socket: OwnedDescriptor) -> std::net::TcpStream {
     std::net::TcpStream::from(raw)
 }
 
-/// `TCP_NODELAY` as a socket reports it.
-/// `SO_KEEPALIVE` as the socket reports it.
-fn keepalive(socket: &std::net::TcpStream) -> bool {
+/// A `SOL_SOCKET` option as the socket reports it.
+fn socket_option<T: Default>(socket: &std::net::TcpStream, name: i32) -> T {
     use std::os::windows::io::AsRawSocket as _;
-    use windows_sys::Win32::Networking::WinSock::{SO_KEEPALIVE, SOCKET, SOL_SOCKET, getsockopt};
-    let mut value = 0_i32;
-    let mut len = i32::try_from(size_of::<i32>()).expect("int size");
+    use windows_sys::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, getsockopt};
+    let mut value = T::default();
+    let mut len = i32::try_from(size_of::<T>()).expect("option size");
     let socket = SOCKET::try_from(socket.as_raw_socket()).expect("SOCKET");
     // SAFETY: the socket is open and `value` is writable for `len` bytes.
-    let result = unsafe {
-        getsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, (&raw mut value).cast(), &raw mut len)
-    };
+    let result =
+        unsafe { getsockopt(socket, SOL_SOCKET, name, (&raw mut value).cast(), &raw mut len) };
     assert_eq!(result, 0, "getsockopt");
-    value != 0
+    value
 }
 
+/// `TCP_NODELAY` as a socket reports it.
 fn nodelay(socket: OwnedDescriptor) -> bool {
     stream(socket).nodelay().expect("nodelay")
 }
@@ -280,8 +282,26 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
             let _ticket =
                 engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-            assert_eq!(keepalive(&retained), enabled);
+            let keepalive: i32 = socket_option(&retained, WinSock::SO_KEEPALIVE);
+            assert_eq!(keepalive != 0, enabled);
         }
+        let mut set = |option| {
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            only(engine).outcome
+        };
+        let linger = Linger::Timeout(Duration::from_secs(3));
+        assert_eq!(set(SocketOption::Linger(linger)), TerminalOutcome::Completed(0));
+        let raw: WinSock::LINGER = socket_option(&retained, WinSock::SO_LINGER);
+        assert_eq!((raw.l_onoff, raw.l_linger), (1, 3));
+        assert_eq!(set(SocketOption::Linger(Linger::Disabled)), TerminalOutcome::Completed(0));
+        let raw: WinSock::LINGER = socket_option(&retained, WinSock::SO_LINGER);
+        assert_eq!(raw.l_onoff, 0);
+        let size = core::num::NonZeroU32::new(65_536).expect("nonzero");
+        assert_eq!(set(SocketOption::RecvBuffer(size)), TerminalOutcome::Completed(0));
+        assert_eq!(socket_option::<i32>(&retained, WinSock::SO_RCVBUF), 65_536);
+        assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
+        assert_eq!(socket_option::<i32>(&retained, WinSock::SO_SNDBUF), 65_536);
         drop(engine.unregister(id).expect("unregister"));
         let rejected = engine
             .submit(SyscallOp::SetOption { target: id.into(), option })

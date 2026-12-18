@@ -1527,7 +1527,8 @@ fn registered_connect_applies_setup_before_completion() {
 #[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
-    use crate::options::SocketOption;
+    use crate::options::{Linger, SocketOption};
+    use core::num::NonZeroU32;
     use rustix::net::sockopt;
 
     each(&with_inline(), |engine| {
@@ -1563,6 +1564,24 @@ fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
             assert_eq!(sockopt::socket_keepalive(&retained), Ok(enabled));
         }
+        let mut set = |option| {
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            only(engine).outcome
+        };
+        let linger = Duration::from_secs(3);
+        assert_eq!(
+            set(SocketOption::Linger(Linger::Timeout(linger))),
+            TerminalOutcome::Completed(0)
+        );
+        assert_eq!(sockopt::socket_linger(&retained), Ok(Some(linger)));
+        assert_eq!(set(SocketOption::Linger(Linger::Disabled)), TerminalOutcome::Completed(0));
+        assert_eq!(sockopt::socket_linger(&retained), Ok(None));
+        let size = NonZeroU32::new(65_536).expect("nonzero");
+        assert_eq!(set(SocketOption::RecvBuffer(size)), TerminalOutcome::Completed(0));
+        assert!(sockopt::socket_recv_buffer_size(&retained).expect("SO_RCVBUF") >= 65_536);
+        assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
+        assert!(sockopt::socket_send_buffer_size(&retained).expect("SO_SNDBUF") >= 65_536);
         for _ in 0..engine.capacity() {
             let _ticket = engine
                 .submit(SyscallOp::Timeout { duration: Duration::ZERO })
