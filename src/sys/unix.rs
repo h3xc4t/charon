@@ -996,6 +996,10 @@ pub(crate) fn perform_blocking(
         Request::RawFcntl { call, .. } => return raw_fcntl(fd, call),
         Request::RawIoctl { call, .. } => return raw_ioctl(fd, call),
         #[cfg(target_os = "linux")]
+        Request::I2cControl { control, .. } => return i2c_control(fd, control),
+        #[cfg(not(target_os = "linux"))]
+        Request::I2cControl { .. } => return Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(target_os = "linux")]
         Request::Fallocate { offset, len, mode, .. } => {
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
             0
@@ -2895,6 +2899,7 @@ pub(crate) fn perform_ready(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
         | Request::Socket { .. }
@@ -3418,6 +3423,113 @@ pub(crate) fn lock_file_now(
         #[cfg(target_os = "solaris")]
         LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
     }
+}
+
+/// `struct i2c_smbus_ioctl_data` (`linux/i2c-dev.h`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SmbusIoctl {
+    read_write: u8,
+    command: u8,
+    size: u32,
+    data: *mut SmbusData,
+}
+
+/// `union i2c_smbus_data` (`linux/i2c.h`): a byte, a word or a block of
+/// `I2C_SMBUS_BLOCK_MAX + 2` bytes. Only the byte and word are used.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+union SmbusData {
+    byte: u8,
+    word: u16,
+    block: [u8; 34],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<SmbusData>() == 34);
+    assert!(size_of::<SmbusIoctl>() == 8 + size_of::<usize>());
+};
+
+/// Runs an `I2cControl` on I²C adapter `fd` (`linux/i2c-dev.h`), returning
+/// the function bits, the byte or word read, or zero.
+#[cfg(target_os = "linux")]
+fn i2c_control(fd: BorrowedFd<'_>, control: crate::op::I2cControl) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd;
+
+    use crate::op::{I2cControl, Smbus, SmbusBit};
+
+    const I2C_SLAVE: libc::Ioctl = 0x0703;
+    const I2C_FUNCS: libc::Ioctl = 0x0705;
+    const I2C_SMBUS: libc::Ioctl = 0x0720;
+    const WRITE: u8 = 0;
+    const READ: u8 = 1;
+    const QUICK: u32 = 0;
+    const BYTE: u32 = 1;
+    const BYTE_DATA: u32 = 2;
+    const WORD_DATA: u32 = 3;
+
+    let fd = fd.as_raw_fd();
+    let (read_write, command, size, data) = match control {
+        I2cControl::Functions => {
+            let mut funcs: libc::c_ulong = 0;
+            // SAFETY: `fd` is borrowed for the call; `I2C_FUNCS` stores one
+            // `unsigned long` through the pointer, which outlives the call.
+            if unsafe { libc::ioctl(fd, I2C_FUNCS, &raw mut funcs) } == -1 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return u32::try_from(funcs).map_err(|_| Error::new(ErrorKind::Unsupported));
+        }
+        I2cControl::Select(address) => {
+            // SAFETY: `fd` is borrowed for the call; `I2C_SLAVE` takes the
+            // address as an integer and keeps no pointer.
+            if unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(address.get())) } == -1 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return Ok(0);
+        }
+        I2cControl::Smbus(Smbus::Quick(SmbusBit::Read)) => (READ, 0, QUICK, None),
+        I2cControl::Smbus(Smbus::Quick(SmbusBit::Write)) => (WRITE, 0, QUICK, None),
+        I2cControl::Smbus(Smbus::ReceiveByte) => (READ, 0, BYTE, Some(SmbusData { byte: 0 })),
+        I2cControl::Smbus(Smbus::SendByte(value)) => (WRITE, value, BYTE, None),
+        I2cControl::Smbus(Smbus::ReadByte { command }) => {
+            (READ, command, BYTE_DATA, Some(SmbusData { byte: 0 }))
+        }
+        I2cControl::Smbus(Smbus::WriteByte { command, value }) => {
+            (WRITE, command, BYTE_DATA, Some(SmbusData { byte: value }))
+        }
+        I2cControl::Smbus(Smbus::ReadWord { command }) => {
+            (READ, command, WORD_DATA, Some(SmbusData { word: 0 }))
+        }
+        I2cControl::Smbus(Smbus::WriteWord { command, value }) => {
+            (WRITE, command, WORD_DATA, Some(SmbusData { word: value }))
+        }
+    };
+    let mut data = data;
+    let mut call = SmbusIoctl {
+        read_write,
+        command,
+        size,
+        data: data.as_mut().map_or(core::ptr::null_mut(), core::ptr::from_mut),
+    };
+    // SAFETY: `fd` is borrowed for the call; `I2C_SMBUS` reads `call` and,
+    // for sizes that carry data, reads or writes the union it points to.
+    // Both live on this stack frame until the call returns, and the kernel
+    // keeps no pointer.
+    if unsafe { libc::ioctl(fd, I2C_SMBUS, &raw mut call) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(match (read_write, size, data) {
+        (READ, WORD_DATA, Some(data)) => {
+            // SAFETY: a word read stores the word, initialised above.
+            u32::from(unsafe { data.word })
+        }
+        (READ, _, Some(data)) => {
+            // SAFETY: a byte read stores the byte, initialised above.
+            u32::from(unsafe { data.byte })
+        }
+        _ => 0,
+    })
 }
 
 /// Runs a `SerialControl` on terminal device `fd` at once. A configuration

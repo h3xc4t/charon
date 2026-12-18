@@ -601,6 +601,7 @@ impl DriverTrait for Driver<'_> {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         let Some(file) = target.registered else {
