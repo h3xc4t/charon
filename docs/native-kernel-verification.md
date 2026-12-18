@@ -89,6 +89,18 @@ summary checklist in the PR body to record sign-off.
   access, transfers, short writes, hangup, stale ids and refusals. Done on
   Linux 6.8.0-151 arm64 at `72254dd` with io_uring, epoll and pool-only in
   debug and release (641 library tests; 654 with `quic`).
+- [x] Verify `I2cControl` on the `i2c-stub` adapter (`i2c::*`, with
+  `CHARON_I2C_STUB=1`): functions, selection, SMBus quick, byte, byte-data
+  and word-data round trips, an absent device (uncertain failure), a
+  claimed address (`EBUSY`), stale ids and non-adapter descriptors. Done
+  on Linux 6.8.0-151 arm64 at `65a9b90` with io_uring, epoll and
+  pool-only, with and without `Inline`, in debug and release (648 library
+  tests; 661 with `quic` in release, where the debug run hit the
+  reservation-naming race #96 fixes).
+- [ ] Verify `I2C_RDWR` combined transfers, NACK, arbitration loss,
+  timeouts, SMBus block transfers, packet error checking and adapter
+  removal on an adapter with `I2C_FUNC_I2C` and a controlled device. The
+  local `i2c-stub` adapter reports SMBus functions only.
 
 ## NT
 
