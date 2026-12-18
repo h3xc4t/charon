@@ -625,7 +625,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement remaining setup hooks, descriptor-producing graph ports, sparse
+- Implement remaining setup hooks, graph handoffs from socket and pipe creation, sparse
   memory driver bindings (`vm::sparse`) and operation routes as their
   platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.
