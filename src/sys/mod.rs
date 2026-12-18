@@ -899,6 +899,10 @@ pub(crate) enum Request<'a> {
         )]
         control: crate::op::SerialControl,
     },
+    I2cControl {
+        target: Target<'a>,
+        control: crate::op::I2cControl,
+    },
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
@@ -1416,6 +1420,7 @@ impl<'a> Request<'a> {
             | Self::LockFile { .. }
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
+            | Self::I2cControl { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -1503,6 +1508,7 @@ impl<'a> Request<'a> {
             Self::LockFile { .. } => SyscallOpKind::LockFile,
             Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
+            Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
