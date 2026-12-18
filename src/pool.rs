@@ -277,8 +277,8 @@ enum Work {
         descriptor: HeldDescriptor,
         address: crate::net::UnixAddress,
     },
-    /// `I2C_SMBUS` waits on the bus, up to the adapter's timeout and
-    /// retries.
+    /// `I2C_SMBUS` waits for the bus lock and the bus driver's transfer,
+    /// which the driver bounds.
     #[cfg(target_os = "linux")]
     I2cControl {
         descriptor: HeldDescriptor,

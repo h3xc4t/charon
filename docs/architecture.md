@@ -467,10 +467,12 @@ events are planned; see [serial devices](quirks.md#serial-devices).
 address, and charon never uses `I2C_SLAVE_FORCE`. The selected address is
 descriptor state, so a caller selects only while no transaction on that
 descriptor is in flight. `Smbus` (`I2C_SMBUS`: quick, byte, byte data and
-word data) waits on the bus, so it runs on the pool. The adapter's timeout
-and retry count bound the wait (`adapter->timeout`, one second by
-default, in `drivers/i2c/i2c-core-base.c`), so it is terminating work
-(P8). A running transaction cannot be cancelled. A read's byte or word is
+word data) waits on the bus, so it runs on the pool. It waits for the bus
+lock while another transfer holds it, then for the bus driver's own
+transfer. The core's `adapter->timeout` bounds only retries after
+`EAGAIN` (`__i2c_smbus_xfer` in `drivers/i2c/i2c-core-smbus.c`); each bus
+driver bounds its own transfer. Both waits end when the hardware answers
+or the driver gives up, so it is terminating work (P8). A running transaction cannot be cancelled. A read's byte or word is
 the outcome's count. A failed transaction may have reached the device, so
 its effect is uncertain. Combined messages (`I2C_RDWR`), SMBus block
 transfers and packet error checking are planned
