@@ -618,6 +618,11 @@ impl<'env> Driver<'env> {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
         let handle = target.descriptor.as_raw_handle();
+        // A change reported at once would bring no packet, and its records
+        // are decoded only when one arrives.
+        if super::windows::skips_port_on_success(handle) != Some(false) {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        }
         let mut basic = FILE_BASIC_INFO::default();
         let basic_len = u32::try_from(size_of::<FILE_BASIC_INFO>()).unwrap_or(0);
         // SAFETY: `handle` is borrowed live and `basic` is writable for `basic_len` bytes.
@@ -774,6 +779,14 @@ impl<'env> Driver<'env> {
                 self.pending.remove(cookie);
                 self.ready.push_back(Event::new(cookie, eof_as_zero(code)));
             }
+        } else if super::windows::skips_port_on_success(handle) == Some(true) {
+            // No packet follows a transfer that finished at once here.
+            // SAFETY: the call has finished, so the kernel no longer writes
+            // the slot's entry, which lies inside the array.
+            let moved = unsafe { (*entry).InternalHigh };
+            self.pending.remove(cookie);
+            let moved = u32::try_from(moved).unwrap_or(u32::MAX);
+            self.ready.push_back(Event::new(cookie, Ok(moved)));
         }
         Start::Accepted
     }
@@ -811,13 +824,19 @@ impl<'env> Driver<'env> {
         overlapped.Anonymous.Anonymous.OffsetHigh = high;
         // SAFETY: the reserved slot's OVERLAPPED is idle and in the array.
         unsafe { entry.write(overlapped) };
-        if let Err(code) = check(issue(target.descriptor.as_raw_handle(), entry))
-            && code != ERROR_IO_PENDING
-        {
-            self.pending.remove(cookie);
-            let result = if Some(code) == immediate { Ok(0) } else { Err(Error::from_win32(code)) };
-            self.ready.push_back(Event::new(cookie, result));
-        }
+        let handle = target.descriptor.as_raw_handle();
+        let result = match check(issue(handle, entry)) {
+            Err(code) if code == ERROR_IO_PENDING => return Start::Accepted,
+            Err(code) if Some(code) == immediate => Ok(0),
+            Err(code) => Err(Error::from_win32(code)),
+            // A handle that skips the port on success gets no packet. If the
+            // query fails, wait for one: completing now would let a late
+            // packet end whatever reuses the slot.
+            Ok(()) if super::windows::skips_port_on_success(handle) == Some(true) => Ok(0),
+            Ok(()) => return Start::Accepted,
+        };
+        self.pending.remove(cookie);
+        self.ready.push_back(Event::new(cookie, result));
         Start::Accepted
     }
 
