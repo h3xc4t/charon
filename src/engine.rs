@@ -9845,44 +9845,37 @@ fn node_splice_flags<S: KernelSource>(
     }
 }
 
-/// An open with a typed descriptor output must have exactly one consumer.
+/// An open or accept with a typed descriptor output must have exactly one
+/// consumer ([`steps::pair_handoff`]).
 fn graph_descriptor_plan<S: KernelSource>(
     graph: &OpGraph<'_, S>,
     planned: &PlannedGraph,
 ) -> Result<Option<GraphDescriptor>, Error> {
-    let mut producer = None;
-    let mut consumer = None;
-    let invalid = || Error::new(ErrorKind::InvalidInput);
-    for (idx, (shape, op)) in graph.shape().nodes().iter().zip(graph.ops()).enumerate() {
-        let accepts = shape.output_port == crate::graph::Port::Sequential
-            && matches!(op, GraphOp::Syscall(SyscallOp::Accept { .. }));
-        let slot = if shape.output_port == crate::graph::Port::Seekable || accepts {
-            &mut producer
-        } else if matches!(
-            op,
-            GraphOp::ReadOpened { .. }
-                | GraphOp::WriteOpened { .. }
-                | GraphOp::RecvAccepted { .. }
-                | GraphOp::SendAccepted { .. }
-        ) {
-            &mut consumer
-        } else {
-            continue;
-        };
-        let Some(OutcomeTarget::Direct(index)) = planned.outcome_map().get(idx) else {
-            return Err(invalid());
-        };
-        if slot.replace(usize::from(*index)).is_some() {
-            return Err(invalid());
-        }
-    }
-    match (producer, consumer) {
-        (None, None) => Ok(None),
-        (Some(producer), Some(consumer)) => {
-            Ok(Some(GraphDescriptor { producer, consumer, file: None }))
-        }
-        _ => Err(invalid()),
-    }
+    let roles =
+        graph.shape().nodes().iter().zip(graph.ops()).enumerate().map(|(idx, (shape, op))| {
+            let accepts = shape.output_port == crate::graph::Port::Sequential
+                && matches!(op, GraphOp::Syscall(SyscallOp::Accept { .. }));
+            let role = if shape.output_port == crate::graph::Port::Seekable || accepts {
+                steps::HandoffRole::Producer
+            } else if matches!(
+                op,
+                GraphOp::ReadOpened { .. }
+                    | GraphOp::WriteOpened { .. }
+                    | GraphOp::RecvAccepted { .. }
+                    | GraphOp::SendAccepted { .. }
+            ) {
+                steps::HandoffRole::Consumer
+            } else {
+                steps::HandoffRole::Neither
+            };
+            let index = match planned.outcome_map().get(idx) {
+                Some(OutcomeTarget::Direct(index)) => Some(usize::from(*index)),
+                _ => None,
+            };
+            (role, index)
+        });
+    let pair = steps::pair_handoff(roles).map_err(|()| Error::new(ErrorKind::InvalidInput))?;
+    Ok(pair.map(|(producer, consumer)| GraphDescriptor { producer, consumer, file: None }))
 }
 
 fn planned_sources(planned: &PlannedGraph) -> PlanSources {

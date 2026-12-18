@@ -2441,6 +2441,19 @@ fn graph_accept_hands_the_socket_to_a_receive_or_send() {
         core::assert_matches!(done[1].outcome, TerminalOutcome::Canceled(_));
         assert!(engine.graphs.is_empty());
         assert!(engine.reap().is_none());
+
+        // A stale listener refuses the whole graph with its operations intact.
+        drop(engine.unregister(listener).expect("unregister"));
+        let graph = OpGraph::build(|build| {
+            let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
+            build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let rejected = engine.submit_graph(graph).expect_err("stale listener");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+        assert_eq!(rejected.graph.ops().len(), 2);
+        assert!(engine.graphs.is_empty());
     });
 }
 

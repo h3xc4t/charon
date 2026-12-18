@@ -275,6 +275,43 @@ impl Progress {
     }
 }
 
+/// A node's part in a graph's descriptor handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoffRole {
+    /// Neither produces nor consumes the handed-off descriptor.
+    Neither,
+    /// Produces the descriptor: an open or an accept with a typed output.
+    Producer,
+    /// Consumes the producer's descriptor.
+    Consumer,
+}
+
+/// Pairs a graph's one descriptor producer with its one consumer, given each
+/// node's role and planned index. Neither side gives `Ok(None)`; a lone side,
+/// a second producer or consumer, or a role without a planned index gives
+/// `Err(())`.
+pub(crate) fn pair_handoff(
+    nodes: impl IntoIterator<Item = (HandoffRole, Option<usize>)>,
+) -> Result<Option<(usize, usize)>, ()> {
+    let mut producer = None;
+    let mut consumer = None;
+    for (role, index) in nodes {
+        let slot = match role {
+            HandoffRole::Neither => continue,
+            HandoffRole::Producer => &mut producer,
+            HandoffRole::Consumer => &mut consumer,
+        };
+        if slot.replace(index.ok_or(())?).is_some() {
+            return Err(());
+        }
+    }
+    match (producer, consumer) {
+        (None, None) => Ok(None),
+        (Some(producer), Some(consumer)) => Ok(Some((producer, consumer))),
+        _ => Err(()),
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/portable/graph/steps.rs"]
 mod tests;
