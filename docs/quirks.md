@@ -802,7 +802,8 @@ it supports (`docs/sockets.md`):
   registered interest and repeats until the queue is drained (kernel 6.8
   guest). A `TransmitTimestamps` receive therefore wakes on epoll's
   `EPOLLIN` registration; io_uring waits for `POLLERR` when the receive
-  carries `MSG_ERRQUEUE`. A datagram receive waiting on a socket whose
+  carries `MSG_ERRQUEUE` (verified on 6.8; older kernels are
+  *unverified*). A datagram receive waiting on a socket whose
   error queue is not drained wakes and finds no datagram, again and
   again, so read every report of a `TX_TIMESTAMP` socket. With
   `RX_TIMESTAMP` as well, each report also carries `SCM_TIMESTAMPNS`; the
