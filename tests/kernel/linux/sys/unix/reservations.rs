@@ -9,29 +9,43 @@ use super::*;
 #[test]
 #[cfg(not(miri))]
 fn reservations_are_named_where_the_kernel_can() {
-    let page = page_size();
-    let base = reserve(3 * page).expect("reserve");
-    let tag = crate::sys::Tag::of(base);
-    let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
-    let whole = RawRange { ptr: base, len: 3 * page, tag };
-    let middle = RawRange { ptr: at(1), len: page, tag };
-    if !names() {
-        assert!(!intact(whole), "unnamed, nothing is ours");
-        // SAFETY: the test's own reservation; nothing refers to it.
+    // One attempt: false if someone else mapped into the hole first.
+    let attempt = || -> bool {
+        let page = page_size();
+        let base = reserve(3 * page).expect("reserve");
+        let tag = crate::sys::Tag::of(base);
+        let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
+        let whole = RawRange { ptr: base, len: 3 * page, tag };
+        let middle = RawRange { ptr: at(1), len: page, tag };
+        if !names() {
+            assert!(!intact(whole), "unnamed, nothing is ours");
+            // SAFETY: the test's own reservation; nothing refers to it.
+            unsafe { unmap(base, 3 * page) }.expect("release");
+            return true;
+        }
+        assert!(intact(whole) && intact(middle), "named at reserve");
+        let other = RawRange { ptr: base, len: 3 * page, tag: crate::sys::Tag::of(at(1)) };
+        assert!(!intact(other), "another reservation's name");
+        // SAFETY: as above.
+        unsafe { unmap(middle.ptr, page) }.expect("hole");
+        assert!(!intact(middle) && !intact(whole), "a hole");
+        // SAFETY: as above.
+        if unsafe { reserve_again(middle) } == Left::Unknown {
+            // SAFETY: the test's own first and last pages; the middle one is
+            // someone else's now.
+            unsafe { unmap(base, page) }.expect("release first");
+            // SAFETY: as above.
+            unsafe { unmap(at(2), page) }.expect("release last");
+            return false;
+        }
+        assert!(intact(whole), "named again when reserved again");
+        // SAFETY: as above.
         unsafe { unmap(base, 3 * page) }.expect("release");
-        return;
-    }
-    assert!(intact(whole) && intact(middle), "named at reserve");
-    let other = RawRange { ptr: base, len: 3 * page, tag: crate::sys::Tag::of(at(1)) };
-    assert!(!intact(other), "another reservation's name");
-    // SAFETY: as above.
-    unsafe { unmap(middle.ptr, page) }.expect("hole");
-    assert!(!intact(middle) && !intact(whole), "a hole");
-    // SAFETY: as above.
-    assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved);
-    assert!(intact(whole), "named again when reserved again");
-    // SAFETY: as above.
-    unsafe { unmap(base, 3 * page) }.expect("release");
+        true
+    };
+    // Another test's thread may map into the hole before it is reserved
+    // again; that attempt proves nothing, so try a fresh reservation.
+    assert!((0..8).any(|_| attempt()), "the hole was taken every time");
 }
 
 #[test]
