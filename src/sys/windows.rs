@@ -1320,6 +1320,7 @@ pub(crate) fn perform_blocking(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::I2cControl { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
         | Request::Statx { .. }

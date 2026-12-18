@@ -122,6 +122,7 @@ operation's admission and routing as shown in the matrix.
 | `LockFile` | N | P | – | – | – | – | – | – | – | – | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – |
+| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |

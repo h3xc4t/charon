@@ -430,6 +430,11 @@ enum Held<S: KernelSource, P: Phase> {
     LockFile,
     UnlockFile,
     SerialControl,
+    /// `bus`: the control drives the bus, so a failure may have moved
+    /// bytes.
+    I2cControl {
+        bus: bool,
+    },
     WatchVnode,
     OpenAt {
         path: KernelPath,
@@ -631,6 +636,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::LockFile { .. } => Self::LockFile,
             SyscallOp::UnlockFile { .. } => Self::UnlockFile,
             SyscallOp::SerialControl { .. } => Self::SerialControl,
+            SyscallOp::I2cControl { control, .. } => Self::I2cControl { bus: control.drives_bus() },
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
@@ -760,6 +766,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::LockFile { .. }
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
+            | SyscallOp::I2cControl { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -848,6 +855,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::LockFile => Held::LockFile,
             Self::UnlockFile => Held::UnlockFile,
             Self::SerialControl => Held::SerialControl,
+            Self::I2cControl { bus } => Held::I2cControl { bus },
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
@@ -972,6 +980,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::LockFile
             | Self::UnlockFile
             | Self::SerialControl
+            | Self::I2cControl { .. }
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1052,6 +1061,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::LockFile => SyscallOpKind::LockFile,
             Self::UnlockFile => SyscallOpKind::UnlockFile,
             Self::SerialControl => SyscallOpKind::SerialControl,
+            Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
@@ -1151,6 +1161,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::LockFile
             | Self::UnlockFile
             | Self::SerialControl
+            | Self::I2cControl { .. }
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1288,6 +1299,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::VmCommit(_)
             | Self::VmDecommit(_) => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
+            Self::I2cControl { bus: false } => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
             Self::MemAdvise { advice, .. } if !matches!(advice, Advice::DontNeed) => {
@@ -1303,6 +1315,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FSetXattr { .. }
             | Self::RawFcntl
             | Self::RawIoctl
+            // A transfer may have reached the device before it failed.
+            | Self::I2cControl { bus: true }
             | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::CopyFileRange
@@ -1370,6 +1384,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::LockFile
             | Self::UnlockFile
             | Self::SerialControl
+            | Self::I2cControl { .. }
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1514,6 +1529,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::LockFile => Done::LockFile,
             Self::UnlockFile => Done::UnlockFile,
             Self::SerialControl => Done::SerialControl,
+            Self::I2cControl { .. } => Done::I2cControl,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
@@ -2010,6 +2026,7 @@ impl Expect {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::I2cControl { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2517,6 +2534,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::LockFile { .. } => Done::LockFile,
         SyscallOp::UnlockFile { .. } => Done::UnlockFile,
         SyscallOp::SerialControl { .. } => Done::SerialControl,
+        SyscallOp::I2cControl { .. } => Done::I2cControl,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
@@ -8100,6 +8118,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::LockFile
             | Done::UnlockFile
             | Done::SerialControl
+            | Done::I2cControl
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -8883,6 +8902,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::LockFile { target, .. }
         | Request::UnlockFile { target, .. }
         | Request::SerialControl { target, .. }
+        | Request::I2cControl { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
@@ -9095,6 +9115,9 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::SerialControl { target, control } => {
             Request::SerialControl { target: resolve(files, target)?, control }
+        }
+        SyscallOp::I2cControl { target, control } => {
+            Request::I2cControl { target: resolve(files, target)?, control }
         }
         SyscallOp::WatchVnode { target, events } => {
             if events.is_empty() {
@@ -10385,6 +10408,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::LockFile { .. }
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
+            | SyscallOp::I2cControl { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }

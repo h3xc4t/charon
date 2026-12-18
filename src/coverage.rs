@@ -205,8 +205,12 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             let set = set.union(KindSet::of(&[K::Socket, K::Pipe, K::Bind, K::Listen]));
             let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
-            let set =
-                if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FutexWake])) } else { set };
+            // `FutexWake`, and I²C queries and selection, on Linux.
+            let set = if matches!(os, Os::Linux) {
+                set.union(KindSet::of(&[K::FutexWake, K::I2cControl]))
+            } else {
+                set
+            };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
             // `UnlockFileEx`) and `DisconnectNamedPipe`.
             let set = match os {
@@ -397,6 +401,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
+            K::I2cControl,
             K::Fallocate,
             K::CopyFileRange,
             K::MemMap,

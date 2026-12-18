@@ -168,6 +168,9 @@ flat_enum! {
         /// Configure a terminal device, discard its queues or set its
         /// exclusive access.
         SerialControl,
+        /// Query an I²C adapter, select the device later transfers address,
+        /// or run one SMBus transaction.
+        I2cControl,
         /// Watch a file or directory for changes.
         WatchVnode,
         /// Create a socket.
@@ -427,6 +430,96 @@ pub enum SerialAccess {
     /// Refuse other opens with `EBUSY` until [`Shared`](Self::Shared) or
     /// the last close (`TIOCEXCL`).
     Exclusive,
+}
+
+/// What [`SyscallOp::I2cControl`] does on an I²C adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum I2cControl {
+    /// Report the adapter's functions (`I2C_FUNCS`) as the outcome's count:
+    /// the kernel's `I2C_FUNC_*` bits. Never touches the bus.
+    Functions,
+    /// Address later transactions on this descriptor to a device
+    /// (`I2C_SLAVE`). Never touches the bus. Fails with `EBUSY`, and no
+    /// effect, while a kernel driver owns the address; charon never takes
+    /// it by force. The address is descriptor state: select it only while
+    /// no transaction on the descriptor is in flight, or open one
+    /// descriptor per device.
+    Select(I2cAddress),
+    /// Run one SMBus transaction with the selected device (`I2C_SMBUS`).
+    /// A device that does not answer fails (`ENXIO` or `ENODEV`); a failed
+    /// transaction may have reached the device, so its effect is uncertain.
+    Smbus(Smbus),
+}
+
+impl I2cControl {
+    /// Whether the control drives the bus.
+    pub(crate) const fn drives_bus(self) -> bool {
+        matches!(self, Self::Smbus(_))
+    }
+}
+
+/// A 7-bit I²C device address (`0x00` to `0x7f`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct I2cAddress(u8);
+
+impl I2cAddress {
+    /// The address, or `None` above `0x7f`. Ten-bit addresses are not
+    /// supported.
+    #[must_use]
+    pub const fn new(address: u8) -> Option<Self> {
+        if address <= 0x7f { Some(Self(address)) } else { None }
+    }
+
+    /// The address as a number.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// One SMBus transaction for [`I2cControl::Smbus`]. A read's byte or word
+/// is the outcome's count; a write's count is zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Smbus {
+    /// The address alone, with the read or write bit (`Quick`).
+    Quick(SmbusBit),
+    /// Read one byte with no command (`Receive Byte`).
+    ReceiveByte,
+    /// Write one byte with no command (`Send Byte`).
+    SendByte(u8),
+    /// Read the byte at a command (`Read Byte`).
+    ReadByte {
+        /// The command or register.
+        command: u8,
+    },
+    /// Write a byte at a command (`Write Byte`).
+    WriteByte {
+        /// The command or register.
+        command: u8,
+        /// The byte.
+        value: u8,
+    },
+    /// Read the little-endian word at a command (`Read Word`).
+    ReadWord {
+        /// The command or register.
+        command: u8,
+    },
+    /// Write a little-endian word at a command (`Write Word`).
+    WriteWord {
+        /// The command or register.
+        command: u8,
+        /// The word.
+        value: u16,
+    },
+}
+
+/// The read or write bit of an SMBus [`Smbus::Quick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SmbusBit {
+    /// The read bit.
+    Read,
+    /// The write bit.
+    Write,
 }
 
 /// The communication style of a socket [`SyscallOp::Socket`] creates.
@@ -1874,6 +1967,17 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// What to do.
         control: SerialControl,
     },
+    /// Query an I²C adapter (`/dev/i2c-N`), select the device later
+    /// transfers address, or run one SMBus transaction on Linux. Queries
+    /// and selection run at once (`Inline`); a transaction drives the bus
+    /// on the pool, bounded by the adapter's timeout and retries. Other
+    /// systems decline it. See [`I2cControl`] for each control's outcome.
+    I2cControl {
+        /// The open adapter.
+        target: TargetDescriptor<'e, 'fd>,
+        /// What to do.
+        control: I2cControl,
+    },
     /// Flush to stable storage. On Apple systems the backing filesystem
     /// must support `F_FULLFSYNC`.
     FsSync {
@@ -2958,6 +3062,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SerialControl { target: t, control }
             }
+            Self::I2cControl { target, control } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::I2cControl { target, control });
+                };
+                SyscallOp::I2cControl { target: t, control }
+            }
             Self::PipeConnect { target } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::PipeConnect { target });
@@ -3114,6 +3224,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::LockFile { .. }
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
+            | Self::I2cControl { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3182,6 +3293,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::LockFile { target, .. }
             | Self::UnlockFile { target, .. }
             | Self::SerialControl { target, .. }
+            | Self::I2cControl { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -3283,6 +3395,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::LockFile { .. } => SyscallOpKind::LockFile,
             Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
+            Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
@@ -3523,6 +3636,9 @@ pub enum Done<S: KernelSource> {
     UnlockFile,
     /// Nothing to return.
     SerialControl,
+    /// Nothing to return; the outcome's count is the adapter's function
+    /// bits, the byte or word read, or zero.
+    I2cControl,
     /// Nothing to return.
     FsSync,
     /// Nothing to return; the outcome's count is the command's return
