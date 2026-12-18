@@ -829,6 +829,20 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
     });
 }
 
+#[expect(unsafe_code, reason = "read an integer Winsock option of a live test socket")]
+fn udp_option(socket: &std::net::UdpSocket, level: i32, option: i32) -> i32 {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::getsockopt;
+
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Winsock socket value");
+    let mut value = 0_i32;
+    let mut len = i32::try_from(size_of::<i32>()).expect("option length");
+    // SAFETY: socket is open and value has len writable bytes.
+    let result = unsafe { getsockopt(raw, level, option, (&raw mut value).cast(), &raw mut len) };
+    assert_eq!(result, 0, "getsockopt {option}");
+    value
+}
+
 #[expect(unsafe_code, reason = "borrow a live test socket as the handle options take")]
 fn apply_udp_setup(
     socket: &std::net::UdpSocket,
@@ -851,13 +865,23 @@ fn apply_udp_setup(
 fn iocp_reports_hop_limit_and_traffic_class_when_enabled() {
     use crate::net::{ReceiveControl, ReceivedControl};
     use crate::options::{SocketFlags, SocketSetup};
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_HOPLIMIT, IPPROTO_IP, IPPROTO_IPV6, IPV6_HOPLIMIT,
+    };
     for ip in LOOPBACKS {
         each(&POLLERS, |engine| {
             let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
             let mut setup = SocketSetup::default();
             setup.common.flags = SocketFlags::RX_TIMESTAMP;
+            setup.common.flags |= SocketFlags::RECV_HOP_LIMIT;
             let refused = apply_udp_setup(&socket, &setup).expect_err("no Winsock timestamps");
             assert_eq!(refused.kind(), ErrorKind::Unsupported);
+            let (level, option) = if ip.is_ipv4() {
+                (IPPROTO_IP, IP_HOPLIMIT)
+            } else {
+                (IPPROTO_IPV6, IPV6_HOPLIMIT)
+            };
+            assert_eq!(udp_option(&socket, level, option), 0, "refused before any option was set");
             setup.common.flags = SocketFlags::RECV_HOP_LIMIT | SocketFlags::RECV_TRAFFIC_CLASS;
             apply_udp_setup(&socket, &setup).expect("receive records");
             let target = socket.local_addr().expect("receiver address");

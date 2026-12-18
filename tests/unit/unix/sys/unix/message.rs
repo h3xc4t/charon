@@ -150,9 +150,9 @@ fn push_record(storage: &mut [u8], at: usize, level: i32, kind: i32, data: &[u8]
 fn transmit_reports_decode_the_counter_stage_and_software_time() {
     use crate::net::{TransmitReport, TransmitStage};
 
-    let report = |storage: &mut [u8], seconds: i64, origin: u8, info: u32| {
+    let report = |storage: &mut [u8], (seconds, nanos): (i64, i64), origin: u8, info: u32| {
         let mut stamps = [0_u8; 48];
-        let len = stamp_record(storage, seconds, 9);
+        let len = stamp_record(storage, seconds, nanos);
         stamps[..16].copy_from_slice(&storage[HEADER..len]);
         let end = push_record(storage, 0, libc::SOL_SOCKET, libc::SCM_TIMESTAMPING, &stamps);
         let mut error = [0_u8; 32];
@@ -163,19 +163,52 @@ fn transmit_reports_decode_the_counter_stage_and_software_time() {
         push_record(storage, end, libc::SOL_IP, libc::IP_RECVERR, &error)
     };
     let mut storage = [0_u8; CONTROL_BYTES];
-    let end = report(&mut storage, 5, libc::SO_EE_ORIGIN_TIMESTAMPING, 1);
+    let end = report(&mut storage, (5, 9), libc::SO_EE_ORIGIN_TIMESTAMPING, 1);
     let (control, _, values) = decode_control(&storage[..end], false);
     assert_eq!(control, ReceivedControl::Complete(None));
     assert_eq!(values.transmit, Some(TransmitReport { id: 7, stage: TransmitStage::Scheduled }));
     assert_eq!(values.timestamp, Some(core::time::Duration::new(5, 9)));
     // A zero software time is absent; another origin is no report.
-    let end = report(&mut storage, 0, libc::SO_EE_ORIGIN_LOCAL, 0);
+    let end = report(&mut storage, (0, 0), libc::SO_EE_ORIGIN_LOCAL, 0);
     let (control, _, values) = decode_control(&storage[..end], false);
     assert_eq!(control, ReceivedControl::Complete(None));
     assert_eq!((values.transmit, values.timestamp), (None, None));
     // An unknown stage is malformed.
-    let end = report(&mut storage, 5, libc::SO_EE_ORIGIN_TIMESTAMPING, 3);
+    let end = report(&mut storage, (5, 9), libc::SO_EE_ORIGIN_TIMESTAMPING, 3);
     assert_eq!(decode_control(&storage[..end], false).0, ReceivedControl::Malformed);
+}
+
+/// A source address decodes back to the address that was encoded, IPv6
+/// flow label and scope included; a length that is not the family's exact
+/// size, or another family, gives no source.
+#[test]
+fn source_addresses_round_trip_and_bad_lengths_give_none() {
+    use core::net::{Ipv6Addr, SocketAddrV6};
+
+    let addresses = [
+        SocketAddr::from(([127, 0, 0, 1], 9)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 7, 0x1_2345, 3)),
+    ];
+    for address in addresses {
+        let encoded = SocketAddrAny::from(address);
+        let len = encoded.addr_len();
+        // SAFETY: sockaddr_storage has only integer fields and padding.
+        let mut storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
+        // SAFETY: the encoded address has `len` initialized bytes, which fit
+        // the storage.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                encoded.as_ptr().cast::<u8>(),
+                (&raw mut storage).cast::<u8>(),
+                crate::num::usize_from(len),
+            );
+        }
+        assert_eq!(source(&storage, len), Some(address));
+        assert_eq!(source(&storage, len.checked_sub(1).expect("nonempty")), None);
+    }
+    // SAFETY: sockaddr_storage has only integer fields and padding.
+    let unspecified: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
+    assert_eq!(source(&unspecified, 16), None);
 }
 
 #[test]

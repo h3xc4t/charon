@@ -112,6 +112,58 @@ fn a_unix_stream_binds_a_path_and_connects() {
     });
 }
 
+/// Registering blocking Unix-domain sockets sets the non-blocking mode a
+/// readiness primary needs for `Accept` and `Connect`, and unregistering
+/// puts the mode back: duplicates the caller kept are blocking again.
+/// io_uring changes no mode.
+#[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
+#[test]
+fn unix_registrations_restore_the_mode_of_a_duplicate() {
+    use rustix::net::{AddressFamily, SocketType as RawType};
+
+    each_q12(&pollers(), |engine| {
+        let readiness = engine.active_backends().intersects(BackendMask::ALL_READINESS);
+        let scratch = Scratch::new("unix-mode");
+        let path = scratch.path.join("listener.sock");
+        let listener = OwnedFd::from(
+            std::os::unix::net::UnixListener::bind(&path).expect("blocking listener"),
+        );
+        let kept_listener = listener.try_clone().expect("dup");
+        let client =
+            rustix::net::socket(AddressFamily::UNIX, RawType::STREAM, None).expect("socket");
+        let kept_client = client.try_clone().expect("dup");
+        assert!(!nonblocking(&kept_listener) && !nonblocking(&kept_client));
+        let listener = engine.register(listener).expect("register the listener");
+        let client = engine.register(client).expect("register the client");
+        assert_eq!(nonblocking(&kept_listener), readiness);
+        assert_eq!(nonblocking(&kept_client), readiness);
+
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.id().into(), setup: None })
+            .expect("accept");
+        let address = UnixAddress::path(&path).expect("address");
+        let _connect = engine
+            .submit(SyscallOp::Connect { target: client.id().into(), address: (&address).into() })
+            .expect("connect");
+        let mut accepted = None;
+        for _ in 0..2 {
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            if matches!(done.done, Done::Accept(_)) {
+                accepted = Some(created(done));
+            }
+        }
+        let accepted = accepted.expect("an accepted socket");
+        drop(engine.unregister(listener).expect("unregister the listener"));
+        drop(engine.unregister(client).expect("unregister the client"));
+        assert!(!nonblocking(&kept_listener), "unregister restores the listener");
+        assert!(!nonblocking(&kept_client), "unregister restores the client");
+        assert_eq!(rustix::io::write(&kept_client, b"obol"), Ok(4));
+        let mut got = [0; 4];
+        assert_eq!(rustix::io::read(&accepted, &mut got), Ok(4));
+    });
+}
+
 /// A second bind to a path in use fails with nothing changed: the socket
 /// stays unbound and binds elsewhere.
 #[test]

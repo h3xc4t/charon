@@ -338,6 +338,60 @@ fn truncated_rights_close_every_delivered_copy() {
     });
 }
 
+/// An unexpected `SCM_CREDENTIALS` record (`SO_PASSCRED`) beside the
+/// rights is skipped: one descriptor still arrives whole. With a full
+/// list it pushes rights out of the buffer, so the receipt is truncated
+/// and every descriptor the kernel did install is closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn credentials_beside_rights_are_skipped_and_overflow_closes_every_copy() {
+    use crate::net::{HandleBuf, HandleReceipt};
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    use std::io::IoSlice;
+
+    each(&ROUTES, |engine| {
+        for count in [1, MAX_HANDLES] {
+            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+            rustix::net::sockopt::set_socket_passcred(&receiver, true).expect("SO_PASSCRED");
+            let (exported, mut witness) = UnixStream::pair().expect("observable descriptor");
+            let copies = [exported.as_fd(); MAX_HANDLES];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_HANDLES))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&copies[..count])));
+            assert_eq!(
+                rustix::net::sendmsg(
+                    &sender,
+                    &[IoSlice::new(b"x")],
+                    &mut control,
+                    SendFlags::DONTWAIT
+                )
+                .expect("send descriptor message"),
+                1
+            );
+            drop(exported);
+            let _recv = engine
+                .submit(SyscallOp::RecvHandles {
+                    target: receiver.as_fd().into(),
+                    buf: HandleBuf::try_new().expect("allocate"),
+                })
+                .expect("receive");
+            let completion = only(engine);
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+            match buf.take() {
+                Some(HandleReceipt::Message { marker: b'x', handles }) if count == 1 => {
+                    assert_eq!(handles.len(), 1);
+                }
+                Some(HandleReceipt::Truncated { marker: Some(b'x') }) if count == MAX_HANDLES => {}
+                other => panic!("{count} rights beside credentials: {other:?}"),
+            }
+            // Any leaked descriptor would keep the other end open.
+            witness.set_nonblocking(true).expect("nonblocking");
+            assert_eq!(witness.read(&mut [0]).expect("every copy closed"), 0);
+        }
+    });
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn descriptor_message_survives_sender_process_exit() {

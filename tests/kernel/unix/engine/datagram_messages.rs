@@ -250,6 +250,20 @@ fn set_control_value(socket: &UdpSocket, level: libc::c_int, option: libc::c_int
     assert_eq!(result, 0);
 }
 
+/// Reads an integer socket option.
+fn control_value(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) -> i32 {
+    use std::os::fd::AsRawFd as _;
+
+    let mut value = 0_i32;
+    let mut len = libc::socklen_t::try_from(size_of_val(&value)).expect("option length");
+    // SAFETY: the live UDP socket, the integer and its length are borrowed for this call.
+    let result = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), level, option, (&raw mut value).cast(), &raw mut len)
+    };
+    assert_eq!(result, 0);
+    value
+}
+
 /// IPv4 receive records that, beside packet info, overflow the control
 /// buffer, which holds packet info, a segment size, a timestamp, a hop
 /// limit and a traffic class. Measured on each system's loopback.
@@ -376,6 +390,9 @@ fn receive_reports_hop_limit_traffic_class_and_time_only_when_enabled() {
                     let refused = crate::options::apply_socket(socket.as_fd(), &setup)
                         .expect_err("no IPv4 TOS record");
                     assert_eq!(refused.kind(), ErrorKind::Unsupported);
+                    // Refused before any option was set.
+                    assert_eq!(control_value(&socket, libc::IPPROTO_IP, IP_RECVTTL), 0);
+                    assert_eq!(control_value(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMP), 0);
                     setup.common.flags.remove(SocketFlags::RECV_TRAFFIC_CLASS);
                 }
                 crate::options::apply_socket(socket.as_fd(), &setup).expect("receive records");
