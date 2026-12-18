@@ -279,7 +279,7 @@ fn a_parked_task_wakes_for_both_secondaries() {
         let file = file.id();
         put(engine, slab, file.into(), b"styx");
 
-        let driver = crate::task::Driver::new(engine);
+        let driver = crate::task::Driver::try_new(engine).expect("allocate");
         let mut readiness = driver.readiness().expect("readiness");
         let waker = crate::task::test_support::thread_waker();
         assert!(readiness.poll_turn(&mut core::task::Context::from_waker(&waker)).is_pending());
@@ -297,12 +297,14 @@ fn a_parked_task_wakes_for_both_secondaries() {
             })
             .expect("read");
         // The peer writes once the task is parked again after the read.
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            let mut peer = peer;
-            peer.write_all(b"obol").expect("peer write");
-            peer
-        });
+        let writer = thread::Builder::new()
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                let mut peer = peer;
+                peer.write_all(b"obol").expect("peer write");
+                peer
+            })
+            .expect("spawn");
         let (read, recv) =
             crate::task::test_support::local(readiness.run(async { (read.await, recv.await) }))
                 .expect("run");

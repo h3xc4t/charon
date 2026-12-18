@@ -96,6 +96,17 @@ pub const MAX_HANDLES: usize = 16;
 #[cfg(any(unix, windows))]
 pub type HandleList = heapless::Vec<OwnedDescriptor, MAX_HANDLES>;
 
+/// `handles` on the heap, for [`SyscallOp::SendHandles`] on Windows.
+///
+/// # Errors
+///
+/// [`ErrorKind::OutOfMemory`] if the
+/// allocator refuses; `handles` is dropped, closing its descriptors.
+#[cfg(windows)]
+pub fn boxed_handles(handles: HandleList) -> Result<Box<HandleList>, Error> {
+    crate::fallible::boxed(handles)
+}
+
 /// Maximum number of buffer segments in a single vectored transfer
 /// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
 /// a contiguous read or write chain merged by [`OpGraph`](crate::graph::OpGraph).
@@ -1440,7 +1451,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// One to `MAX_HANDLES` open descriptors.
         handles: HandleList,
         #[cfg(windows)]
-        /// Reusable storage for one to `MAX_HANDLES` source handles.
+        /// Reusable storage for one to `MAX_HANDLES` source handles; build
+        /// it with [`boxed_handles`].
         handles: Box<HandleList>,
         #[cfg(windows)]
         /// The peer process, held open with duplication and query rights.
@@ -2720,8 +2732,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         source: &(impl crate::buf::HandleSource + ?Sized),
     ) -> Result<(Self, (u64, u64)), Error> {
         let range = Self::checked_handle_range(source)?;
+        // Allocate before duplicating, so a refusal creates no handle.
+        let slot = crate::fallible::uninit_box()?;
         let handle = OwnedDescriptor::Handle(source.descriptor().try_clone_to_owned()?);
-        let handles = Box::new(core::iter::once(handle).collect());
+        let handles = Box::write(slot, core::iter::once(handle).collect());
         Ok((Self::SendHandles { target, marker, handles, process }, range))
     }
 

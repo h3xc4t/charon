@@ -2922,6 +2922,11 @@ pub struct Engine<'env, S: KernelSource> {
     ready: VecDeque<Event>,
     /// Events belonging to live multishot stream slots.
     stream_ready: VecDeque<Event>,
+    /// Room for one cookie per slot, so teardown snapshots the running
+    /// operations without allocating.
+    cancel_scratch: Vec<CompletionCookie>,
+    /// Room for one key per repeater, for the same reason.
+    repeater_scratch: Vec<RepeaterKey>,
     /// Shared with every [`Remote`] handed out.
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
@@ -3154,7 +3159,7 @@ impl<'env> Parts<'env> {
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
         let mut active = drivers.active();
-        let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
+        let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
         if inline.is_some() {
             active |= BackendMask::INLINE;
             // `Inline` creates Windows sockets. Should Winsock not start,
@@ -3185,26 +3190,30 @@ impl<'env> Parts<'env> {
             active |= BackendMask::CPU_BOUND;
         }
         let mut engine = Engine {
-            slots: Slots::new(self.capacity),
-            files: Slots::new(self.files),
-            reservations: Slots::new(self.reservations),
-            graphs: Slots::new(self.graphs),
+            slots: Slots::new(self.capacity)?,
+            files: Slots::new(self.files)?,
+            reservations: Slots::new(self.reservations)?,
+            graphs: Slots::new(self.graphs)?,
             handoff_pool,
-            pipe_outs: (0..self.capacity).map(|_| core::cell::UnsafeCell::new(None)).collect(),
+            pipe_outs: crate::fallible::boxed_slice(cap_usize, |_| {
+                core::cell::UnsafeCell::new(None)
+            })?,
             stream_pool: self.stream_pool,
             stream_buffers: self.stream_buffers,
             stream_buffer_size: self.stream_buffer_size,
             stream_cq_reserve: self.stream_cq_reserve,
             active_streams: 0,
-            repeaters: (self.repeaters > 0).then(|| Slots::new(self.repeaters)),
+            repeaters: (self.repeaters > 0).then(|| Slots::new(self.repeaters)).transpose()?,
             active,
             inline,
             drivers,
             pool,
             cpu,
-            incoming: VecDeque::with_capacity(cap_usize),
-            ready: VecDeque::with_capacity(cap_usize),
-            stream_ready: VecDeque::with_capacity(cap_usize),
+            incoming: crate::fallible::deque(cap_usize)?,
+            ready: crate::fallible::deque(cap_usize)?,
+            stream_ready: crate::fallible::deque(cap_usize)?,
+            cancel_scratch: crate::fallible::vec(cap_usize)?,
+            repeater_scratch: crate::fallible::vec(usize_from(self.repeaters))?,
             remote,
             wake,
             task_waiter: None,
@@ -5273,9 +5282,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// cancelled through its lanes (held-back sinks included), and the
     /// claimed streams' events are then drained like any other.
     fn retire_repeaters(&mut self) {
-        let keys: Vec<RepeaterKey> = self.repeaters.as_ref().map_or_else(Vec::new, |table| {
-            table.iter().map(|(index, generation, _)| RepeaterKey(index, generation)).collect()
-        });
+        let mut keys = core::mem::take(&mut self.repeater_scratch);
+        keys.clear();
+        if let Some(table) = &self.repeaters {
+            // At most one key per repeater: within the reserved capacity.
+            keys.extend(table.iter().map(|(index, generation, _)| RepeaterKey(index, generation)));
+        }
         for &key in &keys {
             if let Some(record) = self.repeater_mut(key) {
                 let step = record.lanes.cancel();
@@ -5284,9 +5296,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         }
         self.run_repeaters();
-        for key in keys {
+        for &key in &keys {
             self.retire_repeat(key);
         }
+        self.repeater_scratch = keys;
     }
 
     fn graph_splice_masks(&self, graph: &OpGraph<'env, S>) -> (u64, u64) {
@@ -8282,28 +8295,28 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Either way the caller leaks what is left.
     fn drain(&mut self) -> Result<(), Error> {
         self.retire_repeaters();
-        let running: Vec<CompletionCookie> = self
-            .slots
-            .iter()
-            .filter_map(|(index, generation, flight)| {
-                // A pending graph node ends with its descendants; fused partners
-                // wait on their carrier, and resolved slots wait in `ready`.
-                match &flight.phase {
-                    FlightPhase::Canceling(_)
-                    | FlightPhase::FusedPartner { .. }
-                    | FlightPhase::VectoredPartner { .. }
-                    | FlightPhase::Resolved(..) => return None,
-                    FlightPhase::Stream(state) if state.canceling => return None,
-                    FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Stream(_) => {}
-                }
-                // Drivers key operations by the full cookie, kind included.
-                let slot = u24::try_new(index).ok()?;
-                Some(CompletionCookie::for_slot(flight.phase.kind(), slot, generation))
-            })
-            .collect();
-        for cookie in running {
+        let mut running = core::mem::take(&mut self.cancel_scratch);
+        running.clear();
+        // At most one cookie per slot: within the reserved capacity.
+        running.extend(self.slots.iter().filter_map(|(index, generation, flight)| {
+            // A pending graph node ends with its descendants; fused partners
+            // wait on their carrier, and resolved slots wait in `ready`.
+            match &flight.phase {
+                FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..) => return None,
+                FlightPhase::Stream(state) if state.canceling => return None,
+                FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Stream(_) => {}
+            }
+            // Drivers key operations by the full cookie, kind included.
+            let slot = u24::try_new(index).ok()?;
+            Some(CompletionCookie::for_slot(flight.phase.kind(), slot, generation))
+        }));
+        for &cookie in &running {
             self.request_cancel(cookie);
         }
+        self.cancel_scratch = running;
         let deadline = self
             .quirks
             .contains(Quirks::LEAK_UNRELEASED_ZERO_COPY)

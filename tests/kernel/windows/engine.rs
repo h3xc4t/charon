@@ -271,7 +271,12 @@ fn an_unanswered_lookup_fails_before_the_provider_wait() {
         let host = KernelPath::from(alloc::ffi::CString::new(host.as_str()).expect("no NUL"));
         let started = Instant::now();
         let _ticket = engine
-            .submit(SyscallOp::ResolveDns { host, port: 80, family: None, buf: AddrBuf::new() })
+            .submit(SyscallOp::ResolveDns {
+                host,
+                port: 80,
+                family: None,
+                buf: AddrBuf::try_new().expect("allocate"),
+            })
             .expect("submit");
         let done = only(engine);
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
@@ -1128,17 +1133,19 @@ fn adopt_elsewhere(
     parcel: parcel::Descriptor<'static, crate::resource::Sequential>,
     mut peer: std::net::TcpStream,
 ) {
-    thread::spawn(move || {
-        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            let id = engine.adopt(parcel).expect("adopt");
-            if backends == POLLERS[0] {
-                recv_round_trip(engine, id.into(), &mut peer);
-            }
+    thread::Builder::new()
+        .spawn(move || {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.adopt(parcel).expect("adopt");
+                if backends == POLLERS[0] {
+                    recv_round_trip(engine, id.into(), &mut peer);
+                }
+            })
+            .expect("engine");
         })
-        .expect("engine");
-    })
-    .join()
-    .expect("thread");
+        .expect("spawn")
+        .join()
+        .expect("thread");
 }
 
 /// A registered socket leaves one engine as a parcel and serves the
@@ -1525,28 +1532,30 @@ fn descriptor_bundle_moves_to_another_completion_port() {
             engine.detach_bundle(&PCB, file, op).expect("detach")
         })
         .expect("source engine");
-        thread::spawn(move || {
-            Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
-                let filler = engine
-                    .register(scratch_file("descriptor-bundle-filler", 0))
-                    .expect("register filler");
-                let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
-                assert_eq!(error.kind(), ErrorKind::Busy);
-                drop(engine.unregister(filler).expect("unregister filler"));
+        thread::Builder::new()
+            .spawn(move || {
+                Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
+                    let filler = engine
+                        .register(scratch_file("descriptor-bundle-filler", 0))
+                        .expect("register filler");
+                    let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
+                    assert_eq!(error.kind(), ErrorKind::Busy);
+                    drop(engine.unregister(filler).expect("unregister filler"));
 
-                let adopted = engine.adopt_bundle(bundle).expect("adopt");
-                let id = adopted.descriptor.id();
-                assert_ne!(id, filler.id());
-                assert_eq!(adopted.op.registrations(), [Some(id), None]);
-                let _ticket = engine.submit(adopted.op).expect("read");
-                let done = only(engine);
-                assert_eq!(done.outcome, TerminalOutcome::Completed(2));
-                core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
+                    let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                    let id = adopted.descriptor.id();
+                    assert_ne!(id, filler.id());
+                    assert_eq!(adopted.op.registrations(), [Some(id), None]);
+                    let _ticket = engine.submit(adopted.op).expect("read");
+                    let done = only(engine);
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
+                })
+                .expect("destination engine");
             })
-            .expect("destination engine");
-        })
-        .join()
-        .expect("destination thread");
+            .expect("spawn")
+            .join()
+            .expect("destination thread");
     }
 }
 
@@ -1945,7 +1954,7 @@ fn staged_readiness_packet(forget_registration: bool) {
     each(&POLLERS, |engine| {
         let (server, mut client) = pipe();
         let id = engine.register(server).expect("register").id();
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let read = driver.submit(read_op(id.into(), 16)).expect("submit");
         let mut readiness = driver.readiness().expect("readiness");
         let observe = Arc::new(Observe(AtomicBool::new(false), thread::current()));
@@ -2221,7 +2230,7 @@ fn windows_open_stat_unlink_rename_and_fallocate_routes() {
                 dir: Some(dir_a.as_handle().into()),
                 path: kpath(""),
                 symlinks: Symlinks::DoNotFollow,
-                buf: MetadataBuf::new(),
+                buf: MetadataBuf::try_new().expect("allocate"),
             })
             .expect("submit Statx empty");
         let done = only(engine);

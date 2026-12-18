@@ -312,7 +312,7 @@ impl<'env> Driver<'env> {
             wait: 0,
             _notifier: notifier,
             kinds: KindSet::of(&[]),
-            pending: BySlot::new(capacity),
+            pending: BySlot::new(capacity)?,
             in_flight: 0,
             limit,
             unsubmitted: false,
@@ -608,6 +608,8 @@ impl DriverTrait for Driver<'_> {
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
+            #[cfg(charon_hazmat)]
+            Request::DeviceIoControl { .. } => return Start::Declined,
         };
         let Some(file) = target.registered else {
             return Start::Declined;

@@ -6,7 +6,7 @@ use std::time::Instant;
 fn canceled_timer_slot_can_deliver_its_successor() -> Result<(), Error> {
     let kq = notifier()?;
     let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
-    let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes);
+    let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes).expect("driver");
     let cookie = |generation| {
         CompletionCookie::for_slot(SyscallOpKind::Timeout, arbitrary_int::u24::new(0), generation)
     };

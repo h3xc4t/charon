@@ -68,7 +68,7 @@ fn q13_truncation_closes_every_reported_descriptor() {
         let _ticket = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: HandleBuf::new(),
+                buf: HandleBuf::try_new().expect("allocate"),
             })
             .expect("receive");
         let done = only(engine);
@@ -101,7 +101,7 @@ fn receive_without_q13_refuses_before_reading() {
         let refused = engine
             .submit(SyscallOp::RecvHandles {
                 target: receiver.as_fd().into(),
-                buf: crate::net::HandleBuf::new(),
+                buf: crate::net::HandleBuf::try_new().expect("allocate"),
             })
             .expect_err("received descriptors would be inheritable until marked");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);

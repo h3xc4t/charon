@@ -297,7 +297,7 @@ fn describe_file<'e>(
         engine.submit(SyscallOp::Statx { dir, path: path(name), symlinks, buf }).expect("submit");
     let done = only(engine);
     let Done::Statx { metadata, path: back, buf } = done.done else {
-        return (None, MetadataBuf::new(), done.outcome);
+        return (None, MetadataBuf::try_new().expect("allocate"), done.outcome);
     };
     assert_eq!(back.as_c_str().to_bytes(), name.as_bytes());
     (metadata, buf, done.outcome)
@@ -314,8 +314,13 @@ fn files_are_described() {
             .expect("register");
         let dir = Some(scratch.dir.as_fd().into());
 
-        let (metadata, buf, outcome) =
-            describe_file(engine, dir, "lethe", Symlinks::DoNotFollow, MetadataBuf::new());
+        let (metadata, buf, outcome) = describe_file(
+            engine,
+            dir,
+            "lethe",
+            Symlinks::DoNotFollow,
+            MetadataBuf::try_new().expect("allocate"),
+        );
         assert_eq!(outcome, TerminalOutcome::Completed(0));
         let file = metadata.expect("metadata");
         assert_eq!(file.kind, Some(FileKind::File));
@@ -1647,7 +1652,7 @@ fn set_option_reports_a_native_failure_once() {
     let file = scratch_file();
     let target = Target { descriptor: file.as_fd(), registered: None };
     let request = Request::SetOption { target, option: SocketOption::TcpNoDelay(true) };
-    let mut inline = Inline::new(1);
+    let mut inline = Inline::new(1).expect("allocate");
     let cookie = CompletionCookie::new_with_raw_value(0);
     core::assert_matches!(inline.start(cookie, &request), Start::Accepted);
     let mut events = VecDeque::new();
@@ -2042,7 +2047,7 @@ pub(super) fn lookup<'e>(
     family: Option<IpFamily>,
 ) -> SyscallOp<'e, 'static, Heap> {
     let host = KernelPath::from(alloc::ffi::CString::from(host));
-    SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::new() }
+    SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::try_new().expect("allocate") }
 }
 
 /// The resolver may wait without bound (Q5): without the opt-in no

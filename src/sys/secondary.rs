@@ -634,15 +634,15 @@ impl<'env> WaitBridge<'env> {
         run: impl FnOnce(BridgeWake) + Send + 'scope,
         interrupt: impl FnOnce() + 'env,
     ) -> Result<Self, Error> {
+        // Allocate before the thread starts, so a refusal leaves nothing running.
+        let interrupt: Box<dyn FnOnce() + 'env> = crate::fallible::boxed(interrupt)?;
+        let name = crate::fallible::string("charon-backend-wait")?;
         let (running, stopped) = crossbeam_channel::bounded::<()>(0);
-        std::thread::Builder::new().name("charon-backend-wait".into()).spawn_scoped(
-            scope,
-            move || {
-                run(wake);
-                drop(running);
-            },
-        )?;
-        Ok(Self { interrupt: Some(Box::new(interrupt)), stopped })
+        std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
+            run(wake);
+            drop(running);
+        })?;
+        Ok(Self { interrupt: Some(interrupt), stopped })
     }
 }
 
@@ -681,7 +681,7 @@ impl<'env> Drivers<'env> {
         pcb: &'env ProcessControlBlock,
     ) -> Result<Self, Error> {
         #[allow(unused_mut, reason = "Linux attaches an epoll secondary to io_uring")]
-        let mut primary = Primary::open(config, capacity, notifier, pcb);
+        let mut primary = Primary::open(config, capacity, notifier, pcb)?;
         #[cfg(any(target_os = "linux", posix_aio))]
         let has_primary = primary.backend().is_some();
         #[cfg(windows)]
@@ -693,12 +693,12 @@ impl<'env> Drivers<'env> {
         let epoll = primary.configure_linux_wake(config, capacity, pcb);
         let mut registered = heapless::Vec::new();
         registered
-            .push(DriverEntry::Primary(Box::new(primary)))
+            .push(DriverEntry::Primary(crate::fallible::boxed(primary)?))
             .map_err(|_| Error::new(ErrorKind::Other))?;
         #[cfg(target_os = "linux")]
         if let Some(driver) = epoll {
             registered
-                .push(DriverEntry::Epoll(Box::new(driver)))
+                .push(DriverEntry::Epoll(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         #[cfg(target_os = "linux")]
@@ -709,7 +709,7 @@ impl<'env> Drivers<'env> {
                 super::libaio::Driver::new(libaio_capacity, std::os::fd::AsFd::as_fd(eventfd))
         {
             registered
-                .push(DriverEntry::Libaio(Box::new(driver)))
+                .push(DriverEntry::Libaio(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         #[cfg(posix_aio)]
@@ -720,7 +720,7 @@ impl<'env> Drivers<'env> {
                 super::posix_aio::Driver::new(capacity, std::os::fd::AsFd::as_fd(kq), pcb)
         {
             registered
-                .push(DriverEntry::PosixAio(Box::new(driver)))
+                .push(DriverEntry::PosixAio(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         #[cfg(windows)]
@@ -729,7 +729,7 @@ impl<'env> Drivers<'env> {
             && let Ok(driver) = super::ioring::Driver::new(capacity, notifier)
         {
             registered
-                .push(DriverEntry::IoRing(Box::new(driver)))
+                .push(DriverEntry::IoRing(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         #[cfg(windows)]
@@ -740,7 +740,7 @@ impl<'env> Drivers<'env> {
                 super::rio::Driver::new(capacity, config.registered_buffers, port, pcb.winsock())
         {
             registered
-                .push(DriverEntry::Rio(Box::new(driver)))
+                .push(DriverEntry::Rio(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
@@ -888,7 +888,7 @@ impl<'env> Drivers<'env> {
         if self.has_secondary(backend) || self.primary().backend() == Some(backend) {
             return None;
         }
-        let driver = DriverEntry::Prototype(Box::new(driver));
+        let driver = DriverEntry::Prototype(crate::fallible::boxed(driver).ok()?);
         if let Some(wait) = bridge {
             self.bridged.push(BridgedDriver { _wait: wait, driver }).ok()
         } else {

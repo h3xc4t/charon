@@ -35,10 +35,12 @@ fn a_signal_sent_to_the_engine_thread_ends_its_wait() {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let _ticket = engine.submit(wait_op(SignalSet::of(Signal::User1))).expect("submit");
         let target = Thread::current();
-        let sender = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            target.send(Signal::User1);
-        });
+        let sender = thread::Builder::new()
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                target.send(Signal::User1);
+            })
+            .expect("spawn");
         let done = only(engine);
         sender.join().expect("sender");
         assert_eq!(done.outcome, record_len());
@@ -61,15 +63,17 @@ fn a_signal_sent_to_another_thread_is_left_to_it() {
         let wait = engine.submit(wait_op(SignalSet::of(Signal::User2))).expect("submit");
         let (sent, keep) = std::sync::mpsc::channel();
         let (checked, done) = std::sync::mpsc::channel();
-        let other = thread::spawn(move || {
-            PCB.block_signals(SignalSet::of(Signal::User2)).expect("block there");
-            Thread::current().send(Signal::User2);
-            sent.send(()).expect("sent");
-            done.recv().expect("engine checked");
-            let pending = testing::pending(Signal::User2);
-            testing::take(Signal::User2);
-            pending
-        });
+        let other = thread::Builder::new()
+            .spawn(move || {
+                PCB.block_signals(SignalSet::of(Signal::User2)).expect("block there");
+                Thread::current().send(Signal::User2);
+                sent.send(()).expect("sent");
+                done.recv().expect("engine checked");
+                let pending = testing::pending(Signal::User2);
+                testing::take(Signal::User2);
+                pending
+            })
+            .expect("spawn");
         keep.recv().expect("sent");
         let timeout = engine
             .submit(SyscallOp::Timeout { duration: Duration::from_millis(50) })

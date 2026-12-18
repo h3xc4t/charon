@@ -19,7 +19,7 @@ fn round_trips_without_copying() {
 
 #[test]
 fn metadata_buffers_drop_once() {
-    let buf = MetadataBuf::new();
+    let buf = MetadataBuf::try_new().expect("allocate");
     let raw = buf.raw();
     let moved = buf;
     assert_eq!(moved.raw().as_ptr(), raw.as_ptr());
@@ -46,7 +46,7 @@ fn address_buffers_report_and_clear() {
     use core::net::{Ipv6Addr, SocketAddrV6};
     let address = |n: u16| SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, n, 0, 0));
     let count = u16::try_from(AddrBuf::CAPACITY).expect("small").saturating_add(1);
-    let buf = AddrBuf::new();
+    let buf = AddrBuf::try_new().expect("allocate");
     assert!(buf.addresses().is_empty() && !buf.truncated());
     let raw = buf.raw();
     let moved = buf;

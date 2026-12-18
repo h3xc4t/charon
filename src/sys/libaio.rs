@@ -1,7 +1,6 @@
 //! Linux native AIO for explicitly-offset direct file transfers.
 
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::{align_of, offset_of, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
@@ -96,9 +95,10 @@ impl<'env> Driver<'env> {
             u32::try_from(capacity).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         let resfd =
             u32::try_from(eventfd.as_raw_fd()).map_err(|_| Error::new(ErrorKind::BadDescriptor))?;
-        let pending = BySlot::new(capacity);
-        let events = vec![IoEvent::default(); capacity];
-        let ready = VecDeque::with_capacity(capacity);
+        let pending = BySlot::new(capacity)?;
+        let mut events = crate::fallible::vec(capacity)?;
+        events.resize(capacity, IoEvent::default());
+        let ready = crate::fallible::deque(capacity)?;
         let mut context = 0;
         // SAFETY: `context` is writable for the syscall's output. `event_count`
         // is the requested number of events for this engine's fixed capacity.

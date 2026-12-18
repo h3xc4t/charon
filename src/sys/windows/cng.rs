@@ -39,7 +39,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use crate::num::usize_from;
-use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind};
+use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind, copy, zeroed};
 
 /// Largest input one CNG call takes; longer input is fed in chunks.
 const CHUNK: usize = 1 << 30;
@@ -402,7 +402,8 @@ const _: () = assert!(size_of::<BCRYPT_ECCKEY_BLOB>() == 8);
 /// `X || Y` (and `d` for a private blob).
 fn ecc_blob(magic: u32, field: usize, xy: &[u8]) -> Result<Vec<u8>, OsFailure> {
     let header = BCRYPT_ECCKEY_BLOB { dwMagic: magic, cbKey: len32("EC point", field)? };
-    let mut blob = Vec::with_capacity(size_of::<BCRYPT_ECCKEY_BLOB>().saturating_add(xy.len()));
+    let mut blob = crate::fallible::vec(size_of::<BCRYPT_ECCKEY_BLOB>().saturating_add(xy.len()))
+        .map_err(|_| OsFailure::OUT_OF_MEMORY)?;
     blob.extend_from_slice(&header.dwMagic.to_ne_bytes());
     blob.extend_from_slice(&header.cbKey.to_ne_bytes());
     blob.extend_from_slice(xy);
@@ -491,13 +492,13 @@ const fn ecdh_params(group: Group) -> (u32, usize, u32) {
 /// top bit set, which RFC 7748 §5 has receivers mask.
 fn share_xy(group: Group, share: &[u8]) -> Result<Vec<u8>, OsFailure> {
     match group {
-        Group::P256 => sec1_xy(Curve::P256, share).map(<[u8]>::to_vec),
-        Group::P384 => sec1_xy(Curve::P384, share).map(<[u8]>::to_vec),
+        Group::P256 => copy(sec1_xy(Curve::P256, share)?),
+        Group::P384 => copy(sec1_xy(Curve::P384, share)?),
         Group::X25519 => {
             if share.len() != 32 {
                 return Err(OsFailure { step: "X25519 key length", code: 0 });
             }
-            let mut xy = share.to_vec();
+            let mut xy = copy(share)?;
             if let Some(top) = xy.last_mut() {
                 *top &= 0x7f;
             }
@@ -509,10 +510,16 @@ fn share_xy(group: Group, share: &[u8]) -> Result<Vec<u8>, OsFailure> {
 
 /// The TLS key share for CNG's exported `X || Y`; the inverse of
 /// [`share_xy`].
-fn xy_share(group: Group, xy: &[u8]) -> Vec<u8> {
+fn xy_share(group: Group, xy: &[u8]) -> Result<Vec<u8>, OsFailure> {
     match group {
-        Group::P256 | Group::P384 => [&[0x04][..], xy].concat(),
-        Group::X25519 => xy.get(..32).unwrap_or_default().to_vec(),
+        Group::P256 | Group::P384 => {
+            let mut share = crate::fallible::vec(xy.len().saturating_add(1))
+                .map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+            share.push(0x04);
+            share.extend_from_slice(xy);
+            Ok(share)
+        }
+        Group::X25519 => copy(xy.get(..32).unwrap_or_default()),
     }
 }
 
@@ -543,7 +550,7 @@ impl EcdhKey {
         status("BCryptFinalizeKeyPair", code)?;
 
         let header = size_of::<BCRYPT_ECCKEY_BLOB>();
-        let mut blob = vec![0_u8; header.saturating_add(field.saturating_mul(2))];
+        let mut blob = zeroed(header.saturating_add(field.saturating_mul(2)))?;
         let len = len32("BCryptExportKey", blob.len())?;
         let mut written = 0_u32;
         // SAFETY: the key is live; CNG writes at most `len` bytes.
@@ -562,7 +569,7 @@ impl EcdhKey {
         if usize_from(written) != blob.len() {
             return Err(OsFailure { step: "BCryptExportKey length", code: 0 });
         }
-        let share = xy_share(group, blob.get(header..).unwrap_or_default());
+        let share = xy_share(group, blob.get(header..).unwrap_or_default())?;
         Ok((Self { state: Mutex::new(EcdhState { key, alg: owner }), group }, share))
     }
 
@@ -579,7 +586,7 @@ impl EcdhKey {
         let code = unsafe { BCryptSecretAgreement(own.key.0.0, peer.0.0, &raw mut secret, 0) };
         status("BCryptSecretAgreement", code)?;
         let secret = SecretHandle(secret);
-        let mut out = vec![0_u8; field];
+        let mut out = zeroed(field)?;
         let len = len32("BCryptDeriveKey", out.len())?;
         let mut written = 0_u32;
         // SAFETY: the secret is live; CNG writes at most `len` bytes.
@@ -627,10 +634,10 @@ impl EcdhKey {
         let (alg, owner) = ecdh_alg(group)?;
         let (_bits, field, _public) = ecdh_params(group);
         let (magic, d) = match group {
-            Group::P256 => (BCRYPT_ECDH_PRIVATE_P256_MAGIC, d.to_vec()),
-            Group::P384 => (BCRYPT_ECDH_PRIVATE_P384_MAGIC, d.to_vec()),
+            Group::P256 => (BCRYPT_ECDH_PRIVATE_P256_MAGIC, copy(d)?),
+            Group::P384 => (BCRYPT_ECDH_PRIVATE_P384_MAGIC, copy(d)?),
             Group::X25519 => {
-                let mut d = d.to_vec();
+                let mut d = copy(d)?;
                 if let [low, .., high] = d.as_mut_slice() {
                     *low &= 0xf8;
                     *high = (*high & 0x7f) | 0x40;
@@ -724,7 +731,9 @@ fn decode(kind: *const u8, der: &[u8]) -> Result<Decoded, OsFailure> {
     if ok == 0 {
         return Err(OsFailure { step: "CryptDecodeObjectEx size", code: 0 });
     }
-    let mut out = vec![0_u64; usize_from(size).div_ceil(8)];
+    let words = usize_from(size).div_ceil(8);
+    let mut out = crate::fallible::vec(words).map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+    out.resize(words, 0_u64);
     // SAFETY: `out` holds at least `size` bytes, aligned for the structure.
     let ok = unsafe {
         CryptDecodeObjectEx(
@@ -755,7 +764,7 @@ fn be_field(le: &[u8], field: usize, out: &mut Vec<u8>) -> Result<(), OsFailure>
     if trimmed.len() > field {
         return Err(OsFailure { step: "ECDSA integer length", code: 0 });
     }
-    let mut be = vec![0_u8; field];
+    let mut be = zeroed(field)?;
     for (slot, byte) in be.iter_mut().rev().zip(trimmed) {
         *slot = *byte;
     }
@@ -773,7 +782,7 @@ fn ecdsa_raw(curve: Curve, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
     // the read is unaligned-safe.
     let sig = unsafe { ptr::read_unaligned(decoded.words.as_ptr().cast::<CERT_ECC_SIGNATURE>()) };
     let field = field_len(curve);
-    let mut raw = Vec::with_capacity(xy_len(curve));
+    let mut raw = crate::fallible::vec(xy_len(curve)).map_err(|_| OsFailure::OUT_OF_MEMORY)?;
     be_field(decoded.blob(&sig.r)?, field, &mut raw)?;
     be_field(decoded.blob(&sig.s)?, field, &mut raw)?;
     Ok(raw)
@@ -783,8 +792,10 @@ fn ecdsa_raw(curve: Curve, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
 fn ecdsa_der(raw: &[u8]) -> Result<Vec<u8>, OsFailure> {
     let (r, s) = raw.split_at(raw.len() / 2);
     // crypt32 integers are little-endian.
-    let mut r_le: Vec<u8> = r.iter().rev().copied().collect();
-    let mut s_le: Vec<u8> = s.iter().rev().copied().collect();
+    let mut r_le = copy(r)?;
+    r_le.reverse();
+    let mut s_le = copy(s)?;
+    s_le.reverse();
     let sig = CERT_ECC_SIGNATURE {
         r: CRYPT_INTEGER_BLOB { cbData: len32("ECDSA r", r_le.len())?, pbData: r_le.as_mut_ptr() },
         s: CRYPT_INTEGER_BLOB { cbData: len32("ECDSA s", s_le.len())?, pbData: s_le.as_mut_ptr() },
@@ -805,7 +816,7 @@ fn ecdsa_der(raw: &[u8]) -> Result<Vec<u8>, OsFailure> {
     if ok == 0 {
         return Err(OsFailure { step: "CryptEncodeObjectEx size", code: 0 });
     }
-    let mut der = vec![0_u8; usize_from(size)];
+    let mut der = zeroed(usize_from(size))?;
     // SAFETY: `der` holds `size` bytes.
     let ok = unsafe {
         CryptEncodeObjectEx(
@@ -850,12 +861,12 @@ pub(crate) fn verify(
                     pszAlgId: digest_name(digest),
                     cbSalt: len32("PSS salt", digest_len(digest))?,
                 };
-                (digest, key, signature.to_vec(), Padding::Pss(pss), BCRYPT_PAD_PSS)
+                (digest, key, copy(signature)?, Padding::Pss(pss), BCRYPT_PAD_PSS)
             }
             VerifyKind::RsaPkcs1(digest) => {
                 let key = rsa_public(public_key)?;
                 let pkcs1 = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: digest_name(digest) };
-                (digest, key, signature.to_vec(), Padding::Pkcs1(pkcs1), BCRYPT_PAD_PKCS1)
+                (digest, key, copy(signature)?, Padding::Pkcs1(pkcs1), BCRYPT_PAD_PKCS1)
             }
         };
     let mut hash = [0_u8; 64];
@@ -1026,7 +1037,7 @@ impl SignKey {
             )
         };
         hresult("NCryptSignHash size", code)?;
-        let mut sig = vec![0_u8; usize_from(size)];
+        let mut sig = zeroed(usize_from(size))?;
         // SAFETY: as above, with `sig` writable for `size` bytes.
         let code = unsafe {
             NCryptSignHash(

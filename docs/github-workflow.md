@@ -10,7 +10,7 @@ reachable: `git -c url.https://github.com/.insteadOf=git@github.com: push`.
 | Rule | Effect |
 |---|---|
 | `Pull requests and conversation resolution on non-feature branches` | Every branch except `feature/*`, `main` included, changes only through a merged pull request with every review thread resolved. A `fix/*` branch therefore refuses direct pushes; use `feature/<slug>`. |
-| `Protect branch history on non-feature branches` | No force push and no deletion outside `feature/*`. |
+| `Protect branch history on non-feature branches` | No force push and no deletion outside `feature/*`, and every commit reaching these branches must show as verified (`required_signatures`). |
 | `Protect version tags` | `v*` tags are never moved or deleted. |
 | Merge settings | Merge commits only (no squash or rebase merges). GitHub deletes the head branch after a merge; nobody deletes branches by hand. Auto-merge is off. |
 
@@ -31,8 +31,11 @@ git log --format='%h %G? %s' origin/main..HEAD   # G = good signature, N = none
 ```
 
 An agent whose environment cannot sign stops and reports it; it never
-pushes unsigned commits. Commits GitHub creates (merges, restacks) carry
-GitHub's own signature.
+pushes unsigned commits. Merge commits GitHub creates carry GitHub's own
+signature. Commits GitHub rewrites when it restacks after a stacked merge
+do not: they keep the author, take the account's `users.noreply` address
+as committer and lose the signature, so `main` refuses them until they
+are re-signed (see [after a merge](#pull-request-stacks)).
 
 ## Pull request stacks
 
@@ -65,7 +68,11 @@ branch of the one below it, and the bottom one targets `main`. The
   every local branch of the stack at its new remote head before
   committing (`git reset --keep origin/<branch>` on a clean tree). Compare
   `git rev-parse <old>^{tree}` with the new head's tree: evidence gathered
-  on the old head carries over only when the trees match.
+  on the old head carries over only when the trees match. Re-sign the
+  restacked commits before the next merge: check out the top branch, run
+  `git rebase --force-rebase --update-refs origin/main` with signing on,
+  check that the trees are unchanged, and push every branch with
+  `--force-with-lease=<branch>:<restacked head>`.
 - **Position line:** each body starts with
   `**Stack position i/n** · Base #<below> (or main) · Next #<above> (or Final PR) · [Roadmap](…)`.
 
@@ -77,9 +84,32 @@ branch of the one below it, and the bottom one targets `main`. The
 | Assignees | An agent or person assigns itself to the pull request or issue it works on, and unassigns when it stops. Do not push to a branch someone else is assigned to; comment instead. |
 | Deferred work | Work no local machine or guest can verify becomes a checklist line in the native sign-off pull request (#42), naming the pull request it came from and what hardware it needs. |
 | Review threads | Conversation resolution is required: answer and resolve each thread, or leave it open for the owner. |
-| Labels | Mark pull requests and issues by platform (`platform:linux`, `platform:windows`, `platform:bsd`, `platform:apple`, `platform:illumos`) and by `needs-hardware` when only a physical fixture can finish them. Create a missing label with `gh label create` rather than inventing a synonym. |
+| Labels | Label every issue and pull request when it is opened, by the [label taxonomy](#labels). |
 | Milestones | One milestone per planned release (`0.x.0`). Assign each pull request in the stack to the release it ships in; `docs/releasing.md` checks that the milestone is empty before tagging. |
 | Projects | A project board tracks the stack across agents: one item per pull request or issue, with Status (Planned, In progress, Needs native run, Ready, Merged) and Platform fields. Agents need the `project` token scope (`gh auth refresh -s project`). |
 | Issues and sub-issues | Record work that is not yet a branch, and bugs found during review, as issues. Split large plans into sub-issues and link blockers with issue dependencies (blocked by / blocking) instead of prose. |
 | Waiting | Use `gh event listen --resource <pull request URL> --event com.github.pull_request.state.changed.v1` to wait for a merge or review instead of polling. |
 | CI | CI runs only when dispatched: `gh workflow run ci.yml --ref <branch>`. Link the run in the pull request body. |
+
+## Labels
+
+Every issue and pull request, open or closed, carries exactly one `type:`
+label and every other label that applies. Labels describe the change, not
+its files: a pull request that only adds a test for `kqueue` is
+`type:test`, `backend:kqueue` and the platforms that test runs on. The
+set below is the whole taxonomy; add a label here in the same pull
+request that creates it, and never create a synonym.
+
+| Group | Labels | Rule |
+|---|---|---|
+| Type (exactly one) | `type:feature`, `type:bug`, `type:refactor`, `type:docs`, `type:plan`, `type:test`, `type:build`, `type:dependencies`, `type:chore`, `type:question` | `type:plan` is a roadmap plan with no shipped code; a plan that also ships code is `type:feature`. `type:build` covers CI, release, lints, toolchain and targets. `type:chore` is repository housekeeping with no effect on code or docs. |
+| Area | `area:engine`, `area:buffers`, `area:graph`, `area:fs`, `area:net`, `area:process`, `area:memory`, `area:device`, `area:crypto`, `area:task`, `area:api` | Every subsystem whose behaviour or contract changes. `area:engine` is routing, admission, slots, completion, teardown and the blocking pool; `area:crypto` includes TLS, kTLS and QUIC; `area:api` is the public surface and language bindings. |
+| Backend | `backend:io_uring`, `backend:epoll`, `backend:kqueue`, `backend:iocp`, `backend:ioring`, `backend:rio`, `backend:kernel-aio`, `backend:pool` | Every driver whose code or contract changes. `backend:kernel-aio` is Linux native AIO and POSIX AIO on FreeBSD, NetBSD and macOS; `backend:pool` is the blocking pool and the pool-only engine. |
+| Platform | `platform:linux`, `platform:windows`, `platform:apple`, `platform:bsd`, `platform:illumos`, `platform:redox` | Every OS family whose behaviour changes or that must run the change natively. Portable changes with no platform-specific effect carry none, including portable `backend:pool` work. Every other `backend:` label implies its platforms. `platform:illumos` includes Solaris. |
+| Status | `status:parked`, `status:blocked`, `status:needs-native-run`, `status:needs-hardware` | Open items only; remove the label when it stops applying. `status:needs-native-run` means a guest or runner must still run the change; `status:needs-hardware` means only a physical fixture can finish it. |
+| Resolution | `resolution:superseded`, `resolution:duplicate`, `resolution:withdrawn`, `resolution:wontfix`, `resolution:invalid` | Exactly one on every issue or pull request closed without merging. Name the replacement in a comment when superseded. |
+| Contributors | `good first issue`, `help wanted` | GitHub's own names, kept for contributor discovery. |
+
+Dependabot applies `type:dependencies` through `.github/dependabot.yml`.
+Add labels with `gh api -X POST repos/h3xc4t/charon/issues/<n>/labels -f
+'labels[]=type:feature'`; the endpoint adds and keeps existing labels.

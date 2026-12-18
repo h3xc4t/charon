@@ -33,33 +33,37 @@ fn thread_directed_signal(use_readiness: bool) {
     let signals = SignalSet::of(Signal::User1);
     let (ready, started) = std::sync::mpsc::channel();
     let (finished, keep_alive) = std::sync::mpsc::channel();
-    let receiver = std::thread::spawn(move || {
-        PCB.block_signals(signals).expect("block on this thread");
-        let config = Config::default()
-            .with_backends(BackendMask::DARWIN_KQUEUE)
-            .with_quirks(Quirks::SIGNAL_WAIT_MAY_BLOCK);
-        let result = Engine::<Heap>::scope(&PCB, &config, |engine| {
-            let buf = SignalBuf::new(signals).expect("buffer");
-            if use_readiness {
-                let driver = Driver::new(engine);
-                let signal = driver.submit(SyscallOp::SignalWait { buf }).expect("wait");
-                let mut readiness = driver.readiness().expect("readiness");
-                assert!(readiness.poll_turn(&mut Context::from_waker(Waker::noop())).is_pending());
+    let receiver = std::thread::Builder::new()
+        .spawn(move || {
+            PCB.block_signals(signals).expect("block on this thread");
+            let config = Config::default()
+                .with_backends(BackendMask::DARWIN_KQUEUE)
+                .with_quirks(Quirks::SIGNAL_WAIT_MAY_BLOCK);
+            let result = Engine::<Heap>::scope(&PCB, &config, |engine| {
+                let buf = SignalBuf::new(signals).expect("buffer");
+                if use_readiness {
+                    let driver = Driver::try_new(engine).expect("allocate");
+                    let signal = driver.submit(SyscallOp::SignalWait { buf }).expect("wait");
+                    let mut readiness = driver.readiness().expect("readiness");
+                    assert!(
+                        readiness.poll_turn(&mut Context::from_waker(Waker::noop())).is_pending()
+                    );
+                    ready.send(()).expect("armed");
+                    return (None, local(readiness.run(signal)).expect("signal completion"));
+                }
+                let ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("wait");
+                let watchdog = engine
+                    .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
+                    .expect("watchdog");
                 ready.send(()).expect("armed");
-                return (None, local(readiness.run(signal)).expect("signal completion"));
-            }
-            let ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("wait");
-            let watchdog = engine
-                .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
-                .expect("watchdog");
-            ready.send(()).expect("armed");
-            let done = engine.wait().expect("wait").expect("completion");
-            let _canceling = engine.cancel(watchdog);
-            (Some(ticket.cookie()), done)
-        });
-        keep_alive.recv().expect("signal sent");
-        result.expect("engine")
-    });
+                let done = engine.wait().expect("wait").expect("completion");
+                let _canceling = engine.cancel(watchdog);
+                (Some(ticket.cookie()), done)
+            });
+            keep_alive.recv().expect("signal sent");
+            result.expect("engine")
+        })
+        .expect("spawn");
     started.recv().expect("armed");
     // Give the engine time to sleep in kevent after arming the wait.
     std::thread::sleep(Duration::from_millis(50));

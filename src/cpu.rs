@@ -679,7 +679,12 @@ mod parallel {
             let io = core::error::Error::source(&error)
                 .and_then(|source| source.downcast_ref::<std::io::Error>());
             if let Some(io) = io {
-                return Err(Error::from(std::io::Error::new(io.kind(), error.to_string())));
+                // Copy the raw code, or the kind, without allocating a message.
+                let copy = io.raw_os_error().map_or_else(
+                    || std::io::Error::from(io.kind()),
+                    std::io::Error::from_raw_os_error,
+                );
+                return Err(Error::from(copy));
             }
             catch_unwind(rayon::current_num_threads).map_err(|_| Error::new(ErrorKind::Other))?;
         }

@@ -634,7 +634,8 @@ impl TlsRecordCipher {
     ///
     /// # Errors
     ///
-    /// Same as [`Self::open_record_from_scratch`].
+    /// Same as [`Self::open_record_from_scratch`], or
+    /// [`ErrorKind::OutOfMemory`] if the private buffer cannot be allocated.
     pub fn open_record(
         &self,
         wire_record: &[u8],
@@ -644,8 +645,7 @@ impl TlsRecordCipher {
         let expected_wire =
             TLS_HEADER_LEN.checked_add(body_len).ok_or(Error::new(ErrorKind::InvalidInput))?;
         (wire_record.len() == expected_wire).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        let mut scratch = alloc::vec![0_u8; expected_wire];
-        scratch.copy_from_slice(wire_record);
+        let mut scratch = crate::fallible::to_vec(wire_record)?;
         self.open_record_from_scratch(&mut scratch, out)
     }
 }

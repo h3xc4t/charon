@@ -442,8 +442,8 @@ impl<A: Access> Reservation<A> {
         (count != 0 && order.bytes() >= sys::os::page_size()).ok_or(invalid())?;
         let len = span(order, count, 0, count).ok_or_else(invalid)?.1;
         let slots = usize::try_from(count).map_err(|_| invalid())?;
+        let table = RefCell::new(crate::fallible::boxed_slice(slots, |_| Granule::Reserved)?);
         let base = reserve(len)?;
-        let table = RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice());
         let core = Granules { backs: A::BACKS, base, granule: order, count, table };
         Ok(Self { core, access: PhantomData })
     }

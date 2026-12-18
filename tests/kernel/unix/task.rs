@@ -24,7 +24,7 @@ fn each_primary(test: impl Fn(&Driver<'_, '_, Heap>)) {
             Config::default().with_capacity(8).with_backends(primary | BackendMask::BLOCKING_POOL);
         Engine::<Heap>::scope(&PCB, &config, |engine| {
             assert!(engine.active_backends().contains(primary), "{primary:?}");
-            test(&Driver::new(engine));
+            test(&Driver::try_new(engine).expect("allocate"));
         })
         .expect("engine");
     }

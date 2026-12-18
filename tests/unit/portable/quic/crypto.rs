@@ -66,6 +66,10 @@ struct Fixture {
 impl Fixture {
     /// `lose_first_flight` drops every datagram the client sends before
     /// the clock first moves.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "quinn-proto's test session boxes its configuration"
+    )]
     fn new(lose_first_flight: bool, retry: bool) -> Self {
         let (server_tls, client_tls) = configs();
         let provider = provider();

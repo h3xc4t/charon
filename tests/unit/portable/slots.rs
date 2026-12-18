@@ -15,7 +15,7 @@ use crate::op::SyscallOpKind;
 
 #[test]
 fn stale_keys_miss() {
-    let mut slots = Slots::new(8);
+    let mut slots = Slots::new(8).expect("allocate");
     let (index, generation) = slots.insert("a").unwrap();
     assert_eq!(slots.remove(index, generation), Some("a"));
     assert_eq!(slots.remove(index, generation), None);
@@ -31,7 +31,7 @@ fn stale_keys_miss() {
 
 #[test]
 fn next_keys_predict_inserts_after_out_of_order_frees() {
-    let mut slots = Slots::new(6);
+    let mut slots = Slots::new(6).expect("allocate");
     let keys: Vec<_> = (0..6).map(|value| slots.insert(value).unwrap()).collect();
     // Free in a permuted order, so the free list is no longer sorted.
     for &at in &[4, 1, 5, 0] {
@@ -48,7 +48,7 @@ fn next_keys_predict_inserts_after_out_of_order_frees() {
 
 #[test]
 fn reserved_slots_are_left_to_their_holder() {
-    let mut slots = Slots::new(4);
+    let mut slots = Slots::new(4).expect("allocate");
     let first = slots.insert('a').unwrap();
     assert!(!slots.reserve(4), "only three are vacant");
     assert_eq!((slots.reserved(), slots.available()), (0, 3), "a refused reserve changes nothing");
@@ -68,7 +68,7 @@ fn reserved_slots_are_left_to_their_holder() {
 
 #[test]
 fn full_table_returns_the_value() {
-    let mut slots = Slots::new(1);
+    let mut slots = Slots::new(1).expect("allocate");
     slots.insert(1).unwrap();
     assert_eq!(slots.insert(2), Err(2));
     assert_eq!(slots.capacity(), 1);
@@ -76,13 +76,13 @@ fn full_table_returns_the_value() {
 
 #[test]
 fn zero_capacity_still_holds_one() {
-    assert_eq!(Slots::<u8>::new(0).capacity(), 1);
+    assert_eq!(Slots::<u8>::new(0).expect("allocate").capacity(), 1);
 }
 
 #[test]
 fn leak_skips_destructors() {
     let marker = alloc::rc::Rc::new(());
-    let mut slots = Slots::new(8);
+    let mut slots = Slots::new(8).expect("allocate");
     slots.insert(marker.clone()).unwrap();
     slots.leak();
     assert!(slots.iter().next().is_none());
@@ -100,7 +100,7 @@ fn leak_skips_destructors() {
 fn by_slot_checks_the_whole_cookie() {
     let first = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(2), 0);
     let reused = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(2), 1);
-    let mut state = BySlot::new(4);
+    let mut state = BySlot::new(4).expect("allocate");
     assert_eq!(state.insert(first, 'a'), Ok(()));
     assert_eq!(state.insert(reused, 'b'), Err('b'), "slot still taken");
     assert_eq!(state.get(reused), None);

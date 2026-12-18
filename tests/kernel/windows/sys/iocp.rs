@@ -59,9 +59,10 @@ fn buffered_control_pending_slot_survives_cancel_and_completion_races() {
     let port = notifier().expect("completion port");
     let pcb = ProcessControlBlock::new();
     let mut driver =
-        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
     assert!(driver.associate(&handle).expect("associate overlapped pipe"));
-    let mut bytes = RawArray::<[u8; 2]>::new(1);
+    let mut bytes = RawArray::<[u8; 2]>::new(1).expect("allocate");
     let out = bytes.get(0).expect("two output bytes");
     let raw = handle.as_handle().as_raw_handle();
     let mut events = VecDeque::new();
@@ -121,7 +122,7 @@ fn lookup<'e>(host: &str) -> SyscallOp<'e, 'static, Heap> {
         host: CString::new(host).expect("host").into(),
         port: 443,
         family: Some(IpFamily::Ipv4),
-        buf: AddrBuf::new(),
+        buf: AddrBuf::try_new().expect("allocate"),
     }
 }
 
@@ -175,10 +176,11 @@ fn pending_lookup_cancellation_discards_only_its_own_result() {
     let pcb = ProcessControlBlock::new();
     pcb.winsock().start().expect("Winsock");
     let port = notifier().expect("completion port");
-    let first = AddrBuf::new();
-    let second = AddrBuf::new();
+    let first = AddrBuf::try_new().expect("allocate");
+    let second = AddrBuf::try_new().expect("allocate");
     let mut driver =
-        Driver::new(port.as_handle(), 2, Quirks::empty(), pcb.console(), pcb.winsock());
+        Driver::new(port.as_handle(), 2, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
     let first_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
     let second_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(1), 0);
     let first_callback = pending_lookup(&mut driver, first_cookie, &first, "127.0.0.1");
@@ -215,9 +217,10 @@ fn queued_callback_is_discarded_and_its_slot_reused() {
     let pcb = ProcessControlBlock::new();
     pcb.winsock().start().expect("Winsock");
     let port = notifier().expect("completion port");
-    let out = AddrBuf::new();
+    let out = AddrBuf::try_new().expect("allocate");
     let mut driver =
-        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
     let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
     let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
     // SAFETY: the record is initialized and has yet to run its callback.
@@ -254,9 +257,10 @@ fn provider_abort_fails_as_a_timeout() {
     let pcb = ProcessControlBlock::new();
     pcb.winsock().start().expect("Winsock");
     let port = notifier().expect("completion port");
-    let out = AddrBuf::new();
+    let out = AddrBuf::try_new().expect("allocate");
     let mut driver =
-        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
     let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
     let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
     // SAFETY: the record is initialized and has yet to run its callback.
@@ -281,9 +285,10 @@ fn teardown_leaves_a_pending_lookup_its_record_and_port() {
     let pcb = ProcessControlBlock::new();
     pcb.winsock().start().expect("Winsock");
     let port = notifier().expect("completion port");
-    let out = AddrBuf::new();
+    let out = AddrBuf::try_new().expect("allocate");
     let mut driver =
-        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
     let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
     let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
     drop(driver);

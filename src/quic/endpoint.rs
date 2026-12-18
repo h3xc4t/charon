@@ -148,10 +148,8 @@ impl<'e> Endpoint<'e> {
         address_validation: AddressValidation,
         send_mode: SendMode,
     ) -> Result<Self, Error> {
-        let mut connections = Vec::new();
-        connections
-            .try_reserve_exact(limit.get())
-            .map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
+        let connections = crate::fallible::vec(limit.get())?;
+        let scratch = crate::fallible::vec(UDP_CAPACITY)?;
         let provider = os_provider();
         let mut secret = zeroize::Zeroizing::new([0; 32]);
         provider
@@ -161,7 +159,7 @@ impl<'e> Endpoint<'e> {
         let key =
             HmacKey::new(&provider, &secret).ok_or_else(|| Error::new(ErrorKind::Unsupported))?;
         let mut configuration = EndpointConfig::new(Arc::new(key));
-        configuration.supported_versions(alloc::vec![1]);
+        configuration.supported_versions(crate::fallible::to_vec(&[1])?);
         let rx = IoBuf::try_heap(UDP_CAPACITY)?;
         let tx = IoBuf::try_heap(UDP_CAPACITY)?;
         let protocol =
@@ -183,7 +181,7 @@ impl<'e> Endpoint<'e> {
             deadline: None,
             batch: None,
             transmit: None,
-            scratch: Vec::with_capacity(UDP_CAPACITY),
+            scratch,
             discarded_receives: 0,
             closing: false,
             stopped: false,

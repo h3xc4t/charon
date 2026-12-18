@@ -204,12 +204,12 @@ struct RawArray<T> {
 }
 
 impl<T: Default> RawArray<T> {
-    fn new(len: usize) -> Self {
-        let boxed: Box<[T]> = (0..len).map(|_| T::default()).collect();
+    fn new(len: usize) -> Result<Self, Error> {
+        let boxed: Box<[T]> = crate::fallible::boxed_slice(len, |_| T::default())?;
         let raw: *mut [T] = Box::into_raw(boxed);
         // `Box::into_raw` never returns null.
         let base = NonNull::new(raw.cast::<T>()).unwrap_or(NonNull::dangling());
-        Self { base, len }
+        Ok(Self { base, len })
     }
 }
 
@@ -649,7 +649,10 @@ impl<'env> Driver<'env> {
         let Some(entry) = self.overlapped.get(slot_index) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
-        let mut buf = Box::new([0u32; 1024]);
+        let mut buf: Box<[u32; 1024]> = match crate::fallible::boxed_array(|_| 0) {
+            Ok(buf) => buf,
+            Err(error) => return Start::Rejected(error),
+        };
         let buf_ptr = buf.as_mut_ptr().cast();
         let buf_len = u32::try_from(size_of::<[u32; 1024]>()).unwrap_or(4096);
         if self.watches.insert(cookie, WatchSlot { events, _buf: buf }).is_err() {
@@ -955,32 +958,32 @@ impl<'env> Driver<'env> {
         quirks: Quirks,
         console: &'env console::Block,
         winsock: &'env lookup::Winsock,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        Ok(Self {
             port,
-            overlapped: RawArray::new(capacity),
-            segments: RawArray::new(capacity),
-            addresses: RawArray::new(capacity),
-            messages: RawArray::new(capacity),
-            handle_rooms: RawArray::new(capacity),
-            handle_flights: BySlot::new(capacity),
-            socket_calls: BySlot::new(capacity),
-            pending: BySlot::new(capacity),
+            overlapped: RawArray::new(capacity)?,
+            segments: RawArray::new(capacity)?,
+            addresses: RawArray::new(capacity)?,
+            messages: RawArray::new(capacity)?,
+            handle_rooms: RawArray::new(capacity)?,
+            handle_flights: BySlot::new(capacity)?,
+            socket_calls: BySlot::new(capacity)?,
+            pending: BySlot::new(capacity)?,
             #[cfg(charon_hazmat)]
             control_event: super::windows::new_event().map(ManuallyDrop::new),
-            timers: Timers::new(capacity),
-            waiters: BySlot::new(capacity),
+            timers: Timers::new(capacity)?,
+            waiters: BySlot::new(capacity)?,
             waits: 0,
             quirks,
             console,
-            resolving: BySlot::new(capacity),
-            lookups: RawArray::new(capacity),
+            resolving: BySlot::new(capacity)?,
+            lookups: RawArray::new(capacity)?,
             routine_port: None,
             winsock,
-            watches: BySlot::new(capacity),
-            child_waits: BySlot::new(capacity),
-            ready: VecDeque::with_capacity(capacity),
-        }
+            watches: BySlot::new(capacity)?,
+            child_waits: BySlot::new(capacity)?,
+            ready: crate::fallible::deque(capacity)?,
+        })
     }
 
     /// Associates a registered handle with the port if it was opened for
@@ -1657,7 +1660,10 @@ impl<'env> Driver<'env> {
             Ok(port) => port,
             Err(error) => return Start::Rejected(error),
         };
-        let ctx = Box::into_raw(Box::new(ChildWaitCtx { port, cookie }));
+        let ctx = match crate::fallible::boxed(ChildWaitCtx { port, cookie }) {
+            Ok(ctx) => Box::into_raw(ctx),
+            Err(error) => return Start::Rejected(error),
+        };
         let mut wait_handle: windows_sys::Win32::Foundation::HANDLE = ptr::null_mut();
         // SAFETY: `handle` is owned by `ChildHandle` for the flight; `ctx`
         // stays live until `ChildWait::drop` unregisters the wait.

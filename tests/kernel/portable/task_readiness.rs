@@ -16,7 +16,7 @@ fn completion_survives_slot_reuse_before_first_poll() {
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
     let config = Config::default().with_capacity(1).with_backends(BackendMask::INLINE);
     Engine::<Heap>::scope(&PCB, &config, |engine| {
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let first = driver.submit(SyscallOp::Timeout { duration: Duration::ZERO }).expect("first");
         assert_eq!(driver.turn(false).expect("turn"), 1);
         let second =
@@ -36,7 +36,7 @@ fn completion_survives_slot_reuse_before_first_poll() {
 fn wake_before_and_after_registration() {
     each(&ALL, |engine| {
         let remote = engine.remote();
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let mut readiness = driver.readiness().expect("readiness");
         let conflict = driver.clone().readiness().expect_err("one waiter");
         assert_eq!(conflict.kind(), ErrorKind::Busy);
@@ -51,7 +51,7 @@ fn wake_before_and_after_registration() {
         while let Poll::Ready(result) = readiness.poll_turn(&mut context) {
             assert_eq!(result.expect("drain wake"), 0);
         }
-        thread::spawn(move || remote.wake()).join().expect("remote");
+        thread::Builder::new().spawn(move || remote.wake()).expect("spawn").join().expect("remote");
         assert_eq!(local(poll_fn(|cx| readiness.poll_turn(cx))).expect("registered wake"), 0);
         drop(readiness);
         assert_eq!(driver.turn(false).expect("direct turn restored"), 0);
@@ -61,7 +61,7 @@ fn wake_before_and_after_registration() {
 #[test]
 fn earlier_timer_interrupts_an_armed_wait() {
     each(&POLLERS, |engine| {
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let slow =
             driver.submit(SyscallOp::Timeout { duration: Duration::from_secs(60) }).expect("slow");
         let mut readiness = driver.readiness().expect("readiness");
@@ -81,7 +81,7 @@ fn earlier_timer_interrupts_an_armed_wait() {
 #[test]
 fn dropped_run_leaves_a_usable_registration() {
     each(&POLLERS, |engine| {
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let slow =
             driver.submit(SyscallOp::Timeout { duration: Duration::from_secs(60) }).expect("slow");
         let mut readiness = driver.readiness().expect("readiness");
@@ -105,7 +105,7 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
         let path = std::env::current_exe().expect("executable path");
         let file = std::fs::File::open(path).expect("open executable");
         let id = engine.register(file).expect("register").id();
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let mut readiness = driver.readiness().expect("readiness");
         let waker = thread_waker();
         assert!(readiness.poll_turn(&mut Context::from_waker(&waker)).is_pending());
@@ -119,11 +119,13 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
 
         let (wake_thread, signal) = crossbeam_channel::bounded::<Waker>(1);
         let (publish, result) = crossbeam_channel::bounded(1);
-        let foreign = thread::spawn(move || {
-            let waker = signal.recv().expect("waker");
-            publish.send(()).expect("result");
-            waker.wake();
-        });
+        let foreign = thread::Builder::new()
+            .spawn(move || {
+                let waker = signal.recv().expect("waker");
+                publish.send(()).expect("result");
+                waker.wake();
+            })
+            .expect("spawn");
         let mut wake_thread = Some(wake_thread);
         let external = poll_fn(|context| {
             if let Some(sender) = wake_thread.take() {
@@ -145,7 +147,7 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
 #[test]
 fn tokio_current_thread_drives_local_engine_work() {
     each(&POLLERS, |engine| {
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
         let timeout = driver
             .submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
@@ -164,7 +166,7 @@ fn tokio_current_thread_drives_local_engine_work() {
 #[test]
 fn async_io_drives_a_timer_and_local_engine_work() {
     each(&POLLERS, |engine| {
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         let timeout = driver
             .submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
             .expect("submit");
@@ -183,7 +185,7 @@ fn async_io_drives_a_timer_and_local_engine_work() {
 fn uring_submits_the_replacement_wake_before_parking() {
     each(&[super::shared_tests::URING], |engine| {
         let remote = engine.remote();
-        let driver = Driver::new(engine);
+        let driver = Driver::try_new(engine).expect("allocate");
         // The watchdog still releases the native wait if the replacement
         // wake is missing, so the test can fail without hanging in teardown.
         let watchdog = driver
