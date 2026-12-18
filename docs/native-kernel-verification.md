@@ -84,6 +84,11 @@ summary checklist in the PR body to record sign-off.
   needs `vm.overcommit_memory=1` in the 4 GiB guest: with the heuristic
   default its mapping of more than 4 GiB fails with `ENOMEM`, at `015717f`
   (main) too. Hosted x64 remains open with the workstation item above.
+- [x] Verify `SerialControl` on pseudoterminals (`serial::*`): configuration
+  and read-back, rollback of ignored size and parity, discarding, exclusive
+  access, transfers, short writes, hangup, stale ids and refusals. Done on
+  Linux 6.8.0-151 arm64 at `72254dd` with io_uring, epoll and pool-only in
+  debug and release (641 library tests; 654 with `quic`).
 
 ## NT
 
@@ -114,6 +119,11 @@ summary checklist in the PR body to record sign-off.
   (`device_controls::*`). Done on Windows 11 Pro 25H2 arm64 (10.0.26200,
   NTFS) at `0bf7fb4` in debug and release: 338 library, 11 integration and
   81 doc tests. Windows Server and x64 remain open.
+- [ ] Route and verify Windows communication ports (`SetCommState`,
+  `WaitCommEvent`). The Windows 11 arm64 guest binds its PL011 UART as a
+  SerCx2 controller with no communication port, so it cannot run them. At
+  `72254dd` the suite passes in debug and release (338 library tests), with
+  `SerialControl` declined.
 
 ## XNU
 
@@ -137,6 +147,10 @@ summary checklist in the PR body to record sign-off.
   pool-only. Done on macOS 27.3 arm64 (APFS) at `0bf7fb4` with every local
   gate in AGENTS.md except Kani, which passed all 90 harnesses at
   `d8643c1`.
+- [x] Verify `SerialControl` on pseudoterminals, including the unenforced
+  `TIOCEXCL` and one-byte kqueue writes to a blocking controller. Done on
+  macOS 27.3 arm64 at `72254dd` with every local gate in AGENTS.md (Kani:
+  90 harnesses).
 
 ## FreeBSD
 
@@ -159,6 +173,10 @@ summary checklist in the PR body to record sign-off.
   15.2-RELEASE arm64 (UFS) at `0bf7fb4` in debug and release (482 library,
   12 integration and 81 doc tests), plus `quic` Clippy, rustdoc and both test profiles (495 library
   tests).
+- [x] Verify `SerialControl` on pseudoterminals, including the 115200
+  clamp rollback and the refused hangup read (`ENXIO`). Done on FreeBSD
+  15.2 arm64 at `72254dd` in debug and release (489 library tests; 502
+  with `quic`).
 
 ## NetBSD
 
@@ -177,6 +195,9 @@ summary checklist in the PR body to record sign-off.
 - [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
   Done on NetBSD 11.1 amd64 (TCG) at `0bf7fb4` with Rust 1.100.1 in debug
   and release: 443 library (10 ignored), 12 integration and 81 doc tests.
+- [x] Verify `SerialControl` on pseudoterminals and the hangup read, which
+  kqueue refuses (`ENOENT`) or leaves waiting. Done on NetBSD 11.1 amd64
+  at `2b0cc49` (`serial` filter, debug and release; native Clippy).
 
 ## OpenBSD
 
@@ -188,6 +209,11 @@ summary checklist in the PR body to record sign-off.
   Done on OpenBSD 8.0 arm64 at `0bf7fb4` with Rust 1.98.1
   (`--ignore-rust-version`, `box_vec_non_null` enabled) in debug and
   release: 429 library (10 ignored), 12 integration and 81 doc tests.
+- [x] Verify `SerialControl` on pseudoterminals and the hangup read, which
+  can wait while device output is unsent. Done on OpenBSD 8.0 arm64 at
+  `2b0cc49` with Rust 1.98.1 (`serial` filter, debug and release).
+  Clippy 1.98 flags `expect` in `tests/process/unix/limits.rs`, which
+  Clippy 1.100 allows; native Clippy at the MSRV waits for the package.
 
 ## DragonFly BSD
 
@@ -220,6 +246,9 @@ summary checklist in the PR body to record sign-off.
   unlinking a name that is not the last reports nothing, and a pipe is
   refused with `EOPNOTSUPP`. A C probe confirmed each against FreeBSD 15.2
   UFS, and the vnode tests pass on both.
+- [x] Verify `SerialControl` on pseudoterminals. Done on DragonFly 6.4.2
+  amd64 at `2b0cc49` with Rust 1.98.1 (`serial` filter, debug and
+  release).
 
 ## illumos
 
@@ -237,6 +266,10 @@ summary checklist in the PR body to record sign-off.
   futex operations. Done on OmniOS r151060 amd64 at `d8643c1` in debug and
   release: 211 library, 12 integration and 81 doc tests, and native
   Clippy with `--all-targets -D warnings`.
+- [x] Build `SerialControl` and probe pseudoterminal termios with
+  `ptem` and `ldterm` pushed: settings apply, `TIOCEXCL` is refused with
+  `EINVAL`, and the controller sees no hangup. Native Clippy is clean at
+  `2b0cc49`; the engine suite has no illumos primary to run it on.
 
 ## Oracle Solaris
 
