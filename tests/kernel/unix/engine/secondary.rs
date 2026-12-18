@@ -130,7 +130,7 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
             let primary_ticket = engine
                 .submit(SyscallOp::Read {
                     target: pipe_reg.into(),
-                    buf: IoBuf::new(Heap::new(16)),
+                    buf: IoBuf::try_heap(16).expect("heap"),
                     offset: None,
                 })
                 .expect("submit primary pipe read");
@@ -308,7 +308,7 @@ fn secondary_scope_teardown_cancels_and_drains_both_drivers() {
             let _r = engine
                 .submit(SyscallOp::Read {
                     target: pipe_reg.into(),
-                    buf: IoBuf::new(Heap::new(16)),
+                    buf: IoBuf::try_heap(16).expect("heap"),
                     offset: None,
                 })
                 .expect("submit pipe read");

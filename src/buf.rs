@@ -403,10 +403,11 @@ impl Heap {
         }
     }
 
-    /// Allocates `capacity` uninitialised bytes.
+    /// Allocates `capacity` uninitialised bytes, aborting if allocation
+    /// fails.
     ///
-    /// Prefer [`Heap::try_new`] when allocation failure should be returned as
-    /// an error instead of aborting.
+    /// Prefer [`Heap::try_new`] or [`IoBuf::try_heap`], which return the
+    /// failure as an error; this crate's own code and tests use only those.
     ///
     /// # Panics
     ///
@@ -419,8 +420,9 @@ impl Heap {
 
     /// Allocates `capacity` zero-initialised bytes.
     ///
-    /// Prefer [`Heap::try_zeroed`] when allocation failure should be returned
-    /// as an error instead of aborting.
+    /// Prefer [`Heap::try_zeroed`] or [`IoBuf::try_heap_zeroed`], which
+    /// return allocation failure as an error; this crate's own code and
+    /// tests use only those.
     ///
     /// # Panics
     ///

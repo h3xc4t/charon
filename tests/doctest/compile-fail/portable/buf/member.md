@@ -25,5 +25,5 @@ unsafe impl CpuWritable for Pooled {}
 
 type Buffers = charon::buffer_set![Pooled];
 
-let buf = IoBuf::new(Heap::new(8)).widen::<Buffers, _>(); // not a member
+let buf = IoBuf::try_heap(8).expect("heap").widen::<Buffers, _>(); // not a member
 ```

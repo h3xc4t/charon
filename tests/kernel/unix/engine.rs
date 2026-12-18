@@ -400,7 +400,11 @@ fn file_write_sync_read() {
         }
 
         let _ticket = engine
-            .submit(SyscallOp::Read { target, buf: IoBuf::new(Heap::new(64)), offset: Some(7) })
+            .submit(SyscallOp::Read {
+                target,
+                buf: IoBuf::try_heap(64).expect("heap"),
+                offset: Some(7),
+            })
             .expect("submit");
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(4));
@@ -486,7 +490,7 @@ fn registered_files() {
         let _ticket = engine
             .submit(SyscallOp::Read {
                 target: id.into(),
-                buf: IoBuf::new(Heap::new(8)),
+                buf: IoBuf::try_heap(8).expect("heap"),
                 offset: Some(0),
             })
             .expect("submit");
@@ -647,7 +651,7 @@ fn graphs_run_in_order() {
             g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(4)),
+                    buf: IoBuf::try_heap(4).expect("heap"),
                     offset: Some(0),
                 },
                 &[write],
@@ -683,7 +687,7 @@ fn a_join_waits_for_every_predecessor() {
             g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(8)),
+                    buf: IoBuf::try_heap(8).expect("heap"),
                     offset: Some(0),
                 },
                 &[first, second],
@@ -708,7 +712,7 @@ fn a_short_read_ends_its_dependents() {
             let read = g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(4)),
+                    buf: IoBuf::try_heap(4).expect("heap"),
                     offset: Some(0),
                 },
                 &[],
@@ -965,7 +969,7 @@ fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
             let r0 = g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(5)),
+                    buf: IoBuf::try_heap(5).expect("heap"),
                     offset: Some(0),
                 },
                 &[],
@@ -973,7 +977,7 @@ fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
             let r1 = g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(8)),
+                    buf: IoBuf::try_heap(8).expect("heap"),
                     offset: Some(5),
                 },
                 &[r0],
@@ -981,7 +985,7 @@ fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
             g.add(
                 SyscallOp::Read {
                     target: id.into(),
-                    buf: IoBuf::new(Heap::new(4)),
+                    buf: IoBuf::try_heap(4).expect("heap"),
                     offset: Some(13),
                 },
                 &[r1],
@@ -1043,7 +1047,7 @@ fn opgraph_merges_long_chains_and_cancel_returns_buffers() {
                 let mut prev = g.add(
                     SyscallOp::Read {
                         target: id2.into(),
-                        buf: IoBuf::new(Heap::new(2)),
+                        buf: IoBuf::try_heap(2).expect("heap"),
                         offset: Some(0),
                     },
                     &[],
@@ -1052,7 +1056,7 @@ fn opgraph_merges_long_chains_and_cancel_returns_buffers() {
                     prev = g.add(
                         SyscallOp::Read {
                             target: id2.into(),
-                            buf: IoBuf::new(Heap::new(2)),
+                            buf: IoBuf::try_heap(2).expect("heap"),
                             offset: Some(idx * 2),
                         },
                         &[prev],
@@ -2188,7 +2192,7 @@ fn detached_operations_move_between_engines() {
     for from in ALL {
         for to in ALL {
             let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
-                let mut buf = IoBuf::new(Heap::new(5));
+                let mut buf = IoBuf::try_heap(5).expect("heap");
                 buf.fill_from(b"moved");
                 let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
                 let (reader, _writer) = std::io::pipe().expect("pipe");
@@ -2279,7 +2283,7 @@ fn descriptor_bundle_survives_rejection_and_moves_between_threads() {
             let offset = FileOffset::new(0).expect("file offset");
             let op = SyscallOp::read(
                 IoPosition::At { file: descriptor, offset },
-                IoBuf::new(Heap::new(4)),
+                IoBuf::try_heap(4).expect("heap"),
             );
             let _ticket = engine.submit(read_op(descriptor.into(), 4)).expect("submit");
             let rejected = engine.detach_bundle(&PCB, descriptor, op).expect_err("unreaped read");
@@ -2384,7 +2388,7 @@ fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
                 .read_opened(
                     file,
                     FileOffset::new(1).expect("offset"),
-                    IoBuf::new(Heap::new(4)),
+                    IoBuf::try_heap(4).expect("heap"),
                     &[],
                 )
                 .expect("read node");
@@ -2426,7 +2430,9 @@ fn graph_accept_hands_the_socket_to_a_receive_or_send() {
             let graph = OpGraph::build(|build| {
                 let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
                 if receive {
-                    build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+                    build
+                        .recv_accepted(socket, IoBuf::try_heap(4).expect("heap"), &[])
+                        .expect("recv");
                 } else {
                     build.send_accepted(socket, filled(b"pong"), &[]).expect("send");
                 }
@@ -2455,7 +2461,7 @@ fn graph_accept_hands_the_socket_to_a_receive_or_send() {
         // Cancelling the pending accept cancels the receive and returns its buffer.
         let graph = OpGraph::build(|build| {
             let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
-            build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+            build.recv_accepted(socket, IoBuf::try_heap(4).expect("heap"), &[]).expect("recv");
             Ok::<_, Error>(())
         })
         .expect("graph");
@@ -2475,7 +2481,7 @@ fn graph_accept_hands_the_socket_to_a_receive_or_send() {
         drop(engine.unregister(listener).expect("unregister"));
         let graph = OpGraph::build(|build| {
             let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
-            build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+            build.recv_accepted(socket, IoBuf::try_heap(4).expect("heap"), &[]).expect("recv");
             Ok::<_, Error>(())
         })
         .expect("graph");
@@ -2558,7 +2564,7 @@ fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
                 build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
             for cap in [4, 8] {
                 build
-                    .read_opened(file, offset, IoBuf::new(Heap::new(cap)), &[])
+                    .read_opened(file, offset, IoBuf::try_heap(cap).expect("heap"), &[])
                     .expect("read node");
             }
             Ok::<_, Error>(())
@@ -2572,7 +2578,9 @@ fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
         let graph = OpGraph::build(|build| {
             let file =
                 build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
-            build.read_opened(file, offset, IoBuf::new(Heap::new(4)), &[]).expect("read node");
+            build
+                .read_opened(file, offset, IoBuf::try_heap(4).expect("heap"), &[])
+                .expect("read node");
             Ok::<_, Error>(())
         })
         .expect("graph");
@@ -2611,7 +2619,7 @@ fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
                 .read_opened(
                     file,
                     FileOffset::new(0).expect("offset"),
-                    IoBuf::new(Heap::new(4)),
+                    IoBuf::try_heap(4).expect("heap"),
                     &[gate],
                 )
                 .expect("read node");
@@ -2659,7 +2667,7 @@ fn descriptor_pair_preserves_both_registrations_on_refusal() {
         let _ticket = engine
             .submit(SyscallOp::Read {
                 target: from.into(),
-                buf: IoBuf::new(Heap::new(4)),
+                buf: IoBuf::try_heap(4).expect("heap"),
                 offset: Some(0),
             })
             .expect("read");
@@ -3094,7 +3102,7 @@ fn transfer_between_a_buffer_and_a_file() {
         assert_eq!(file_contents(&kept, 6), b"\0\0char");
 
         let from = Endpoint::Seekable { file: id, offset: 2 };
-        let done = transfer(engine, from, Endpoint::Buffer(IoBuf::new(Heap::new(8))), 64);
+        let done = transfer(engine, from, Endpoint::Buffer(IoBuf::try_heap(8).expect("heap")), 64);
         assert_eq!(done.outcome, TerminalOutcome::Completed(4), "end of file bounds it");
         assert_eq!(transferred_bytes(done.done), b"char");
     });
@@ -3117,9 +3125,9 @@ fn vectored_readv_writev_across_all_backends() {
         assert_eq!(file_contents(&file, 16), b"alpha-beta-gamma");
 
         let rbufs = vectored_vec([
-            IoBuf::new(Heap::new(4)),
-            IoBuf::new(Heap::new(1)),
-            IoBuf::new(Heap::new(16)),
+            IoBuf::try_heap(4).expect("heap"),
+            IoBuf::try_heap(1).expect("heap"),
+            IoBuf::try_heap(16).expect("heap"),
         ]);
         let _rticket = engine
             .submit(SyscallOp::Readv { target, bufs: rbufs, offset: Some(6) })
@@ -3143,9 +3151,9 @@ fn vectored_readv_writev_across_all_backends() {
         drop(writer);
 
         let rbufs = vectored_vec([
-            IoBuf::new(Heap::new(3)),
-            IoBuf::new(Heap::new(10)),
-            IoBuf::new(Heap::new(4)),
+            IoBuf::try_heap(3).expect("heap"),
+            IoBuf::try_heap(10).expect("heap"),
+            IoBuf::try_heap(4).expect("heap"),
         ]);
         let _rt = engine
             .submit(SyscallOp::Readv { target: reader.as_fd().into(), bufs: rbufs, offset: None })
@@ -4218,13 +4226,13 @@ fn direct_io_detach_and_adopt_preserves_direct_align() {
 #[cfg(not(target_os = "openbsd"))]
 pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
     for extra in 0..16_usize {
-        let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
+        let candidate = IoBuf::try_heap(capacity.saturating_add(extra)).expect("heap");
         if !candidate.raw_parts().0.addr().get().is_multiple_of(align) {
             return candidate;
         }
     }
     // Fallback guaranteed unaligned against any >= 2 alignment via tiny heap.
-    IoBuf::new(Heap::new(0))
+    IoBuf::try_heap(0).expect("heap")
 }
 
 #[path = "engine/copies.rs"]
@@ -4283,7 +4291,7 @@ fn detach_waits_for_a_transfer() {
     each(&POLLERS, |engine| {
         let (reader, writer) = std::io::pipe().expect("pipe");
         let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
-        let into = Endpoint::Buffer(IoBuf::new(Heap::new(8)));
+        let into = Endpoint::Buffer(IoBuf::try_heap(8).expect("heap"));
         let op = SyscallOp::Transfer { from: Endpoint::Sequential(reader), to: into, len: 8 };
         let _ticket = engine.submit(op).expect("waits on an empty pipe");
         let error = engine.detach(&PCB, reader).expect_err("in flight");
@@ -4634,7 +4642,7 @@ fn transfers_are_refused_without_a_route() {
         if engine.active_backends() == POOL {
             for (from, to) in [
                 (Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(socket)),
-                (Endpoint::Sequential(socket), Endpoint::Buffer(IoBuf::new(Heap::new(4)))),
+                (Endpoint::Sequential(socket), Endpoint::Buffer(IoBuf::try_heap(4).expect("heap"))),
             ] {
                 let rejected =
                     engine.submit(SyscallOp::Transfer { from, to, len: 4 }).expect_err("no poller");
@@ -4856,7 +4864,7 @@ fn vectored_multi_slab_fixed_and_fallback() {
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
 
             let mix_a = IoBuf::new(slab2.take().expect("mix_a")).widen::<BufSet<'_>, _>();
-            let mix_b = IoBuf::new(Heap::new(8)).widen::<BufSet<'_>, _>();
+            let mix_b = IoBuf::try_heap(8).expect("heap").widen::<BufSet<'_>, _>();
             let _mr = engine
                 .submit(SyscallOp::Readv {
                     target,
@@ -4897,7 +4905,8 @@ fn vectored_validation_returns_rejected_buffers() {
         assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
 
         // Zero-capacity segment in Readv rejected, both buffers returned.
-        let r_zero = vectored_vec([IoBuf::new(Heap::new(4)), IoBuf::new(Heap::new(0))]);
+        let r_zero =
+            vectored_vec([IoBuf::try_heap(4).expect("heap"), IoBuf::try_heap(0).expect("heap")]);
         let rej_r = engine
             .submit(SyscallOp::Readv { target, bufs: r_zero, offset: Some(0) })
             .expect_err("zero seg readv");
@@ -4906,7 +4915,7 @@ fn vectored_validation_returns_rejected_buffers() {
         assert_eq!(bufs.len(), 2);
 
         // Zero-length filled buffer in Writev rejected, both returned.
-        let w_zero = vectored_vec([filled(b"ok"), IoBuf::new(Heap::new(4))]);
+        let w_zero = vectored_vec([filled(b"ok"), IoBuf::try_heap(4).expect("heap")]);
         let rej_w = engine
             .submit(SyscallOp::Writev { target, bufs: w_zero, offset: Some(0) })
             .expect_err("zero seg writev");
@@ -4943,7 +4952,7 @@ fn portable_chain_cancels_followers_after_short_read() {
             .submit_portable_chain([
                 SyscallOp::Read {
                     target: source_id.into(),
-                    buf: IoBuf::new(Heap::new(2)),
+                    buf: IoBuf::try_heap(2).expect("heap"),
                     offset: Some(0),
                 },
                 SyscallOp::Write {
@@ -4996,7 +5005,7 @@ fn recv_zero_copy_rejects_every_mode_intact() {
             let rejected = engine
                 .submit(SyscallOp::RecvZeroCopy {
                     target: reg.into(),
-                    buf: IoBuf::new(Heap::new(64)),
+                    buf: IoBuf::try_heap(64).expect("heap"),
                     mode,
                 })
                 .expect_err("RecvZeroCopy must be refused as Unsupported");
@@ -5010,7 +5019,7 @@ fn recv_zero_copy_rejects_every_mode_intact() {
                 g.add(
                     SyscallOp::RecvZeroCopy {
                         target: reg.into(),
-                        buf: IoBuf::new(Heap::new(64)),
+                        buf: IoBuf::try_heap(64).expect("heap"),
                         mode,
                     },
                     &[],
@@ -5269,7 +5278,7 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
             assert!(engine.supports(SyscallOpKind::FSetXattr));
             let full_str = file_path.to_str().expect("utf8");
             let attr_name = "user.charon_test";
-            let mut val = IoBuf::new(Heap::new(5));
+            let mut val = IoBuf::try_heap(5).expect("heap");
             val.fill_from(b"ferry");
             let ticket = engine
                 .submit(SyscallOp::SetXattr {
@@ -5286,7 +5295,7 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
                     .submit(SyscallOp::GetXattr {
                         path: kpath(full_str),
                         name: kpath(attr_name),
-                        buf: IoBuf::new(Heap::new(16)),
+                        buf: IoBuf::try_heap(16).expect("heap"),
                     })
                     .expect("submit GetXattr");
                 let done = only(engine);
@@ -5297,7 +5306,7 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
                     Done::GetXattr { ref buf, .. } if buf.as_slice() == b"ferry"
                 );
 
-                let mut val2 = IoBuf::new(Heap::new(4));
+                let mut val2 = IoBuf::try_heap(4).expect("heap");
                 val2.fill_from(b"obol");
                 let ticket = engine
                     .submit(SyscallOp::FSetXattr {
@@ -5315,7 +5324,7 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
                     .submit(SyscallOp::FGetXattr {
                         target: file.as_fd().into(),
                         name: kpath(attr_name),
-                        buf: IoBuf::new(Heap::new(16)),
+                        buf: IoBuf::try_heap(16).expect("heap"),
                     })
                     .expect("submit FGetXattr");
                 let done = only(engine);

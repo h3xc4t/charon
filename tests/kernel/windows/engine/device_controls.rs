@@ -120,8 +120,11 @@ fn calls_complete_on_handles_that_skip_the_port() {
         // Transfers that finish at once complete with their byte count.
         let _t = engine.submit(write_at(id.into(), b"abc", 0)).expect("write");
         assert_eq!(reap_within(engine).outcome, TerminalOutcome::Completed(3));
-        let read =
-            SyscallOp::Read { target: id.into(), buf: IoBuf::new(Heap::new(8)), offset: Some(0) };
+        let read = SyscallOp::Read {
+            target: id.into(),
+            buf: IoBuf::try_heap(8).expect("heap"),
+            offset: Some(0),
+        };
         let _t = engine.submit(read).expect("read");
         let done = reap_within(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(3));

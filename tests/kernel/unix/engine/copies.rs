@@ -7,7 +7,7 @@ fn copy_op<'e>(len: usize) -> (Vec<u8>, SyscallOp<'e, 'static, Heap>) {
         (0..len.saturating_add(3)).map(|i| u8::try_from(i % 251).expect("below 251")).collect();
     let op = SyscallOp::Transfer {
         from: Endpoint::Buffer(filled(&pattern)),
-        to: Endpoint::Buffer(IoBuf::new(Heap::new(len.saturating_add(8)))),
+        to: Endpoint::Buffer(IoBuf::try_heap(len.saturating_add(8)).expect("heap")),
         len: u32::try_from(len).expect("small"),
     };
     (pattern, op)

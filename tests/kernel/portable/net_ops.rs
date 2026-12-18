@@ -40,7 +40,9 @@ fn net_op_tcp_round_trip() {
             .expect("send stream data");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
         let _recv = engine
-            .submit(NetOp::Receive { socket: server, buf: IoBuf::new(Heap::new(8)) }.lower())
+            .submit(
+                NetOp::Receive { socket: server, buf: IoBuf::try_heap(8).expect("heap") }.lower(),
+            )
             .expect("receive stream data");
         let Done::Recv(data) = only(engine).done else { panic!("receive completion") };
         assert_eq!(data.as_slice(), b"x");
@@ -73,7 +75,7 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
                 let receive = graph.add(
                     NetOp::ReceiveDatagram {
                         socket: receiver,
-                        bufs: [IoBuf::new(Heap::new(1))].into_iter().collect(),
+                        bufs: [IoBuf::try_heap(1).expect("heap")].into_iter().collect(),
                         control: ReceiveControl::Ignore,
                     }
                     .lower(),

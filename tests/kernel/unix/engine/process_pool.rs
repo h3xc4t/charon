@@ -27,7 +27,7 @@ fn round_trip(engine: &mut Engine<'_, Heap>, bytes: &[u8]) {
         .expect("submit write");
     let done = only(engine);
     assert_eq!((done.cookie, done.outcome), (ticket.cookie(), TerminalOutcome::Completed(5)));
-    let read = SyscallOp::Read { target, buf: IoBuf::new(Heap::new(8)), offset: Some(0) };
+    let read = SyscallOp::Read { target, buf: IoBuf::try_heap(8).expect("heap"), offset: Some(0) };
     let _ticket = engine.submit(read).expect("submit read");
     core::assert_matches!(only(engine).done, Done::Read(ref buf) if buf.as_slice() == bytes);
 }

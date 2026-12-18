@@ -212,7 +212,7 @@ fn at_limit(backends: BackendMask, transfer: Transfer, ignore: bool) -> i32 {
         let to = target.as_fd().into();
         let op = match transfer {
             Transfer::Write => {
-                let mut buf = IoBuf::new(Heap::new(4));
+                let mut buf = IoBuf::try_heap(4).expect("heap");
                 buf.fill_from(b"abcd");
                 SyscallOp::Write { target: to, buf, offset: Some(4) }
             }
@@ -537,7 +537,7 @@ fn locked_message() {
             println!("limits: zero-copy message opcode unavailable");
             return;
         }
-        let mut buf = IoBuf::new(Heap::new(4096));
+        let mut buf = IoBuf::try_heap(4096).expect("heap");
         buf.fill_from(&[7; 4096]);
         let old = set_limit(libc::RLIMIT_MEMLOCK, 0);
         let ticket = engine.submit(SyscallOp::SendMsgZeroCopy {

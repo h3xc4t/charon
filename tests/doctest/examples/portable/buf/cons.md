@@ -25,7 +25,7 @@ unsafe impl CpuWritable for Pooled {}
 
 type Buffers = charon::buffer_set![Heap, Pooled];
 
-let mut buf = IoBuf::new(Heap::new(8));
+let mut buf = IoBuf::try_heap(8).expect("heap");
 buf.fill_from(b"obol");
 let buf = buf.widen::<Buffers, _>();
 assert_eq!(buf.as_slice(), b"obol"); // every member is `CpuAccessible`

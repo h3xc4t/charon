@@ -60,7 +60,7 @@ fn read_at<'e, 'fd>(
     len: usize,
     at: u64,
 ) -> SyscallOp<'e, 'fd, Heap> {
-    SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: Some(at) }
+    SyscallOp::Read { target, buf: IoBuf::try_heap(len).expect("heap"), offset: Some(at) }
 }
 
 fn on_aio(engine: &Engine<'_, Heap>, ticket: &Ticket<'_, Running>) -> bool {
@@ -137,7 +137,7 @@ fn kernel_aio_declines_position_appends_and_unregistered_files() {
         let ticket = engine
             .submit(SyscallOp::Read {
                 target: file.into(),
-                buf: IoBuf::new(Heap::new(3)),
+                buf: IoBuf::try_heap(3).expect("heap"),
                 offset: None,
             })
             .expect("submit");
@@ -225,7 +225,7 @@ fn kernel_aio_activates_where_the_kernel_binds_completions() {
 
 /// Writes `bytes` at offset 0 and checks it all landed.
 fn put_at<'e>(engine: &mut Engine<'e, Heap>, target: TargetDescriptor<'e, '_>, bytes: &[u8]) {
-    let mut buf = IoBuf::new(Heap::new(bytes.len()));
+    let mut buf = IoBuf::try_heap(bytes.len()).expect("heap");
     buf.fill_from(bytes);
     let _ticket = engine.submit(SyscallOp::Write { target, buf, offset: Some(0) }).expect("submit");
     let expected = u32::try_from(bytes.len()).expect("fits u32");

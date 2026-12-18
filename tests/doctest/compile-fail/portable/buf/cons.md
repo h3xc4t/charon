@@ -3,5 +3,5 @@ use charon::buf::{Heap, IoBuf};
 
 type Twice = charon::buffer_set![Heap, Heap];
 
-let buf = IoBuf::new(Heap::new(8)).widen::<Twice, _>();
+let buf = IoBuf::try_heap(8).expect("heap").widen::<Twice, _>();
 ```

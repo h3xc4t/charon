@@ -100,7 +100,7 @@ fn only_dont_need_fails_uncertainly() {
         Advice::HugePage,
         Advice::NoHugePage,
     ] {
-        let buf = IoBuf::new(Heap::new(8));
+        let buf = IoBuf::try_heap(8).expect("heap");
         let held = Held::<Heap, Running>::submit(SyscallOp::MemAdvise { buf, advice });
         let expected = if advice == Advice::DontNeed {
             FailureEffect::Uncertain
@@ -185,7 +185,7 @@ fn unstarted_nodes_have_no_effect() {
         unstarted_outcome(Event::new(cookie, Err(fault))),
         TerminalOutcome::Failed { error: fault, effect: FailureEffect::NoEffect }
     );
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     buf.fill_from(b"styx");
     let read = SyscallOp::Read {
         target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
@@ -196,7 +196,7 @@ fn unstarted_nodes_have_no_effect() {
         panic!("a read");
     };
     assert!(buf.as_slice().is_empty(), "nothing read");
-    let mut buf = IoBuf::new(Heap::new(4));
+    let mut buf = IoBuf::try_heap(4).expect("heap");
     buf.fill_from(b"obol");
     let write = SyscallOp::Write {
         target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
