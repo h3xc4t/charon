@@ -707,7 +707,7 @@ fn copying_across_filesystems_is_positional_and_can_complete_short() {
         let path = format!("/dev/shm/charon-copy-opt-in-{}", std::process::id());
         let sink = File::options().read(true).write(true).create_new(true).open(&path).expect("create");
         std::fs::remove_file(&path).expect("unlink");
-        let before = rustix::fs::seek(&source, rustix::fs::SeekFrom::Current(0)).expect("position");
+        let before = rustix::fs::seek(&source, rustix::fs::SeekFrom::Start(3)).expect("position");
         let _ticket = engine.submit(copy(source.as_fd().into(), Some(0), sink.as_fd().into(), Some(0), 32 * 1024)).expect("copy");
         let TerminalOutcome::Completed(n) = only(engine).outcome else { panic!("copy failed") };
         assert_eq!(n, 16 * 1024);

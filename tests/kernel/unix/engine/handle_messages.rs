@@ -299,6 +299,48 @@ fn receive_adopts_rights_close_on_exec() {
     });
 }
 
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[test]
+fn waiting_pool_transfers_rights_with_the_required_cloexec_gate() {
+    use crate::net::{HandleBuf, HandleReceipt};
+    use rustix::io::{FdFlags, fcntl_getfd};
+    let config =
+        config(POOL).with_quirks(Quirks::POOL_MAY_WAIT | Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (sender, receiver) = UnixStream::pair().expect("pair");
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let _send = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: 19,
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: [OwnedFd::from(reader)].into_iter().collect(),
+            })
+            .expect("send");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        let _recv = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
+            .expect("receive");
+        let completion = only(engine);
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receipt") };
+        let Some(HandleReceipt::Message { marker: 19, mut handles }) = buf.take() else {
+            panic!("marker and descriptor")
+        };
+        let handle = handles.pop().expect("pipe");
+        assert!(fcntl_getfd(&handle).expect("flags").contains(FdFlags::CLOEXEC));
+        writer.write_all(b"x").expect("write");
+        let mut reader = std::fs::File::from(handle);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).expect("read");
+        assert_eq!(&byte, b"x");
+    })
+    .expect("engine");
+}
+
 #[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
 #[test]
 fn truncated_rights_close_every_delivered_copy() {

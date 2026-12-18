@@ -2106,11 +2106,13 @@ pub(crate) enum Readiness<'m> {
 }
 
 /// Checks that a readiness driver can run `attempt` on `fd` without
-/// blocking. An accept or connect on a blocking socket is refused
+/// blocking when `modes` is supplied by a readiness driver. An accept or
+/// connect on a blocking socket is then refused
 /// ([`ErrorKind::InvalidInput`]); on a socket a registration made
 /// non-blocking, it counts in `modes` as one more registration until the
 /// [`Hold`] is released, so letting go of the registration meanwhile
-/// cannot make the socket block under it.
+/// cannot make the socket block under it. A local waiting worker passes
+/// `None` and may block without changing the socket's mode.
 ///
 /// # Errors
 ///
@@ -2692,15 +2694,16 @@ pub(crate) fn wait_peer(
         Direction::Write => PollFlags::OUT,
     };
     loop {
-        let mut fds = [PollFd::new(&fd, events)];
-        match poll(&mut fds, None) {
-            Ok(_) => {}
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
+        // Try the syscall before waiting. A bad descriptor or socket state
+        // must report its error even when it would never become ready.
         match attempt_ready(attempt, fd, None) {
             Err(Errno::AGAIN) => {}
             other => return other.map_err(Error::from),
+        }
+        let mut fds = [PollFd::new(&fd, events)];
+        match poll(&mut fds, None) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -3558,9 +3561,9 @@ pub(crate) fn lock_file(
             lock.l_start = i64::try_from(offset).map_err(invalid)?;
             lock.l_len = i64::try_from(len.get()).map_err(invalid)?;
             // `l_pid` stays 0, as `F_OFD_SETLK` requires.
+            let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
             // SAFETY: `fd` is open for the call and `lock` is a live, fully
             // initialised `struct flock` the kernel only reads.
-            let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
             let result = unsafe { libc::fcntl(fd.as_raw_fd(), command, &raw const lock) };
             if result < 0 {
                 return Err(std::io::Error::last_os_error().into());

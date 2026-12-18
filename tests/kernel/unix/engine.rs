@@ -4644,6 +4644,33 @@ fn waiting_pool_receives_on_a_socket_when_enabled() {
     .expect("engine");
 }
 
+#[test]
+fn waiting_pool_connects_and_accepts_without_a_readiness_primary() {
+    let config = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (listener, address) = listener();
+        let client = new_socket(engine);
+        let connect = engine
+            .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
+            .expect("connect");
+        assert_eq!(engine.backend_of(connect.cookie()), Some(Backend::BlockingPool));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
+            .expect("accept");
+        let conn = created(only(engine));
+        put(&client, b"x");
+        let _recv = engine
+            .submit(SyscallOp::Recv {
+                target: conn.as_fd().into(),
+                buf: IoBuf::try_heap(1).expect("heap"),
+            })
+            .expect("receive");
+        core::assert_matches!(only(engine).done, Done::Recv(buf) if buf.as_slice() == b"x");
+    })
+    .expect("engine");
+}
+
 /// A transfer the engine cannot start comes back intact: a copy
 /// longer than either buffer, an offset past `i64::MAX`, an id no
 /// longer registered.

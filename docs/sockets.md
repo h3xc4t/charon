@@ -143,7 +143,8 @@ with `SIOCSHWTSTAMP`) are planned and need a NIC with a hardware clock.
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can
 copy internally. Backends without this opcode or a timed ring wait
-refuse the operation intact.
+refuse the operation intact unless `Quirks::COPY_ZERO_COPY_SEND` permits
+an ordinary `SendMsg`.
 
 ## 1. Socket families by operating system
 
@@ -216,7 +217,7 @@ refuse the operation intact.
   - `Socket`, `Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `Send`,
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
-    `AF_ALG`; copying fallback is a planned T1 opt-in).
+    `AF_ALG`; `Quirks::COPY_ZERO_COPY_SEND` permits an ordinary send).
   - IOCP carries addressed datagrams through `WSASendMsg` and
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. Planned:

@@ -49,7 +49,13 @@ macOS and FreeBSD.
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
-descriptors close-on-exec after `recvmsg`.
+descriptors close-on-exec after `recvmsg`. Pool descriptor receipt on
+Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
+Unix peer operations and portable timers, and sequential transfers on
+Unix peer descriptors and synchronous Windows pipes. Windows Winsock
+pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
+and retain native priority; a copying pool send also requires
+`POOL_MAY_WAIT`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
