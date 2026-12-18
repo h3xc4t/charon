@@ -778,7 +778,9 @@ it supports (`docs/sockets.md`):
   fails with `InvalidInput` and sends nothing. Other systems have no
   per-send transmit time and refuse it with `Unsupported` before
   sending. Tests: `datagram_messages::linux::transmit_time_needs_so_txtime`,
-  `datagram_messages::transmit_time_is_refused_off_linux`.
+  `datagram_messages::transmit_time_is_refused_off_linux`,
+  `datagram_messages::linux::transmit_time_is_paced_by_etf` (io_uring
+  and epoll on Linux 6.8 ARM64 via a software ETF qdisc).
   [Linux `net/core/sock.c`](https://github.com/torvalds/linux/blob/master/net/core/sock.c)
   (`__sock_cmsg_send`, `sk_getsockopt`)
 - **UDP receive timestamps:** Linux sends `SCM_TIMESTAMPNS` with the
@@ -789,9 +791,13 @@ it supports (`docs/sockets.md`):
   whose microsecond field is 8 bytes on FreeBSD and OpenBSD and 4 on
   NetBSD and macOS arm64, decoded the same way. Winsock accepts
   `SIO_TIMESTAMPING` and then reports a zero `SO_TIMESTAMP` counter for
-  every loopback datagram (Windows 11 arm64 guest), so a conversion from
-  the performance counter cannot be checked there and
-  `SocketFlags::RX_TIMESTAMP` is `Unsupported` on Windows. Tests:
+  every loopback datagram (Windows 11 arm64 guest). Its VirtIO Ethernet
+  adapter also returns `ERROR_NOT_SUPPORTED` from both interface timestamp
+  capability queries. Windows supplies QPC ticks or NIC-clock ticks, which
+  are different clock domains from the Unix realtime timestamp currently
+  exposed by Charon. The Windows receive flag remains `Unsupported`.
+  [Winsock timestamping](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-timestamping).
+  Tests:
   `message::tests::receive_timestamp_is_decoded_and_bad_times_are_malformed`,
   `datagram_messages::receive_reports_hop_limit_traffic_class_and_time_only_when_enabled`,
   `windows_tests::iocp_reports_hop_limit_and_traffic_class_when_enabled`.

@@ -58,14 +58,15 @@ datagram socket counts as UDP, the only datagram protocol both kernels
 offer in those families.
 Windows requires a registered overlapped UDP socket.
 
-`transmit_time` sets the earliest transmit time of one send as an
+`transmit_time` sets the requested transmit time of one send as an
 `SCM_TXTIME` record, on the clock the socket chose with `SO_TXTIME`
 (`LinuxSocketSetup::txtime`). Only Linux has it: other systems refuse
 it with `Unsupported` before sending, and a Linux socket without
 `SO_TXTIME` fails with `InvalidInput`, sending nothing
 ([quirks](quirks.md)). A time past `u64::MAX` nanoseconds is refused
-with `InvalidInput`. Pacing takes effect only under a qdisc that
-honours it, such as ETF.
+with `InvalidInput`. Send completion reports kernel acceptance. Pacing
+requires a qdisc that honours the timestamp. Software ETF dequeues at
+the timestamp minus its configured delta. See the [native fixture](native-kernel-verification.md#software-etf-fixture).
 
 `NetOp::lower` preserves stream byte counts and datagram boundaries in
 the engine's ordinary completions. It also accepts registered listeners
@@ -121,9 +122,10 @@ The timestamp is the kernel's software receive time since the Unix epoch
 on the realtime clock. A caller that sets the native option itself gets
 the same field. A truncated record leaves its field `None`. A time before
 the epoch, a fraction of a second or more, or a hop limit or traffic
-class above 255 makes the control `Malformed`. Windows receive
-timestamps (`SIO_TIMESTAMPING`) are planned; see
-[quirks](quirks.md#socket-families-and-privileges).
+class above 255 makes the control `Malformed`. Windows timestamp
+support remains planned. `SIO_TIMESTAMPING` delivers QPC or NIC-clock
+counters, which need a clock-aware representation and a capable adapter.
+See [quirks](quirks.md#socket-families-and-privileges).
 
 On Linux, a socket set up with `LinuxFlags::TX_TIMESTAMP` queues one
 software transmit timestamp per send on its error queue (`SO_TIMESTAMPING`

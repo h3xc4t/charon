@@ -69,7 +69,7 @@ pub enum NetOp<'e, S: KernelSource> {
         packet_info: Option<SendPacketInfo>,
         /// Socket-default segmentation or an explicit kernel offload.
         segmentation: SendSegmentation,
-        /// Earliest transmit time, as for
+        /// Requested transmit time, as for
         /// [`SyscallOp::SendMsg`].
         transmit_time: Option<core::time::Duration>,
     },

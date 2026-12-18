@@ -230,3 +230,96 @@ fn transmit_time_needs_so_txtime() {
         assert_eq!(&buf[..5], b"lethe");
     });
 }
+
+/// Schedules a datagram through a real software ETF qdisc. Its destination
+/// lives in another network namespace so the local delivery path cannot
+/// bypass the qdisc. See the native kernel verification checklist.
+#[test]
+#[ignore = "requires a disposable ETF veth pair and network namespace"]
+fn transmit_time_is_paced_by_etf() {
+    fn tai() -> Duration {
+        let now = rustix::time::clock_gettime_dynamic(rustix::time::DynamicClockId::Tai)
+            .expect("CLOCK_TAI");
+        Duration::new(
+            u64::try_from(now.tv_sec).expect("positive seconds"),
+            u32::try_from(now.tv_nsec).expect("nanoseconds"),
+        )
+    }
+
+    let namespace = std::env::var_os("CHARON_TEST_ETF_NETNS").expect("peer namespace path");
+    let namespace = std::fs::File::open(namespace).expect("network namespace");
+    let local = Ipv4Addr::new(192, 0, 2, 1);
+    let peer = Ipv4Addr::new(192, 0, 2, 2);
+
+    // A socket retains its network namespace after the creating thread exits.
+    let receiver = thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: this new thread owns the live network namespace
+            // descriptor. Only the thread's network namespace changes.
+            let result = unsafe {
+                libc::setns(std::os::fd::AsRawFd::as_raw_fd(&namespace), libc::CLONE_NEWNET)
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            UdpSocket::bind((peer, 0)).expect("peer socket")
+        })
+        .expect("peer thread")
+        .join()
+        .expect("peer socket");
+    receiver.set_read_timeout(Some(Duration::from_secs(3))).expect("receive timeout");
+    let destination = receiver.local_addr().expect("peer address");
+
+    each(MESSAGE_BACKENDS, |engine| {
+        let sender = UdpSocket::bind((local, 0)).expect("sender");
+        let config = libc::sock_txtime { clockid: libc::CLOCK_TAI, flags: 0 };
+        let len = libc::socklen_t::try_from(size_of_val(&config)).expect("option length");
+        // SAFETY: the live socket and configuration are borrowed for this call.
+        let result = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&sender),
+                libc::SOL_SOCKET,
+                libc::SO_TXTIME,
+                (&raw const config).cast(),
+                len,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+
+        let deadline = tai().checked_add(Duration::from_secs(1)).expect("future transmit time");
+        let ticket = engine
+            .submit(SyscallOp::SendMsg {
+                target: sender.as_fd().into(),
+                bufs: [filled(b"lethe")].into_iter().collect(),
+                destination: Some(destination),
+                packet_info: None,
+                segmentation: crate::net::SendSegmentation::Socket,
+                transmit_time: Some(deadline),
+            })
+            .expect("queued send");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+        assert!(tai() + Duration::from_millis(200) < deadline, "send queued before transmit time");
+
+        receiver.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(
+            receiver.recv(&mut [0]).expect_err("not yet transmitted").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        receiver.set_nonblocking(false).expect("blocking");
+        let mut bytes = [0; 8];
+        let stop = Instant::now() + Duration::from_secs(3);
+        loop {
+            let result = receiver.recv(&mut bytes);
+            if result.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+                && Instant::now() < stop
+            {
+                continue;
+            }
+            assert_eq!(result.expect("scheduled datagram"), 5);
+            break;
+        }
+        assert_eq!(&bytes[..5], b"lethe");
+        // ETF dequeues at timestamp minus delta (100 ms allows for VM scheduling jitter).
+        assert!(tai() + Duration::from_millis(110) >= deadline, "datagram transmitted early");
+    });
+}

@@ -1448,7 +1448,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
-        /// Earliest transmit time on the clock chosen by
+        /// Requested transmit time on the clock chosen by
         /// `options::linux::LinuxSocketSetup::txtime`,
         /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
         /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
@@ -1530,7 +1530,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
-        /// Earliest transmit time on the clock chosen by
+        /// Requested transmit time on the clock chosen by
         /// `options::linux::LinuxSocketSetup::txtime`,
         /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
         /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
