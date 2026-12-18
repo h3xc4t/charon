@@ -85,7 +85,10 @@ fn a_unix_stream_binds_a_path_and_connects() {
         let send = SyscallOp::Send { target: client.into(), buf: filled(b"styx") };
         assert_eq!(run(engine, send), TerminalOutcome::Completed(4));
         let _ticket = engine
-            .submit(SyscallOp::Recv { target: server.into(), buf: IoBuf::new(Heap::new(8)) })
+            .submit(SyscallOp::Recv {
+                target: server.into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+            })
             .expect("recv");
         core::assert_matches!(only(engine).done, Done::Recv(ref buf) if buf.as_slice() == b"styx");
         let shutdown =
