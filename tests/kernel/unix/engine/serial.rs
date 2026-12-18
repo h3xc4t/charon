@@ -260,9 +260,9 @@ fn transfers_complete_short_and_end_at_hangup() {
 
         drop(controller);
         match engine.submit(read_op(device.as_fd().into(), 16)) {
-            // NetBSD's kqueue may report nothing at hangup: the read waits
+            // kqueue may report nothing at hangup there: the read waits
             // until cancelled.
-            Ok(read) if cfg!(target_os = "netbsd") => {
+            Ok(read) if cfg!(any(target_os = "netbsd", target_os = "openbsd")) => {
                 let timer = engine
                     .submit(SyscallOp::Timeout { duration: Duration::from_millis(200) })
                     .expect("timer");
