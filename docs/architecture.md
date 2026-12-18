@@ -494,9 +494,13 @@ An operation graph can hand one descriptor from an open to one positional
 consumer. `OpBuilder::open_seekable` opens an existing file read-only;
 `OpBuilder::open_seekable_for` takes any `FileAccess` and `Disposition`.
 Both use cached access. `OpBuilder::read_opened` or `OpBuilder::write_opened`
-consumes the descriptor. The graph owns it through the consumer's terminal
-event, and the open completion returns the path. A failed open cancels the
-dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
+consumes the descriptor. `OpBuilder::accept_sequential` hands an accepted
+socket to `OpBuilder::recv_accepted` or `OpBuilder::send_accepted` the same
+way; Windows refuses that graph with `Unsupported`, because the accepted
+socket is not registered with the completion port. The graph owns the
+descriptor through the consumer's terminal event, and the producer's
+completion leaves its descriptor field empty. A failed or cancelled producer
+cancels the dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
 when the open completes. Descriptor edges wait for userspace completion
 before the consumer can enter a backend.
 
