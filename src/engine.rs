@@ -429,6 +429,7 @@ enum Held<S: KernelSource, P: Phase> {
     PipeDisconnect,
     LockFile,
     UnlockFile,
+    SerialControl,
     WatchVnode,
     OpenAt {
         path: KernelPath,
@@ -629,6 +630,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::PipeDisconnect { .. } => Self::PipeDisconnect,
             SyscallOp::LockFile { .. } => Self::LockFile,
             SyscallOp::UnlockFile { .. } => Self::UnlockFile,
+            SyscallOp::SerialControl { .. } => Self::SerialControl,
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
@@ -757,6 +759,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::PipeDisconnect { .. }
             | SyscallOp::LockFile { .. }
             | SyscallOp::UnlockFile { .. }
+            | SyscallOp::SerialControl { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -844,6 +847,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::PipeDisconnect => Held::PipeDisconnect,
             Self::LockFile => Held::LockFile,
             Self::UnlockFile => Held::UnlockFile,
+            Self::SerialControl => Held::SerialControl,
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
@@ -967,6 +971,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PipeDisconnect
             | Self::LockFile
             | Self::UnlockFile
+            | Self::SerialControl
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1046,6 +1051,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::PipeDisconnect => SyscallOpKind::PipeDisconnect,
             Self::LockFile => SyscallOpKind::LockFile,
             Self::UnlockFile => SyscallOpKind::UnlockFile,
+            Self::SerialControl => SyscallOpKind::SerialControl,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
@@ -1144,6 +1150,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PipeDisconnect
             | Self::LockFile
             | Self::UnlockFile
+            | Self::SerialControl
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1250,6 +1257,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PipeDisconnect
             | Self::LockFile
             | Self::UnlockFile
+            | Self::SerialControl
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1361,6 +1369,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PipeDisconnect
             | Self::LockFile
             | Self::UnlockFile
+            | Self::SerialControl
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1504,6 +1513,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::PipeDisconnect => Done::PipeDisconnect,
             Self::LockFile => Done::LockFile,
             Self::UnlockFile => Done::UnlockFile,
+            Self::SerialControl => Done::SerialControl,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
@@ -1999,6 +2009,7 @@ impl Expect {
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2505,6 +2516,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::PipeDisconnect { .. } => Done::PipeDisconnect,
         SyscallOp::LockFile { .. } => Done::LockFile,
         SyscallOp::UnlockFile { .. } => Done::UnlockFile,
+        SyscallOp::SerialControl { .. } => Done::SerialControl,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
@@ -8087,6 +8099,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::PipeDisconnect
             | Done::LockFile
             | Done::UnlockFile
+            | Done::SerialControl
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -8869,6 +8882,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::PipeDisconnect { target }
         | Request::LockFile { target, .. }
         | Request::UnlockFile { target, .. }
+        | Request::SerialControl { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
@@ -9078,6 +9092,9 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::UnlockFile { target, range } => {
             Request::UnlockFile { target: resolve(files, target)?, range }
+        }
+        SyscallOp::SerialControl { target, control } => {
+            Request::SerialControl { target: resolve(files, target)?, control }
         }
         SyscallOp::WatchVnode { target, events } => {
             if events.is_empty() {
@@ -10367,6 +10384,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::PipeDisconnect { .. }
             | SyscallOp::LockFile { .. }
             | SyscallOp::UnlockFile { .. }
+            | SyscallOp::SerialControl { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }

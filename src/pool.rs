@@ -977,6 +977,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return None,
     };
@@ -1642,6 +1643,7 @@ impl Driver for Pool {
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
@@ -1754,6 +1756,7 @@ impl Driver for Pool {
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }

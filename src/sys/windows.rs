@@ -1319,6 +1319,7 @@ pub(crate) fn perform_blocking(
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
         | Request::Statx { .. }

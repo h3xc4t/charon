@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
-| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes, terminals and all socket families; terminal output drain and modem-line waits) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -686,6 +686,47 @@ granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
 io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
+
+### Serial devices
+
+`SerialControl` acts on terminal devices: UARTs, USB serial adapters and
+pseudoterminals. Open a device with `O_NOCTTY | O_NONBLOCK`, so the open
+neither takes the controlling terminal nor waits for carrier. Drivers
+differ in what they accept and apply. A Linux pseudoterminal ignores the
+character size and parity, and a FreeBSD one keeps 115200 for faster
+rates, while `tcsetattr` reports success; `Configure` catches both by
+reading the settings back and restores the previous ones.
+
+| Behaviour | Linux 6.8 | macOS 27.3 | FreeBSD 15.2 | NetBSD 11.1 | OpenBSD 8.0 | DragonFly 6.4 | illumos |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Pseudoterminal applies `CS5` and parity | no | yes | yes | yes | yes | yes | yes |
+| Pseudoterminal applies rates above 115200 | yes | yes | no | yes | yes | yes | yes |
+| `TIOCEXCL` refuses later opens (`EBUSY`) | yes | accepted, not enforced | yes | yes | yes | yes | refused (`EINVAL`) |
+| Device read after the controller closes | 0 (end of file) | 0 | 0; kqueue refuses to register it (`ENXIO`), so `Read` is refused at submission | 0 | 0 | 0 | 0 |
+| Device write after the controller closes | `EIO` | `EIO` | `ENXIO` | `EIO` | `EIO` | `EIO` | `EIO` |
+| Controller read after the device closes | `EIO` | 0 | 0 | 0 | 0 | 0 | `EAGAIN`, no hangup |
+| Device write buffer before `EAGAIN` | 11776 bytes | 1024 | 1984 | 1024 | 8192 | 2100 | 16384 |
+
+A write larger than the line's buffer completes short. kqueue caps a
+write to a blocking descriptor at the space `EVFILT_WRITE` reports, and
+macOS reports none for a pseudoterminal controller, so such writes move a
+byte at a time; open the controller non-blocking to avoid it. The
+superuser can still open an exclusive device. Settings stay after the
+last close as the driver keeps them; charon does not restore them.
+
+`Configure` and `Discard` never wait. Output drain (`tcdrain`,
+`TCSADRAIN`) and modem-line waits (`TIOCMIWAIT`) wait on the line and
+belong to the planned opt-in for operations that wait on another party in
+[opt-ins](#opt-ins). Break, parity and framing errors arrive in-band on
+Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
+planned with a physical fixture. Windows communication ports
+(`SetCommState`, `WaitCommEvent`) are planned; the local Windows 11 arm64
+guest binds its PL011 UART as a SerCx2 controller without a
+communication port. Native tests cover configuration, rollback,
+discarding, exclusive access, transfers, short writes, hangup, stale ids
+and refusals on pseudoterminals.
+[POSIX `tcsetattr`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tcsetattr.html) ·
+[Linux `tty_ioctl(4)`](https://man7.org/linux/man-pages/man4/tty_ioctl.4.html).
 
 ### Socket families and privileges
 

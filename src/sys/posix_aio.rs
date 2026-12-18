@@ -600,6 +600,7 @@ impl DriverTrait for Driver<'_> {
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         let Some(file) = target.registered else {
