@@ -2829,7 +2829,9 @@ fn pool_cancellation_races_workers() {
 }
 
 /// A close the pool withdrew before running hands the descriptor back,
-/// still open; one that ran closed it.
+/// still open; one that ran closed it. Whether a cancel beats the worker is
+/// timing, so rounds continue until one has, as a loaded host can let the
+/// worker win every race of the first ten.
 #[test]
 fn a_cancelled_close_hands_the_descriptor_back() {
     for backends in [READINESS, POOL] {
@@ -2837,7 +2839,11 @@ fn a_cancelled_close_hands_the_descriptor_back() {
         Engine::<Heap>::scope(&PCB, &config, |engine| {
             let file = scratch_file();
             let mut returned = 0;
-            for _ in 0..10 {
+            for round in 0.. {
+                if returned > 0 && round >= 10 {
+                    break;
+                }
+                assert!(round < 200, "the worker started every close before its cancel");
                 // Duplicated first, so each cancel follows its submit
                 // more closely than the worker can wake up.
                 let descriptors: Vec<_> =
@@ -2860,7 +2866,6 @@ fn a_cancelled_close_hands_the_descriptor_back() {
                     }
                 }
             }
-            assert!(returned > 0, "the worker started every close before its cancel");
         })
         .expect("engine");
     }

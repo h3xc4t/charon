@@ -208,18 +208,18 @@ summary checklist in the PR body to record sign-off.
   ten. A C reproducer of `MAP_FIXED` replacement over a shared file
   mapping, with mapped I/O and concurrent mappings or fixed replacements
   on other threads, did not fail in 50,000 rounds, and no failure
-  occurred in 30 runs under `ktrace`. Reproduce
-  `a_cancelled_close_hands_the_descriptor_back`: it failed once in a full
-  debug run at `0bf7fb4`, and in none of 25 earlier runs or 20 isolated
-  runs each at `0bf7fb4` and `015717f`.
+  occurred in 30 runs under `ktrace`.
   Repeat at the MSRV once DragonFly packages it.
-- [ ] Pin kqueue vnode behaviour on DragonFly 6.4.2 (HAMMER2) and add the
-  quirk. At `015717f` (main) and `0bf7fb4`, `vnode::each_change_reports_its_event`
-  sees `WRITE | EXTEND`, not `ATTRIB`, when `set_len` grows the file;
-  unlinking one of two names ends no watch, so the test waits forever;
-  and `vnode::refusals_return_the_watch_intact` gets `Unsupported`, not
-  `InvalidInput`, for a pipe. The rest of the suite passes in both
-  profiles (427 library tests).
+- [x] Find why `a_cancelled_close_hands_the_descriptor_back` fails under the
+  parallel suite. The single pool worker took every close before its
+  cancel in all ten rounds, which is timing, not a lost cancel: it passed
+  20 of 20 isolated runs. The test now continues rounds until one close
+  is withdrawn.
+- [x] Pin kqueue vnode behaviour on DragonFly 6.4.2 (HAMMER2) and record it in
+  [vnode watches](quirks.md#vnode-watches): truncation reports `WRITE`,
+  unlinking a name that is not the last reports nothing, and a pipe is
+  refused with `EOPNOTSUPP`. A C probe confirmed each against FreeBSD 15.2
+  UFS, and the vnode tests pass on both.
 
 ## illumos
 

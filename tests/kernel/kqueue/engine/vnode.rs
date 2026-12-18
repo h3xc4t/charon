@@ -43,7 +43,22 @@ fn quiet(engine: &mut Engine<'_, Heap>, ms: u64) {
     assert_eq!(only(engine).cookie, timer.cookie(), "no watch ended");
 }
 
-/// Each change ends the watch with the expected events. The filesystem
+/// A truncation in either direction: an attribute change, except on
+/// DragonFly's HAMMER2, which reports a write (and `EXTEND` on growth).
+const TRUNCATE: VnodeEvents =
+    if cfg!(target_os = "dragonfly") { VnodeEvents::WRITE } else { VnodeEvents::ATTRIB };
+
+/// Removing one of two names: a delete, though the file keeps a name.
+/// DragonFly's HAMMER2 reports nothing.
+const UNLINK_ONE: Option<VnodeEvents> =
+    if cfg!(target_os = "dragonfly") { None } else { Some(VnodeEvents::DELETE) };
+
+/// A pipe has no vnode: `EINVAL`, but `EOPNOTSUPP` on DragonFly.
+const NO_VNODE: ErrorKind =
+    if cfg!(target_os = "dragonfly") { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
+
+/// Each change ends the watch with the expected events, or, where the
+/// kernel reports nothing, leaves it armed until canceled. The filesystem
 /// can add flags, such as APFS reporting LINK when a name is removed.
 #[test]
 fn each_change_reports_its_event() {
@@ -52,27 +67,31 @@ fn each_change_reports_its_event() {
         let scratch = Scratch::new("vnode");
         let file = file_in(&scratch);
         let (a, b, c) = (scratch.path.join("a"), scratch.path.join("b"), scratch.path.join("c"));
-        let changes: [(&dyn Fn(), VnodeEvents); 7] = [
+        let changes: [(&dyn Fn(), Option<VnodeEvents>); 7] = [
             (
                 &|| (&file).write_all(b"x").expect("append"),
-                VnodeEvents::WRITE | VnodeEvents::EXTEND,
+                Some(VnodeEvents::WRITE | VnodeEvents::EXTEND),
             ),
             (
                 &|| std::os::unix::fs::FileExt::write_all_at(&file, b"y", 0).expect("overwrite"),
-                VnodeEvents::WRITE,
+                Some(VnodeEvents::WRITE),
             ),
-            // A truncation in either direction is an attribute change.
-            (&|| file.set_len(100).expect("grow"), VnodeEvents::ATTRIB),
-            (&|| chmod(&file, 0o600), VnodeEvents::ATTRIB),
-            (&|| std::fs::hard_link(&a, &c).expect("link"), VnodeEvents::LINK),
-            // Removing one of two names deletes, though the file keeps a name.
-            (&|| std::fs::remove_file(&c).expect("unlink"), VnodeEvents::DELETE),
-            (&|| std::fs::rename(&a, &b).expect("rename"), VnodeEvents::RENAME),
+            (&|| file.set_len(100).expect("grow"), Some(TRUNCATE)),
+            (&|| chmod(&file, 0o600), Some(VnodeEvents::ATTRIB)),
+            (&|| std::fs::hard_link(&a, &c).expect("link"), Some(VnodeEvents::LINK)),
+            (&|| std::fs::remove_file(&c).expect("unlink"), UNLINK_ONE),
+            (&|| std::fs::rename(&a, &b).expect("rename"), Some(VnodeEvents::RENAME)),
         ];
         for (change, expected) in changes {
             let ticket =
                 engine.submit(watch(file.as_fd().into(), VnodeEvents::all())).expect("watch");
             change();
+            let Some(expected) = expected else {
+                quiet(engine, 100);
+                let _canceling = engine.cancel(ticket);
+                assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                continue;
+            };
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
             let events = seen(&done);
@@ -226,7 +245,7 @@ fn refusals_return_the_watch_intact() {
         let (reader, _writer) = rustix::pipe::pipe().expect("pipe");
         let rejected =
             engine.submit(watch(reader.as_fd().into(), VnodeEvents::all())).expect_err("pipe");
-        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput, "EINVAL");
+        assert_eq!(rejected.error.kind(), NO_VNODE);
         core::assert_matches!(rejected.op, SyscallOp::WatchVnode { .. });
         assert!(engine.reap().is_none());
     });
