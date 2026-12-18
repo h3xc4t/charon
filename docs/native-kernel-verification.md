@@ -49,6 +49,15 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [x] Verify `vm::sparse::CpuMemory` on Linux ARM64 in debug and release:
+  sparse file blocks, overlap, visibility, partial reads, failed flush or
+  replacement, cancellation and retention of uncertain addresses at teardown.
+- [ ] Repeat `cargo test --lib sparse` in debug and release on a Linux
+  x86_64 workstation.
+- [ ] Verify hardware sparse bindings on a GPU with native bind, flush and
+  invalidate operations. Verify DMA visibility and ownership, cancellation
+  after submission, partial changes and quiescent teardown before exposing
+  the hardware route (#42).
 - [ ] Workstation and hosted x64/arm64. Run debug and release with io_uring,
   epoll and pool-only. Verify the selected backend, cancellation, teardown
   and resource limits. Run limit tests as an unprivileged user. On a
