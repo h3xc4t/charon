@@ -6,7 +6,7 @@ static PCB: ProcessControlBlock = ProcessControlBlock::new();
 let config = Config::default();
 let (reader, _writer) = std::io::pipe().unwrap();
 Engine::<Heap>::scope(&PCB, &config, |outer| {
-    let buf = IoBuf::new(Heap::new(8));
+    let buf = IoBuf::try_heap(8).expect("heap");
     let read = SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None };
     let ticket = outer.submit(read).unwrap();
     Engine::<Heap>::scope(&PCB, &config, |inner| {

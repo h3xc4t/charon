@@ -1,13 +1,17 @@
 use super::*;
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one scenario: each send kind against the same pair")]
 fn sockets_send_and_receive() {
     each(&POLLERS, |engine| {
         let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         // Waiting for data first exercises readiness, not just a
         // transfer that can happen at once.
         let recv = engine
-            .submit(SyscallOp::Recv { target: right.as_fd().into(), buf: IoBuf::new(Heap::new(8)) })
+            .submit(SyscallOp::Recv {
+                target: right.as_fd().into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+            })
             .expect("submit");
         let send = engine
             .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"styx") })
@@ -98,7 +102,10 @@ fn sockets_send_and_receive() {
         // A closed peer ends a stream with zero bytes.
         drop(left);
         let _ticket = engine
-            .submit(SyscallOp::Recv { target: right.as_fd().into(), buf: IoBuf::new(Heap::new(8)) })
+            .submit(SyscallOp::Recv {
+                target: right.as_fd().into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+            })
             .expect("submit");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
     });
@@ -144,7 +151,7 @@ fn sockets_connect_accept_send_and_shut_down() {
             let _recv = engine
                 .submit(SyscallOp::Recv {
                     target: server.as_fd().into(),
-                    buf: IoBuf::new(Heap::new(8)),
+                    buf: IoBuf::try_heap(8).expect("heap"),
                 })
                 .expect("recv");
             let Done::Recv(buf) = only(engine).done else { panic!("not a receive") };
@@ -169,7 +176,7 @@ fn transfer_between_a_buffer_and_a_stream() {
             let done =
                 transfer(engine, Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(from), 16);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            let into = Endpoint::Buffer(IoBuf::new(Heap::new(16)));
+            let into = Endpoint::Buffer(IoBuf::try_heap(16).expect("heap"));
             let done = transfer(engine, Endpoint::Sequential(to), into, 16);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
             assert_eq!(transferred_bytes(done.done), b"obol");

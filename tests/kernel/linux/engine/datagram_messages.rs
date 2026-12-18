@@ -12,7 +12,7 @@ fn ring_retains_the_verified_socket_until_receive_completion() {
         let _ticket = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
                 control: ReceiveControl::PacketInfo,
             })
             .expect("submit");

@@ -29,7 +29,7 @@ fn wait_returns_when_woken_from_another_thread() {
 /// other.
 #[test]
 fn a_full_process_queue_retries_on_local_workers() {
-    use crate::buf::{Heap, IoBuf};
+    use crate::buf::IoBuf;
     use arbitrary_int::u24;
     let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
     let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
@@ -38,9 +38,9 @@ fn a_full_process_queue_retries_on_local_workers() {
     // No shared worker runs yet: the test holds the queue's receiver.
     let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
     *process.running.get_mut().expect("unpoisoned") = Some(Running { jobs, threads: Vec::new() });
-    let mut from = IoBuf::new(Heap::new(4));
+    let mut from = IoBuf::try_heap(4).expect("heap");
     from.fill_from(b"styx");
-    let to = IoBuf::new(Heap::new(4));
+    let to = IoBuf::try_heap(4).expect("heap");
     let copy = || Work::MemCopy(cpu::MemCopy::new(&from, &to, 4).expect("valid"));
     thread::scope(|scope| {
         let mut pool =

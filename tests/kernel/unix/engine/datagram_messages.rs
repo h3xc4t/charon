@@ -207,7 +207,7 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::new(Heap::new(1)), IoBuf::new(Heap::new(2))]
+                    bufs: [IoBuf::try_heap(1).expect("heap"), IoBuf::try_heap(2).expect("heap")]
                         .into_iter()
                         .collect(),
                     control: ReceiveControl::PacketInfo,
@@ -262,7 +262,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
                     control: mode,
                 })
                 .expect("receive");
@@ -309,7 +309,7 @@ fn coalesced_receive_splits_back_into_the_sent_datagrams() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::new(Heap::new(4096))].into_iter().collect(),
+                    bufs: [IoBuf::try_heap(4096).expect("heap")].into_iter().collect(),
                     control: ReceiveControl::Ignore,
                 })
                 .expect("receive");
@@ -372,7 +372,7 @@ fn truncated_coalesced_receive_cuts_the_last_datagram_and_drops_the_rest() {
         let _ticket = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::new(Heap::new(150))].into_iter().collect(),
+                bufs: [IoBuf::try_heap(150).expect("heap")].into_iter().collect(),
                 control: ReceiveControl::Ignore,
             })
             .expect("receive");
@@ -402,7 +402,7 @@ fn canceling_a_pending_message_returns_empty_receive_buffers() {
         let pending = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
                 control: ReceiveControl::PacketInfo,
             })
             .expect("submit");
@@ -462,7 +462,7 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
                 control: ReceiveControl::PacketInfo,
             })
             .expect_err("ordinary receive must refuse this socket");
@@ -588,7 +588,7 @@ fn offloaded_send_beyond_the_segment_limit_sends_nothing() {
         let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
         receiver.set_nonblocking(true).expect("nonblocking");
-        let mut payload = IoBuf::new(Heap::new(1024));
+        let mut payload = IoBuf::try_heap(1024).expect("heap");
         payload.fill_from(&[7; 1024]);
         let _ticket = engine
             .submit(SyscallOp::SendMsg {

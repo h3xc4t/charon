@@ -255,7 +255,12 @@ through the buffer return `capacity`). `Heap` backs allocations with a raw `NonN
 length (never `Box`, keeping kernel pointers valid across moves), offers fallible uninitialised
 and zero-initialised constructors (`try_new`, `try_zeroed`, `try_aligned`,
 `try_aligned_zeroed`, and matching `IoBuf::try_heap*` helpers) plus in-place
-`zero_init` / `zero_fill`, and starts uninitialised by default. `KernelSource`
+`zero_init` / `zero_fill`, and starts uninitialised by default. Create
+buffers with the fallible constructors, which return `OutOfMemory` or
+`InvalidInput`; the infallible `Heap::new` and `Heap::zeroed` abort on
+allocation failure and stay only for callers that accept that. Clippy
+(`disallowed-methods` in `clippy.toml`) bans them inside the crate,
+tests and examples included. `KernelSource`
 provides a kernel address and protection. `HandleSource` names an object range
 by descriptor. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to
@@ -474,9 +479,14 @@ transfer. The core's `adapter->timeout` bounds only retries after
 driver bounds its own transfer. Both waits end when the hardware answers
 or the driver gives up, so it is terminating work (P8). A running transaction cannot be cancelled. A read's byte or word is
 the outcome's count. A failed transaction may have reached the device, so
-its effect is uncertain. Combined messages (`I2C_RDWR`), SMBus block
-transfers and packet error checking are planned
-([I²C transactions](roadmap/i2c.md)).
+its effect is uncertain. Planned: combined messages (`I2C_RDWR`) with
+explicit repeated starts, validated 7- and 10-bit addresses
+(`I2C_FUNC_10BIT_ADDR`) and reported partial completion; SMBus block and
+I²C-block transfers; packet error checking (`I2C_PEC`); and the FreeBSD
+`iic(4)` `I2CRDWR` route. Each is probed separately and needs an adapter
+with `I2C_FUNC_I2C` and a controlled device to observe NACK, arbitration
+loss, timeouts and adapter removal; the local `i2c-stub` reports SMBus
+functions only.
 
 ## Graphs and streams
 

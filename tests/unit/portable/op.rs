@@ -47,7 +47,7 @@ fn rebranding_refuses_what_names_an_engine() {
     let refused: [Op<'_>; 4] = [
         SyscallOp::Read {
             target: TargetDescriptor::Registered(id),
-            buf: IoBuf::new(Heap::new(8)),
+            buf: IoBuf::try_heap(8).expect("heap"),
             offset: None,
         },
         SyscallOp::Tee {
@@ -68,7 +68,10 @@ fn rebranding_refuses_what_names_an_engine() {
     }
     let moved: [Op<'_>; 2] = [
         SyscallOp::Timeout { duration: Duration::from_secs(1) },
-        SyscallOp::MemAdvise { buf: IoBuf::new(Heap::new(8)), advice: super::Advice::WillNeed },
+        SyscallOp::MemAdvise {
+            buf: IoBuf::try_heap(8).expect("heap"),
+            advice: super::Advice::WillNeed,
+        },
     ];
     for op in moved {
         let kind = op.kind();

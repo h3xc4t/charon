@@ -81,7 +81,7 @@ fn awaits_a_round_trip() {
         let (reader, writer) = std::io::pipe().expect("pipe");
         let received = driver
             .block_on(async {
-                let mut buf = IoBuf::new(Heap::new(16));
+                let mut buf = IoBuf::try_heap(16).expect("heap");
                 buf.fill_from(b"styx");
                 let write = driver
                     .submit(SyscallOp::Write { target: writer.as_fd().into(), buf, offset: None })
@@ -112,7 +112,7 @@ fn dropping_a_future_cancels_but_keeps_the_buffer_until_the_backend_is_done() {
         let read = driver
             .submit(SyscallOp::Read {
                 target: reader.as_fd().into(),
-                buf: IoBuf::new(Heap::new(4096)),
+                buf: IoBuf::try_heap(4096).expect("heap"),
                 offset: None,
             })
             .expect("submit");
@@ -197,7 +197,7 @@ fn readiness_delivers_a_native_pipe_completion() {
         let read = driver
             .submit(SyscallOp::Read {
                 target: reader.as_fd().into(),
-                buf: IoBuf::new(Heap::new(16)),
+                buf: IoBuf::try_heap(16).expect("heap"),
                 offset: None,
             })
             .expect("submit");

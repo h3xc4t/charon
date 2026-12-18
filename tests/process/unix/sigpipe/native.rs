@@ -65,7 +65,7 @@ fn send_with_default_signal_disposition(engine: &mut Engine<'_, Heap>) {
     #[cfg(target_os = "macos")]
     assert!(!rustix::net::sockopt::socket_nosigpipe(&sender).expect("default socket option"));
     let send = || {
-        let mut buf = IoBuf::new(Heap::new(4));
+        let mut buf = IoBuf::try_heap(4).expect("heap");
         buf.fill_from(b"styx");
         SyscallOp::Send { target: sender.as_fd().into(), buf }
     };

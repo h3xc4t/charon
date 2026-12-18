@@ -24,7 +24,7 @@ fn uring_commands_reach_the_driver() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(4));
         core::assert_matches!(done.done, Done::RawUringCmd(Some(ref buf)) if buf.as_slice() == b"obol");
         // An uninitialised tail would reach the driver: refused intact.
-        let mut partial = IoBuf::new(Heap::new(8));
+        let mut partial = IoBuf::try_heap(8).expect("heap");
         partial.fill_from(b"obol");
         // SAFETY: as above.
         let cmd = unsafe { hazmat::uring_cmd(SIOCINQ, [0; 16]) };

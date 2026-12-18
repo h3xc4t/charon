@@ -74,7 +74,7 @@ fn control<'e, 'fd>(
     code: u32,
     capacity: usize,
 ) -> SyscallOp<'e, 'fd, Heap> {
-    let mut out = IoBuf::new(Heap::new(capacity));
+    let mut out = IoBuf::try_heap(capacity).expect("heap");
     out.fill_from(&vec![0xa5; capacity]);
     // SAFETY: the fixtures use local filesystem handles with no outside users.
     unsafe { hazmat::device_io_control(target, code, out) }
