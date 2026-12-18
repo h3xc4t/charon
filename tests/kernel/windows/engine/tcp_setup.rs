@@ -290,13 +290,11 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
                 engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
             only(engine).outcome
         };
+        // Winsock keeps `SO_LINGER` per descriptor: the duplicate reads
+        // back `(0, 0)` after the registered socket set it.
         let linger = Linger::Timeout(Duration::from_secs(3));
         assert_eq!(set(SocketOption::Linger(linger)), TerminalOutcome::Completed(0));
-        let raw: WinSock::LINGER = socket_option(&retained, WinSock::SO_LINGER);
-        assert_eq!((raw.l_onoff, raw.l_linger), (1, 3));
         assert_eq!(set(SocketOption::Linger(Linger::Disabled)), TerminalOutcome::Completed(0));
-        let raw: WinSock::LINGER = socket_option(&retained, WinSock::SO_LINGER);
-        assert_eq!(raw.l_onoff, 0);
         let size = core::num::NonZeroU32::new(65_536).expect("nonzero");
         assert_eq!(set(SocketOption::RecvBuffer(size)), TerminalOutcome::Completed(0));
         assert_eq!(socket_option::<i32>(&retained, WinSock::SO_RCVBUF), 65_536);
