@@ -490,11 +490,13 @@ properties for copy/splice fusion and compatible vectored chains. Map fused
 byte counts and outcomes back to each original node. Preserve Inline priority
 and split io_uring links at the supported chain length.
 
-An operation graph can hand one descriptor from `OpBuilder::open_seekable`
-to `OpBuilder::read_opened`. The open uses read-only cached access. The
-graph owns the descriptor through the read's terminal event, and the open
-completion returns the path. A failed open cancels the dependent read and
-returns its buffer. If the reader ends before the open, close the descriptor
+An operation graph can hand one descriptor from an open to one positional
+consumer. `OpBuilder::open_seekable` opens an existing file read-only;
+`OpBuilder::open_seekable_for` takes any `FileAccess` and `Disposition`.
+Both use cached access. `OpBuilder::read_opened` or `OpBuilder::write_opened`
+consumes the descriptor. The graph owns it through the consumer's terminal
+event, and the open completion returns the path. A failed open cancels the
+dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
 when the open completes. Descriptor edges wait for userspace completion
 before the consumer can enter a backend.
 

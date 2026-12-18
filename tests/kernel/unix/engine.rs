@@ -2376,6 +2376,60 @@ fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
     });
 }
 
+/// A write-capable open hands its descriptor to a positional write. An
+/// open that fails cancels the write and returns its bytes unsent.
+#[test]
+fn graph_descriptor_creates_and_writes_at_an_explicit_offset() {
+    use crate::op::{Disposition, FileAccess, FileOffset};
+    use crate::resource::Directory;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("graph-open-write");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let offset = FileOffset::new(2).expect("offset");
+        for first in [true, false] {
+            let graph = OpGraph::build(|build| {
+                let file = build
+                    .open_seekable_for(
+                        Some(dir.into()),
+                        path("out"),
+                        FileAccess::Write,
+                        Disposition::CreateNew,
+                        &[],
+                    )
+                    .expect("open node");
+                build.write_opened(file, offset, filled(b"graph"), &[]).expect("write node");
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let opened = only(engine);
+            assert_eq!(opened.cookie, tickets[0].cookie());
+            let written = only(engine);
+            assert_eq!(written.cookie, tickets[1].cookie());
+            if first {
+                assert_eq!(opened.outcome, TerminalOutcome::Completed(0));
+                core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
+                assert_eq!(written.outcome, TerminalOutcome::Completed(5));
+                let data = std::fs::read(scratch.path.join("out")).expect("read back");
+                assert_eq!(data, b"\0\0graph");
+            } else {
+                // A creating open reports `Uncertain` on failure.
+                core::assert_matches!(
+                    opened.outcome,
+                    TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::AlreadyExists
+                );
+                assert_eq!(written.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                core::assert_matches!(written.done, Done::Write(buf) if buf.as_slice() == b"graph");
+            }
+            assert!(engine.graphs.is_empty());
+        }
+        assert!(engine.reap().is_none());
+    });
+}
+
 /// An invalid graph gives all operands back. An accepted graph whose open
 /// fails cancels the dependent read and returns its buffer without writes.
 #[test]

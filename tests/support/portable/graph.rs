@@ -52,7 +52,7 @@ impl<S: KernelSource> OpGraph<'_, S> {
                 GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => mark(node, node),
                 #[cfg(feature = "crypto")]
                 GraphOp::TlsDecrypt { source, .. } => mark(usize::from(*source), node),
-                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } => {}
+                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } | GraphOp::WriteOpened { .. } => {}
             }
         }
         holders
