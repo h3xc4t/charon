@@ -389,6 +389,18 @@ impl UnixAddress {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 
+    /// The `SOCKADDR_UN` Winsock takes: the path, NUL-terminated (the
+    /// path was checked to leave room for the NUL and hold none).
+    #[cfg(windows)]
+    pub(crate) fn to_windows(self) -> windows_sys::Win32::Networking::WinSock::SOCKADDR_UN {
+        use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCKADDR_UN};
+        let mut raw = SOCKADDR_UN { sun_family: AF_UNIX, sun_path: [0; 108] };
+        for (slot, &byte) in raw.sun_path.iter_mut().zip(self.name()) {
+            *slot = i8::from_ne_bytes([byte]);
+        }
+        raw
+    }
+
     /// The `sockaddr_un` rustix passes to the kernel. Cannot fail for an
     /// address built by [`path`](Self::path) or `abstract_name`, which
     /// validated the same bytes.

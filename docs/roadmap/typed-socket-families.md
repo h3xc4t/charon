@@ -5,7 +5,7 @@ Start with Unix-domain stream and datagram sockets. Use their typed address and 
 ## Implementation and acceptance
 
 - [x] Unix-domain stream and datagram sockets: `SocketDomain::Unix`, `net::SocketAddress` and `net::UnixAddress` (paths everywhere, abstract names on Linux and Android). `sun_path` bounds are checked when the address is built. A connect to a path needs `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, T1, P6); abstract names connect without it. DNS takes the IP-only `IpFamily`. Windows `AF_UNIX` stream transport is shipped for cross-process handle transfer (`SendHandles`/`RecvHandles`). Tests: `src/net.rs`, `engine::unix_tests::unix_domain`.
-- [ ] Define sealed family, type and protocol combinations once a family restricts its types or protocols; every shipped pair is valid today. General Windows `AF_UNIX` stream socket creation/accept/connect remains open beyond handle transfer.
+- [ ] Define sealed family, type and protocol combinations once a family restricts its types or protocols; Windows restricts `Unix` to streams, refusing a `Unix` datagram socket at run time.
 - [ ] After Unix-domain coverage, stage platform families from the [socket catalogue](../sockets.md), one slice per group below. Each slice adds the family's typed address, its valid types and protocols, capability probes and intact refusal where the target lacks it. AF_XDP ring execution has its own plan.
   - [ ] VM sockets: `AF_VSOCK` (Linux, macOS, FreeBSD guest) and Windows `AF_HYPERV`. Settle whether one portable address covers both.
   - [ ] Netlink and route: Linux `AF_NETLINK` (raw and datagram) and BSD and macOS `AF_ROUTE` (raw).

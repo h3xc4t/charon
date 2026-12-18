@@ -47,7 +47,7 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD.
 
-The `Connect` T1 on io_uring, epoll and kqueue is Q12 and covers only a
+The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
 descriptors close-on-exec after `recvmsg`.
@@ -127,8 +127,8 @@ operation's admission and routing as shown in the matrix.
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | N | R T1? |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
+| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | N T1 | R T1? |
+| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `SendMsg` | – | – | N | N | – | – | N | N | – | – | N | – |

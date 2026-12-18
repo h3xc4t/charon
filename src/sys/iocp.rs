@@ -1065,7 +1065,7 @@ impl<'env> Driver<'env> {
         }) else {
             return Err(Start::Declined);
         };
-        let Some(domain) = super::windows::ip_stream_domain(target.descriptor) else {
+        let Some(domain) = super::windows::stream_domain(target.descriptor) else {
             return Err(Start::Declined);
         };
         let index = usize_from(cookie.slot().value());
@@ -1151,18 +1151,22 @@ impl<'env> Driver<'env> {
             Ok(found) => found,
             Err(start) => return start,
         };
+        let wildcard = match domain {
+            crate::op::SocketDomain::Ipv4 => SocketAddr::from(([0; 4], 0)),
+            crate::op::SocketDomain::Ipv6 => SocketAddr::from(([0_u16; 8], 0)),
+            // An IP address cannot name a Unix-domain peer.
+            crate::op::SocketDomain::Unix => {
+                return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+            }
+        };
         if !self.reserve_socket_call(cookie, socket, SocketCall::Connect) {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        if !super::windows::is_bound(target.descriptor) {
-            let wildcard = match domain {
-                crate::op::SocketDomain::Ipv4 => SocketAddr::from(([0; 4], 0)),
-                crate::op::SocketDomain::Ipv6 => SocketAddr::from(([0_u16; 8], 0)),
-            };
-            if let Err(error) = super::windows::bind(target.descriptor, wildcard) {
-                self.fail_socket_call(cookie, error);
-                return Start::Accepted;
-            }
+        if !super::windows::is_bound(target.descriptor)
+            && let Err(error) = super::windows::bind(target.descriptor, wildcard)
+        {
+            self.fail_socket_call(cookie, error);
+            return Start::Accepted;
         }
         // SAFETY: the slot's entry is not in use and lies inside the array.
         unsafe { entry.write(OVERLAPPED::default()) };
@@ -1173,6 +1177,32 @@ impl<'env> Driver<'env> {
         if let Err(error) = started {
             self.fail_socket_call(cookie, error);
         }
+        Start::Accepted
+    }
+
+    /// A blocking Unix-domain connect, during `submit`: the engine admits
+    /// a path connect only under
+    /// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK),
+    /// and Windows has no abstract names.
+    fn connect_unix(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        address: &crate::net::UnixAddress,
+    ) -> Start {
+        if target
+            .registered
+            .is_none_or(|registered| registered.attachment != Attachment::Associated)
+            || super::windows::stream_domain(target.descriptor)
+                != Some(crate::op::SocketDomain::Unix)
+        {
+            return Start::Declined;
+        }
+        if address.is_abstract() {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        }
+        let result = super::windows::connect_unix(target.descriptor, address);
+        self.ready.push_back(Event::new(cookie, result.map(|()| 0)));
         Start::Accepted
     }
 
@@ -1411,14 +1441,16 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// `shutdown` on a registered IP stream socket, which never waits.
+    /// `shutdown` on a registered IP or Unix-domain stream socket, which
+    /// never waits.
     fn shutdown(
         &mut self,
         cookie: CompletionCookie,
         target: super::Target<'_>,
         how: std::net::Shutdown,
     ) -> Start {
-        if target.registered.is_none() || !super::windows::ip_stream(target.descriptor) {
+        if target.registered.is_none() || super::windows::stream_domain(target.descriptor).is_none()
+        {
             return Start::Declined;
         }
         let result = super::windows::shutdown(target.descriptor, how).map(|()| 0);
@@ -1920,6 +1952,9 @@ impl DriverTrait for Driver<'_> {
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
                 self.start_connect(cookie, target, address)
             }
+            Request::Connect { target, address: crate::net::SocketAddress::Unix(address) } => {
+                self.connect_unix(cookie, target, address)
+            }
             Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
             Request::WaitChild { handle, .. } => self.start_wait_child(cookie, handle),
             Request::LockFile { target, mode, range, wait } => {
@@ -1966,7 +2001,6 @@ impl DriverTrait for Driver<'_> {
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
             | Request::ReadMultishot { .. }
-            | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
             | Request::SetOption { .. }

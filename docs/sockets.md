@@ -18,8 +18,15 @@ to an abstract name by default and to a path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
 kernel looks the path up during `submit`. Every listed
 family/type pair is valid, so no compile-time pairing is needed yet.
-Windows `AF_UNIX` and all other families and socket types below are
-planned.
+On Windows, `Unix` is stream-only: a `Unix` datagram socket is
+`Unsupported`. The pool binds a path on a registered socket; `Inline`
+listens on an unregistered one, since a registered socket keeps its
+kind, so a listener is unregistered after its bind and registered again
+with `register_as::<Listener>`. IOCP accepts with `AcceptEx`. Under Q12
+it connects to a path with a blocking `connect` during `submit`,
+because `ConnectEx` refuses `AF_UNIX` (`WSAEINVAL`, no automatic bind);
+on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
+names. All other families and socket types below are planned.
 
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
 `SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,

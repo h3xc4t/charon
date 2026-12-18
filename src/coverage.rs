@@ -377,6 +377,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     }
     if matches!(os, Os::Windows) {
         set = set.union(KindSet::of(&[
+            K::Bind,
             K::Close,
             K::Fallocate,
             K::MkdirAt,
@@ -583,17 +584,18 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // the resolver may wait without bound (P8). Windows resolves
         // natively on IOCP; its pool does not resolve (planned below).
         // Q12: look a Unix-domain connect's path up on the engine thread
-        // (P6); Windows connects no Unix-domain socket yet. Q13: mark
+        // (P6), or on Windows connect one with a blocking `connect`. Q13: mark
         // received descriptors close-on-exec after `recvmsg` on macOS (P10).
+        // Q14: Winsock transfer can temporarily create an inheritable
+        // socket and strand it after an interrupted transfer (P10).
         (K::SendZeroCopy | K::SendMsgZeroCopy, B::LinuxIoUring)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
-        | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
-            Some(built(OptInTier::T1))
-        }
-        // Q14: Winsock transfer can temporarily create an inheritable
-        // socket and strand it after an interrupted transfer (P10).
-        (K::SendHandles, B::WinIocp) => Some(built(OptInTier::T1)),
+        | (K::SendHandles, B::WinIocp)
+        | (
+            K::Connect,
+            B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue | B::WinIocp,
+        ) => Some(built(OptInTier::T1)),
         // A peer-supplied Windows handle value needs an ownership vouch.
         (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
         // Q6: a commit that only allows access, its pages coming on first

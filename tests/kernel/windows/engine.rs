@@ -1829,6 +1829,8 @@ mod ioring;
 mod rio;
 #[path = "engine/tcp_setup.rs"]
 mod tcp_setup;
+#[path = "engine/unix_domain.rs"]
+mod unix_domain;
 
 /// Prefetch preserves bytes and checks the complete pages before submission.
 #[test]

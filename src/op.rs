@@ -291,8 +291,8 @@ pub enum SocketDomain {
     /// IPv6 (`AF_INET6`).
     Ipv6,
     /// Unix-domain (`AF_UNIX`), addressed by a
-    /// [`UnixAddress`](crate::net::UnixAddress).
-    #[cfg(unix)]
+    /// [`UnixAddress`](crate::net::UnixAddress). Windows creates only
+    /// stream sockets in this domain.
     Unix,
 }
 
