@@ -185,7 +185,7 @@ refuse the operation intact.
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
     Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
     so a registered socket closes with `closesocket`. Windows registers
-    IPv4 and IPv6 UDP and TCP sockets and connected `AF_UNIX` streams.
+    IPv4 and IPv6 UDP and TCP sockets and `AF_UNIX` streams.
     Other socket families are refused with `Unsupported`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
