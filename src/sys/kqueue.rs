@@ -1,4 +1,4 @@
-//! kqueue driver for macOS, FreeBSD and DragonFly.
+//! kqueue driver for macOS, FreeBSD, NetBSD, OpenBSD and DragonFly.
 //!
 //! A reactor adapted to the completion contract, like the epoll driver.
 //! Reads and writes on pollable descriptors wait with a one-shot
@@ -681,13 +681,13 @@ impl DriverTrait for Driver<'_> {
             return false;
         }
         if kind == SyscallOpKind::SendHandles
-            && !cfg!(any(target_os = "freebsd", darwin_msg_nosignal))
+            && !cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal))
         {
             return false;
         }
         // macOS receives behind the engine's Q13 gate.
         if kind == SyscallOpKind::RecvHandles {
-            return cfg!(any(target_os = "freebsd", darwin_msg_nosignal));
+            return cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal));
         }
         // The BSD table counts signal waits native, but OpenBSD has no
         // `sigtimedwait`; the driver decides.

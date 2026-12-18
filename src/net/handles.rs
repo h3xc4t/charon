@@ -125,7 +125,12 @@ impl<'e, 'fd> WinHandleReceive<'e, 'fd> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawHandleBuf(
     #[cfg_attr(
-        not(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+        not(any(
+            windows,
+            target_os = "linux",
+            all(kqueue, not(target_vendor = "apple")),
+            darwin_msg_nosignal
+        )),
         expect(dead_code, reason = "only Unix readiness drivers receive rights")
     )]
     NonNull<Option<HandleReceipt>>,
@@ -138,7 +143,12 @@ impl RawHandleBuf {
     ///
     /// The engine owns the live buffer and neither references nor other
     /// writers can reach its allocation until completion.
-    #[cfg(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        all(kqueue, not(target_vendor = "apple")),
+        darwin_msg_nosignal
+    ))]
     pub(crate) unsafe fn publish(mut self, receipt: HandleReceipt) {
         // SAFETY: the driver receives exclusive access until the terminal event.
         *unsafe { self.0.as_mut() } = Some(receipt);

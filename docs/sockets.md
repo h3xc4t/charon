@@ -253,8 +253,8 @@ refuse the operation intact.
 
 ## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
 
-On Linux io_uring and epoll, FreeBSD kqueue and macOS kqueue
-(deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
+On Linux io_uring and epoll, BSD kqueue (FreeBSD, NetBSD, OpenBSD and DragonFly)
+and macOS kqueue (deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
 copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
 or datagram socket. Under `HandleTransfer::Copy` the engine keeps the
 originals open and returns them on every terminal outcome. Under
@@ -263,7 +263,7 @@ an empty list; rejection, failure and cancellation return them
 unchanged. Windows behaves the same: an uncertain partial frame is a
 failure, so the originals come back.
 `RecvHandles` consumes one marker byte on Linux io_uring and epoll and
-FreeBSD kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
+BSD kqueue (FreeBSD, NetBSD, OpenBSD and DragonFly), and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
 macOS kqueue (deployment target 11 or newer) refuses reception before
 reading unless `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) accepts marking
 each descriptor close-on-exec after `recvmsg`; a failed mark truncates
@@ -307,9 +307,9 @@ process after an interrupted transfer.
 |---|---|---|---|---|---|
 | **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | io_uring `SENDMSG`/`RECVMSG`; epoll with non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
 | **FreeBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open(SHM_ANON)`, `memfd_create`, regular files | Capsicum capability rights travel with the passed fd |
-| **OpenBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` (also `MSG_CMSG_CLOFORK`) | `shm_mkstemp`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
-| **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
-| **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **OpenBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` (also `MSG_CMSG_CLOFORK`) | `shm_mkstemp`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` send; receive refused unless Q13 is set | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`; accepted by `Quirks::RECV_HANDLES_LATE_CLOEXEC`); XNU `msg_control` truncation can leak excess fds into the receiver's fd table (same opt-in) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
 | **Windows** | Connected `AF_UNIX` stream with a bounded frame; `DuplicateHandle` and Q14 `WSADuplicateSocketW` | IOCP on registered overlapped streams | Ordinary copies are non-inheritable; socket copies are marked after receipt. Adoption requires a T2 vouch | `send_handle_range_to_process` prepares a file or section handle with a checked caller-framed extent | Detach source handles and sockets from their completion port before transferring them |
 | **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned `SolarisEventPorts` / `SolarisDevPoll` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |

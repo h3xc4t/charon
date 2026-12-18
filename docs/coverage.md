@@ -523,9 +523,9 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  shipped on Linux (io_uring/epoll), FreeBSD (kqueue), macOS (kqueue; receive
-  requires Q13) and Windows (IOCP over registered `AF_UNIX` streams with
-  `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see the matrix and
-  [socket catalogue](sockets.md).
+  shipped on Linux (io_uring/epoll), BSDs (FreeBSD, NetBSD, OpenBSD and DragonFly
+  kqueue), macOS (kqueue; receive requires Q13) and Windows (IOCP over registered
+  `AF_UNIX` streams with `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see
+  the matrix and [socket catalogue](sockets.md).
 - **Target OS drivers not built yet:** Solaris/illumos
   (`SolarisEventPorts`, `SolarisDevPoll`).

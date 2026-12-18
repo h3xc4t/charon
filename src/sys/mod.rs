@@ -295,10 +295,18 @@ pub(crate) enum Attempt {
     #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
     RecvMsg(RecvMsg),
     /// Send owned descriptors over a Unix socket.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(
+        target_os = "linux",
+        all(kqueue, not(target_vendor = "apple")),
+        darwin_msg_nosignal
+    ))]
     SendHandles(unix::rights::Send),
     /// Receive owned descriptors over a Unix socket.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(
+        target_os = "linux",
+        all(kqueue, not(target_vendor = "apple")),
+        darwin_msg_nosignal
+    ))]
     RecvHandles(crate::net::RawHandleBuf),
     /// Send one TLS record payload over a kTLS TX socket with `TLS_SET_RECORD_TYPE`.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -323,9 +331,17 @@ impl Attempt {
         match self {
             Self::Transfer(transfer, _) => transfer.direction(),
             Self::Vectored { direction, .. } => direction,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            ))]
             Self::SendHandles(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            ))]
             Self::RecvHandles(_) => Direction::Read,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::TlsSend { .. } => Direction::Write,
@@ -802,7 +818,11 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         #[cfg(unix)]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            not(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            )),
             expect(dead_code, reason = "this target has no handle send route")
         )]
         rights: unix::rights::Send,
@@ -813,7 +833,12 @@ pub(crate) enum Request<'a> {
     RecvHandles {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            not(any(
+                windows,
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            )),
             expect(dead_code, reason = "this target has no rights receive route")
         )]
         buf: crate::net::RawHandleBuf,
@@ -1387,18 +1412,34 @@ impl<'a> Request<'a> {
             Self::TlsRecv { target, buf } => (target, Attempt::TlsRecv { buf }),
             #[cfg(feature = "crypto")]
             Self::Crypto(_) => return None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            ))]
             Self::SendHandles { target, rights } => (target, Attempt::SendHandles(rights)),
             #[cfg(all(
                 unix,
-                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+                not(any(
+                    target_os = "linux",
+                    all(kqueue, not(target_vendor = "apple")),
+                    darwin_msg_nosignal
+                ))
             ))]
             Self::SendHandles { .. } => return None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(
+                target_os = "linux",
+                all(kqueue, not(target_vendor = "apple")),
+                darwin_msg_nosignal
+            ))]
             Self::RecvHandles { target, buf } => (target, Attempt::RecvHandles(buf)),
             #[cfg(all(
                 unix,
-                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+                not(any(
+                    target_os = "linux",
+                    all(kqueue, not(target_vendor = "apple")),
+                    darwin_msg_nosignal
+                ))
             ))]
             Self::RecvHandles { .. } => return None,
             #[cfg(windows)]

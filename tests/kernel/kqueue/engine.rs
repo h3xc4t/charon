@@ -101,8 +101,8 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && cfg!(any(bsd_dstaddr, target_os = "macos")))
                     || (readiness
                         && kind == K::SendHandles
-                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
-                    || (readiness && kind == K::RecvHandles && cfg!(target_os = "freebsd"))
+                        && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
+                    || (readiness && kind == K::RecvHandles && cfg!(not(target_vendor = "apple")))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(any(target_vendor = "apple", target_os = "openbsd"))
@@ -484,5 +484,275 @@ fn kqueue_pipe_and_wait_child_observe_reap_and_cancel() {
         // Clean up the sleeper process.
         std::process::Command::new("/bin/kill").args(["-9", &pid.to_string()]).status().ok();
         child.try_reap().ok();
+    });
+}
+
+/// Restored blocking modes across duplicates of a non-IP (`AF_UNIX`) socket,
+/// which works on all kqueue systems including NetBSD and OpenBSD.
+#[cfg(kqueue)]
+#[test]
+fn unix_socket_duplicates_restore_blocking_mode_across_engines() {
+    use std::os::unix::net::UnixStream;
+
+    for backends in ALL {
+        let readiness = backends.intersects(BackendMask::ALL_READINESS);
+        for first_goes_first in [true, false] {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let (socket, _peer) = UnixStream::pair().expect("pair");
+                let socket: OwnedFd = socket.into();
+                let kept = socket.try_clone().expect("dup kept");
+                let other = socket.try_clone().expect("dup other");
+                assert!(!nonblocking(&kept));
+                let first = engine.register(socket).expect("register first");
+                let second = engine.register(other).expect("register second");
+                assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                let (early, late) =
+                    if first_goes_first { (first, second) } else { (second, first) };
+                drop(engine.unregister(early).expect("unregister early"));
+                assert_eq!(nonblocking(&kept), readiness, "second registration keeps mode");
+                drop(engine.unregister(late).expect("unregister late"));
+                assert!(!nonblocking(&kept), "last unregister restores blocking mode");
+            })
+            .expect("engine");
+        }
+
+        Engine::<Heap>::scope(&PCB, &config(backends), |outer| {
+            let (socket, _peer) = UnixStream::pair().expect("pair");
+            let socket: OwnedFd = socket.into();
+            let kept = socket.try_clone().expect("dup kept");
+            let first = socket.try_clone().expect("dup first");
+            let second = socket.try_clone().expect("dup second");
+            let id = outer.register(socket).expect("register outer");
+            Engine::<Heap>::scope(&PCB, &config(backends), |inner| {
+                let inner_id = inner.register(first).expect("register inner");
+                drop(inner.unregister(inner_id).expect("unregister inner"));
+                assert_eq!(nonblocking(&kept), readiness, "outer registration keeps mode");
+                inner.register(second).expect("register inner scope-owned");
+            })
+            .expect("inner engine");
+            assert_eq!(nonblocking(&kept), readiness, "inner teardown leaves outer mode");
+            drop(outer.unregister(id).expect("unregister outer"));
+            assert!(!nonblocking(&kept), "last unregister restores blocking mode");
+        })
+        .expect("outer engine");
+    }
+}
+
+/// Multiple kqueue engines sharing one process worker pool concurrently
+/// interleave pool file I/O with kqueue readiness and timer wakeups.
+#[cfg(kqueue)]
+#[test]
+fn shared_worker_traffic_wakes_every_kqueue_engine() {
+    use core::num::NonZeroUsize;
+    use std::io::Write as _;
+
+    const ENGINES: usize = 4;
+    const ROUNDS: usize = 8;
+
+    let pcb = ProcessControlBlock::new()
+        .with_shared_pool(NonZeroUsize::new(2).expect("nz"), NonZeroUsize::new(16).expect("nz"));
+    thread::scope(|scope| {
+        for idx in 0..ENGINES {
+            let pcb = &pcb;
+            scope.spawn(move || {
+                Engine::<Heap>::scope(pcb, &config(KQUEUE), |engine| {
+                    assert_eq!(engine.active_backends(), KQUEUE);
+                    let file = engine.register(scratch_file()).expect("register file");
+                    let (reader, mut writer) = std::io::pipe().expect("pipe");
+                    for round in 0..ROUNDS {
+                        let byte = u8::try_from((idx * ROUNDS + round) & 0x7f).expect("byte");
+                        let payload = [byte; 4];
+                        let write_t = engine
+                            .submit(SyscallOp::Write {
+                                target: file.into(),
+                                buf: filled(&payload),
+                                offset: Some(0),
+                            })
+                            .expect("submit file write");
+                        let recv_t = engine
+                            .submit(SyscallOp::Read {
+                                target: reader.as_fd().into(),
+                                buf: IoBuf::try_heap(4).expect("heap"),
+                                offset: None,
+                            })
+                            .expect("submit pipe read");
+                        let timer_t = engine
+                            .submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
+                            .expect("submit timer");
+                        writer.write_all(&payload).expect("write pipe");
+
+                        let mut completed = 0_usize;
+                        while completed < 3 {
+                            let done = only(engine);
+                            if done.cookie == write_t.cookie() {
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                            } else if done.cookie == recv_t.cookie() {
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                                core::assert_matches!(
+                                    done.done,
+                                    Done::Read(ref b) if b.as_slice() == payload
+                                );
+                            } else if done.cookie == timer_t.cookie() {
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+                            } else {
+                                panic!("unexpected cookie: {:?}", done.cookie);
+                            }
+                            completed += 1;
+                        }
+                    }
+                })
+                .expect("engine");
+            });
+        }
+    });
+}
+
+/// Counts open descriptors portably via `fcntl(F_GETFD)` across cancellation
+/// and teardown in an isolated child process so parallel tests cannot perturb
+/// the descriptor table.
+#[cfg(kqueue)]
+#[test]
+fn descriptor_count_returns_to_baseline_across_cancellation_and_teardown() {
+    use std::os::unix::net::UnixDatagram;
+
+    fn open_fd_count() -> usize {
+        (0_i32..1024)
+            .filter(|&fd| {
+                // SAFETY: F_GETFD with a raw integer probes whether the slot is open
+                // without borrowing or modifying any descriptor.
+                let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                rc != -1
+            })
+            .count()
+    }
+
+    const CHILD: &str = "CHARON_TEST_KQUEUE_FD_COUNT_CHILD";
+    const NAME: &str = "engine::unix_tests::kqueue::descriptor_count_returns_to_baseline_across_cancellation_and_teardown";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .status()
+            .expect("spawn isolated fd-count child");
+        assert!(status.success());
+        return;
+    }
+
+    let baseline = open_fd_count();
+    let cfg = config(KQUEUE).with_quirks(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+        let (pipe_r, _pipe_w) = std::io::pipe().expect("pipe");
+        let (dgram_a, _dgram_b) = UnixDatagram::pair().expect("dgram pair");
+        let file = scratch_file();
+
+        // Cancel a pending pipe read, timer, vnode watch, and (where supported) RecvHandles.
+        let t_read = engine
+            .submit(SyscallOp::Read {
+                target: pipe_r.as_fd().into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+                offset: None,
+            })
+            .expect("submit read");
+        let t_timer = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(30) })
+            .expect("submit timer");
+        let t_vnode = engine
+            .submit(SyscallOp::WatchVnode {
+                target: file.as_fd().into(),
+                events: VnodeEvents::WRITE,
+            })
+            .expect("submit vnode");
+        let mut expected = 3_usize;
+        let _c1 = engine.cancel(t_read);
+        let _c2 = engine.cancel(t_timer);
+        let _c3 = engine.cancel(t_vnode);
+        if engine.supports(SyscallOpKind::RecvHandles) {
+            let t_handles = engine
+                .submit(SyscallOp::RecvHandles {
+                    target: dgram_a.as_fd().into(),
+                    buf: crate::net::HandleBuf::try_new().expect("handle buf"),
+                })
+                .expect("submit recv handles");
+            let _c4 = engine.cancel(t_handles);
+            expected += 1;
+        }
+        for _ in 0..expected {
+            let done = only(engine);
+            core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_));
+        }
+
+        // Leave a read and a timer in flight across scope teardown.
+        let _pending_read = engine
+            .submit(SyscallOp::Read {
+                target: pipe_r.as_fd().into(),
+                buf: IoBuf::try_heap(8).expect("heap"),
+                offset: None,
+            })
+            .expect("submit teardown read");
+        let _pending_timer = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(30) })
+            .expect("submit teardown timer");
+    })
+    .expect("engine");
+    assert_eq!(open_fd_count(), baseline, "descriptors must not leak across cancel or teardown");
+}
+
+/// Stresses simultaneous kqueue engines on separate threads with mixed
+/// readiness, cancellation, and teardown.
+#[cfg(kqueue)]
+#[test]
+fn simultaneous_kqueue_engines_stress_completions_and_teardown() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    const THREADS: usize = 6;
+    const ROUNDS: usize = 6;
+
+    thread::scope(|scope| {
+        for idx in 0..THREADS {
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    Engine::<Heap>::scope(&PCB, &config(KQUEUE), |engine| {
+                        let (mut a, b) = UnixStream::pair().expect("pair");
+                        let (pipe_r, _pipe_w) = std::io::pipe().expect("pipe");
+                        let reg_b = engine.register(OwnedFd::from(b)).expect("register socket");
+                        let recv_t = engine
+                            .submit(SyscallOp::Recv {
+                                target: reg_b.into(),
+                                buf: IoBuf::try_heap(16).expect("heap"),
+                            })
+                            .expect("submit recv");
+                        let cancel_t = engine
+                            .submit(SyscallOp::Read {
+                                target: pipe_r.as_fd().into(),
+                                buf: IoBuf::try_heap(8).expect("heap"),
+                                offset: None,
+                            })
+                            .expect("submit cancelable read");
+                        let _canceling = engine.cancel(cancel_t);
+                        let msg = [u8::try_from((idx + round) & 0x7f).expect("byte"); 4];
+                        a.write_all(&msg).expect("write socket");
+
+                        let mut got_recv = false;
+                        let mut got_cancel = false;
+                        while !(got_recv && got_cancel) {
+                            let done = only(engine);
+                            if done.cookie == recv_t.cookie() {
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                                got_recv = true;
+                            } else {
+                                core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_));
+                                got_cancel = true;
+                            }
+                        }
+                        // Leave one timer pending for teardown to drain.
+                        let _t = engine
+                            .submit(SyscallOp::Timeout { duration: Duration::from_secs(10) })
+                            .expect("submit teardown timer");
+                    })
+                    .expect("engine");
+                }
+            });
+        }
     });
 }

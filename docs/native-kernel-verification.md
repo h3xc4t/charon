@@ -216,8 +216,14 @@ separately on a NIC that supports launch time.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
 - [x] Verify kernel AIO capacity, cancel, notification and teardown on
   amd64, ZFS and UFS. [AIO](https://github.com/h3xc4t/charon/pull/34)
-- [ ] Repeat kernel AIO on arm64. Check native close-on-exec and
-  descriptor cleanup for handle receipt. [Handles](https://github.com/h3xc4t/charon/pull/24)
+- [ ] Repeat kernel AIO on arm64.
+- [x] #69: verify `SCM_RIGHTS` send/receive with atomic `MSG_CMSG_CLOEXEC` and
+  truncation/surplus/rejection cleanup, kqueue notifier saturation and wakeup
+  delivery, shared worker traffic, non-IP descriptor identity, restored modes
+  across duplicates, descriptor counts across cancellation and teardown, and
+  simultaneous engines. Done on FreeBSD 15.2-RELEASE arm64 (UFS, Rust 1.100.1)
+  in debug and release (513 library, 12 integration and 81 doc tests; native
+  Clippy clean). [Handles](https://github.com/h3xc4t/charon/pull/24) · [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
 - [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite,
   on kqueue, kqueue with kernel AIO and pool-only. Done on FreeBSD
   15.2-RELEASE arm64 (UFS) at `0bf7fb4` in debug and release (482 library,
@@ -248,6 +254,13 @@ separately on a NIC that supports launch time.
 - [x] Verify `SerialControl` on pseudoterminals and the hangup read, which
   kqueue refuses (`ENOENT`) or leaves waiting. Done on NetBSD 11.1 amd64
   at `2b0cc49` (`serial` filter, debug and release; native Clippy).
+- [x] #69: verify `SCM_RIGHTS` send/receive with atomic `MSG_CMSG_CLOEXEC` and
+  truncation/surplus/rejection cleanup, kqueue notifier saturation and wakeup
+  delivery, shared worker traffic, non-IP (`AF_UNIX`) descriptor identity and
+  IPv4 refusal, restored modes across duplicates, descriptor counts across
+  cancellation and teardown, and simultaneous engines. Done on NetBSD 11.1
+  amd64 (TCG, FFS, Rust 1.100.1) in debug and release (22 focused library
+  tests; native Clippy clean). [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
 
 ## OpenBSD
 
@@ -264,6 +277,15 @@ separately on a NIC that supports launch time.
   `2b0cc49` with Rust 1.98.1 (`serial` filter, debug and release).
   Clippy 1.98 flags `expect` in `tests/process/unix/limits.rs`, which
   Clippy 1.100 allows; native Clippy at the MSRV waits for the package.
+- [x] #69: verify `SCM_RIGHTS` send/receive with atomic `MSG_CMSG_CLOEXEC` and
+  truncation/surplus/rejection cleanup, kqueue notifier saturation and wakeup
+  delivery, shared worker traffic, non-IP (`AF_UNIX`) descriptor identity and
+  IPv4 refusal, restored modes across duplicates, descriptor counts across
+  cancellation and teardown, and simultaneous engines. Done on OpenBSD 8.0
+  arm64 (HVF, FFS) with Rust 1.98.1 compatibility mode (`--ignore-rust-version`,
+  `box_vec_non_null` enabled; `ulimit -d` raised for release LTO) in debug and
+  release: 472 library (10 ignored), 12 integration and 81 doc tests. MSRV
+  re-check remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
 
 ## DragonFly BSD
 
@@ -299,6 +321,14 @@ separately on a NIC that supports launch time.
 - [x] Verify `SerialControl` on pseudoterminals. Done on DragonFly 6.4.2
   amd64 at `2b0cc49` with Rust 1.98.1 (`serial` filter, debug and
   release).
+- [x] #69: verify `SCM_RIGHTS` send/receive with atomic `MSG_CMSG_CLOEXEC` and
+  truncation/surplus/rejection cleanup, kqueue notifier saturation and wakeup
+  delivery, shared worker traffic, non-IP descriptor identity, restored modes
+  across duplicates, descriptor counts across cancellation and teardown, and
+  simultaneous engines. Done on DragonFly 6.4.2 amd64 (TCG, HAMMER2) with
+  Rust 1.98.1 compatibility mode (`--ignore-rust-version`, `box_vec_non_null`
+  enabled) in debug and release (22 focused library tests). MSRV re-check
+  remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
 
 ## illumos
 

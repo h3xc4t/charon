@@ -13,7 +13,7 @@ mod records;
 /// Descriptor numbers whose owners are retained in the engine slot.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+    not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal)),
     expect(dead_code, reason = "this target has no rights send route")
 )]
 pub(crate) struct Send {
@@ -37,7 +37,11 @@ impl Send {
     /// # Safety
     ///
     /// The engine holds every descriptor from `new` until this call returns.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(
+        target_os = "linux",
+        all(kqueue, not(target_vendor = "apple")),
+        darwin_msg_nosignal
+    ))]
     pub(super) unsafe fn send(
         &self,
         socket: std::os::fd::BorrowedFd<'_>,
@@ -70,7 +74,7 @@ impl Send {
 }
 
 /// Check transport before waiting for readiness or sending.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
     use rustix::net::{AddressFamily, SocketType};
 
@@ -102,7 +106,7 @@ pub(super) unsafe fn receive(
 /// # Safety
 ///
 /// The engine owns the output buffer until the terminal event.
-#[cfg(any(target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 pub(super) unsafe fn receive(
     socket: std::os::fd::BorrowedFd<'_>,
     out: crate::net::RawHandleBuf,
@@ -149,7 +153,7 @@ pub(super) unsafe fn receive(
     Ok(u32::from(marker.is_some()))
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::net::HandleReceipt {
     use crate::net::HandleReceipt;
 
