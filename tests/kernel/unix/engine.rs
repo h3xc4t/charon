@@ -1582,6 +1582,9 @@ fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
         assert!(sockopt::socket_recv_buffer_size(&retained).expect("SO_RCVBUF") >= 65_536);
         assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
         assert!(sockopt::socket_send_buffer_size(&retained).expect("SO_SNDBUF") >= 65_536);
+        assert_eq!(set(SocketOption::Ttl(17)), TerminalOutcome::Completed(0));
+        assert_eq!(sockopt::ip_ttl(&retained), Ok(17));
+        core::assert_matches!(set(SocketOption::HopLimit(17)), TerminalOutcome::Failed { .. });
         for _ in 0..engine.capacity() {
             let _ticket = engine
                 .submit(SyscallOp::Timeout { duration: Duration::ZERO })

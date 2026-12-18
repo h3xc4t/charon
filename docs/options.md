@@ -93,8 +93,10 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
 - **`SetOption`.** `SyscallOp::SetOption` applies one `SocketOption`
   during execution on Inline with one `setsockopt` call: `TcpNoDelay(bool)`
   (`TCP_NODELAY`), `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's
-  default timing), `Linger(Linger)` (`SO_LINGER`), `RecvBuffer` (`SO_RCVBUF`)
-  or `SendBuffer` (`SO_SNDBUF`). Keep-alive timers take several calls and
+  default timing), `Linger(Linger)` (`SO_LINGER`), `RecvBuffer` (`SO_RCVBUF`),
+  `SendBuffer` (`SO_SNDBUF`), `Ttl` (`IP_TTL`), `HopLimit`
+  (`IPV6_UNICAST_HOPS`), `Tos` (`IP_TOS`) or `TrafficClass` (`IPV6_TCLASS`).
+  An IPv6-only option on an IPv4 socket fails with the kernel's error. Keep-alive timers take several calls and
   a failure part-way would leave some applied, so only `ConnectSetup` and
   `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
