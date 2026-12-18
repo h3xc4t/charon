@@ -71,8 +71,8 @@ fn registered_buffers_locate_sub_slices_and_reject_out_of_range() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot load system libraries")]
 fn a_missing_library_fails_the_probe() {
-    let notifier = Notifier::None;
+    let port = crate::sys::iocp::notifier().expect("port");
     let missing = windows_sys::w!("charon-no-such-ioring.dll");
-    let error = Driver::with_library(4, 4, 4, &notifier, missing).expect_err("no library");
+    let error = Driver::with_library(4, 4, 4, &port, missing).expect_err("no library");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
 }

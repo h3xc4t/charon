@@ -726,11 +726,12 @@ impl<'env> Drivers<'env> {
         #[cfg(windows)]
         if primary_is_port
             && config.backends.contains(Backend::WinIoRing.mask())
+            && let Notifier::Port(port) = notifier
             && let Ok(driver) = super::ioring::Driver::new(
                 capacity,
                 config.ring_entries,
                 config.registered_buffers,
-                notifier,
+                port,
             )
         {
             registered
@@ -824,6 +825,14 @@ impl<'env> Drivers<'env> {
         })
     }
 
+    /// The RIO driver, if this engine runs one.
+    #[cfg(all(test, windows, not(miri)))]
+    pub(crate) fn rio(&self) -> Option<&super::rio::Driver<'env>> {
+        self.registered.iter().skip(1).find_map(|driver| {
+            if let DriverEntry::Rio(driver) = driver { Some(&**driver) } else { None }
+        })
+    }
+
     pub(crate) fn has_secondary(&self, backend: Backend) -> bool {
         self.secondary(backend).is_some()
     }
@@ -886,6 +895,32 @@ impl<'env> Drivers<'env> {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn poll_secondaries(&mut self, wakes: BackendMask, out: &mut VecDeque<Event>) {
+        let mut polled = false;
+        let mut failure = None;
+        for driver in self.secondaries_mut() {
+            let should_poll = match driver {
+                DriverEntry::IoRing(ring) => {
+                    wakes.contains(BackendMask::WIN_IORING) || ring.needs_poll()
+                }
+                DriverEntry::Rio(rio) => wakes.contains(BackendMask::WIN_RIO) || rio.needs_poll(),
+                DriverEntry::Primary(_) => false,
+            };
+            if !should_poll {
+                continue;
+            }
+            polled = true;
+            if let Err(error) = driver.poll(out) {
+                failure = Some(error);
+            }
+        }
+        if polled {
+            self.secondary_error = failure;
+        }
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn poll_secondaries(&mut self, out: &mut VecDeque<Event>) {
         let mut failure = None;
         for driver in self.secondaries_mut() {

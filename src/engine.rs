@@ -6681,6 +6681,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline.poll(&mut self.incoming, Wait::No).ok();
         }
         self.drivers.primary_mut().poll(&mut self.incoming, Wait::No).ok();
+        #[cfg(windows)]
+        {
+            let wakes = self.drivers.primary_mut().take_secondary_wakes();
+            self.drivers.poll_secondaries(wakes, &mut self.incoming);
+        }
+        #[cfg(not(windows))]
         self.drivers.poll_secondaries(&mut self.incoming);
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
