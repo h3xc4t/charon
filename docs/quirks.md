@@ -624,25 +624,29 @@ check the chain without a link timeout is accepted).
 
 `WatchVnode` registers `EVFILT_VNODE` with `EV_ONESHOT`. The kernel
 and filesystem choose the event flags. These flags were observed on
-FreeBSD 15.1 (UFS and ZFS) and macOS 27.2.1 (APFS).
+FreeBSD 15.1 (UFS and ZFS), macOS 27.2.1 (APFS) and DragonFly 6.4.2
+(HAMMER2).
 
-| Change | UFS and ZFS | APFS |
-| --- | --- | --- |
-| Append | `WRITE`, `EXTEND` | `WRITE`, `EXTEND` |
-| Overwrite existing bytes | `WRITE` | `WRITE` |
-| Grow with `ftruncate` | `ATTRIB` | `ATTRIB`, `EXTEND` |
-| Shrink with `ftruncate` | `ATTRIB` | `ATTRIB` |
-| `chmod` | `ATTRIB` | `ATTRIB` |
-| Add hard link | `LINK` | `LINK` |
-| Unlink a name | `DELETE` | `DELETE`, `LINK` |
-| Rename | `RENAME` | `RENAME` |
-| Add an entry to a watched directory | `WRITE` | `WRITE` |
+| Change | UFS and ZFS | APFS | HAMMER2 |
+| --- | --- | --- | --- |
+| Append | `WRITE`, `EXTEND` | `WRITE`, `EXTEND` | `WRITE`, `EXTEND` |
+| Overwrite existing bytes | `WRITE` | `WRITE` | `WRITE` |
+| Grow with `ftruncate` | `ATTRIB` | `ATTRIB`, `EXTEND` | `WRITE`, `EXTEND` |
+| Shrink with `ftruncate` | `ATTRIB` | `ATTRIB` | `WRITE` |
+| `chmod` | `ATTRIB` | `ATTRIB` | `ATTRIB` |
+| Add hard link | `LINK` | `LINK` | `LINK` |
+| Unlink a name that is not the last | `DELETE` | `DELETE`, `LINK` | nothing |
+| Unlink the last name | `DELETE` | `DELETE`, `LINK` | `DELETE` |
+| Rename | `RENAME` | `RENAME` | `RENAME` |
+| Add an entry to a watched directory | `WRITE` | `WRITE` | `WRITE` |
 
-Watch for `ATTRIB` to include truncation. Charon returns the requested
-flags, plus `REVOKE` if access is revoked. Changes before collection can
-coalesce into one completion. Check the target's state after acceptance
-to account for changes before registration. Both kernels refuse sockets
-and anonymous pipes with `EINVAL` (`InvalidInput`).
+To include truncation, watch for both `ATTRIB` and `WRITE`. On DragonFly,
+removing a name other than the last ends no watch; compare link counts with
+`Statx` if that matters. Charon returns the requested flags, plus `REVOKE`
+if access is revoked. Changes before collection can coalesce into one
+completion. Check the target's state after acceptance to account for
+changes before registration. Sockets and anonymous pipes are refused with
+`EINVAL` (`InvalidInput`), or with `EOPNOTSUPP` (`Unsupported`) on DragonFly.
 
 Each watch registers its own duplicate of the target. Two watches on one
 descriptor have distinct keys, and canceling one leaves the other armed.
@@ -650,7 +654,7 @@ The native suite covers event delivery, masking, coalescing, cancellation,
 slot reuse, teardown and refusal. Forced unmount reported `REVOKE` with
 `EV_EOF` on md-backed UFS, a ZFS dataset and a detachable APFS image. The
 macOS engine delivered `REVOKE` to a watch that asked only for `ATTRIB`.
-DragonFly declines this route pending a native run.
+Forced unmount is unverified on DragonFly.
 [Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
 [FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
 
