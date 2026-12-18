@@ -1173,6 +1173,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::LockFile
         | Done::UnlockFile
         | Done::SerialControl
+        | Done::I2cControl
         | Done::ResolveDns { .. }
         | Done::Readv(_)
         | Done::Writev(_)
@@ -4088,6 +4089,10 @@ mod raw_fcntl;
 mod repeaters;
 #[path = "engine/serial.rs"]
 mod serial;
+
+#[cfg(target_os = "linux")]
+#[path = "../linux/engine/i2c.rs"]
+mod i2c;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/signals.rs"]
 mod signals;

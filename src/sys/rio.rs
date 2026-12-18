@@ -519,6 +519,7 @@ impl DriverTrait for Driver<'_> {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         match target.registered.map(|registered| registered.attachment) {
