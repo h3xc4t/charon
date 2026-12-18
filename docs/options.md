@@ -90,8 +90,9 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly/NetBSD, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
-- **`SetOption`.** `SyscallOp::SetOption` applies one
-  `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
+- **`SetOption`.** `SyscallOp::SetOption` applies one `SocketOption`
+  during execution on Inline: `TcpNoDelay(bool)` (`TCP_NODELAY`) or
+  `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's default timing). Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
   checking the socket type, address family and TCP support. A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible
