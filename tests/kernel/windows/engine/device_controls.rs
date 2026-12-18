@@ -92,6 +92,44 @@ fn locks_conflict_wait_and_cancel_on_the_port() {
 }
 
 /// The pool has no lock route: refused intact.
+/// A handle that skips the port on success gets no packet for a lock taken
+/// at once; the lock still completes, once.
+#[test]
+fn locks_complete_on_handles_that_skip_the_port() {
+    use core::time::Duration;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::time::Instant;
+    use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
+    use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
+
+    Engine::scope(&PCB, &config(PORT), |engine: &mut Engine<'_, Heap>| {
+        let file = scratch_file("lock-skip", FILE_FLAG_OVERLAPPED);
+        let mode = u8::try_from(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS).expect("Win32 flag");
+        // SAFETY: a valid overlapped file handle with no other users.
+        assert_ne!(unsafe { SetFileCompletionNotificationModes(file.as_raw_handle(), mode) }, 0);
+        let id = engine.register(file).expect("register").id();
+        for wait in [LockWait::Fail, LockWait::Wait] {
+            let range = bytes(0, 10);
+            let _t =
+                engine.submit(lock_op(id.into(), LockMode::Exclusive, range, wait)).expect("lock");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let done = loop {
+                if let Some(done) = engine.reap() {
+                    break done;
+                }
+                assert!(Instant::now() < deadline, "no completion for {wait:?}");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let _t =
+                engine.submit(SyscallOp::UnlockFile { target: id.into(), range }).expect("unlock");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+        assert!(engine.reap().is_none(), "one outcome each");
+    })
+    .expect("engine");
+}
+
 #[test]
 fn locks_need_the_port_or_inline() {
     Engine::scope(&PCB, &config(POOL), |engine: &mut Engine<'_, Heap>| {

@@ -437,7 +437,10 @@ can wait without a thread and is cancellable. `UnlockFileEx` never waits;
 it runs on `Inline`, or at once in the IOCP driver on a registered handle. `PipeConnect` issues `ConnectNamedPipe` on
 a registered server end. A client that connected first completes it at
 once. `PipeDisconnect` runs `DisconnectNamedPipe` the same way as `UnlockFileEx`. A disconnected
-instance takes no client until the next `PipeConnect`. See
+instance takes no client until the next `PipeConnect`. A handle that
+already had `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` set when registered
+gets no packet when either call succeeds at once. The driver asks the
+file after such a success and completes the operation itself. See
 [file locks](quirks.md#file-locks) for how lock semantics differ.
 
 `SerialControl` runs on `Inline` on Unix and never waits for the line:

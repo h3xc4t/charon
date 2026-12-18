@@ -811,13 +811,17 @@ impl<'env> Driver<'env> {
         overlapped.Anonymous.Anonymous.OffsetHigh = high;
         // SAFETY: the reserved slot's OVERLAPPED is idle and in the array.
         unsafe { entry.write(overlapped) };
-        if let Err(code) = check(issue(target.descriptor.as_raw_handle(), entry))
-            && code != ERROR_IO_PENDING
-        {
-            self.pending.remove(cookie);
-            let result = if Some(code) == immediate { Ok(0) } else { Err(Error::from_win32(code)) };
-            self.ready.push_back(Event::new(cookie, result));
-        }
+        let handle = target.descriptor.as_raw_handle();
+        let result = match check(issue(handle, entry)) {
+            Err(code) if code == ERROR_IO_PENDING => return Start::Accepted,
+            Err(code) if Some(code) == immediate => Ok(0),
+            Err(code) => Err(Error::from_win32(code)),
+            // A handle that skips the port on success gets no packet.
+            Ok(()) if !super::windows::posts_control_completion(handle) => Ok(0),
+            Ok(()) => return Start::Accepted,
+        };
+        self.pending.remove(cookie);
+        self.ready.push_back(Event::new(cookie, result));
         Start::Accepted
     }
 
