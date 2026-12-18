@@ -9130,10 +9130,18 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Send { target, ref buf } => {
             Request::Send { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
-        SyscallOp::RecvMsg { target, ref bufs, control } => Request::RecvMsg {
-            target: resolve(files, target)?,
-            message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
-        },
+        SyscallOp::RecvMsg { target, ref bufs, control } => {
+            // Only Linux has a socket error queue.
+            if control == crate::net::ReceiveControl::TransmitTimestamps
+                && !cfg!(target_os = "linux")
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            Request::RecvMsg {
+                target: resolve(files, target)?,
+                message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
+            }
+        }
         SyscallOp::SendMsg {
             target,
             ref bufs,

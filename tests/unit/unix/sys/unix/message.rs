@@ -143,6 +143,41 @@ fn push_record(storage: &mut [u8], at: usize, level: i32, kind: i32, data: &[u8]
     at.checked_add(len.next_multiple_of(CONTROL_ALIGN)).expect("next record")
 }
 
+/// An error-queue report: `SCM_TIMESTAMPING` with the software time first,
+/// then the extended error naming the send counter and stage.
+#[cfg(target_os = "linux")]
+#[test]
+fn transmit_reports_decode_the_counter_stage_and_software_time() {
+    use crate::net::{TransmitReport, TransmitStage};
+
+    let report = |storage: &mut [u8], seconds: i64, origin: u8, info: u32| {
+        let mut stamps = [0_u8; 48];
+        let len = stamp_record(storage, seconds, 9);
+        stamps[..16].copy_from_slice(&storage[HEADER..len]);
+        let end = push_record(storage, 0, libc::SOL_SOCKET, libc::SCM_TIMESTAMPING, &stamps);
+        let mut error = [0_u8; 32];
+        error[..4].copy_from_slice(&libc::ENOMSG.cast_unsigned().to_ne_bytes());
+        error[4] = origin;
+        error[8..12].copy_from_slice(&info.to_ne_bytes());
+        error[12..16].copy_from_slice(&7_u32.to_ne_bytes());
+        push_record(storage, end, libc::SOL_IP, libc::IP_RECVERR, &error)
+    };
+    let mut storage = [0_u8; CONTROL_BYTES];
+    let end = report(&mut storage, 5, libc::SO_EE_ORIGIN_TIMESTAMPING, 1);
+    let (control, _, values) = decode_control(&storage[..end], false);
+    assert_eq!(control, ReceivedControl::Complete(None));
+    assert_eq!(values.transmit, Some(TransmitReport { id: 7, stage: TransmitStage::Scheduled }));
+    assert_eq!(values.timestamp, Some(core::time::Duration::new(5, 9)));
+    // A zero software time is absent; another origin is no report.
+    let end = report(&mut storage, 0, libc::SO_EE_ORIGIN_LOCAL, 0);
+    let (control, _, values) = decode_control(&storage[..end], false);
+    assert_eq!(control, ReceivedControl::Complete(None));
+    assert_eq!((values.transmit, values.timestamp), (None, None));
+    // An unknown stage is malformed.
+    let end = report(&mut storage, 5, libc::SO_EE_ORIGIN_TIMESTAMPING, 3);
+    assert_eq!(decode_control(&storage[..end], false).0, ReceivedControl::Malformed);
+}
+
 #[test]
 fn hop_limit_and_traffic_class_take_the_first_complete_record() {
     let mut storage = [0_u8; CONTROL_BYTES];

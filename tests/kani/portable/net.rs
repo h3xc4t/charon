@@ -24,6 +24,7 @@ fn datagrams_partition_the_received_bytes() {
         timestamp: None,
         hop_limit: None,
         traffic_class: None,
+        transmit: None,
     };
     let Some(mut datagrams) = message.datagrams(bytes) else {
         assert_eq!(segments, ReceivedSegments::Unknown);

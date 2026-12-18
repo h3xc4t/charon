@@ -348,6 +348,7 @@ impl Room {
                 timestamp: values.timestamp,
                 hop_limit: values.hop_limit,
                 traffic_class: values.traffic_class,
+                transmit: values.transmit,
             },
         ))
     }

@@ -206,6 +206,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `Steering::Program(..)` | `SO_ATTACH_REUSEPORT_EBPF` with a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`, and the least-loaded mode below | libc (`linux_uapi`) |
 | Busy polling | `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL`, `SO_BUSY_POLL_BUDGET`; `SO_INCOMING_NAPI_ID` read back | libc (`linux_uapi`) |
 | Pacing | `SO_MAX_PACING_RATE`, `SO_TXTIME`; per-send `SCM_TXTIME` through `SendMsg::transmit_time` ([sockets](sockets.md)) | libc (`linux_uapi`), rustix |
+| Transmit timestamps | `SO_TIMESTAMPING` software transmit reports (`LinuxFlags::TX_TIMESTAMP`), read with `ReceiveControl::TransmitTimestamps` ([sockets](sockets.md)) | libc (`linux_uapi`) |
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_VERSION`, `PACKET_QDISC_BYPASS`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | *unverified* |

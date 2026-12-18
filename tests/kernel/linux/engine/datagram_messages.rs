@@ -112,6 +112,67 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
     });
 }
 
+/// With `LinuxFlags::TX_TIMESTAMP`, each send queues a software transmit
+/// timestamp on the error queue. A `TransmitTimestamps` receive submitted
+/// before the send waits for it (`POLLERR`, not `POLLIN`), copies no
+/// payload and reports the send counter, the stage and the time.
+#[test]
+fn transmit_timestamps_report_each_send_from_the_error_queue() {
+    use crate::net::{TransmitReport, TransmitStage};
+    use crate::options::linux::LinuxFlags;
+
+    each(MESSAGE_BACKENDS, |engine| {
+        for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let local = SocketAddr::new(ip, 0);
+            let receiver = UdpSocket::bind(local).expect("receiver");
+            let sender = UdpSocket::bind(local).expect("sender");
+            let mut setup = SocketSetup::default();
+            setup.linux.flags = LinuxFlags::TX_TIMESTAMP;
+            crate::options::apply_socket(sender.as_fd(), &setup).expect("transmit timestamps");
+            let receive = || SyscallOp::RecvMsg {
+                target: sender.as_fd().into(),
+                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                control: ReceiveControl::TransmitTimestamps,
+            };
+            let _ticket = engine.submit(receive()).expect("submit before the send");
+            assert!(engine.reap().is_none());
+            let destination = receiver.local_addr().expect("address");
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            let before = epoch.elapsed().expect("clock after epoch");
+            for payload in [b"first".as_slice(), b"second"] {
+                assert_eq!(sender.send_to(payload, destination).expect("send"), payload.len());
+            }
+            let after = epoch.elapsed().expect("clock after epoch");
+            for id in [0, 1] {
+                if id == 1 {
+                    let _ticket = engine.submit(receive()).expect("submit after the send");
+                }
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{ip}");
+                let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                    panic!("receive completion");
+                };
+                assert_eq!(bufs.first().expect("buffer").as_slice(), b"");
+                assert_eq!(message.control, ReceivedControl::Complete(None));
+                assert_eq!(
+                    message.transmit,
+                    Some(TransmitReport { id, stage: TransmitStage::Sent })
+                );
+                let time = message.timestamp.expect("a software transmit time");
+                let slack = Duration::from_millis(50);
+                assert!(
+                    time + slack >= before && time <= after + slack,
+                    "{time:?} outside {before:?}..{after:?}"
+                );
+            }
+            // The datagrams themselves arrive unchanged.
+            let mut bytes = [0; 8];
+            assert_eq!(receiver.recv(&mut bytes).expect("first datagram"), 5);
+            assert!(engine.reap().is_none());
+        }
+    });
+}
+
 /// A transmit time needs `SO_TXTIME`: without it the kernel refuses the
 /// send and nothing leaves; with it the datagram is sent. A time past
 /// `u64::MAX` nanoseconds is refused at admission.

@@ -354,9 +354,29 @@ const TIMESTAMP_SPACE: u32 = unsafe { libc::CMSG_SPACE(TIMESTAMP_LEN) };
 const VALUE_SPACE: u32 = unsafe { libc::CMSG_SPACE(4) };
 const RECEIVE_BYTES: usize =
     crate::num::usize_from(PACKET_INFO_SPACE + SEGMENT_SPACE + TIMESTAMP_SPACE + 2 * VALUE_SPACE);
-/// One buffer serves both directions in a ring slot.
-const CONTROL_BYTES: usize =
-    if RECEIVE_BYTES > SEND_CONTROL_BYTES { RECEIVE_BYTES } else { SEND_CONTROL_BYTES };
+/// An error-queue timestamp report: `SCM_TIMESTAMPING` with three
+/// `timespec`s, a receive timestamp when the socket also enabled one, and
+/// a `sock_extended_err` followed by an IPv6 offender address.
+const ERROR_QUEUE_BYTES: usize = core::cfg_select! {
+    target_os = "linux" => crate::num::usize_from(TIMESTAMPING_SPACE + TIMESTAMP_SPACE + EXTENDED_ERROR_SPACE),
+    _ => 0,
+};
+// SAFETY: the ABI's space for one `SCM_TIMESTAMPING` record.
+#[cfg(target_os = "linux")]
+const TIMESTAMPING_SPACE: u32 = unsafe { libc::CMSG_SPACE(3 * TIMESTAMP_LEN) };
+// SAFETY: the ABI's space for one extended error with an IPv6 offender.
+#[cfg(target_os = "linux")]
+const EXTENDED_ERROR_SPACE: u32 =
+    unsafe { libc::CMSG_SPACE(EXTENDED_ERROR_LEN + IPV6_ADDRESS_LEN) };
+#[cfg(target_os = "linux")]
+const EXTENDED_ERROR_LEN: u32 = 16;
+#[cfg(target_os = "linux")]
+const IPV6_ADDRESS_LEN: u32 = 28;
+const fn larger(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+/// One buffer serves every direction in a ring slot.
+const CONTROL_BYTES: usize = larger(larger(RECEIVE_BYTES, SEND_CONTROL_BYTES), ERROR_QUEUE_BYTES);
 const HEADER: usize = crate::num::usize_from(HEADER_LEN);
 const LENGTH_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_len);
 const LEVEL_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_level);
@@ -378,6 +398,10 @@ const _: () = {
     assert!(size_of::<libc::in6_pktinfo>() == crate::num::usize_from(IPV6_LEN));
     assert!(!COALESCES || size_of::<libc::c_int>() == crate::num::usize_from(SEGMENT_LEN));
     assert!(size_of::<Stamp>() <= crate::num::usize_from(TIMESTAMP_LEN));
+    #[cfg(target_os = "linux")]
+    assert!(size_of::<libc::sock_extended_err>() == crate::num::usize_from(EXTENDED_ERROR_LEN));
+    #[cfg(target_os = "linux")]
+    assert!(size_of::<libc::sockaddr_in6>() == crate::num::usize_from(IPV6_ADDRESS_LEN));
 };
 
 #[repr(C)]
@@ -401,6 +425,12 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
     // per-datagram values are decoded whatever `ReceiveControl` says.
     header.msg_control = control.bytes.as_mut_ptr().cast();
     let control_len = u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?;
+    let queue = core::cfg_select! {
+        target_os = "linux" => {
+            if message.control == ReceiveControl::TransmitTimestamps { libc::MSG_ERRQUEUE } else { 0 }
+        }
+        _ => 0,
+    };
     let len = super::retry(|| {
         header.msg_namelen = name_len;
         header.msg_controllen = control_len.into();
@@ -409,7 +439,7 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
         // this call. Name and control point to bounded, aligned stack
         // storage. Admission restricts this call to IP UDP sockets.
         super::counted(unsafe {
-            libc::recvmsg(fd.as_raw_fd(), &raw mut header, libc::MSG_DONTWAIT)
+            libc::recvmsg(fd.as_raw_fd(), &raw mut header, libc::MSG_DONTWAIT | queue)
         })
     })?;
     let len = u32::try_from(len).unwrap_or(u32::MAX);
@@ -434,7 +464,7 @@ fn received(
         });
     let control = match mode {
         ReceiveControl::Ignore => ReceivedControl::NotRequested,
-        ReceiveControl::PacketInfo => decoded,
+        ReceiveControl::PacketInfo | ReceiveControl::TransmitTimestamps => decoded,
     };
     Ready {
         bytes,
@@ -446,6 +476,7 @@ fn received(
             timestamp: values.timestamp,
             hop_limit: values.hop_limit,
             traffic_class: values.traffic_class,
+            transmit: values.transmit,
         }),
         tls_record_type: None,
     }
@@ -510,6 +541,14 @@ fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     #[cfg(target_os = "linux")]
     if (level, kind) == (libc::SOL_UDP, libc::UDP_GRO) {
         return Some((next, crate::sys::control::segment(data)?));
+    }
+    #[cfg(target_os = "linux")]
+    match (level, kind) {
+        (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => return Some((next, software_time(data)?)),
+        (libc::SOL_IP, libc::IP_RECVERR) | (libc::SOL_IPV6, libc::IPV6_RECVERR) => {
+            return Some((next, extended_error(data)?));
+        }
+        _ => {}
     }
     let found = match (level, kind) {
         (libc::SOL_SOCKET, TIMESTAMP_KIND) => timestamp(data)?,
@@ -594,6 +633,48 @@ fn timestamp(data: &[u8]) -> Option<Record> {
     let nanos = u32::try_from(fraction).ok()?.checked_mul(FRACTION_NANOS)?;
     (nanos < 1_000_000_000).then_some(())?;
     Some(Record::Timestamp(core::time::Duration::new(u64::try_from(seconds).ok()?, nanos)))
+}
+
+/// Decodes an `SCM_TIMESTAMPING` record: the software, a deprecated and
+/// the raw hardware `timespec`. Only the software time is reported; a zero
+/// software time means the report carries none.
+#[cfg(target_os = "linux")]
+fn software_time(data: &[u8]) -> Option<Record> {
+    (data.len() == size_of::<[Stamp; 3]>()).then_some(())?;
+    let found = timestamp(data.get(..size_of::<Stamp>())?)?;
+    Some(if matches!(found, Record::Timestamp(time) if time.is_zero()) {
+        Record::Other
+    } else {
+        found
+    })
+}
+
+/// `SCM_TSTAMP_SND`, `SCM_TSTAMP_SCHED` and `SCM_TSTAMP_ACK`
+/// (`linux/net_tstamp.h`), which the libc crate lacks.
+#[cfg(target_os = "linux")]
+const TSTAMP_STAGES: [(u32, crate::net::TransmitStage); 3] = [
+    (0, crate::net::TransmitStage::Sent),
+    (1, crate::net::TransmitStage::Scheduled),
+    (2, crate::net::TransmitStage::Acknowledged),
+];
+
+/// Decodes a `sock_extended_err` record. A timestamp report (`ENOMSG`
+/// from `SO_EE_ORIGIN_TIMESTAMPING`) names its send counter and stage;
+/// an unknown stage is malformed. Any other error is skipped.
+#[cfg(target_os = "linux")]
+fn extended_error(data: &[u8]) -> Option<Record> {
+    use core::mem::offset_of;
+
+    (data.len() >= size_of::<libc::sock_extended_err>()).then_some(())?;
+    let errno = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_errno))?);
+    let origin = *data.get(offset_of!(libc::sock_extended_err, ee_origin))?;
+    if origin != libc::SO_EE_ORIGIN_TIMESTAMPING || errno != libc::ENOMSG.cast_unsigned() {
+        return Some(Record::Other);
+    }
+    let info = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_info))?);
+    let id = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_data))?);
+    let stage = TSTAMP_STAGES.iter().find(|(raw, _)| *raw == info)?.1;
+    Some(Record::Transmit(crate::net::TransmitReport { id, stage }))
 }
 
 const fn lost_segments() -> ReceivedSegments {

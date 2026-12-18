@@ -11,6 +11,7 @@ fn message(segments: ReceivedSegments) -> ReceivedMessage {
         timestamp: None,
         hop_limit: None,
         traffic_class: None,
+        transmit: None,
     }
 }
 

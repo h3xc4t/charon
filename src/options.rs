@@ -1123,6 +1123,12 @@ pub mod linux {
             /// Use linear retransmission timeouts on thin streams
             /// (`TCP_THIN_LINEAR_TIMEOUTS`).
             const THIN_LINEAR_TIMEOUTS = 1 << 1;
+            /// Queue a software transmit timestamp for each send on the
+            /// socket's error queue (`SO_TIMESTAMPING` with
+            /// `SOF_TIMESTAMPING_TX_SOFTWARE`, `OPT_ID` and `OPT_TSONLY`),
+            /// read with
+            /// [`ReceiveControl::TransmitTimestamps`](crate::net::ReceiveControl::TransmitTimestamps).
+            const TX_TIMESTAMP = 1 << 2;
         }
     }
 
@@ -2897,6 +2903,13 @@ mod os {
         }
         if opts.flags.contains(super::linux::LinuxFlags::PREFER_BUSY_POLL) {
             setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_PREFER_BUSY_POLL, 1)?;
+        }
+        if opts.flags.contains(super::linux::LinuxFlags::TX_TIMESTAMP) {
+            let flags = libc::SOF_TIMESTAMPING_TX_SOFTWARE
+                | libc::SOF_TIMESTAMPING_SOFTWARE
+                | libc::SOF_TIMESTAMPING_OPT_ID
+                | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+            setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPING, flags.cast_signed())?;
         }
         if let Some(budget) = opts.busy_poll_budget {
             let val =

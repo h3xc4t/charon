@@ -151,6 +151,36 @@ pub enum ReceiveControl {
     /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on
     /// Windows) for IPv6.
     PacketInfo,
+    /// Read one transmit timestamp report from the socket's error queue
+    /// (Linux `MSG_ERRQUEUE`) instead of a datagram, into
+    /// [`ReceivedMessage::transmit`] and [`ReceivedMessage::timestamp`].
+    /// Enable the reports with `options::linux::LinuxFlags::TX_TIMESTAMP`.
+    /// The receive waits until an entry is queued and copies no payload
+    /// from a report that carries none. Other systems refuse it with
+    /// `Unsupported` before receipt.
+    TransmitTimestamps,
+}
+
+/// Which send a transmit timestamp belongs to, and where it was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransmitReport {
+    /// The socket's send counter (`SOF_TIMESTAMPING_OPT_ID`): 0 for the
+    /// first send after the reports were enabled, then one more per send
+    /// call.
+    pub id: u32,
+    /// The point at which the kernel took the time.
+    pub stage: TransmitStage,
+}
+
+/// The point on the transmit path at which a timestamp was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransmitStage {
+    /// Entering the packet scheduler (`SCM_TSTAMP_SCHED`).
+    Scheduled,
+    /// Handed to the device driver (`SCM_TSTAMP_SND`).
+    Sent,
+    /// Acknowledged by the peer; TCP only (`SCM_TSTAMP_ACK`).
+    Acknowledged,
 }
 
 /// Destination information delivered with a UDP datagram.
@@ -201,6 +231,11 @@ pub struct ReceivedMessage {
     /// [`SocketFlags::RECV_TRAFFIC_CLASS`](crate::options::SocketFlags::RECV_TRAFFIC_CLASS)
     /// and the record arrived complete.
     pub traffic_class: Option<u8>,
+    /// The report of a [`ReceiveControl::TransmitTimestamps`] receive; the
+    /// time is in [`timestamp`](Self::timestamp). `None` for a datagram and
+    /// for an error-queue entry that is no timestamp report, such as an
+    /// ICMP error with `IP_RECVERR`.
+    pub transmit: Option<TransmitReport>,
 }
 
 impl ReceivedMessage {

@@ -3,7 +3,7 @@
 use core::num::NonZeroU16;
 use core::time::Duration;
 
-use crate::net::{ReceivedControl, ReceivedPacketInfo, ReceivedSegments};
+use crate::net::{ReceivedControl, ReceivedPacketInfo, ReceivedSegments, TransmitReport};
 
 /// One complete control record the receive path understands.
 pub(super) enum Record {
@@ -18,6 +18,12 @@ pub(super) enum Record {
     HopLimit(u8),
     /// The received IPv4 TOS byte or IPv6 traffic class.
     TrafficClass(u8),
+    /// A transmit timestamp report from the error queue.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Linux reads the error queue")
+    )]
+    Transmit(TransmitReport),
     /// A well-formed record of another kind.
     Other,
 }
@@ -48,6 +54,7 @@ pub(super) struct Values {
     pub(super) timestamp: Option<Duration>,
     pub(super) hop_limit: Option<u8>,
     pub(super) traffic_class: Option<u8>,
+    pub(super) transmit: Option<TransmitReport>,
 }
 
 /// The control result, the datagram boundaries and the per-datagram values
@@ -86,6 +93,7 @@ pub(super) fn decode(
             Record::TrafficClass(class) => {
                 values.traffic_class = values.traffic_class.or(Some(class));
             }
+            Record::Transmit(report) => values.transmit = values.transmit.or(Some(report)),
             Record::Other => {}
         }
         // The kernel may omit padding on the final complete record.

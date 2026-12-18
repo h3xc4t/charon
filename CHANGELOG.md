@@ -22,6 +22,11 @@ pushed (docs/releasing.md).
   created with `SocketFlags::RX_TIMESTAMP` (Linux and the BSDs),
   `RECV_HOP_LIMIT` or `RECV_TRAFFIC_CLASS`. Every UDP receive now supplies
   the control buffer, whatever `ReceiveControl` says.
+- Linux software transmit timestamps: `LinuxFlags::TX_TIMESTAMP` queues
+  one report per send on the socket's error queue, and
+  `ReceiveControl::TransmitTimestamps` reads it into
+  `ReceivedMessage::transmit` (`TransmitReport`: send counter and
+  `TransmitStage`) and `timestamp`.
 - `SyscallOp::SendHandles` takes a `transfer: HandleTransfer`: `Copy`
   returns the originals on every outcome; `MoveOnSuccess` closes them
   after a completed send.

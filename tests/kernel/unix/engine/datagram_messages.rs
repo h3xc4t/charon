@@ -112,6 +112,29 @@ fn transmit_time_is_refused_off_linux() {
     });
 }
 
+/// Only Linux has a socket error queue: the receive is refused before
+/// receipt with its buffers intact.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn transmit_timestamps_are_refused_off_linux() {
+    each(MESSAGE_BACKENDS, |engine| {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("socket");
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: socket.as_fd().into(),
+                bufs: [filled(b"untouched")].into_iter().collect(),
+                control: ReceiveControl::TransmitTimestamps,
+            })
+            .expect_err("no error queue");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RecvMsg { bufs, .. } if bufs.first().expect("buffer").as_slice() == b"untouched"
+        );
+        assert!(engine.reap().is_none());
+    });
+}
+
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
@@ -441,7 +464,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
             assert!(!message.payload_truncated);
             assert_eq!(message.segments, segments);
             match mode {
-                ReceiveControl::PacketInfo => {
+                ReceiveControl::PacketInfo | ReceiveControl::TransmitTimestamps => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));
                 }
                 ReceiveControl::Ignore => {

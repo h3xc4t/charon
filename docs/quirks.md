@@ -797,6 +797,18 @@ it supports (`docs/sockets.md`):
   `windows_tests::iocp_reports_hop_limit_and_traffic_class_when_enabled`.
   32-bit Linux is *unverified*.
   [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
+- **Socket error queue readiness:** Linux reports a queued error or
+  transmit timestamp as `EPOLLERR`, which epoll delivers whatever the
+  registered interest and repeats until the queue is drained (kernel 6.8
+  guest). A `TransmitTimestamps` receive therefore wakes on epoll's
+  `EPOLLIN` registration; io_uring waits for `POLLERR` when the receive
+  carries `MSG_ERRQUEUE`. A datagram receive waiting on a socket whose
+  error queue is not drained wakes and finds no datagram, again and
+  again, so read every report of a `TX_TIMESTAMP` socket. With
+  `RX_TIMESTAMP` as well, each report also carries `SCM_TIMESTAMPNS`; the
+  control buffer is sized for both. Test:
+  `datagram_messages::linux::transmit_timestamps_report_each_send_from_the_error_queue`.
+  [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
 - **UDP hop limit and traffic class records:** the record widths differ.
   Linux reports `IP_TTL` and the IPv6 values as an `int` but `IP_TOS` as
   one byte; the BSDs and macOS report `IP_RECVTTL` and `IP_RECVTOS` as one

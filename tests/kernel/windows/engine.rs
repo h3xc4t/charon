@@ -818,7 +818,7 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             assert!(!message.payload_truncated);
             assert_eq!(message.segments, ReceivedSegments::Unknown);
             match mode {
-                ReceiveControl::PacketInfo => {
+                ReceiveControl::PacketInfo | ReceiveControl::TransmitTimestamps => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));
                 }
                 ReceiveControl::Ignore => {
@@ -882,6 +882,30 @@ fn iocp_reports_hop_limit_and_traffic_class_when_enabled() {
             assert_eq!(message.timestamp, None);
         });
     }
+}
+
+/// Winsock has no socket error queue: the receive is refused before
+/// receipt with its buffers intact.
+#[test]
+fn iocp_refuses_transmit_timestamp_receives_intact() {
+    use crate::net::ReceiveControl;
+    each(&POLLERS, |engine| {
+        let socket = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("socket");
+        let id = engine.register(socket).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: id.into(),
+                bufs: [filled(b"untouched")].into_iter().collect(),
+                control: ReceiveControl::TransmitTimestamps,
+            })
+            .expect_err("no error queue");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RecvMsg { bufs, .. } if bufs.first().expect("buffer").as_slice() == b"untouched"
+        );
+        assert!(engine.reap().is_none());
+    });
 }
 
 #[test]

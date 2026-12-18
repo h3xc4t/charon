@@ -123,8 +123,20 @@ the same field. A truncated record leaves its field `None`. A time before
 the epoch, a fraction of a second or more, or a hop limit or traffic
 class above 255 makes the control `Malformed`. Windows receive
 timestamps (`SIO_TIMESTAMPING`) are planned; see
-[quirks](quirks.md#socket-families-and-privileges). Hardware and transmit
-timestamps (`SO_TIMESTAMPING`, read from the error queue) are planned.
+[quirks](quirks.md#socket-families-and-privileges).
+
+On Linux, a socket set up with `LinuxFlags::TX_TIMESTAMP` queues one
+software transmit timestamp per send on its error queue (`SO_TIMESTAMPING`
+with `SOF_TIMESTAMPING_TX_SOFTWARE`, `OPT_ID` and `OPT_TSONLY`).
+`RecvMsg` with `ReceiveControl::TransmitTimestamps` reads one entry
+(`MSG_ERRQUEUE`) on io_uring or epoll: it waits until an entry is
+queued, copies no payload, and reports `ReceivedMessage::transmit` (the
+send counter from 0 and the stage, `Sent` for these flags) beside the
+time in `timestamp`. An entry that is no timestamp report, such as an
+ICMP error under `IP_RECVERR`, leaves `transmit` `None`; an unknown stage
+makes the control `Malformed`. Other systems refuse the mode with
+`Unsupported` before receipt. Hardware timestamps (`SOF_TIMESTAMPING_RAW_HARDWARE`
+with `SIOCSHWTSTAMP`) are planned and need a NIC with a hardware clock.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can
