@@ -2066,9 +2066,17 @@ pub(crate) fn ready_check<'m>(
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(
+            target_os = "linux",
+            all(kqueue, not(target_vendor = "apple")),
+            darwin_msg_nosignal
+        ))]
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(
+            target_os = "linux",
+            all(kqueue, not(target_vendor = "apple")),
+            darwin_msg_nosignal
+        ))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         Attempt::TlsSend { .. } => Ok(if allows(fd, Direction::Write)? {
@@ -2400,9 +2408,9 @@ const fn socket_key(
 /// A socket's identity on NetBSD and OpenBSD: the device and inode of its
 /// `fstat`, which their `soo_stat` fills for Unix-domain sockets only
 /// (`unp_ino`, numbered per socket). Internet sockets report inode 0, so
-/// registering a blocking one fails. Native NetBSD 11.1 runs show distinct
-/// inodes per Unix-domain socket, a shared one per duplicate, and 0 for
-/// IPv4 sockets; OpenBSD follows its kernel source, unchecked.
+/// registering a blocking one fails. Native NetBSD 11.1 and OpenBSD 8.0
+/// runs show distinct inodes per Unix-domain socket, a shared one per
+/// duplicate, and 0 for IPv4 sockets.
 ///
 /// # Errors
 ///
@@ -2605,12 +2613,20 @@ pub(crate) fn attempt_ready(
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
         #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(
+            target_os = "linux",
+            all(kqueue, not(target_vendor = "apple")),
+            darwin_msg_nosignal
+        ))]
         Attempt::SendHandles(ref rights) => {
             // SAFETY: the engine holds the sent descriptors until this attempt ends.
             unsafe { rights.send(fd) }
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(
+            target_os = "linux",
+            all(kqueue, not(target_vendor = "apple")),
+            darwin_msg_nosignal
+        ))]
         Attempt::RecvHandles(buf) => {
             // SAFETY: the engine holds the output buffer through the terminal event.
             unsafe { rights::receive(fd, buf) }
@@ -3266,7 +3282,14 @@ fn writev_nowait(
 #[cfg(all(
     test,
     not(miri),
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "dragonfly")
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
 ))]
 #[path = "../../tests/kernel/unix/sys/unix/socket_options.rs"]
 mod socket_tests;

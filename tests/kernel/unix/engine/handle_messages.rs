@@ -11,8 +11,8 @@ use crate::op::{HandleList, MAX_HANDLES};
 
 const ROUTE: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
-    target_os = "freebsd" => BackendMask::BSD_KQUEUE,
-    _ => BackendMask::DARWIN_KQUEUE,
+    target_vendor = "apple" => BackendMask::DARWIN_KQUEUE,
+    _ => BackendMask::BSD_KQUEUE,
 };
 
 #[cfg(target_os = "linux")]
@@ -249,7 +249,7 @@ fn canceling_a_pending_handle_send_returns_the_originals() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn receive_adopts_rights_close_on_exec() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -299,7 +299,7 @@ fn receive_adopts_rights_close_on_exec() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
 #[test]
 fn truncated_rights_close_every_delivered_copy() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -332,9 +332,23 @@ fn truncated_rights_close_every_delivered_copy() {
         let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
         core::assert_matches!(buf.take(), Some(HandleReceipt::Truncated { marker: Some(b'x') }));
 
-        // Any leaked descriptor would keep the other end open.
+        // Any leaked descriptor would keep the other end open. A child forked
+        // by a parallel test holds a copy until its `exec`, so allow a short
+        // wait before failing.
         witness.set_nonblocking(true).expect("nonblocking");
-        assert_eq!(witness.read(&mut [0]).expect("every copy closed"), 0);
+        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+        loop {
+            match witness.read(&mut [0]) {
+                Ok(0) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("every copy closed: {other:?}"),
+            }
+        }
     });
 }
 
@@ -392,7 +406,7 @@ fn credentials_beside_rights_are_skipped_and_overflow_closes_every_copy() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn descriptor_message_survives_sender_process_exit() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -451,7 +465,7 @@ fn descriptor_message_survives_sender_process_exit() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn receive_refuses_a_non_unix_transport_before_reading() {
     each_q13(&ROUTES, |engine| {
@@ -477,7 +491,7 @@ fn receive_refuses_a_non_unix_transport_before_reading() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn a_canceled_receive_takes_no_message() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
@@ -511,7 +525,7 @@ fn a_canceled_receive_takes_no_message() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -574,7 +588,7 @@ fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 #[test]
 fn registered_transports_carry_rights_and_go_stale() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -618,6 +632,134 @@ fn registered_transports_carry_rights_and_go_stale() {
             .expect_err("stale registration");
         assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
         core::assert_matches!(stale.op, SyscallOp::RecvHandles { .. });
+        assert!(engine.reap().is_none());
+    });
+}
+
+#[test]
+fn max_handles_round_trip_and_eof_returns_no_marker() {
+    use crate::net::{HandleBuf, HandleReceipt};
+    use rustix::io::{FdFlags, fcntl_getfd};
+
+    each_q13(&ROUTES, |engine| {
+        let (sender, receiver) = UnixStream::pair().expect("streams");
+        let (exported, mut witness) = UnixStream::pair().expect("observable descriptor");
+        let mut handles = HandleList::new();
+        for _ in 0..MAX_HANDLES {
+            handles.push(exported.try_clone().expect("dup").into()).expect("fits MAX_HANDLES");
+        }
+        drop(exported);
+
+        let _recv = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
+            .expect("receive");
+        let _send = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: b'M',
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
+                handles,
+            })
+            .expect("send MAX_HANDLES");
+        let mut recv_buf = None;
+        for _ in 0..2 {
+            let completion = only(engine);
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            if let Done::RecvHandles(mut buf) = completion.done {
+                let Some(HandleReceipt::Message { marker: b'M', handles }) = buf.take() else {
+                    panic!("expected MAX_HANDLES receipt");
+                };
+                assert_eq!(handles.len(), MAX_HANDLES);
+                for handle in &handles {
+                    assert!(fcntl_getfd(handle).expect("getfd").contains(FdFlags::CLOEXEC));
+                }
+                drop(handles);
+                recv_buf = Some(buf);
+            } else {
+                core::assert_matches!(completion.done, Done::SendHandles(sent) if sent.is_empty());
+            }
+        }
+        // Every copy was moved and dropped, so the witness sees EOF. A child
+        // forked by a parallel test holds a copy until its `exec`, so allow a
+        // short wait before failing.
+        witness.set_nonblocking(true).expect("nonblocking");
+        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+        loop {
+            match witness.read(&mut [0]) {
+                Ok(0) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("a copy is still open: {other:?}"),
+            }
+        }
+
+        // Closing the stream peer while a receive is pending yields NoMarker with zero bytes.
+        let _eof = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: recv_buf.expect("reusable HandleBuf"),
+            })
+            .expect("receive eof");
+        drop(sender);
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::RecvHandles(mut buf) = done.done else { panic!("receive buffer") };
+        core::assert_matches!(buf.take(), Some(HandleReceipt::NoMarker));
+    });
+}
+
+#[test]
+fn rejected_handle_ops_return_ownership_intact() {
+    use crate::net::HandleBuf;
+
+    each_q13(&ROUTES, |engine| {
+        // Empty handle list is rejected before touching the transport.
+        let (sender, _receiver) = UnixDatagram::pair().expect("datagrams");
+        let empty = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: 1,
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: HandleList::new(),
+            })
+            .expect_err("empty handles rejected");
+        assert_eq!(empty.error.kind(), ErrorKind::InvalidInput);
+
+        // Unconnected Unix datagram socket is rejected intact on send and receive.
+        let unconnected = UnixDatagram::unbound().expect("unbound unix datagram");
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let send_err = engine
+            .submit(SyscallOp::SendHandles {
+                target: unconnected.as_fd().into(),
+                marker: 2,
+                transfer: crate::op::HandleTransfer::MoveOnSuccess,
+                handles: [OwnedFd::from(reader)].into_iter().collect(),
+            })
+            .expect_err("unconnected send rejected");
+        assert_eq!(send_err.error.kind(), ErrorKind::NotConnected);
+        let SyscallOp::SendHandles { mut handles, .. } = send_err.op else {
+            panic!("send op returned intact");
+        };
+        let mut reader = std::fs::File::from(handles.pop().expect("original pipe"));
+        writer.write_all(b"k").expect("write");
+        let mut byte = [0_u8];
+        reader.read_exact(&mut byte).expect("original pipe still open");
+        assert_eq!(byte, *b"k");
+
+        let recv_err = engine
+            .submit(SyscallOp::RecvHandles {
+                target: unconnected.as_fd().into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
+            .expect_err("unconnected receive rejected");
+        assert_eq!(recv_err.error.kind(), ErrorKind::NotConnected);
         assert!(engine.reap().is_none());
     });
 }

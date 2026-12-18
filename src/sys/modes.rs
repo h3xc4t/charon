@@ -16,7 +16,7 @@ use core::num::NonZeroU32;
 /// FreeBSD, whose `fstat` reports 0 for both, the address of its protocol
 /// control block, and on macOS, whose internet sockets also report 0 for
 /// both, the socket's handle from `proc_pidfdinfo` (`unix::socket_key`).
-/// Uniqueness is tested on Linux only.
+/// Uniqueness is tested natively on Linux, macOS, FreeBSD, NetBSD, OpenBSD and DragonFly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SocketKey {
     pub(crate) device: u64,
