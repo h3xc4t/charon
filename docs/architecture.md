@@ -272,11 +272,14 @@ allocation at startup or per operation is `OutOfMemory`. The public
 startup-reserved scratch, so draining never allocates. Left infallible,
 for want of a stable fallible form: `Rc::new` and `Arc::new`
 (`Box::try_new`, `Rc::try_new` and `Arc::try_new` are unstable at the
-declared rust-version); of these only the per-future result cell in
-`task::Driver::submit` runs per operation, the rest at startup or
-configuration. Also left: the `crossbeam-channel` queues, the `Box<dyn …>`
+declared rust-version). `task::Driver::submit` makes one result cell per
+operation; descriptor registration (`register_owned`,
+`Parcel::into_registration`) and `KernelAtomicU32::new` one `Arc` per
+descriptor or word; `Engine::run`, `task::Driver::block_on` and each
+readiness adapter one per call; the rest run at startup or configuration. Also left: the `crossbeam-channel` queues, the `Box<dyn …>`
 and `Vec` values that quinn-proto and rustls trait methods return with no
-error channel (each function carries its own `#[expect]`), and the
+error channel, with the copies they hold (each function carries its own
+`#[expect]`), and the
 `String` messages that `rustls::Error` and quinn-proto's `ConnectError`
 and `TransportError` carry.
 `KernelSource`

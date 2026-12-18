@@ -233,10 +233,11 @@ struct HmacKey {
 
 impl hmac::Key for HmacKey {
     fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> hmac::Tag {
-        let parts: Vec<&[u8]> = core::iter::once(first)
-            .chain(middle.iter().copied())
-            .chain(core::iter::once(last))
-            .collect();
+        let mut parts: Vec<&[u8]> = crate::fallible::vec(middle.len().saturating_add(2))
+            .unwrap_or_else(|_| os_call_failed(OsFailure::OUT_OF_MEMORY));
+        parts.push(first);
+        parts.extend(middle.iter().copied());
+        parts.push(last);
         let mut out = Zeroizing::new([0_u8; 64]);
         let out = out.get_mut(..self.digest.len()).unwrap_or_default();
         os::hmac(self.digest, &self.key, &parts, out)
@@ -551,13 +552,11 @@ const fn group_name(group: Group) -> NamedGroup {
 }
 
 impl SupportedKxGroup for KxGroup {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "rustls's `Error` has no out-of-memory variant that needs no allocation"
-    )]
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let (key, public) = os::EcdhKey::generate(self.0)?;
-        Ok(Box::new(ActiveKx { group: self.0, key, public }))
+        let active = crate::fallible::boxed(ActiveKx { group: self.0, key, public })
+            .map_err(|_| OsFailure::OUT_OF_MEMORY)?;
+        Ok(active)
     }
 
     fn name(&self) -> NamedGroup {
