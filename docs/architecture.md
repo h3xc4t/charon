@@ -346,7 +346,8 @@ initializes it. Host writes require `Flush` before device reads, and
 device writes require `Invalidate` before host reads. Unbinding requires
 a clean or uninitialized span and punches its backing-file blocks.
 
-`CpuMemory::submit` stages an exclusive `Pending` transaction. It retains
+`CpuMemory::submit` stages an exclusive `Pending` transaction of at most
+`u32::MAX` bytes. It retains
 the entire span and any buffer until `complete`, `cancel` or drop.
 `complete` executes the native calls synchronously. Cancellation before
 execution restores the previous state. Partial or uncertain native

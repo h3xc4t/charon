@@ -205,7 +205,15 @@ fn deny_native_call(syscall: libc::c_long, errno: libc::c_int) {
 fn sparse_failed_replacement_preserves_other_granules() {
     std::thread::Builder::new().spawn(|| {
         let mut memory = CpuMemory::new(order(), 3).expect("reserve");
-        let address = NonNull::new(memory.reservation.core.base.as_ptr().wrapping_add(order().bytes())).expect("span address");
+        // A fixed low address prevents other tests from reusing the
+        // released parts of this reservation before we probe them.
+        let base = NonNull::new(core::ptr::without_provenance_mut::<u8>((1 << 38) + (1 << 20))).expect("low address");
+        memory.reservation = Reservation::at(order(), 3, base).expect("reserve low");
+        let range = |index: usize| RawRange {
+            ptr: NonNull::new(base.as_ptr().wrapping_add(index * order().bytes())).expect("span address"),
+            len: order().bytes(),
+            tag: sys::Tag::of(base),
+        };
         deny_native_call(libc::SYS_mremap, libc::EIO);
         let outcome = complete(&mut memory, 1, ONE, CpuOperation::Bind);
         assert!(matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } if error.os_code() == libc::EIO));
@@ -214,8 +222,43 @@ fn sparse_failed_replacement_preserves_other_granules() {
         assert_eq!(memory.submit(1, ONE, CpuOperation::Bind).expect_err("poisoned").kind(), ErrorKind::InvalidInput);
         drop(memory);
         // SAFETY: the injected restriction stopped mremap before replacement;
-        // reservation drop deliberately retained this original granule, and
-        // the test owns it exclusively without remaining references.
-        unsafe { sys::os::unmap(address, order().bytes()) }.expect("release test granule");
+        // this low span remains ours if teardown correctly retained it.
+        assert_eq!(unsafe { sys::os::reserve_again(range(1)) }, sys::os::Left::Unknown);
+        for index in [0, 2] {
+            // SAFETY: these low spans are exclusively used by this test;
+            // reserve_again replaces nothing.
+            assert_eq!(unsafe { sys::os::reserve_again(range(index)) }, sys::os::Left::Reserved);
+        }
+        for index in 0..3 {
+            // SAFETY: all three low spans are now owned by this test and
+            // have no references or native operations outstanding.
+            unsafe { sys::os::unmap(range(index).ptr, range(index).len) }.expect("release test granule");
+        }
     }).expect("start test thread").join().expect("replacement test thread");
+}
+
+#[test]
+fn sparse_partial_native_read_reports_count_and_poison() {
+    use CpuOperation::*;
+    let mut memory = CpuMemory::new(order(), 2).expect("reserve");
+    let input = vec![3; 2 * order().bytes()];
+    let mut output = vec![0; order().bytes()];
+    assert_eq!(complete(&mut memory, 0, TWO, Bind), TerminalOutcome::Completed(0));
+    assert_eq!(
+        complete(&mut memory, 0, TWO, HostWriteAll(&input)),
+        TerminalOutcome::Completed(u32::try_from(input.len()).expect("len"))
+    );
+    assert_eq!(complete(&mut memory, 0, TWO, Flush), TerminalOutcome::Completed(0));
+    // Substitute a one-byte device target to force an actual short read.
+    // The host mappings still own the original memfd until teardown.
+    let short = rustix::fs::memfd_create("short-sparse-test", MemfdFlags::CLOEXEC).expect("file");
+    assert_eq!(rustix::io::pwrite(&short, &[0x95], 0).expect("write"), 1);
+    memory.file = short;
+    assert!(
+        matches!(complete(&mut memory, 0, ONE, DeviceRead(&mut output)), TerminalOutcome::Failed { effect: FailureEffect::Partial(count), .. } if count == ONE)
+    );
+    assert_eq!(output[0], 0x95);
+    assert!(output[1..].iter().all(|&byte| byte == 0));
+    assert_eq!(memory.table[0], Granule::Poisoned);
+    assert_eq!(memory.table[1], Granule::Stable(Stable::Visible));
 }

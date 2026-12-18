@@ -103,7 +103,8 @@ impl CpuMemory {
     }
 
     /// Stage an operation, reserving its whole span before any native work.
-    /// Dropping or canceling the pending operation restores that span.
+    /// A span must fit in `u32` bytes. Dropping or canceling the pending
+    /// operation restores its original state.
     ///
     /// # Errors
     /// Invalid range, buffer length, visibility transition or poisoned span.
@@ -125,10 +126,10 @@ impl CpuMemory {
         let ptr = NonNull::new(core.base.as_ptr().wrapping_add(offset)).ok_or(invalid)?;
         let range = RawRange { ptr, len, tag: core.tag() };
         let cookie = CompletionCookie::DEFAULT.with_generation(self.generation);
-        self.generation = self.generation.wrapping_add(1);
         let transaction =
             Transaction::begin(&mut self.table, first, count, operation.kind(), true, cookie)
                 .map_err(Error::new)?;
+        self.generation = self.generation.wrapping_add(1);
         Ok(Pending {
             memory: self,
             transaction: Some(transaction),
