@@ -327,3 +327,305 @@ fn both_secondaries_need_the_port_primary() {
         .expect("engine");
     }
 }
+
+/// Asserts that dedicated IOCP keys prevent idle and single-secondary polls
+/// and redundant `RIONotify` (`WSAEALREADY`) re-arms.
+#[test]
+fn dedicated_keys_isolate_idle_and_single_secondary_wakes() {
+    const ROUNDS: u64 = 128;
+
+    // 1. Idle secondaries: IOCP writes with both secondaries active but unused.
+    with_all(|engine, slab| {
+        let plain = engine.register(scratch_file("meas-idle", 0)).expect("port").id();
+        for round in 0..ROUNDS {
+            let ticket = engine
+                .submit(SyscallOp::Write {
+                    target: plain.into(),
+                    buf: slice(slab, b"obol"),
+                    offset: Some(round * 4),
+                })
+                .expect("write");
+            assert_eq!(on(engine, &ticket), Some(Backend::WinIocp));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        }
+        let (ir_polls, _, ir_arms) = engine.drivers.ioring().expect("ioring").wake_stats();
+        let (rio_polls, _, rio_notify, _) = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(ir_polls, 0, "idle IoRing must not be polled on IOCP completions");
+        assert_eq!(ir_arms, 0);
+        assert_eq!(rio_polls, 0, "idle RIO must not be polled on IOCP completions");
+        assert_eq!(rio_notify, 0);
+    });
+
+    // 2. Single-secondary IoRing with a held RIO recv in flight.
+    with_all(|engine, slab| {
+        let (socket, mut peer) = rio_pair();
+        let socket = engine.register_for_rio(socket).expect("register socket").id();
+        let file = engine.register_for_ioring(scratch_file("meas-ring", 0)).expect("ring").id();
+        put(engine, slab, file.into(), b"hello, styx");
+        let held = engine
+            .submit(SyscallOp::Recv {
+                target: socket.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+            })
+            .expect("recv");
+        assert!(on_rio(engine, &held));
+        let rio0 = engine.drivers.rio().expect("rio").wake_stats();
+        for _ in 0..ROUNDS {
+            let ticket = engine.submit(read_at(file.into(), slab)).expect("read");
+            assert_eq!(on(engine, &ticket), Some(Backend::WinIoRing));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(11));
+        }
+        let rio1 = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(rio1.0 - rio0.0, 0, "IoRing wakes must not poll held RIO");
+        assert_eq!(rio1.2 - rio0.2, 0, "IoRing wakes must not rearm RIONotify");
+        assert_eq!(rio1.3 - rio0.3, 0, "no redundant WSAEALREADY RIONotify");
+        peer.write_all(b"done").expect("peer write");
+        assert_eq!(only(engine).cookie, held.cookie());
+        engine.unregister_rio(socket).expect("unregister");
+    });
+
+    // 3. Single-secondary RIO recvs with IoRing active but idle.
+    with_all(|engine, slab| {
+        let (socket, mut peer) = rio_pair();
+        let socket = engine.register_for_rio(socket).expect("register socket").id();
+        let ir0 = engine.drivers.ioring().expect("ioring").wake_stats();
+        let rio0 = engine.drivers.rio().expect("rio").wake_stats();
+        for _ in 0..ROUNDS {
+            let recv = engine
+                .submit(SyscallOp::Recv {
+                    target: socket.into(),
+                    buf: IoBuf::new(slab.take().expect("granule")),
+                })
+                .expect("recv");
+            assert!(on_rio(engine, &recv));
+            peer.write_all(b"obol").expect("peer write");
+            let done = only(engine);
+            assert_eq!(done.cookie, recv.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        }
+        let ir1 = engine.drivers.ioring().expect("ioring").wake_stats();
+        let rio1 = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(ir1.0 - ir0.0, 0, "RIO wakes must not poll idle IoRing");
+        assert_eq!(ir1.2 - ir0.2, 0, "RIO wakes must not arm idle IoRing");
+        assert_eq!(rio1.3 - rio0.3, 0, "no redundant WSAEALREADY RIONotify");
+        engine.unregister_rio(socket).expect("unregister");
+    });
+}
+
+/// Asserts that mixed IOCP + IoRing + RIO traffic completes every round
+/// without redundant `WSAEALREADY` `RIONotify` re-arms.
+#[test]
+fn dedicated_keys_isolate_mixed_secondary_wakes() {
+    const ROUNDS: u64 = 128;
+
+    with_all(|engine, slab| {
+        let (socket, mut peer) = rio_pair();
+        let socket = engine.register_for_rio(socket).expect("register socket").id();
+        let file = engine.register_for_ioring(scratch_file("meas-mix-ring", 0)).expect("ring").id();
+        let plain = engine.register(scratch_file("meas-mix-port", 0)).expect("port").id();
+        put(engine, slab, file.into(), b"hello, styx");
+        let rio0 = engine.drivers.rio().expect("rio").wake_stats();
+        for round in 0..ROUNDS {
+            let recv = engine
+                .submit(SyscallOp::Recv {
+                    target: socket.into(),
+                    buf: IoBuf::new(slab.take().expect("granule")),
+                })
+                .expect("recv");
+            let read = engine.submit(read_at(file.into(), slab)).expect("read");
+            let write = engine
+                .submit(SyscallOp::Write {
+                    target: plain.into(),
+                    buf: slice(slab, b"obol"),
+                    offset: Some(round * 4),
+                })
+                .expect("write");
+            peer.write_all(b"obol").expect("peer write");
+            let mut seen = 0_u8;
+            for _ in 0..3 {
+                let done = only(engine);
+                seen |= u8::from(done.cookie == recv.cookie())
+                    | (u8::from(done.cookie == read.cookie()) << 1)
+                    | (u8::from(done.cookie == write.cookie()) << 2);
+            }
+            assert_eq!(seen, 7);
+        }
+        let rio1 = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(rio1.3 - rio0.3, 0, "mixed workload must not redundantly rearm RIONotify");
+        engine.unregister_rio(socket).expect("unregister");
+    });
+}
+
+/// Late control packets on dedicated keys never produce user completions,
+/// coalesce into a single drain, and do not re-arm an idle secondary.
+#[test]
+fn late_control_packets_and_coalescing_preserve_isolation() {
+    with_all(|engine, slab| {
+        let (socket, mut peer) = rio_pair();
+        let socket = engine.register_for_rio(socket).expect("register socket").id();
+        let file = engine.register_for_ioring(scratch_file("late-pkt-ring", 0)).expect("ring").id();
+        put(engine, slab, file.into(), b"styx");
+
+        let crate::task::readiness::WaitSource::Port(port) =
+            engine.drivers.primary().wait_source(&engine.wake).expect("dup port")
+        else {
+            panic!("expected IOCP wait source");
+        };
+        let ir0 = engine.drivers.ioring().expect("ioring").wake_stats();
+        let rio0 = engine.drivers.rio().expect("rio").wake_stats();
+
+        // Duplicate late packets while idle coalesce into one empty drain each
+        // with zero re-arms and zero user completions.
+        for _ in 0..4 {
+            crate::sys::iocp::notify_with_key(&port, crate::sys::iocp::IORING_KEY);
+            crate::sys::iocp::notify_with_key(&port, crate::sys::iocp::RIO_KEY);
+            crate::sys::iocp::notify_with_key(&port, crate::sys::iocp::WAKE_KEY);
+        }
+        assert!(engine.reap().is_none());
+        let ir1 = engine.drivers.ioring().expect("ioring").wake_stats();
+        let rio1 = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(ir1.0 - ir0.0, 1, "coalesced late IoRing packets");
+        assert_eq!(ir1.2 - ir0.2, 0, "idle late IoRing packet must not rearm");
+        assert_eq!(rio1.0 - rio0.0, 1, "coalesced late RIO packets");
+        assert_eq!(rio1.2 - rio0.2, 0, "idle late RIO packet must not call RIONotify");
+
+        // Normal work on both secondaries still completes after late packets.
+        let recv = engine
+            .submit(SyscallOp::Recv {
+                target: socket.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+            })
+            .expect("recv");
+        let read = engine.submit(read_at(file.into(), slab)).expect("read");
+        peer.write_all(b"obol").expect("peer write");
+        let mut seen = 0_u8;
+        for _ in 0..2 {
+            let done = only(engine);
+            if done.cookie == recv.cookie() {
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                seen |= 1;
+            } else if done.cookie == read.cookie() {
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                seen |= 2;
+            }
+        }
+        assert_eq!(seen, 3);
+        engine.unregister_rio(socket).expect("unregister");
+    });
+}
+
+/// The parked task waiter isolates secondary wakes on `receive_packet`:
+/// IoRing completions waking `Readiness` do not poll or rearm a held RIO recv,
+/// and dropping `Readiness` mid-flight hands remaining work back to `Engine`.
+#[test]
+fn parked_task_waiter_isolates_secondary_wakes_and_handles_shutdown() {
+    with_all(|engine, slab| {
+        let (socket, peer) = rio_pair();
+        let socket = engine.register_for_rio(socket).expect("register socket").id();
+        let file = engine.register_for_ioring(scratch_file("task-iso-ring", 0)).expect("ring").id();
+        put(engine, slab, file.into(), b"styx");
+
+        // Hold a RIO recv while driving 16 IoRing reads through the parked waiter.
+        let held = engine
+            .submit(SyscallOp::Recv {
+                target: socket.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+            })
+            .expect("recv");
+        assert!(on_rio(engine, &held));
+        let rio0 = engine.drivers.rio().expect("rio").wake_stats();
+
+        {
+            let driver = crate::task::Driver::try_new(engine).expect("allocate");
+            let mut readiness = driver.readiness().expect("readiness");
+            for _ in 0..16 {
+                let read = driver.submit(read_at(file.into(), slab)).expect("read");
+                let done = crate::task::test_support::local(readiness.run(read)).expect("run read");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            }
+            // Drop `Readiness` while `held` is still pending on RIO.
+        }
+        let rio1 = engine.drivers.rio().expect("rio").wake_stats();
+        assert_eq!(rio1.0 - rio0.0, 0, "parked waiter IoRing wakes must not poll held RIO");
+        assert_eq!(rio1.2 - rio0.2, 0, "parked waiter IoRing wakes must not rearm RIONotify");
+
+        // After `Readiness` drops, direct `Engine::wait` still receives the RIO wake.
+        let mut peer = peer;
+        peer.write_all(b"obol").expect("peer write");
+        let done = only(engine);
+        assert_eq!(done.cookie, held.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        engine.unregister_rio(socket).expect("unregister");
+    });
+}
+
+fn check_stress_completion<S: KernelSource>(
+    done: &Completion<S>,
+    read_cookie: CompletionCookie,
+    write_cookie: CompletionCookie,
+    recv_cookie: CompletionCookie,
+) {
+    if done.cookie == read_cookie {
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4096));
+    } else if done.cookie == write_cookie || done.cookie == recv_cookie {
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+    }
+}
+
+/// Stresses simultaneous completion, alternating cancellation, and teardown
+/// shutdown with IOCP, IoRing, and RIO all active together.
+#[test]
+fn stress_simultaneous_completion_cancel_and_shutdown() {
+    let slab = new_slab();
+    let (socket, mut peer) = rio_pair();
+    let socket = Cell::new(Some(socket));
+    let ran = Cell::new(false);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &config(WINDOWS), |engine| {
+        if !runs_all(engine) {
+            return;
+        }
+        ran.set(true);
+        engine.register_slab(&slab).expect("register slab");
+        let sock = engine.register_for_rio(socket.take().expect("socket")).expect("register").id();
+        let file = engine.register_for_ioring(scratch_file("stress-ring", 0)).expect("ring").id();
+        let plain = engine.register(scratch_file("stress-port", 0)).expect("port").id();
+        put(engine, &slab, file.into(), &[0x5a; 4096]);
+
+        for round in 0..32_u64 {
+            let r1 = engine.submit(read_at(file.into(), &slab)).expect("read 1");
+            let r2 = engine.submit(read_at(file.into(), &slab)).expect("read 2");
+            let w1 = engine
+                .submit(SyscallOp::Write {
+                    target: plain.into(),
+                    buf: slice(&slab, b"obol"),
+                    offset: Some(round * 4),
+                })
+                .expect("write");
+            let recv = engine
+                .submit(SyscallOp::Recv {
+                    target: sock.into(),
+                    buf: IoBuf::new(slab.take().expect("granule")),
+                })
+                .expect("recv");
+            let _canceled = if round % 2 == 0 { Some(engine.cancel(r2)) } else { None };
+            peer.write_all(b"obol").expect("peer write");
+            for _ in 0..4 {
+                let done = only(engine);
+                check_stress_completion(&done, r1.cookie(), w1.cookie(), recv.cookie());
+            }
+        }
+
+        // Leave work in flight on both secondaries for teardown to cancel and drain.
+        let _rio_left = engine
+            .submit(SyscallOp::Recv {
+                target: sock.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+            })
+            .expect("teardown recv");
+        let _ring_left = engine.submit(read_at(file.into(), &slab)).expect("teardown read");
+    })
+    .expect("engine");
+    if ran.get() {
+        peer_sees_close(&mut peer);
+    }
+}

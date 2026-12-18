@@ -151,8 +151,9 @@ The `WinIoRing` secondary loads the IoRing API at engine startup
 (`api-ms-win-core-ioring-l1-1-0.dll` from `System32`, with `kernel32` for
 `BuildIoRingWriteFile`), so the binary still loads on Windows without it;
 there the probe fails and IOCP keeps every route. The ring's completion
-event wakes the engine through a thread-pool wait that posts the IOCP
-primary's ordinary wakeup packet.
+event wakes the engine through a thread-pool wait that posts the dedicated
+IoRing completion key (`IORING_KEY`) to the IOCP port, so collections drain
+IoRing only when it rang (or has unsubmitted entries).
 
 Windows Server 2025 (build 26100, IoRing version 4) showed three
 conflicts with the IOCP route:
@@ -200,7 +201,8 @@ declines, cancellation, teardown and a task waiting in `Readiness`.
 The `WinRio` secondary reads the RIO function table at engine startup
 (`SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER` on a temporary socket) and
 creates one completion queue that posts to the IOCP primary's port with
-the ordinary wake key, so the engine drains it on its next turn. It serves
+the dedicated RIO completion key (`RIO_KEY`), so collections drain RIO and
+re-arm `RIONotify` only when RIO rang (or has unarmed in-flight work). It serves
 only sockets registered with `Engine::register_for_rio`: IPv4 or IPv6 TCP
 streams and UDP datagrams created with `WSA_FLAG_REGISTERED_IO`. `AcceptEx`
 on a flagged IP TCP listener (detected via a non-mutating zero-byte

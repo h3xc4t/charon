@@ -76,7 +76,7 @@ use super::{
     Wait,
 };
 use super::{console, lookup};
-use crate::backend::Backend;
+use crate::backend::{Backend, BackendMask};
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
@@ -100,6 +100,10 @@ pub(crate) const SIGNAL_KEY: usize = 3;
 const RESOLVE_KEY: usize = 4;
 /// Completion key of the packets a child-process wait callback posts.
 const CHILD_WAIT_KEY: usize = 5;
+/// Completion key of Windows IoRing completion-event wakeups.
+pub(crate) const IORING_KEY: usize = 6;
+/// Completion key of Windows RIO completion-queue notifications.
+pub(crate) const RIO_KEY: usize = 7;
 
 /// Most packets taken from the port per wait: the length of the array on
 /// `poll`'s stack the system fills, so no buffer is allocated or kept.
@@ -118,14 +122,18 @@ pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
     Ok(unsafe { OwnedHandle::from_raw_handle(port) })
 }
 
-/// Posts a wakeup packet. Safe to call from any thread.
-pub(crate) fn notify(port: &OwnedHandle) {
+/// Posts a wakeup packet with the given completion key. Safe to call from any thread.
+pub(crate) fn notify_with_key(port: &OwnedHandle, key: usize) {
     // SAFETY: the port is valid; the packet carries no OVERLAPPED.
-    let posted =
-        unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), 0, WAKE_KEY, ptr::null()) };
+    let posted = unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), 0, key, ptr::null()) };
     // A failed post means the port itself is broken, and the waiting
     // thread's own call reports that.
     check(posted).ok();
+}
+
+/// Posts a wakeup packet. Safe to call from any thread.
+pub(crate) fn notify(port: &OwnedHandle) {
+    notify_with_key(port, WAKE_KEY);
 }
 
 /// A dequeued packet. Only the owner turns the address into a validated
@@ -522,6 +530,9 @@ pub(crate) struct Driver<'env> {
     child_waits: BySlot<ChildWait>,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
+    /// Secondary backends whose dedicated IOCP wake keys arrived since the
+    /// last secondary poll, coalesced across batches and parked-waiter packets.
+    secondary_wakes: BackendMask,
 }
 
 struct ChildWaitCtx {
@@ -983,6 +994,7 @@ impl<'env> Driver<'env> {
             watches: BySlot::new(capacity)?,
             child_waits: BySlot::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
+            secondary_wakes: BackendMask::empty(),
         })
     }
 
@@ -1749,8 +1761,24 @@ impl<'env> Driver<'env> {
         out.push_back(Event::new(cookie, result));
     }
 
+    /// Returns and clears the mask of secondary backends whose dedicated wake
+    /// keys arrived since the last drain.
+    pub(crate) const fn take_secondary_wakes(&mut self) -> BackendMask {
+        let wakes = self.secondary_wakes;
+        self.secondary_wakes = BackendMask::empty();
+        wakes
+    }
+
     /// Turns one dequeued packet into an event, if it is one of ours.
     pub(crate) fn receive_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
+        if packet.key == IORING_KEY {
+            self.secondary_wakes |= BackendMask::WIN_IORING;
+            return;
+        }
+        if packet.key == RIO_KEY {
+            self.secondary_wakes |= BackendMask::WIN_RIO;
+            return;
+        }
         if packet.key == CHILD_WAIT_KEY {
             let generation = u16::try_from(packet.address).unwrap_or(0);
             self.finish_child_wait(packet.transferred, generation, out);

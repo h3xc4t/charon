@@ -166,7 +166,11 @@ separately on a NIC that supports launch time.
   RIO flagged `AcceptEx` handoff, `Config::rio_queue_depth`, registration-wide
   send exclusion vs separate slab registrations, `RIOSendEx`/`RIOReceiveEx`
   UDP messages (`IP_PKTINFO`, empty/truncated datagrams, refusals, queue
-  saturation, socket-close cancel and pending teardown); Windows Server x64,
+  saturation, socket-close cancel and pending teardown), and 75/75
+  `coexistence` + `iocp` + `ioring` + `rio` + `task_readiness` tests in debug
+  and release for dedicated `IORING_KEY` / `RIO_KEY` secondary wakeup
+  isolation (including parked `Readiness` waiter, coalescing, late control
+  packets, cancellation and shutdown stress); Windows Server x64,
   bare-metal NVMe latency/throughput re-check, and absence-probe builds
   remain open.
   [IoRing](https://github.com/h3xc4t/charon/pull/33) · [RIO](https://github.com/h3xc4t/charon/pull/35)

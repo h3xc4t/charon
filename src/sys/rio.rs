@@ -263,6 +263,15 @@ pub(crate) struct Driver<'env> {
     buffers: Vec<Buffer>,
     pending: BySlot<Pending>,
     in_flight: usize,
+    /// Diagnostic counters for secondary-wake isolation tests.
+    #[cfg(all(test, not(miri)))]
+    poll_calls: u32,
+    #[cfg(all(test, not(miri)))]
+    empty_polls: u32,
+    #[cfg(all(test, not(miri)))]
+    notify_calls: u32,
+    #[cfg(all(test, not(miri)))]
+    notify_already: u32,
 }
 
 impl<'env> Driver<'env> {
@@ -326,7 +335,7 @@ impl<'env> Driver<'env> {
             Anonymous: RIO_NOTIFICATION_COMPLETION_0 {
                 Iocp: RIO_NOTIFICATION_COMPLETION_0_1 {
                     IocpHandle: port.as_raw_handle(),
-                    CompletionKey: ptr::without_provenance_mut(super::iocp::WAKE_KEY),
+                    CompletionKey: ptr::without_provenance_mut(super::iocp::RIO_KEY),
                     Overlapped: overlapped.as_ptr().cast(),
                 },
             },
@@ -356,6 +365,14 @@ impl<'env> Driver<'env> {
             buffers: buffer_list,
             pending,
             in_flight: 0,
+            #[cfg(all(test, not(miri)))]
+            poll_calls: 0,
+            #[cfg(all(test, not(miri)))]
+            empty_polls: 0,
+            #[cfg(all(test, not(miri)))]
+            notify_calls: 0,
+            #[cfg(all(test, not(miri)))]
+            notify_already: 0,
         })
     }
 
@@ -744,8 +761,26 @@ impl<'env> Driver<'env> {
         };
         // SAFETY: the completion queue is live.
         let code = unsafe { notify(self.cq) };
+        #[cfg(all(test, not(miri)))]
+        {
+            self.notify_calls = self.notify_calls.saturating_add(1);
+            if code == WSAEALREADY {
+                self.notify_already = self.notify_already.saturating_add(1);
+            }
+        }
         // `WSAEALREADY`: a notification is armed already.
         self.armed = code == 0 || code == WSAEALREADY;
+    }
+
+    /// Whether RIO has in-flight work without an armed `RIONotify` (for
+    /// example after a transient `RIONotify` failure).
+    pub(crate) const fn needs_poll(&self) -> bool {
+        !self.armed && self.in_flight > 0
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) const fn wake_stats(&self) -> (u32, u32, u32, u32) {
+        (self.poll_calls, self.empty_polls, self.notify_calls, self.notify_already)
     }
 
     fn complete(&mut self, result: &RIORESULT) -> Option<Event> {
@@ -984,10 +1019,20 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
-        // A notification fires once per `RIONotify`; whichever packet woke
-        // the engine, drain first, then arm again for what is in flight.
+        #[cfg(all(test, not(miri)))]
+        let before = out.len();
+        #[cfg(all(test, not(miri)))]
+        {
+            self.poll_calls = self.poll_calls.saturating_add(1);
+        }
+        // `RIO_KEY` fired (consuming the one-shot `RIONotify`) or `needs_poll`
+        // requested a retry: drain first, then arm again if anything remains.
         self.armed = false;
         let drained = self.drain(out);
+        #[cfg(all(test, not(miri)))]
+        if out.len() == before {
+            self.empty_polls = self.empty_polls.saturating_add(1);
+        }
         self.arm();
         drained
     }

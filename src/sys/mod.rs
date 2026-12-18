@@ -1902,6 +1902,15 @@ impl Primary<'_> {
             driver.receive_packet(packet, out);
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) const fn take_secondary_wakes(&mut self) -> crate::backend::BackendMask {
+        if let Self::Iocp(driver) = self {
+            driver.take_secondary_wakes()
+        } else {
+            crate::backend::BackendMask::empty()
+        }
+    }
 }
 
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.

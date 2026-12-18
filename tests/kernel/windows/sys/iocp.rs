@@ -357,3 +357,39 @@ fn canceled_lookup_cannot_discard_another_slots_result() {
         let _drained_on_drop = engine.submit(lookup("localhost")).expect("lookup for teardown");
     }).expect("IOCP engine");
 }
+
+#[test]
+fn secondary_wake_keys_coalesce_and_never_emit_user_events() {
+    use std::os::windows::io::AsHandle as _;
+
+    let port = notifier().expect("completion port");
+    let pcb = ProcessControlBlock::new();
+    let mut driver =
+        Driver::new(port.as_handle(), 4, Quirks::empty(), pcb.console(), pcb.winsock())
+            .expect("driver");
+    let mut events = VecDeque::new();
+
+    // Control and unknown packets emit no user completions.
+    for key in [WAKE_KEY, SIGNAL_KEY, 99] {
+        driver.receive_packet(&PortPacket { key, address: 0, transferred: 0 }, &mut events);
+    }
+    assert!(events.is_empty());
+    assert_eq!(driver.take_secondary_wakes(), BackendMask::empty());
+
+    // Dedicated secondary keys accumulate and coalesce across duplicates.
+    driver.receive_packet(&PortPacket { key: IORING_KEY, address: 0, transferred: 0 }, &mut events);
+    driver.receive_packet(&PortPacket { key: IORING_KEY, address: 0, transferred: 0 }, &mut events);
+    assert!(events.is_empty());
+    assert_eq!(driver.take_secondary_wakes(), BackendMask::WIN_IORING);
+    assert_eq!(driver.take_secondary_wakes(), BackendMask::empty());
+
+    // Live port posts with `notify_with_key` coalesce in a single `poll`.
+    notify_with_key(&port, IORING_KEY);
+    notify_with_key(&port, RIO_KEY);
+    notify_with_key(&port, WAKE_KEY);
+    notify_with_key(&port, RIO_KEY);
+    driver.poll(&mut events, Wait::No).expect("poll");
+    assert!(events.is_empty());
+    assert_eq!(driver.take_secondary_wakes(), BackendMask::WIN_IORING.union(BackendMask::WIN_RIO));
+    assert_eq!(driver.take_secondary_wakes(), BackendMask::empty());
+}

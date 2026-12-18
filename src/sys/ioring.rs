@@ -7,10 +7,10 @@
 //! `FsSync` stays with the pool.
 //!
 //! The ring's completion event wakes the IOCP primary through a thread-pool
-//! wait whose callback posts the engine's ordinary wakeup packet; the engine
-//! thread then drains the ring in `poll`. The IoRing functions are resolved
-//! at startup: Windows before 11 lacks them, and a static import would stop
-//! the whole binary loading there.
+//! wait whose callback posts [`super::iocp::IORING_KEY`]; the engine thread
+//! then drains only IoRing when that key arrives. The IoRing functions are
+//! resolved at startup: Windows before 11 lacks them, and a static import
+//! would stop the whole binary loading there.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -38,8 +38,7 @@ use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 
 use super::secondary::RegistrationNamespace;
 use super::{
-    Attachment, Driver as DriverTrait, Event, HeldDescriptor, Notifier, RawBuf, Request, Start,
-    Wait,
+    Attachment, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -243,17 +242,18 @@ pub(crate) fn completion_result(
 }
 
 /// Thread-pool wait callback: the completion event fired, so wake the
-/// engine's wait. `context` is the engine's `Notifier`.
+/// engine's IOCP port with [`super::iocp::IORING_KEY`]. `context` is the
+/// engine's completion port handle (`&'env OwnedHandle`).
 unsafe extern "system" fn on_completion(
     _instance: PTP_CALLBACK_INSTANCE,
     context: *mut c_void,
     _wait: PTP_WAIT,
     _result: u32,
 ) {
-    // SAFETY: `context` is the `&'env Notifier` the driver registered; the
+    // SAFETY: `context` is the `&'env OwnedHandle` the driver registered; the
     // driver waits for every callback before the borrow ends.
-    let notifier = unsafe { &*context.cast_const().cast::<Notifier>() };
-    notifier.notify();
+    let port = unsafe { &*context.cast_const().cast::<OwnedHandle>() };
+    super::iocp::notify_with_key(port, super::iocp::IORING_KEY);
 }
 
 /// Slabs pinned in the ring's registered-buffer table (`BuildIoRingRegisterBuffers`).
@@ -309,7 +309,7 @@ pub(crate) struct Driver<'env> {
     /// Leaked with the ring when teardown cannot establish quiescence.
     event: core::mem::ManuallyDrop<OwnedHandle>,
     wait: PTP_WAIT,
-    _notifier: &'env Notifier,
+    _port: &'env OwnedHandle,
     kinds: KindSet,
     pending: BySlot<Pending>,
     buffers: Option<RegisteredBuffers>,
@@ -320,6 +320,13 @@ pub(crate) struct Driver<'env> {
     /// Transfers lowered to `IORING_REF_REGISTERED`, to verify the lowering in tests.
     #[cfg(all(test, not(miri)))]
     fixed_transfers: u32,
+    /// Diagnostic counters for secondary-wake isolation tests.
+    #[cfg(all(test, not(miri)))]
+    poll_calls: u32,
+    #[cfg(all(test, not(miri)))]
+    empty_polls: u32,
+    #[cfg(all(test, not(miri)))]
+    arm_calls: u32,
 }
 
 impl<'env> Driver<'env> {
@@ -329,13 +336,13 @@ impl<'env> Driver<'env> {
         capacity: usize,
         ring_entries: u32,
         registered_buffers: u32,
-        notifier: &'env Notifier,
+        port: &'env OwnedHandle,
     ) -> Result<Self, Error> {
         Self::with_library(
             capacity,
             ring_entries,
             registered_buffers,
-            notifier,
+            port,
             windows_sys::w!("api-ms-win-core-ioring-l1-1-0.dll"),
         )
     }
@@ -344,7 +351,7 @@ impl<'env> Driver<'env> {
         capacity: usize,
         ring_entries: u32,
         registered_buffers: u32,
-        notifier: &'env Notifier,
+        port: &'env OwnedHandle,
         library: PCWSTR,
     ) -> Result<Self, Error> {
         if capacity == 0 || usize::BITS < u64::BITS {
@@ -390,7 +397,7 @@ impl<'env> Driver<'env> {
                 auto_reset_event().inspect_err(|_| close_ring(api, ring))?,
             ),
             wait: 0,
-            _notifier: notifier,
+            _port: port,
             kinds: KindSet::of(&[]),
             pending: BySlot::new(capacity)?,
             buffers: None,
@@ -399,6 +406,12 @@ impl<'env> Driver<'env> {
             unsubmitted: false,
             #[cfg(all(test, not(miri)))]
             fixed_transfers: 0,
+            #[cfg(all(test, not(miri)))]
+            poll_calls: 0,
+            #[cfg(all(test, not(miri)))]
+            empty_polls: 0,
+            #[cfg(all(test, not(miri)))]
+            arm_calls: 0,
         };
         driver.kinds = driver.probe_kinds()?;
         if registered_buffers > 0 && driver.supports_registered_buffers() {
@@ -411,8 +424,8 @@ impl<'env> Driver<'env> {
         if bound < 0 {
             return Err(hresult_error(bound));
         }
-        let context = ptr::from_ref(notifier).cast_mut().cast::<c_void>();
-        // SAFETY: `on_completion` reads `context` as `&Notifier`, which
+        let context = ptr::from_ref(port).cast_mut().cast::<c_void>();
+        // SAFETY: `on_completion` reads `context` as `&OwnedHandle`, which
         // outlives the wait: `Drop` waits for callbacks before closing it.
         driver.wait = unsafe { CreateThreadpoolWait(Some(on_completion), context, ptr::null()) };
         if driver.wait == 0 {
@@ -563,9 +576,20 @@ impl<'env> Driver<'env> {
         Ok(Pinning::Pinned)
     }
 
+    /// Whether the ring has unsubmitted SQEs that must be flushed even without
+    /// a completion wakeup.
+    pub(crate) const fn needs_poll(&self) -> bool {
+        self.unsubmitted
+    }
+
     #[cfg(all(test, not(miri)))]
     pub(crate) const fn fixed_transfers(&self) -> u32 {
         self.fixed_transfers
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) const fn wake_stats(&self) -> (u32, u32, u32) {
+        (self.poll_calls, self.empty_polls, self.arm_calls)
     }
 
     /// Records overlapped disk files left unassociated with the port.
@@ -597,7 +621,11 @@ impl<'env> Driver<'env> {
 
     /// Arms the thread-pool wait on the completion event. Setting it again
     /// replaces the previous wait; an event set meanwhile fires at once.
-    fn arm(&self) {
+    fn arm(&mut self) {
+        #[cfg(all(test, not(miri)))]
+        {
+            self.arm_calls = self.arm_calls.saturating_add(1);
+        }
         // SAFETY: the wait and event are live until `Drop`.
         unsafe { SetThreadpoolWait(self.wait, self.event.as_raw_handle().cast(), ptr::null()) };
     }
@@ -891,8 +919,18 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
+        #[cfg(all(test, not(miri)))]
+        let before = out.len();
+        #[cfg(all(test, not(miri)))]
+        {
+            self.poll_calls = self.poll_calls.saturating_add(1);
+        }
         let submitted = if self.unsubmitted { self.flush_submissions() } else { Ok(()) };
         let drained = self.drain(out);
+        #[cfg(all(test, not(miri)))]
+        if out.len() == before {
+            self.empty_polls = self.empty_polls.saturating_add(1);
+        }
         if self.in_flight > 0 {
             self.arm();
         }
