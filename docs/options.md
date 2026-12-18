@@ -8,8 +8,8 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned work includes additional connect fields, post-creation options, and
-non-IP family options. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: `SetOption` values for the tier 2 and tier 3 options, and non-IP
+family options alongside each family. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -365,9 +365,10 @@ The file system checks alignment and keeps the file's logical length.
 
 ### Engine and backends (`Config`)
 
-Benchmark before exposing planned io_uring setup flags
-(`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`, `DEFER_TASKRUN`,
-`SINGLE_ISSUER`), each a `Config` field under `cfg(target_os = "linux")`.
+Planned: io_uring setup flags (`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`,
+`DEFER_TASKRUN`, `SINGLE_ISSUER`), each a `Config` field under
+`cfg(target_os = "linux")`, once a bare-metal benchmark measures each
+independently. A virtual machine's timing does not stand in for one.
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
 ### Processes (no operation yet)
