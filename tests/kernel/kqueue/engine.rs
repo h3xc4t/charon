@@ -9,7 +9,7 @@ fn unsupported_advice_returns_the_buffer_intact() {
             let mut buf = IoBuf::new(slab.take().expect("granule"));
             buf.fill_from(b"lethe");
             let error = engine
-                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed, vouch: None })
                 .expect_err("no zeroing advice");
             assert_eq!(error.error.kind(), ErrorKind::Unsupported);
             let SyscallOp::MemAdvise { buf, .. } = error.op else { panic!("operation changed") };

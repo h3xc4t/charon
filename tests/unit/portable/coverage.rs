@@ -146,8 +146,13 @@ fn named_opt_ins_are_classified() {
     );
     assert_eq!(
         at(K::MemAdvise, B::BlockingPool),
-        Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
+        Cell { route: Route::Native, opt_in: Some(built(OptInTier::T2)) }
     );
+    assert_eq!(
+        cell(K::MemAdvise, B::BlockingPool, Os::Apple),
+        Cell { route: Route::Native, opt_in: Some(built(OptInTier::T1)) }
+    );
+    assert_eq!(cell(K::MemAdvise, B::BlockingPool, Os::Windows).opt_in, Some(built(OptInTier::T2)));
     assert_eq!(cell(K::MemAdvise, B::BlockingPool, Os::Windows).route, Route::Native);
     assert_eq!(cell(K::MemAdvise, B::WinIocp, Os::Windows).route, Route::Absent);
     assert_eq!(

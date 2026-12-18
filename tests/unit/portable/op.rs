@@ -71,6 +71,7 @@ fn rebranding_refuses_what_names_an_engine() {
         SyscallOp::MemAdvise {
             buf: IoBuf::try_heap(8).expect("heap"),
             advice: super::Advice::WillNeed,
+            vouch: None,
         },
     ];
     for op in moved {

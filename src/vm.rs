@@ -209,12 +209,19 @@ impl Vouch {
 pub(crate) enum Assurance {
     /// Only what charon checks itself.
     Checked,
-    /// The caller vouched for the file.
+    /// The caller vouched ([`Vouch`] for a file,
+    /// [`AdviseVouch`](crate::op::AdviseVouch) for an advice).
     Vouched,
 }
 
 impl From<Option<&Vouch>> for Assurance {
     fn from(vouch: Option<&Vouch>) -> Self {
+        if vouch.is_some() { Self::Vouched } else { Self::Checked }
+    }
+}
+
+impl From<Option<&crate::op::AdviseVouch>> for Assurance {
+    fn from(vouch: Option<&crate::op::AdviseVouch>) -> Self {
         if vouch.is_some() { Self::Vouched } else { Self::Checked }
     }
 }

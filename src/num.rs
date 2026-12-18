@@ -107,6 +107,36 @@ pub(crate) fn element_index(base: usize, entry: usize, size: usize, len: usize) 
     (index < len).then_some(index)
 }
 
+/// The whole pages of `page` bytes (a power of two) that `madvise(2)`
+/// covers for `capacity` bytes at `address`, as `(start, len)` with
+/// `len <= u32::MAX`: the buffer itself when it is whole pages, and with
+/// `round_out` the pages it touches. `None` for an empty buffer, a
+/// buffer that is not whole pages without `round_out`, or a range past
+/// the address space or `u32::MAX` bytes.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, windows, test, kani)),
+    expect(dead_code, reason = "no backend advises memory on this target")
+)]
+pub(crate) fn page_span(
+    address: usize,
+    capacity: usize,
+    page: usize,
+    round_out: bool,
+) -> Option<(usize, u32)> {
+    if capacity == 0 || !page.is_power_of_two() {
+        return None;
+    }
+    let mask = page.wrapping_sub(1);
+    let start = address & !mask;
+    let end = address.checked_add(capacity)?;
+    let rounded_end = end.checked_add(mask)? & !mask;
+    if !round_out && (start != address || rounded_end != end) {
+        return None;
+    }
+    let len = u32::try_from(rounded_end.checked_sub(start)?).ok()?;
+    Some((start, len))
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/portable/num.rs"]
 mod tests;

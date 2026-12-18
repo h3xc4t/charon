@@ -596,8 +596,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (P6). Q3: report console close, log-off and shutdown, which end
         // the process anyway (P10). Q4: wait for Ctrl-C, which may be
         // disabled unseen (P10). Q5: resolve names on the Unix pool, where
-        // the resolver may wait without bound (P8). Windows resolves
-        // natively on IOCP; its pool does not resolve (planned below).
+        // the resolver may wait without bound (P8); Windows resolves
+        // natively on IOCP and, behind Q5, on its pool.
         // Q12: look a Unix-domain connect's path up on the engine thread
         // (P6), or on Windows connect one with a blocking `connect`. Q13: mark
         // received descriptors close-on-exec after `recvmsg` on macOS (P10).
@@ -620,8 +620,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             K::Connect,
             B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue | B::WinIocp,
         ) => Some(built(OptInTier::T1)),
-        // A peer-supplied Windows handle value needs an ownership vouch.
+        // A peer-supplied Windows handle value needs an ownership vouch,
+        // on the port and on the waiting pool alike.
         (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
+        (K::RecvHandles, B::BlockingPool) if matches!(os, Os::Windows) => {
+            Some(built(OptInTier::T2))
+        }
         // Q6: a commit that only allows access, its pages coming on first
         // touch (P10); built on the Unix pool (Linux's default populates).
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
@@ -651,21 +655,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendZeroCopy
             | K::SendMsgZeroCopy,
             B::BlockingPool,
-        ) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => Some(built(OptInTier::T1)),
-        // Windows peers require a separately verified blocking route.
-        (
-            K::Recv
-            | K::Send
-            | K::Accept
-            | K::Connect
-            | K::SendMsg
-            | K::RecvMsg
-            | K::SendHandles
-            | K::RecvHandles
-            | K::SendZeroCopy
-            | K::SendMsgZeroCopy,
-            B::BlockingPool,
-        ) if matches!(os, Os::Windows) => Some(planned(OptInTier::T1)),
+        ) if !matches!(os, Os::Other) => Some(built(OptInTier::T1)),
         // A bounded positional user-space copy after Linux EXDEV (P10).
         (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
             Some(built(OptInTier::T1))
@@ -697,16 +687,20 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // A driver command on the caller's unverified word
         // (`charon::hazmat`, T3).
         (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
-        // `DontNeed` beyond the buffer or on a pinned slab (T2); other
-        // advice beyond the buffer, or on part of a huge page, is T1.
-        // Windows has no T2 case: `DontNeed` through `DiscardVirtualMemory`
-        // and `Populate*` through `PrefetchVirtualMemory` are T1.
-        (K::MemAdvise | K::ResolveDns, B::BlockingPool) if matches!(os, Os::Windows) => {
-            Some(planned(OptInTier::T1))
+        // `DontNeed` beyond the buffer or on a pinned slab, on the
+        // caller's word (`AdviseVouch`, T2); other advice beyond the
+        // buffer behind `Quirks::MEM_ADVISE_ROUNDS_OUT` (T1). Windows adds
+        // `DontNeed` and `Populate*` behind T1 flags, a rounded `DontNeed`
+        // still on the word; kqueue pools route only `WillNeed`, so only
+        // the rounding applies.
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
         }
-        (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
-            Some(planned(OptInTier::T2))
+        (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) if !matches!(os, Os::Other) => {
+            Some(built(OptInTier::T2))
         }
+        (K::ResolveDns, B::BlockingPool) if matches!(os, Os::Windows) => Some(built(OptInTier::T1)),
+        (K::MemMap, B::BlockingPool) => Some(planned(OptInTier::T2)),
         _ => None,
     }
 }

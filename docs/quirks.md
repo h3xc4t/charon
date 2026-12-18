@@ -23,30 +23,29 @@ pinning tests yet; until it lands, its route is refused as described.
 | Darwin POSIX AIO via a claimed process signal (`DarwinPosixAio` on macOS before 26) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal(Signal)`; without it the driver stays inactive when `SIGEV_KEVENT` is unsupported. `SignalWait` rejects collisions with `Busy`. Verified via forced fallback on macOS 27.3 arm64; macOS 15 native check pending ([kernel AIO](#kernel-aio)) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
-| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
+| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows IOCP needs none (it resolves natively, pending native Windows verification); the Windows pool resolves behind it through `GetAddrInfoExW` without an `OVERLAPPED`, both sides tested on Windows 11 arm64 (`the_windows_pool_resolves_behind_q5`) |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned with [AF_XDP](https://github.com/h3xc4t/charon/pull/36) and [packet rings](https://github.com/h3xc4t/charon/pull/82) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes. Windows Winsock pool routes and terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
 | Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
 | Rings over 32768 entries, clamped at the io_uring limit | T1 | P10 (a parameter substituted) | `Quirks::CLAMP_RING_ENTRIES` |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | `Quirks::COPY_ACROSS_FILESYSTEMS` on Linux, positional non-direct and non-append files |
-| `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
-| `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
-| Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | Planned |
-| Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | Planned |
+| `MemAdvise` that keeps the bytes on a buffer that is not whole pages of the size mapping it (base or huge), the range rounded out to the pages it touches | T1 | P10 (advice reaches the memory beside the buffer in its first and last page) | `Quirks::MEM_ADVISE_ROUNDS_OUT`; tested on Linux io_uring, epoll and pool, macOS kqueue and pool (`rounded_advice_keeps_both_halves_of_the_page`), on a hugetlb slab on every Linux primary (`rounded_advice_covers_the_whole_huge_page`, with the vouched `DontNeed`; needs `vm.nr_hugepages`) and Windows (`windows_discard_and_populate_take_their_opt_ins`) |
+| Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
+| Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
 | `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD and DragonFly; a refused wiring reports `LimitReached` and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
-| `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
-| `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
+| `MemAdvise(DontNeed)` on a buffer that is not whole pages, the range rounded out to the pages it touches | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | `op::AdviseVouch` (an `unsafe fn`) on `SyscallOp::MemAdvise`; tested on Linux io_uring, epoll and pool (`vouched_dont_need_empties_the_whole_page`); on Windows behind `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES` as well; range proven by `page_span_covers_the_buffer_in_whole_pages` |
+| `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | `op::AdviseVouch`; tested on Linux io_uring (`vouched_dont_need_runs_on_pinned_slabs`) |
 | `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
 | `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q11) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
 | `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q11, on a registered target; tested on every Linux primary (`hazmat`) |
@@ -270,11 +269,13 @@ its duration on a worker. Unix readiness message paths reuse their normal
 transport validation and metadata decoding, including the separate late
 close-on-exec gate for Darwin descriptor receipt. Waiting locks require
 registered descriptors; synchronous Windows pipe transfers require a proven
-pipe and synchronous mode without an engine IOCP attachment. The pool
-continues to refuse Winsock peers, multishot streams, linked deadlines and
-unexposed terminal drain or modem waits.
-
-Remaining memory gates are tracked in [#110](https://github.com/h3xc4t/charon/pull/110).
+pipe and synchronous mode without an engine IOCP attachment. Winsock peers
+require a registered socket without a port attachment: stream calls block in
+the call or in `WSAPoll`, datagram messages wait on the worker's event, and
+handle frames check the `AF_UNIX` peer at submission, keep Q14 for sockets and
+the ownership vouch for a receive (T2). The pool continues to refuse
+multishot streams, linked deadlines and unexposed terminal drain or modem
+waits.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -555,12 +556,21 @@ hugetlb pages it rounds the other way, down to whole huge pages, so advice
 for part of one would quietly do nothing. The page is the one mapping the
 buffer (`KernelSource::page_size`; 2 MiB for a `PageSize::Huge` slab).
 `MemAdvise` rejects such a buffer with `InvalidInput` instead of advising
-less or more than it. And after `MADV_DONTNEED` on a slab pinned in
+less or more than it. `Quirks::MEM_ADVISE_ROUNDS_OUT` rounds the range out
+to the pages the buffer touches for advice that keeps the bytes, so the
+advice reaches its neighbours (T1); for `DontNeed`, which would empty them,
+`op::AdviseVouch` is the caller's word that nothing beside the buffer in
+those pages is still needed (T2). On huge pages the range then covers
+whole huge pages, which takes the place of advising part of one: the
+kernel would turn that into no advice. The rounded range must still fit
+in `u32::MAX` bytes. And after `MADV_DONTNEED` on a slab pinned in
 io_uring's buffer table, the process maps fresh pages while the table keeps
 the old ones, so fixed reads and writes would use bytes the buffer no
 longer shows; `DontNeed` on pinned memory is rejected with `InvalidInput`
 too (other advice keeps the pages and is allowed), and registering a slab
 while a `DontNeed` on it is in flight reports `Busy` until it completes.
+With `op::AdviseVouch` both go ahead: the caller vouches that no fixed
+transfer relies on the pinned pages afterwards.
 Pinned by
 `mem_advise_rejects_buffers_that_are_not_whole_pages` (control: without the
 check the half-page buffer is accepted),
@@ -573,19 +583,27 @@ kernel's side (control: with `Cold` in place of `DontNeed` the page keeps
 its bytes and the test fails), and
 `register_slab_refuses_while_dont_need_is_in_flight` (control: without the
 check the slab is pinned, and a fixed write was seen to send the old
-bytes).
+bytes). The opt-ins are pinned by
+`rounded_advice_keeps_both_halves_of_the_page` (control: without the flag
+the half-page buffer is rejected, as above),
+`vouched_dont_need_empties_the_whole_page` (the neighbour reads as zero;
+control: without the word it is rejected and keeps its bytes) and
+`vouched_dont_need_runs_on_pinned_slabs` (control: without the word,
+`mem_advise_refuses_dont_need_on_pinned_slabs` and
+`register_slab_refuses_while_dont_need_is_in_flight`).
 
-Windows routes only `WillNeed`, to
+Windows routes `WillNeed` to
 [`PrefetchVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory).
 It is a hint that can fail in whole or in part, and access never depends
-on it. Other advice is refused with `Unsupported`:
+on it. `DontNeed` and the populating advice take T1 opt-ins; other advice
+is refused with `Unsupported`:
 
 | Advice | Windows candidate | Why it is not routed | Status |
 |---|---|---|---|
-| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | Refused; planned T1 opt-in |
+| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | Refused; `DiscardVirtualMemory` behind `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES` (each page read back as its old bytes or zero in `windows_discard_and_populate_take_their_opt_ins`) |
 | `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`) | Planned |
 | `Cold` | — | No call | Absent |
-| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | Refused; planned T1 opt-in |
+| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | Refused; behind `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER` |
 | `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range | Absent |
 
 ### Files mapped into a reservation

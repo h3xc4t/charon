@@ -70,3 +70,33 @@ fn element_index_is_exact_for_pages() {
 fn element_index_rejects_zero_sizes() {
     assert_eq!(element_index(kani::any(), kani::any(), 0, kani::any()), None);
 }
+
+/// For every address, length and power-of-two page up to 2 MiB: an
+/// accepted range starts on a page, spans whole pages, holds the whole
+/// buffer, and reaches past it only within the buffer's first and last
+/// page, and only when rounding was asked for. Negative control:
+/// dropping the `round_out` check lets a buffer that is not whole pages
+/// through unrounded, which fails the exactness assertion.
+#[kani::proof]
+fn page_span_covers_the_buffer_in_whole_pages() {
+    let address: usize = kani::any();
+    let capacity: usize = kani::any();
+    let shift: u32 = kani::any();
+    kani::assume(shift <= 21);
+    let page = 1_usize << shift;
+    let round_out: bool = kani::any();
+    let Some((start, len)) = page_span(address, capacity, page, round_out) else {
+        return;
+    };
+    let len = usize_from(len);
+    let end = start + len;
+    let mask = page - 1;
+    assert_eq!(start & mask, 0);
+    assert_eq!(len & mask, 0);
+    assert!(capacity > 0);
+    assert!(start <= address && address + capacity <= end);
+    assert!(address - start < page && end - (address + capacity) < page);
+    if !round_out {
+        assert!(start == address && end == address + capacity);
+    }
+}

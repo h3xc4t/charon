@@ -570,6 +570,7 @@ enum Held<S: KernelSource, P: Phase> {
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
+        assurance: Assurance,
     },
     VmCommit(HeldRange),
     VmDecommit(HeldRange),
@@ -687,7 +688,11 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::Transfer { from, to, .. } => Self::transfer(from, to),
-            SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
+            SyscallOp::MemAdvise { buf, advice, vouch } => Self::MemAdvise {
+                buf: buf.submit(),
+                advice,
+                assurance: Assurance::from(vouch.as_ref()),
+            },
             SyscallOp::VmCommit { range } => Self::VmCommit(range.unbranded()),
             SyscallOp::VmDecommit { range } => Self::VmDecommit(range.unbranded()),
             SyscallOp::MemMap { range, .. } => Self::MemMap(range.unbranded()),
@@ -932,7 +937,9 @@ impl<S: KernelSource> Held<S, Running> {
             Self::FusedTlsRecv { out, partner } => {
                 Held::FusedTlsRecv { out: out.cancel(), partner }
             }
-            Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
+            Self::MemAdvise { buf, advice, assurance } => {
+                Held::MemAdvise { buf: buf.cancel(), advice, assurance }
+            }
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
             Self::MemMap(range) => Held::MemMap(range),
@@ -1348,7 +1355,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// for every other operation.
     #[cfg(target_os = "linux")]
     fn dont_need_range(&self) -> Option<(usize, usize)> {
-        let Self::MemAdvise { buf, advice: Advice::DontNeed } = self else {
+        // A vouched advice may run on a pinned slab (`AdviseVouch`).
+        let Self::MemAdvise { buf, advice: Advice::DontNeed, assurance: Assurance::Checked } = self
+        else {
             return None;
         };
         let (address, capacity, _) = buf.raw_parts();
@@ -3200,6 +3209,12 @@ impl<'env> Parts<'env> {
             #[cfg(windows)]
             self.pcb.winsock().start().ok();
         }
+        // The pool resolves names behind Q5 through Winsock; should it not
+        // start, each lookup fails with `WSANOTINITIALISED` instead.
+        #[cfg(windows)]
+        if self.workers > 0 && self.quirks.contains(Quirks::DNS_MAY_BLOCK) {
+            self.pcb.winsock().start().ok();
+        }
         let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
@@ -4547,6 +4562,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &self.reservations,
             self.drivers.primary(),
             self.pcb,
+            self.quirks,
         ) {
             Ok(requests) => requests,
             Err(error) => return Err(RejectedChain { error, ops }),
@@ -5732,7 +5748,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     .ok_or(Error::new(ErrorKind::BadDescriptor))?;
             }
             None => {
-                describe(op, &self.files, &self.reservations, self.drivers.primary(), self.pcb)?;
+                describe(
+                    op,
+                    &self.files,
+                    &self.reservations,
+                    self.drivers.primary(),
+                    self.pcb,
+                    self.quirks,
+                )?;
             }
         }
         Ok(())
@@ -5924,6 +5947,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &self.reservations,
             self.drivers.primary(),
             self.pcb,
+            self.quirks,
         ) {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
@@ -6271,6 +6295,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 &self.graphs,
                 self.drivers.primary(),
                 self.pcb,
+                self.quirks,
                 &self.slots,
                 has_inline,
                 has_copy,
@@ -6458,6 +6483,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &self.graphs,
             self.drivers.primary(),
             self.pcb,
+            self.quirks,
             has_copy,
             has_splice,
             op,
@@ -9038,11 +9064,12 @@ fn describe_all<'a, S: KernelSource, const N: usize>(
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
+    quirks: Quirks,
 ) -> Result<[Request<'a>; N], Error> {
     // Placeholder entries, each overwritten below.
     let mut requests = [Request::Timeout { duration: Duration::ZERO }; N];
     for (request, op) in requests.iter_mut().zip(ops) {
-        *request = describe(op, files, reservations, primary, pcb)?;
+        *request = describe(op, files, reservations, primary, pcb, quirks)?;
     }
     Ok(requests)
 }
@@ -9221,6 +9248,7 @@ fn describe<'a, S: KernelSource>(
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
+    quirks: Quirks,
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
@@ -9564,8 +9592,9 @@ fn describe<'a, S: KernelSource>(
                 TransferRoute::Bounce(_) => return Err(Error::new(ErrorKind::Unsupported)),
             }
         }
-        SyscallOp::MemAdvise { ref buf, advice } => {
-            Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
+        SyscallOp::MemAdvise { ref buf, advice, ref vouch } => {
+            let assurance = Assurance::from(vouch.as_ref());
+            Request::MemAdvise { buf: advised(buf, advice, assurance, quirks, primary)?, advice }
         }
         SyscallOp::VmCommit { .. }
         | SyscallOp::VmDecommit { .. }
@@ -10924,6 +10953,7 @@ fn chain_candidate<'a, S: KernelSource>(
     graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
+    quirks: Quirks,
     slots: &'a Slots<Flight<'_, S>>,
     has_inline: bool,
     has_copy: bool,
@@ -10962,6 +10992,7 @@ fn chain_candidate<'a, S: KernelSource>(
         graphs,
         primary,
         pcb,
+        quirks,
         has_copy,
         has_splice,
         op,
@@ -11025,6 +11056,7 @@ fn start_node_request<'a, S: KernelSource>(
     graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
+    quirks: Quirks,
     has_copy: bool,
     has_splice: bool,
     op: &'a PlannedOp<'_, S>,
@@ -11042,7 +11074,7 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::Syscall(other)) | PlannedOp::Vectored { op: other, .. } => {
-            let request = describe(other, files, reservations, primary, pcb)?;
+            let request = describe(other, files, reservations, primary, pcb, quirks)?;
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
@@ -11846,41 +11878,79 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
 /// start on a page and span whole pages of the size mapping it (the kernel
 /// rounds a base-page range up, which would reach memory the buffer does
 /// not own, and a huge-page range down, which would advise less) and fit the 32-bit
-/// length io_uring takes. `DontNeed` on a pinned slab is refused: the
-/// kernel would map fresh pages for the buffer while fixed transfers go on
-/// using the pinned ones.
+/// length io_uring takes. `Quirks::MEM_ADVISE_ROUNDS_OUT` (advice that
+/// keeps the bytes) and the caller's word (`DontNeed`) round it out to
+/// whole pages instead. `DontNeed` on a pinned slab is refused without
+/// the word: the kernel would map fresh pages for the buffer while fixed
+/// transfers go on using the pinned ones.
 #[cfg(any(target_os = "linux", kqueue, windows))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
+    assurance: Assurance,
+    quirks: Quirks,
     #[cfg_attr(
         not(target_os = "linux"),
         expect(unused_variables, reason = "only io_uring pins slabs")
     )]
     primary: &Primary<'_>,
 ) -> Result<RawBuf, Error> {
-    #[cfg(any(kqueue, windows))]
-    matches!(advice, Advice::WillNeed).ok_or(Error::new(ErrorKind::Unsupported))?;
+    advice_routed(advice, quirks).ok_or(Error::new(ErrorKind::Unsupported))?;
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let (address, capacity, _) = buf.raw_parts();
     let page = match buf.page_size() {
         crate::slab::PageSize::Base => crate::sys::os::page_size(),
         huge @ crate::slab::PageSize::Huge => huge.bytes(),
     };
-    let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
-    let len = u32::try_from(capacity).map_err(|_| invalid())?;
-    (aligned && len != 0).ok_or(invalid())?;
+    let round_out = match advice {
+        Advice::DontNeed => assurance == Assurance::Vouched,
+        Advice::WillNeed
+        | Advice::Cold
+        | Advice::PageOut
+        | Advice::PopulateRead
+        | Advice::PopulateWrite
+        | Advice::HugePage
+        | Advice::NoHugePage => quirks.contains(Quirks::MEM_ADVISE_ROUNDS_OUT),
+    };
+    let (start, len) = crate::num::page_span(address.as_ptr().addr(), capacity, page, round_out)
+        .ok_or_else(invalid)?;
     // A read-only view cannot be made writable: the kernel would refuse
     // the advice, so the request is refused before any backend sees it.
     if matches!((advice, buf.protection()), (Advice::PopulateWrite, Protection::ReadOnly)) {
         return Err(invalid());
     }
-    let raw = RawBuf::new(address, capacity);
+    // The kernel's pointer, never dereferenced here: rounding down keeps
+    // the buffer's provenance while naming the start of its first page.
+    let head = address.as_ptr().addr().wrapping_sub(start);
+    let first = NonNull::new(address.as_ptr().wrapping_sub(head)).ok_or_else(invalid)?;
+    let raw = RawBuf::new(first, usize_from(len));
     #[cfg(target_os = "linux")]
-    if matches!(advice, Advice::DontNeed) && primary.pins(raw) {
+    if matches!(advice, Advice::DontNeed) && assurance == Assurance::Checked && primary.pins(raw) {
         return Err(invalid());
     }
     Ok(raw)
+}
+
+/// Whether this target has a route for `advice` under `quirks`: Linux
+/// takes every advice; kqueue systems only `WillNeed`; Windows `WillNeed`,
+/// `DontNeed` through `DiscardVirtualMemory` and the populating advice
+/// through `PrefetchVirtualMemory` behind their opt-ins.
+#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg_attr(not(windows), expect(unused_variables, reason = "only Windows routes advice by opt-in"))]
+const fn advice_routed(advice: Advice, quirks: Quirks) -> bool {
+    #[cfg(target_os = "linux")]
+    return true;
+    #[cfg(kqueue)]
+    return matches!(advice, Advice::WillNeed);
+    #[cfg(windows)]
+    match advice {
+        Advice::WillNeed => true,
+        Advice::DontNeed => quirks.contains(Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES),
+        Advice::PopulateRead | Advice::PopulateWrite => {
+            quirks.contains(Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER)
+        }
+        Advice::Cold | Advice::PageOut | Advice::HugePage | Advice::NoHugePage => false,
+    }
 }
 
 /// No backend advises memory on this target.
@@ -11888,6 +11958,8 @@ fn advised<S: KernelSource>(
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,
+    _assurance: Assurance,
+    _quirks: Quirks,
     _primary: &Primary<'_>,
 ) -> Result<RawBuf, Error> {
     Err(Error::new(ErrorKind::Unsupported))

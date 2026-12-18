@@ -440,3 +440,187 @@ fn iocp_socket_transfer_requires_q14_and_preserves_mixed_order() {
     .expect("opted-in engine");
     assert!(child.wait().expect("child exit").success());
 }
+
+/// This process, as a handle-message peer: both ends of a connection made
+/// here belong to it.
+fn own_process() -> OwnedHandle {
+    // SAFETY: this process's ID is live. An owned real handle returns.
+    let raw = unsafe {
+        OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id())
+    };
+    assert!(!raw.is_null());
+    // SAFETY: OpenProcess returned an owned process handle.
+    unsafe { OwnedHandle::from_raw_handle(raw) }
+}
+
+/// Behind `Quirks::POOL_MAY_WAIT` the pool's workers send and receive
+/// handle frames on an `AF_UNIX` stream: a receive waits for its frame,
+/// a frame with sockets needs `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`
+/// as well, and end of stream before a frame reports no marker. Without
+/// the waiting flag the pool refuses with the operation intact.
+#[test]
+fn waiting_pool_passes_handle_frames_when_enabled() {
+    let path = SocketPath(ntfs().join(format!("charon-pool-handles-{}.sock", std::process::id())));
+    let address = unix_address(&path.0);
+    let listener = bind_listener(&address);
+    let client = connect_client(&address);
+    let peer = accept_client(&listener);
+    let process = own_process();
+    let pool = POOL.union(BackendMask::INLINE);
+
+    let peer = Engine::<Heap>::scope(&PCB, &config(pool), |engine| {
+        let target = engine.register(peer).expect("register transport");
+        // SAFETY: this private connection carries frames from this test only.
+        let receive = unsafe {
+            WinHandleReceive::new(target.into(), HandleBuf::try_new().expect("allocate"))
+        };
+        let refused = engine.submit(SyscallOp::RecvHandles { receive }).expect_err("waits");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(refused.op, SyscallOp::RecvHandles { .. });
+        engine.unregister(target).expect("untouched transport")
+    })
+    .expect("default engine");
+
+    let waiting = config(pool).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &waiting, |engine| {
+        let sender = engine.register(client).expect("register sender");
+        let inbound = engine.register(peer).expect("register receiver");
+        // SAFETY: this private connection carries fresh event handles that
+        // this test duplicates for itself.
+        let receive = unsafe {
+            WinHandleReceive::new(inbound.into(), HandleBuf::try_new().expect("allocate"))
+        };
+        let ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        assert!(engine.reap().is_none(), "nothing sent yet");
+        let originals: HandleList = (0..2).map(|_| OwnedDescriptor::Handle(event())).collect();
+        let ticket = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.into(),
+                marker: b'm',
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: crate::op::boxed_handles(originals).expect("allocate"),
+                process: process.as_handle(),
+            })
+            .expect("send");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+        let [first, second] = both(engine);
+        let (sent, got) =
+            if matches!(first.done, Done::SendHandles(_)) { (first, second) } else { (second, first) };
+        assert_eq!(sent.outcome, TerminalOutcome::Completed(1));
+        assert_eq!(got.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = got.done else { unreachable!("handle buffer") };
+        let Some(HandleReceipt::Message { marker: b'm', handles }) = buf.take() else {
+            unreachable!("framed events");
+        };
+        assert_eq!(handles.len(), 2);
+        for handle in handles {
+            let OwnedDescriptor::Handle(handle) = handle else { unreachable!("ordinary handle") };
+            // SAFETY: the duplicate received is owned here.
+            assert_ne!(unsafe { SetEvent(handle.as_raw_handle()) }, 0);
+        }
+        let Done::SendHandles(originals) = sent.done else { unreachable!("original events") };
+        for handle in *originals {
+            let OwnedDescriptor::Handle(handle) = handle else { unreachable!("ordinary event") };
+            // SAFETY: the fixture owns this event for the bounded wait.
+            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+        }
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket to pass");
+        let refused = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.into(),
+                marker: b's',
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: crate::op::boxed_handles(
+                    [OwnedDescriptor::from(socket)].into_iter().collect(),
+                )
+                .expect("allocate"),
+                process: process.as_handle(),
+            })
+            .expect_err("Q14 defaults off");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(refused.op, SyscallOp::SendHandles { ref handles, .. } if handles.len() == 1);
+
+        // SAFETY: same private connection; the test closes its sending end.
+        let receive = unsafe { WinHandleReceive::new(inbound.into(), buf) };
+        let _ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
+        drop(engine.unregister(sender).expect("sender"));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::RecvHandles(mut buf) = done.done else { unreachable!("handle buffer") };
+        core::assert_matches!(buf.take(), Some(HandleReceipt::NoMarker));
+    })
+    .expect("waiting engine");
+}
+
+/// With `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` as well, the waiting
+/// pool passes a socket, in order beside an ordinary handle; the socket
+/// received is not inheritable and works.
+#[test]
+fn waiting_pool_passes_sockets_with_q14() {
+    use std::os::windows::io::AsSocket as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    let path = SocketPath(ntfs().join(format!("charon-pool-sockets-{}.sock", std::process::id())));
+    let address = unix_address(&path.0);
+    let listener = bind_listener(&address);
+    let client = connect_client(&address);
+    let peer = accept_client(&listener);
+    let process = own_process();
+    let pool = POOL.union(BackendMask::INLINE);
+    let destination = std::net::UdpSocket::bind("127.0.0.1:0").expect("destination");
+    destination.set_read_timeout(Some(Duration::from_secs(8))).expect("timeout");
+    let both_flags =
+        config(pool).with_quirks(Quirks::POOL_MAY_WAIT | Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK);
+    Engine::<Heap>::scope(&PCB, &both_flags, |engine| {
+        let sender = engine.register(client).expect("register sender");
+        let inbound = engine.register(peer).expect("register receiver");
+        // SAFETY: this private connection carries a fresh ordinary handle
+        // and a provider record made for this process.
+        let receive = unsafe {
+            WinHandleReceive::with_sockets(inbound.into(), HandleBuf::try_new().expect("allocate"))
+        };
+        let _ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket to pass");
+        let _ticket = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.into(),
+                marker: b's',
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: crate::op::boxed_handles(
+                    [OwnedDescriptor::from(socket), OwnedDescriptor::Handle(event())]
+                        .into_iter()
+                        .collect(),
+                )
+                .expect("allocate"),
+                process: process.as_handle(),
+            })
+            .expect("send");
+        let [first, second] = both(engine);
+        assert_eq!(first.outcome, TerminalOutcome::Completed(1));
+        assert_eq!(second.outcome, TerminalOutcome::Completed(1));
+        let got = if matches!(first.done, Done::RecvHandles(_)) { first } else { second };
+        let Done::RecvHandles(mut buf) = got.done else { unreachable!("handle buffer") };
+        let Some(HandleReceipt::Message { marker: b's', handles }) = buf.take() else {
+            unreachable!("framed socket");
+        };
+        let [OwnedDescriptor::Socket(socket), OwnedDescriptor::Handle(_event)] =
+            handles.into_array().expect("one socket and one event")
+        else {
+            unreachable!("source order");
+        };
+        let mut flags = 0;
+        let raw = crate::sys::windows::socket_as_handle(socket.as_socket()).as_raw_handle();
+        // SAFETY: the received socket and the output word are live.
+        assert_ne!(unsafe { GetHandleInformation(raw, &raw mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        let socket = std::net::UdpSocket::from(socket);
+        let to = destination.local_addr().expect("address");
+        assert_eq!(socket.send_to(b"provider", to).expect("socket works"), 8);
+        let mut bytes = [0; 16];
+        let count = destination.recv(&mut bytes).expect("passed socket sent");
+        assert_eq!(bytes.get(..count), Some(b"provider".as_slice()));
+    })
+    .expect("opted-in engine");
+}

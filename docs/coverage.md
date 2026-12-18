@@ -24,9 +24,9 @@ The first mark is the route without an opt-in:
 
 An opt-in tier may follow: `T1` to `T4`, the worst tier among the cell's
 opt-ins, with `?` while that opt-in is planned rather than built. A
-refused cell always has one, an absent cell never. For example, `N T2?`
-on `MemAdvise` is a native route whose planned `DontNeed` opt-ins are T2,
-and `R T1` on `Recv` for the Unix pool requires its built T1 waiting opt-in.
+refused cell always has one, an absent cell never. For example, `R T1` on
+`Recv` for the pools requires the built T1 waiting opt-in, and `R T1?` would
+mark a refused route whose T1 opt-in is planned.
 
 Each column is the backend as built for the system named. Native tests exercise
 Linux, macOS, FreeBSD and Windows. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
@@ -130,21 +130,21 @@ operation's admission and routing as shown in the matrix.
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
-| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | R T1? |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | R T1 |
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | N |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
-| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1? |
+| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
+| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
 | `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1? |
-| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1? |
-| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N T1 | R T1? |
-| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | N T2 | R T1? |
+| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 |
+| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 |
+| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N T1 | R T1 |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | N | – |
@@ -153,8 +153,8 @@ operation's admission and routing as shown in the matrix.
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – |
 | `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
-| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1? |
-| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T1? |
+| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T2 |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | N T2 |
@@ -166,7 +166,7 @@ operation's admission and routing as shown in the matrix.
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P |
 | `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P |
-| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
+| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |

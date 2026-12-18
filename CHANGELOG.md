@@ -13,6 +13,22 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `MemAdvise` opt-ins: `Quirks::MEM_ADVISE_ROUNDS_OUT` rounds a buffer that
+  is not whole pages out to the pages it touches for advice that keeps the
+  bytes; `op::AdviseVouch` (an `unsafe` word, a new `vouch` field on
+  `SyscallOp::MemAdvise`) does so for `DontNeed` and admits it on a pinned
+  slab; Windows `DontNeed` through `DiscardVirtualMemory`
+  (`Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`) and `PopulateRead` and
+  `PopulateWrite` through `PrefetchVirtualMemory`
+  (`Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`).
+
+- The Windows blocking pool resolves names behind `Quirks::DNS_MAY_BLOCK`
+  and, behind `Quirks::POOL_MAY_WAIT`, runs `Recv`, `Send`, `Accept`,
+  `Connect`, `SendMsg`, `RecvMsg` and handle frames on registered sockets no
+  completion port holds; zero-copy sends copy there with
+  `Quirks::COPY_ZERO_COPY_SEND`, and a handle receive keeps its ownership
+  vouch.
+
 - Explicit `Quirks` gates for oversized io_uring rings, copying sends,
   bounded positional cross-filesystem copies and peer-dependent work on
   engine-local blocking workers. Defaults retain the strict contracts.
