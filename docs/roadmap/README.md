@@ -7,6 +7,7 @@ the next PR's base and diff.
 
 | Work | Pull requests |
 |---|---|
+| [Buffer backings](buffer-backings.md) | [#111](https://github.com/h3xc4t/charon/pull/111) |
 | Platform readiness and socket families | [#38](https://github.com/h3xc4t/charon/pull/38), [#54](https://github.com/h3xc4t/charon/pull/54), [#76](https://github.com/h3xc4t/charon/pull/76), [#77](https://github.com/h3xc4t/charon/pull/77), [#78](https://github.com/h3xc4t/charon/pull/78), [#79](https://github.com/h3xc4t/charon/pull/79), [#80](https://github.com/h3xc4t/charon/pull/80) |
 | Protocol routing, zero-copy and compatibility backends | [#81](https://github.com/h3xc4t/charon/pull/81), [#55](https://github.com/h3xc4t/charon/pull/55), [#82](https://github.com/h3xc4t/charon/pull/82), [#36](https://github.com/h3xc4t/charon/pull/36), [#37](https://github.com/h3xc4t/charon/pull/37), [#83](https://github.com/h3xc4t/charon/pull/83) |
 | Process spawning | [#107](https://github.com/h3xc4t/charon/pull/107) |
