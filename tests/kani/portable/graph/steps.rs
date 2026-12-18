@@ -1,4 +1,4 @@
-use super::{Ending, Progress, Step, below, bit};
+use super::{Ending, HandoffRole, Progress, Step, below, bit, pair_handoff};
 
 /// Nodes explored: four hold a diamond (two sides joined by a third
 /// node) beside a lone node, and a chain of three after a root, which
@@ -225,4 +225,43 @@ fn link_chain_keeps_every_rule() {
         assert_eq!(preds.get(node).copied(), Some(bit(prev)));
         prev = node;
     }
+}
+
+fn any_role() -> HandoffRole {
+    match kani::any::<u8>() % 3 {
+        0 => HandoffRole::Neither,
+        1 => HandoffRole::Producer,
+        _ => HandoffRole::Consumer,
+    }
+}
+
+/// A handoff pairs exactly one producer with exactly one consumer, each with
+/// a planned index, and returns those indices; no roles give no handoff, and
+/// every other mix is refused.
+#[kani::proof]
+#[kani::unwind(5)]
+fn handoff_pairs_one_producer_with_one_consumer() {
+    let nodes: [(HandoffRole, Option<usize>); N] = core::array::from_fn(|_| {
+        let index: Option<u8> = kani::any();
+        (any_role(), index.map(usize::from))
+    });
+    let count = |role| nodes.iter().filter(|(r, _)| *r == role).count();
+    let find = |role| nodes.iter().find(|(r, _)| *r == role).and_then(|(_, index)| *index);
+    let indexed =
+        nodes.iter().all(|(role, index)| *role == HandoffRole::Neither || index.is_some());
+    let (producers, consumers) = (count(HandoffRole::Producer), count(HandoffRole::Consumer));
+    let result = pair_handoff(nodes);
+    match result {
+        Ok(None) => assert!(producers == 0 && consumers == 0),
+        Ok(Some((producer, consumer))) => {
+            assert!(producers == 1 && consumers == 1 && indexed);
+            assert_eq!(Some(producer), find(HandoffRole::Producer));
+            assert_eq!(Some(consumer), find(HandoffRole::Consumer));
+        }
+        Err(()) => assert!(
+            !(producers == 0 && consumers == 0 || producers == 1 && consumers == 1 && indexed)
+        ),
+    }
+    kani::cover!(matches!(result, Ok(Some(_))));
+    kani::cover!(matches!(result, Err(())) && producers == 1 && consumers == 1);
 }

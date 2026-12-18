@@ -1136,6 +1136,23 @@ pub enum GraphOp<'e, S: KernelSource> {
         /// Buffer returned on the read's completion.
         buf: IoBuf<S, Unsubmitted>,
     },
+    /// Receives into the caller's buffer on the graph-owned accepted socket.
+    RecvAccepted {
+        /// Buffer returned on the receive's completion.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Sends the caller's buffer on the graph-owned accepted socket.
+    SendAccepted {
+        /// Buffer returned on the send's completion.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Writes the caller's buffer using the graph-owned descriptor.
+    WriteOpened {
+        /// Checked explicit byte offset.
+        offset: FileOffset,
+        /// Buffer returned on the write's completion.
+        buf: IoBuf<S, Unsubmitted>,
+    },
     /// Reads up to `len` bytes from `file` at `offset` into a graph-owned
     /// intermediate buffer handed to downstream consumers.
     ReadSeekable {
@@ -1213,9 +1230,11 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
         match self {
             Self::Syscall(op) => op.kind(),
             Self::ReadSeekable { .. } | Self::ReadOpened { .. } => SyscallOpKind::Read,
-            Self::RecvSequential { .. } | Self::StreamItem { .. } => SyscallOpKind::Recv,
-            Self::WriteSeekable { .. } => SyscallOpKind::Write,
-            Self::SendSequential { .. } => SyscallOpKind::Send,
+            Self::RecvSequential { .. } | Self::StreamItem { .. } | Self::RecvAccepted { .. } => {
+                SyscallOpKind::Recv
+            }
+            Self::WriteSeekable { .. } | Self::WriteOpened { .. } => SyscallOpKind::Write,
+            Self::SendSequential { .. } | Self::SendAccepted { .. } => SyscallOpKind::Send,
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt { .. } => SyscallOpKind::AeadEncrypt,
             #[cfg(feature = "crypto")]
@@ -1226,7 +1245,11 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     /// The registered descriptors named by this node, for flight counting.
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
         match self {
-            Self::StreamItem { .. } | Self::ReadOpened { .. } => [None, None],
+            Self::StreamItem { .. }
+            | Self::ReadOpened { .. }
+            | Self::WriteOpened { .. }
+            | Self::RecvAccepted { .. }
+            | Self::SendAccepted { .. } => [None, None],
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt { .. } | Self::TlsDecrypt { .. } => [None, None],
             Self::Syscall(op) => op.registrations(),
@@ -1373,6 +1396,141 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             },
             after,
         )
+    }
+
+    /// Opens `path` with `access` and `disposition` and the normal page
+    /// cache, as [`Self::open_seekable`] does for an existing file read-only.
+    ///
+    /// A paired [`Self::read_opened`] or [`Self::write_opened`] consumes the
+    /// descriptor; the graph owns and closes it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::open_seekable`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
+    pub fn open_seekable_for(
+        &mut self,
+        dir: Option<DirectoryDescriptor<'e, 'static>>,
+        path: KernelPath,
+        access: FileAccess,
+        disposition: Disposition,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SeekablePort>, Rejected<'e, 'static, S>> {
+        self.add_syscall(
+            SyscallOp::OpenAt { dir, path, access, disposition, setup: OpenSetup::cached() },
+            after,
+        )
+    }
+
+    /// Accepts one connection on `listener`. A paired
+    /// [`Self::recv_accepted`] or [`Self::send_accepted`] consumes the
+    /// accepted socket; the graph owns and closes it. The accept completion
+    /// returns an empty descriptor field. Windows refuses the graph with
+    /// [`ErrorKind::Unsupported`]: the accepted socket is not registered with
+    /// the completion port.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::add`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
+    pub fn accept_sequential(
+        &mut self,
+        listener: crate::op::TargetDescriptor<'e, 'static>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SequentialPort>, Rejected<'e, 'static, S>> {
+        self.add_syscall(SyscallOp::Accept { target: listener, setup: None }, after)
+    }
+
+    /// Receives into `buf` after the graph's accept succeeds.
+    ///
+    /// The completion returns the buffer even if the accept failed or the
+    /// receive was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// Hands back the buffer if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn recv_accepted(
+        &mut self,
+        socket: NodeId<'g, SequentialPort>,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let make = |buf| GraphOp::RecvAccepted { buf };
+        self.accepted_consumer(socket, buf, make, SyscallOpKind::Recv, after)
+    }
+
+    /// Sends `buf` after the graph's accept succeeds.
+    ///
+    /// The completion returns the buffer even if the accept failed or the
+    /// send was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// Hands back the buffer if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn send_accepted(
+        &mut self,
+        socket: NodeId<'g, SequentialPort>,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let make = |buf| GraphOp::SendAccepted { buf };
+        self.accepted_consumer(socket, buf, make, SyscallOpKind::Send, after)
+    }
+
+    fn accepted_consumer(
+        &mut self,
+        socket: NodeId<'g, SequentialPort>,
+        buf: IoBuf<S, Unsubmitted>,
+        make: fn(IoBuf<S, Unsubmitted>) -> GraphOp<'e, S>,
+        kind: SyscallOpKind,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let edges = [(socket.index, Port::Sequential, EdgeKind::DataHandoff)];
+        let dst = match self.shape.check(&edges, after) {
+            Ok(dst) => dst,
+            Err(error) => return Err((error, buf)),
+        };
+        self.ops.push(make(buf)).ok();
+        Ok(self.shape.commit(dst, NodeOp::Syscall(kind), Port::NoData, &edges, after))
+    }
+
+    /// Writes `buf` at `offset` after the graph's open succeeds.
+    ///
+    /// The completion returns the buffer even if the open failed or the
+    /// write was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// Hands back the buffer if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn write_opened(
+        &mut self,
+        file: NodeId<'g, SeekablePort>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let edges = [(file.index, Port::Seekable, EdgeKind::DataHandoff)];
+        let dst = match self.shape.check(&edges, after) {
+            Ok(dst) => dst,
+            Err(error) => return Err((error, buf)),
+        };
+        self.ops.push(GraphOp::WriteOpened { offset, buf }).ok();
+        Ok(self.shape.commit(
+            dst,
+            NodeOp::Syscall(SyscallOpKind::Write),
+            Port::NoData,
+            &edges,
+            after,
+        ))
     }
 
     /// Reads at `offset` after the graph's [`Self::open_seekable`] succeeds.
