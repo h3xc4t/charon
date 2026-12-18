@@ -7,13 +7,21 @@ the next PR's base and diff.
 
 | Work | Pull requests |
 |---|---|
-| Device operations | [#92](https://github.com/h3xc4t/charon/pull/92) |
 | Setup, descriptor graphs and registered buffers | [#56](https://github.com/h3xc4t/charon/pull/56), [#67](https://github.com/h3xc4t/charon/pull/67) |
 | Socket messages and BSD notifications | [#58](https://github.com/h3xc4t/charon/pull/58), [#68](https://github.com/h3xc4t/charon/pull/68), [#69](https://github.com/h3xc4t/charon/pull/69) |
 | Kernel AIO, Windows secondaries and memory | [#57](https://github.com/h3xc4t/charon/pull/57), [#70](https://github.com/h3xc4t/charon/pull/70), [#71](https://github.com/h3xc4t/charon/pull/71), [#72](https://github.com/h3xc4t/charon/pull/72), [#73](https://github.com/h3xc4t/charon/pull/73), [#74](https://github.com/h3xc4t/charon/pull/74), [#75](https://github.com/h3xc4t/charon/pull/75) |
 | Platform readiness and socket families | [#38](https://github.com/h3xc4t/charon/pull/38), [#54](https://github.com/h3xc4t/charon/pull/54), [#76](https://github.com/h3xc4t/charon/pull/76), [#77](https://github.com/h3xc4t/charon/pull/77), [#78](https://github.com/h3xc4t/charon/pull/78), [#79](https://github.com/h3xc4t/charon/pull/79), [#80](https://github.com/h3xc4t/charon/pull/80) |
 | Protocol routing, zero-copy and compatibility backends | [#81](https://github.com/h3xc4t/charon/pull/81), [#55](https://github.com/h3xc4t/charon/pull/55), [#82](https://github.com/h3xc4t/charon/pull/82), [#36](https://github.com/h3xc4t/charon/pull/36), [#37](https://github.com/h3xc4t/charon/pull/37), [#83](https://github.com/h3xc4t/charon/pull/83) |
 | Native sign-off and language bindings | [#42](https://github.com/h3xc4t/charon/pull/42), [#43](https://github.com/h3xc4t/charon/pull/43) |
+
+## Hardware stack
+
+Work deferred until a physical fixture can verify it stays out of the main
+stack (see [stacks](../github-workflow.md#pull-request-stacks)):
+
+| Work | Pull requests | Needs |
+|---|---|---|
+| Device operations | [#92](https://github.com/h3xc4t/charon/pull/92) | Linux SPI controller and device |
 
 ## Dependencies
 
