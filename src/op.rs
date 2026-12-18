@@ -1970,7 +1970,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Query an I²C adapter (`/dev/i2c-N`), select the device later
     /// transfers address, or run one SMBus transaction on Linux. Queries
     /// and selection run at once (`Inline`); a transaction drives the bus
-    /// on the pool, bounded by the adapter's timeout and retries. Other
+    /// on the pool, as long as the bus driver's transfer takes. Other
     /// systems decline it. See [`I2cControl`] for each control's outcome.
     I2cControl {
         /// The open adapter.
