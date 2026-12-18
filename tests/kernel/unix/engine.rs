@@ -2376,6 +2376,74 @@ fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
     });
 }
 
+/// An accepted socket feeds one in-graph receive or send. The accept
+/// completion leaves the descriptor field empty: the graph closes the
+/// socket after its consumer, which the peer sees as end of stream.
+#[test]
+fn graph_accept_hands_the_socket_to_a_receive_or_send() {
+    use std::io::{Read as _, Write as _};
+
+    each(&ALL, |engine| {
+        if !engine.supports(SyscallOpKind::Accept) {
+            return;
+        }
+        let (listener, address) = listener();
+        let listener = engine.register(listener).expect("register listener");
+        for receive in [true, false] {
+            let mut client = std::net::TcpStream::connect(address).expect("connect");
+            if receive {
+                client.write_all(b"ping").expect("send ping");
+            }
+            let graph = OpGraph::build(|build| {
+                let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
+                if receive {
+                    build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+                } else {
+                    build.send_accepted(socket, filled(b"pong"), &[]).expect("send");
+                }
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let accepted = only(engine);
+            assert_eq!(accepted.cookie, tickets[0].cookie());
+            assert_eq!(accepted.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(accepted.done, Done::Accept(None));
+            let moved = only(engine);
+            assert_eq!(moved.cookie, tickets[1].cookie());
+            assert_eq!(moved.outcome, TerminalOutcome::Completed(4));
+            if receive {
+                core::assert_matches!(moved.done, Done::Recv(buf) if buf.as_slice() == b"ping");
+            } else {
+                core::assert_matches!(moved.done, Done::Send(_));
+            }
+            assert!(engine.graphs.is_empty());
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).expect("read to end");
+            assert_eq!(rest, if receive { &b""[..] } else { b"pong" });
+        }
+
+        // Cancelling the pending accept cancels the receive and returns its buffer.
+        let graph = OpGraph::build(|build| {
+            let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
+            build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let mut tickets = engine.submit_graph(graph).expect("submit");
+        let consumer = tickets.pop().expect("consumer");
+        let accept = tickets.pop().expect("accept");
+        let _ticket = engine.cancel(accept);
+        let mut done = [only(engine), only(engine)];
+        done.sort_by_key(|event| event.cookie != consumer.cookie());
+        core::assert_matches!(done[0].outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(&done[0].done, Done::Recv(buf) if buf.capacity() == 4 && buf.is_empty());
+        core::assert_matches!(done[1].outcome, TerminalOutcome::Canceled(_));
+        assert!(engine.graphs.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
 /// A write-capable open hands its descriptor to a positional write. An
 /// open that fails cancels the write and returns its bytes unsent.
 #[test]

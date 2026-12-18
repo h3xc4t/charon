@@ -1773,6 +1773,28 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
     });
 }
 
+/// An accepted socket is not registered with the completion port, so a graph
+/// that hands one to a receive is refused whole, with its operations intact.
+#[test]
+fn graph_accept_handoff_is_refused_on_windows() {
+    each(&ALL, |engine| {
+        let listener =
+            std::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).expect("listen");
+        let listener = engine.register(listener).expect("register listener").id();
+        let graph = OpGraph::build(|build| {
+            let socket = build.accept_sequential(listener.into(), &[]).expect("accept node");
+            build.recv_accepted(socket, IoBuf::new(Heap::new(4)), &[]).expect("recv node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let rejected = engine.submit_graph(graph).expect_err("accept handoff refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert_eq!(rejected.graph.ops().len(), 2);
+        assert!(engine.graphs.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
 #[path = "engine/coexistence.rs"]
 mod coexistence;
 #[path = "engine/device_controls.rs"]
