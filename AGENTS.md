@@ -1,6 +1,6 @@
 # Charon agent guide
 
-Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md). Source defines signatures and tables.
+Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md), [GitHub workflow](docs/github-workflow.md), [agent setup](docs/agent-setup-handbook.md). Source defines signatures and tables.
 
 Prefer the language server (LSP) for code navigation, including definitions, references and symbol searches. When the LSP is unavailable or cannot answer the query, use `rg` for text or `rg --files` for paths. Skip `grep`.
 
@@ -57,7 +57,7 @@ Cargo.toml and clippy.toml set policy. Keep warnings at zero. Prefer narrow expe
 Test success, refusal, stale IDs, exhaustion, cancellation and teardown on each applicable primary. Pin table changes and transactional failures. Prove pure all-input invariants with Kani and a negative control. Measure optimization claims. Report native execution separately from cross-target checks. Put suites and harnesses under `tests/<type>/<platform>/` per [proofs and test layout](docs/verification.md#test-layout). Keep gated module declarations with their implementation.
 
 ## 16. Git
-Major features branch from main as feature/<slug>. Commit, push, mark ready and merge when requested. Open PRs as drafts. Merge with a merge commit and delete the merged source branch locally and remotely.
+Follow [GitHub workflow](docs/github-workflow.md) for rulesets, stacks, merging, labels, milestones, projects and coordination. Major features branch from main as feature/<slug>; only feature/* accepts direct and force pushes. Sign every commit and check GitHub shows it verified. Open PRs as drafts in the one stack, assign yourself, and put deferred native work in #42. Commit, push, mark ready and merge when requested, with a merge commit; GitHub deletes the merged branch. After a stacked merge, fetch and reset local branches to their restacked heads.
 
 ## 17. Review
 Check types, error effects, buffer lifetime, syscall contracts, capacity, feature gates, tests and affected catalogues.

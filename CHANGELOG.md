@@ -48,6 +48,12 @@ pushed (docs/releasing.md).
   handoffs into zero-buffer `Splice`, and automatically lowers eligible
   linear chains to `io_uring` `IOSQE_IO_LINK` chains (`Inline` priority
   preserved).
+- Graph-owned descriptors: `OpBuilder::open_seekable_for` opens a file
+  with any access and disposition for `OpBuilder::write_opened`, and
+  `OpBuilder::accept_sequential` hands an accepted socket to
+  `recv_accepted` or `send_accepted`; the graph closes it after the
+  consumer's terminal event. Windows refuses accept handoffs before any
+  effect.
 - Two-step `Transfer` bounce copies for descriptor-to-descriptor pairs
   without a direct kernel route (`Config::handoff_buffers` ×
   `Config::handoff_buffer_size`), tracking sequential-source losses in
