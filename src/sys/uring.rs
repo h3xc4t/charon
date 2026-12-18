@@ -649,6 +649,19 @@ const MAX_BUFFERS: u32 = 1 << 14;
 /// Most bytes the kernel pins as one buffer.
 const MAX_BUFFER_BYTES: usize = 1 << 30;
 
+/// The first of `ranges` that holds all of `[start, start + len)`; none if
+/// the transfer wraps the address space.
+fn first_holding(ranges: &[(usize, usize)], start: usize, len: u32) -> Option<usize> {
+    let end = start.checked_add(usize_from(len))?;
+    ranges.iter().position(|&(low, high)| low <= start && end <= high)
+}
+
+/// Whether any byte of `[start, start + len)` lies in one of `ranges`.
+fn overlaps_any(ranges: &[(usize, usize)], start: usize, len: u32) -> bool {
+    let end = start.saturating_add(usize_from(len));
+    ranges.iter().any(|&(low, high)| start < high && low < end)
+}
+
 /// Slabs pinned in the ring's buffer table.
 #[derive(Debug)]
 struct FixedBuffers {
@@ -661,15 +674,12 @@ struct FixedBuffers {
 impl FixedBuffers {
     /// The buffer that holds all of `[start, start + len)`, if any.
     fn containing(&self, start: usize, len: u32) -> Option<u16> {
-        let end = start.checked_add(usize_from(len))?;
-        let position = self.ranges.iter().position(|&(low, high)| low <= start && end <= high)?;
-        u16::try_from(position).ok()
+        u16::try_from(first_holding(&self.ranges, start, len)?).ok()
     }
 
     /// Whether any byte of `[start, start + len)` is pinned.
     fn overlaps(&self, start: usize, len: u32) -> bool {
-        let end = start.saturating_add(usize_from(len));
-        self.ranges.iter().any(|&(low, high)| start < high && low < end)
+        overlaps_any(&self.ranges, start, len)
     }
 }
 
