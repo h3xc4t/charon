@@ -726,7 +726,12 @@ impl<'env> Drivers<'env> {
         #[cfg(windows)]
         if primary_is_port
             && config.backends.contains(Backend::WinIoRing.mask())
-            && let Ok(driver) = super::ioring::Driver::new(capacity, notifier)
+            && let Ok(driver) = super::ioring::Driver::new(
+                capacity,
+                config.ring_entries,
+                config.registered_buffers,
+                notifier,
+            )
         {
             registered
                 .push(DriverEntry::IoRing(crate::fallible::boxed(driver)?))
@@ -788,6 +793,22 @@ impl<'env> Drivers<'env> {
 
     pub(crate) fn secondary_mut(&mut self, backend: Backend) -> Option<&mut DriverEntry<'env>> {
         self.secondaries_mut().find(|driver| driver.secondary_backend() == Some(backend))
+    }
+
+    /// The IoRing driver, if this engine runs one.
+    #[cfg(windows)]
+    pub(crate) fn ioring_mut(&mut self) -> Option<&mut super::ioring::Driver<'env>> {
+        self.secondaries_mut().find_map(|driver| {
+            if let DriverEntry::IoRing(driver) = driver { Some(&mut **driver) } else { None }
+        })
+    }
+
+    /// The IoRing driver, if this engine runs one.
+    #[cfg(all(test, windows, not(miri)))]
+    pub(crate) fn ioring(&self) -> Option<&super::ioring::Driver<'env>> {
+        self.registered.iter().skip(1).find_map(|driver| {
+            if let DriverEntry::IoRing(driver) = driver { Some(&**driver) } else { None }
+        })
     }
 
     /// The RIO driver, if this engine runs one.

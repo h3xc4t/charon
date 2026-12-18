@@ -30,12 +30,49 @@ fn a_transfer_reports_at_most_its_length() {
     assert_eq!(completion_result(0, 9, 8, true), Err(Error::new(ErrorKind::Other)));
 }
 
+#[test]
+fn registered_buffers_locate_sub_slices_and_reject_out_of_range() {
+    let mut table = RegisteredBuffers::new(2).expect("table");
+    assert!(!table.is_full());
+    let base0: NonNull<u8> =
+        NonNull::without_provenance(core::num::NonZeroUsize::new(0x1000_0000).expect("nz"));
+    let base1: NonNull<u8> =
+        NonNull::without_provenance(core::num::NonZeroUsize::new(0x2000_0000).expect("nz"));
+    table.infos.push(IORING_BUFFER_INFO { Address: base0.as_ptr().cast(), Length: 8192 });
+    assert!(table.contains(base0, 8192));
+    assert!(!table.contains(base0, 4096));
+    assert!(!table.is_full());
+
+    // Exact match, interior offset, and exact tail of buffer 0.
+    assert_eq!(table.locate(RawBuf { ptr: base0, len: 4096 }), Some((0, 0)));
+    let mid0: NonNull<u8> =
+        NonNull::without_provenance(core::num::NonZeroUsize::new(0x1000_1000).expect("nz"));
+    assert_eq!(table.locate(RawBuf { ptr: mid0, len: 4096 }), Some((0, 4096)));
+
+    // Crossing the end or outside any registered slab returns `None`.
+    assert_eq!(table.locate(RawBuf { ptr: mid0, len: 4097 }), None);
+    let before0: NonNull<u8> =
+        NonNull::without_provenance(core::num::NonZeroUsize::new(0x0FFF_F000).expect("nz"));
+    assert_eq!(table.locate(RawBuf { ptr: before0, len: 4096 }), None);
+    assert_eq!(table.locate(RawBuf { ptr: base1, len: 4096 }), None);
+
+    // Appending a second slab preserves index 0 and assigns index 1.
+    table.infos.push(IORING_BUFFER_INFO { Address: base1.as_ptr().cast(), Length: 4096 });
+    assert!(table.is_full());
+    assert_eq!(table.locate(RawBuf { ptr: base0, len: 1024 }), Some((0, 0)));
+    assert_eq!(table.locate(RawBuf { ptr: base1, len: 4096 }), Some((1, 0)));
+    let mid1: NonNull<u8> =
+        NonNull::without_provenance(core::num::NonZeroUsize::new(0x2000_0800).expect("nz"));
+    assert_eq!(table.locate(RawBuf { ptr: mid1, len: 2048 }), Some((1, 2048)));
+    assert_eq!(table.locate(RawBuf { ptr: mid1, len: 2049 }), None);
+}
+
 /// A system without IoRing fails the probe without touching anything.
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot load system libraries")]
 fn a_missing_library_fails_the_probe() {
     let notifier = Notifier::None;
     let missing = windows_sys::w!("charon-no-such-ioring.dll");
-    let error = Driver::with_library(4, &notifier, missing).expect_err("no library");
+    let error = Driver::with_library(4, 4, 4, &notifier, missing).expect_err("no library");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
 }

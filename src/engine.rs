@@ -8432,10 +8432,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
 /// Slabs, for an engine whose buffers can hold slab slices.
 impl<S: KernelSource> Engine<'_, S> {
-    /// Pins `slab` in the kernel where the primary supports it (io_uring's
-    /// buffer table). Reads and writes whose buffer lies in a pinned slab
-    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`,
-    /// `READV_FIXED`/`WRITEV_FIXED`).
+    /// Pins `slab` in the kernel where the engine supports it (Linux
+    /// `io_uring`'s buffer table and Windows `WinIoRing`'s registered buffers
+    /// via `BuildIoRingRegisterBuffers`). Reads and writes whose buffer lies
+    /// in a pinned slab then skip per-operation page pinning
+    /// (`READ_FIXED`/`WRITE_FIXED`, `READV_FIXED`/`WRITEV_FIXED` on Linux;
+    /// `IORING_REF_REGISTERED` on Windows IoRing).
     /// Unpinned, the slab still works as ordinary memory on every backend.
     /// With a RIO driver, Windows also registers it with
     /// `RIORegisterBuffer`, so that sockets registered with
@@ -8448,12 +8450,14 @@ impl<S: KernelSource> Engine<'_, S> {
     /// # Errors
     ///
     /// [`ErrorKind::Busy`] if the buffer table is full
-    /// ([`Config::registered_buffers`]) or a [`Advice::DontNeed`] on part
-    /// of the slab is still in flight (pinning first would keep the pages
-    /// the advice is about to replace; retry once it completes),
-    /// [`ErrorKind::InvalidInput`] if the slab is larger than one buffer
-    /// may be (1 GiB), [`ErrorKind::LimitReached`] when the pinned pages
-    /// would exceed the locked-memory limit (`RLIMIT_MEMLOCK`; nothing is
+    /// ([`Config::registered_buffers`]), a [`Advice::DontNeed`] on part
+    /// of the slab is still in flight on Linux (pinning first would keep the
+    /// pages the advice is about to replace; retry once it completes), or a
+    /// `WinIoRing` transfer is in flight (replacing the IoRing buffer table
+    /// waits for the ring to be idle); [`ErrorKind::InvalidInput`] if the slab
+    /// is larger than one buffer may be (1 GiB on Linux, `u32::MAX` on
+    /// Windows), [`ErrorKind::LimitReached`] when the pinned pages would
+    /// exceed the locked-memory limit (`RLIMIT_MEMLOCK`; nothing is
     /// registered), or the kernel's error.
     pub fn register_slab<'s, I>(&mut self, slab: &'s Slab) -> Result<Pinning, Error>
     where
@@ -8465,10 +8469,25 @@ impl<S: KernelSource> Engine<'_, S> {
             return Err(Error::new(ErrorKind::Busy));
         }
         #[cfg(windows)]
-        if let Some(rio) = self.drivers.rio_mut() {
-            rio.register_buffer(base, len)?;
+        let mut ioring_pinned = false;
+        #[cfg(windows)]
+        {
+            if let Some(ioring) = self.drivers.ioring_mut() {
+                ioring.check_register_buffer(base, len)?;
+            }
+            if let Some(rio) = self.drivers.rio_mut() {
+                rio.check_register_buffer(base, len)?;
+            }
+            if let Some(ioring) = self.drivers.ioring_mut() {
+                ioring_pinned = ioring.register_buffer(base, len)? == Pinning::Pinned;
+            }
+            if let Some(rio) = self.drivers.rio_mut() {
+                rio.register_buffer(base, len)?;
+            }
         }
         let pinned = self.drivers.primary_mut().pin(base, len);
+        #[cfg(windows)]
+        let pinned = pinned.map(|p| if ioring_pinned { Pinning::Pinned } else { p });
         // Pinning charges the pages to the locked-memory limit
         // (`RLIMIT_MEMLOCK`); `ENOMEM` is that limit, and nothing was
         // registered (`tests/process/portable/limits.rs`).

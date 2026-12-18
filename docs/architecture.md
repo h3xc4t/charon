@@ -133,10 +133,13 @@ event. On NetBSD the requests raise a real-time signal the process claimed
 `aio_error` about each request in flight.
 Windows IoRing is the IOCP counterpart for positioned transfers on files
 registered with `register_for_ioring`, which leaves them unassociated
-because IoRing refuses port-associated handles. Its completion event wakes
-a thread-pool wait, whose callback posts the primary's wakeup packet; the
-engine thread drains the ring. `FsSync` and every other kind on such a
-file go to the pool ([IoRing](quirks.md#windows-ioring)).
+because IoRing refuses port-associated handles. Slabs registered with
+`Engine::register_slab` are pinned with `BuildIoRingRegisterBuffers`, so
+positioned transfers into their slices lower to `IORING_REF_REGISTERED`.
+Its completion event wakes a thread-pool wait, whose callback posts the
+primary's wakeup packet; the engine thread drains the ring. `FsSync` and
+every other kind on such a file go to the pool
+([IoRing](quirks.md#windows-ioring)).
 Windows RIO serves `Send` and `Recv` from registered slabs on TCP sockets
 registered with `register_for_rio`. Its completion queue posts the
 primary's wake key to the port, and the engine thread drains it. Such a
@@ -656,9 +659,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   support, move-on-success ownership, and kqueue identity keys for non-IP
   families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends: vectored and signal-based
-  Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows IoRing
-  registered buffers ([IoRing](roadmap/windows-ioring.md)), Linux `AF_XDP`, RDMA verbs,
+- Add remaining secondary and target backends: Linux `AF_XDP`, RDMA verbs,
   and illumos/Solaris readiness backends. Each new
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
