@@ -99,9 +99,10 @@ impl RegionId {
 pub enum Pinning {
     /// Pinned: transfers into its slices skip per-operation page pinning.
     Pinned,
-    /// The primary keeps no registered buffers (not io_uring, or its kernel
-    /// lacks a sparse buffer table or the fixed opcodes). The slab works as
-    /// ordinary memory.
+    /// Neither the primary nor any secondary keeps registered buffers (not
+    /// Linux `io_uring` or Windows `WinIoRing`, or the kernel lacks the
+    /// registration opcode or `Config::registered_buffers` is zero). The slab
+    /// works as ordinary memory.
     Unpinned,
 }
 

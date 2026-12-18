@@ -218,14 +218,19 @@ verification remains open.
 Windows IoRing is a secondary beside the IOCP primary, for files the
 caller registers with `Engine::register_for_ioring`. `WinIoRing` runs
 `Read` and `Write` at an explicit offset, `ReadDirect` and `WriteDirect`,
-and forwards cancellation through `BuildIoRingCancelRequest`. IoRing
-refuses a handle associated with a completion port, so such a file stays
-unassociated: IOCP declines it and the pool serves its other kinds,
-`FsSync` included, because an IoRing flush runs inside `SubmitIoRing`
-([IoRing](quirks.md#windows-ioring)). Ordinary registrations,
-synchronous handles, other file types and engines whose IoRing probe
-fails keep the IOCP routes. Native runs cover Windows Server 2025
-(build 26100, IoRing version 4).
+lowers transfers into slabs registered with `Engine::register_slab` to
+`IORING_REF_REGISTERED` via `BuildIoRingRegisterBuffers` (refusing
+replacement with `Busy` while transfers are in flight or when
+`Config::registered_buffers` is full), bounds in-flight entries by
+`Config::ring_entries`, and forwards cancellation through
+`BuildIoRingCancelRequest`. IoRing refuses a handle associated with a
+completion port, so such a file stays unassociated: IOCP declines it and
+the pool serves its other kinds, `FsSync` included, because an IoRing
+flush runs inside `SubmitIoRing` ([IoRing](quirks.md#windows-ioring)).
+Ordinary registrations, synchronous handles, other file types and engines
+whose IoRing probe fails keep the IOCP routes. Native runs cover Windows
+Server 2025 (build 26100, IoRing version 4) and Windows 11 ARM64 (build
+26200, IoRing version 4).
 
 Windows Registered I/O is a secondary beside the IOCP primary, for TCP
 sockets created with `WSA_FLAG_REGISTERED_IO` and registered with

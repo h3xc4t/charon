@@ -13,24 +13,26 @@
 //! the whole binary loading there.
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{FARPROC, HANDLE, HMODULE, IORING_E_SUBMISSION_QUEUE_FULL};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0,
-    IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
-    IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_SET_COMPLETION_EVENT, IORING_HANDLE_REF,
-    IORING_HANDLE_REF_0, IORING_OP_CANCEL, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE,
-    IORING_REF_RAW, IORING_SQE_FLAGS, IORING_VERSION, IOSQE_FLAGS_NONE,
+    FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, HIORING, IORING_BUFFER_INFO, IORING_BUFFER_REF,
+    IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE,
+    IORING_CREATE_FLAGS, IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_SET_COMPLETION_EVENT,
+    IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_OP_CANCEL, IORING_OP_CODE, IORING_OP_READ,
+    IORING_OP_REGISTER_BUFFERS, IORING_OP_WRITE, IORING_REF_RAW, IORING_REF_REGISTERED,
+    IORING_REGISTERED_BUFFER, IORING_SQE_FLAGS, IORING_VERSION, IOSQE_FLAGS_NONE,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
-    SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+    CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait, INFINITE, PTP_CALLBACK_INSTANCE,
+    PTP_WAIT, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 
@@ -44,6 +46,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, KindSet, Os};
 use crate::error::{Error, ErrorKind};
 use crate::op::{OwnedDescriptor, SyscallOpKind};
+use crate::slab::Pinning;
 use crate::slots::BySlot;
 
 /// `S_FALSE` from `PopIoRingCompletion`: the completion queue is empty.
@@ -54,6 +57,8 @@ const FACILITY_WIN32_ERROR: u32 = 0x8007_0000;
 /// The internal cookie tag on cancel entries, whose completions only
 /// report whether the cancel was delivered.
 const CANCEL_TAG: u8 = 1;
+/// The internal cookie tag on `BuildIoRingRegisterBuffers` entries.
+const REGISTER_BUFFERS_TAG: u8 = 2;
 
 type CreateIoRingFn = unsafe extern "system" fn(
     IORING_VERSION,
@@ -86,6 +91,8 @@ type BuildWriteFn = unsafe extern "system" fn(
     IORING_SQE_FLAGS,
 ) -> HRESULT;
 type BuildCancelFn = unsafe extern "system" fn(HIORING, IORING_HANDLE_REF, usize, usize) -> HRESULT;
+type BuildRegisterBuffersFn =
+    unsafe extern "system" fn(HIORING, u32, *const IORING_BUFFER_INFO, usize) -> HRESULT;
 type SubmitFn = unsafe extern "system" fn(HIORING, u32, u32, *mut u32) -> HRESULT;
 type PopFn = unsafe extern "system" fn(HIORING, *mut IORING_CQE) -> HRESULT;
 
@@ -100,6 +107,7 @@ struct Api {
     build_read: BuildReadFn,
     build_write: Option<BuildWriteFn>,
     build_cancel: BuildCancelFn,
+    build_register_buffers: Option<BuildRegisterBuffersFn>,
     submit: SubmitFn,
     pop: PopFn,
 }
@@ -173,6 +181,12 @@ impl Api {
             build_read: required!(module, kernel32, c"BuildIoRingReadFile", BuildReadFn),
             build_write: optional!(module, kernel32, c"BuildIoRingWriteFile", BuildWriteFn),
             build_cancel: required!(module, kernel32, c"BuildIoRingCancelRequest", BuildCancelFn),
+            build_register_buffers: optional!(
+                module,
+                kernel32,
+                c"BuildIoRingRegisterBuffers",
+                BuildRegisterBuffersFn
+            ),
             submit: required!(module, kernel32, c"SubmitIoRing", SubmitFn),
             pop: required!(module, kernel32, c"PopIoRingCompletion", PopFn),
         })
@@ -242,6 +256,50 @@ unsafe extern "system" fn on_completion(
     notifier.notify();
 }
 
+/// Slabs pinned in the ring's registered-buffer table (`BuildIoRingRegisterBuffers`).
+struct RegisteredBuffers {
+    infos: Vec<IORING_BUFFER_INFO>,
+}
+
+impl core::fmt::Debug for RegisteredBuffers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RegisteredBuffers")
+            .field("count", &self.infos.len())
+            .field("capacity", &self.infos.capacity())
+            .finish()
+    }
+}
+
+impl RegisteredBuffers {
+    fn new(capacity: u32) -> Result<Self, Error> {
+        Ok(Self { infos: crate::fallible::vec(crate::num::usize_from(capacity))? })
+    }
+
+    fn contains(&self, base: NonNull<u8>, len: u32) -> bool {
+        let addr = base.as_ptr().cast::<c_void>();
+        self.infos.iter().any(|info| info.Address == addr && info.Length == len)
+    }
+
+    const fn is_full(&self) -> bool {
+        self.infos.len() >= self.infos.capacity()
+    }
+
+    /// The `(BufferIndex, Offset)` holding all of `buf`, if any.
+    fn locate(&self, buf: RawBuf) -> Option<(u32, u32)> {
+        let start = buf.ptr.as_ptr().addr();
+        let end = start.checked_add(crate::num::usize_from(buf.len))?;
+        self.infos.iter().enumerate().find_map(|(index, info)| {
+            let base = info.Address.addr();
+            let offset = start.checked_sub(base)?;
+            let limit = base.checked_add(crate::num::usize_from(info.Length))?;
+            if end > limit {
+                return None;
+            }
+            Some((u32::try_from(index).ok()?, u32::try_from(offset).ok()?))
+        })
+    }
+}
+
 /// Registered secondary driver. The IOCP primary owns the wait; a
 /// thread-pool wait forwards the ring's completion event to it.
 #[derive(Debug)]
@@ -254,27 +312,49 @@ pub(crate) struct Driver<'env> {
     _notifier: &'env Notifier,
     kinds: KindSet,
     pending: BySlot<Pending>,
+    buffers: Option<RegisteredBuffers>,
     in_flight: usize,
     limit: usize,
     /// Entries built but not yet accepted by `SubmitIoRing`.
     unsubmitted: bool,
+    /// Transfers lowered to `IORING_REF_REGISTERED`, to verify the lowering in tests.
+    #[cfg(all(test, not(miri)))]
+    fixed_transfers: u32,
 }
 
 impl<'env> Driver<'env> {
-    /// Creates a ring sized for `capacity` operations plus one cancel each,
-    /// or returns why the system cannot.
-    pub(crate) fn new(capacity: usize, notifier: &'env Notifier) -> Result<Self, Error> {
-        Self::with_library(capacity, notifier, windows_sys::w!("api-ms-win-core-ioring-l1-1-0.dll"))
+    /// Creates a ring sized for `capacity` operations (bounded by `ring_entries`
+    /// when non-zero) plus one cancel each, or returns why the system cannot.
+    pub(crate) fn new(
+        capacity: usize,
+        ring_entries: u32,
+        registered_buffers: u32,
+        notifier: &'env Notifier,
+    ) -> Result<Self, Error> {
+        Self::with_library(
+            capacity,
+            ring_entries,
+            registered_buffers,
+            notifier,
+            windows_sys::w!("api-ms-win-core-ioring-l1-1-0.dll"),
+        )
     }
 
     fn with_library(
         capacity: usize,
+        ring_entries: u32,
+        registered_buffers: u32,
         notifier: &'env Notifier,
         library: PCWSTR,
     ) -> Result<Self, Error> {
         if capacity == 0 || usize::BITS < u64::BITS {
             return Err(Error::new(ErrorKind::Unsupported));
         }
+        let requested = if ring_entries > 0 {
+            capacity.min(crate::num::usize_from(ring_entries))
+        } else {
+            capacity
+        };
         let api = Api::load(library)?;
         let mut caps = IORING_CAPABILITIES::default();
         // SAFETY: `caps` is writable for the call.
@@ -285,10 +365,10 @@ impl<'env> Driver<'env> {
         if caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT == 0 {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        let entries = capacity.checked_mul(2).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let entries = requested.checked_mul(2).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let sq = u32::try_from(entries).unwrap_or(u32::MAX).min(caps.MaxSubmissionQueueSize);
         let cq = u32::try_from(entries).unwrap_or(u32::MAX).min(caps.MaxCompletionQueueSize);
-        let limit = crate::num::usize_from(sq.min(cq) / 2).min(capacity);
+        let limit = crate::num::usize_from(sq.min(cq) / 2).min(requested);
         if limit == 0 {
             return Err(Error::new(ErrorKind::Unsupported));
         }
@@ -313,11 +393,17 @@ impl<'env> Driver<'env> {
             _notifier: notifier,
             kinds: KindSet::of(&[]),
             pending: BySlot::new(capacity)?,
+            buffers: None,
             in_flight: 0,
             limit,
             unsubmitted: false,
+            #[cfg(all(test, not(miri)))]
+            fixed_transfers: 0,
         };
         driver.kinds = driver.probe_kinds()?;
+        if registered_buffers > 0 && driver.supports_registered_buffers() {
+            driver.buffers = Some(RegisteredBuffers::new(registered_buffers)?);
+        }
         // SAFETY: the ring and event are live; the ring signals the event as
         // completions arrive.
         let bound =
@@ -349,6 +435,137 @@ impl<'env> Driver<'env> {
             kinds = kinds.union(KindSet::of(&[SyscallOpKind::Write, SyscallOpKind::WriteDirect]));
         }
         Ok(kinds)
+    }
+
+    fn supports_registered_buffers(&self) -> bool {
+        if self.api.build_register_buffers.is_none() {
+            return false;
+        }
+        // SAFETY: the ring is live.
+        unsafe { (self.api.is_op_supported)(self.ring, IORING_OP_REGISTER_BUFFERS) != 0 }
+    }
+
+    /// Validates that `[base, base + len)` can be registered without modifying
+    /// the ring.
+    pub(crate) fn check_register_buffer(&self, base: NonNull<u8>, len: usize) -> Result<(), Error> {
+        let Some(buffers) = &self.buffers else {
+            return Ok(());
+        };
+        let length = u32::try_from(len)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        if buffers.contains(base, length) {
+            return Ok(());
+        }
+        if self.in_flight > 0 || self.unsubmitted || buffers.is_full() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        Ok(())
+    }
+
+    /// Calls `SubmitIoRing` waiting for at least one completion.
+    fn submit_wait_one(&self) -> Result<(), Error> {
+        let mut submitted = 0;
+        // SAFETY: `self.ring` is live; waits for at least one completion.
+        let code = unsafe { (self.api.submit)(self.ring, 1, INFINITE, &raw mut submitted) };
+        if code < 0 { Err(hresult_error(code)) } else { Ok(()) }
+    }
+
+    /// Submits a queued `BuildIoRingRegisterBuffers` SQE and waits for its CQE,
+    /// discarding any leftover internal cancel CQEs while the ring is idle.
+    fn wait_register_buffers(&self, tag: usize) -> Result<(), Error> {
+        self.submit_wait_one()?;
+        loop {
+            let mut cqe = IORING_CQE::default();
+            // SAFETY: `self.ring` is live and `cqe` is writable.
+            let popped = unsafe { (self.api.pop)(self.ring, &raw mut cqe) };
+            if popped == S_FALSE {
+                self.submit_wait_one()?;
+                continue;
+            }
+            if popped < 0 {
+                return Err(hresult_error(popped));
+            }
+            if cqe.UserData != tag {
+                continue;
+            }
+            return if cqe.ResultCode < 0 { Err(hresult_error(cqe.ResultCode)) } else { Ok(()) };
+        }
+    }
+
+    /// Registers `[base, base + len)` with `BuildIoRingRegisterBuffers`,
+    /// replacing the ring's table with all registered slabs. Registering the
+    /// same range again changes nothing.
+    ///
+    /// Refuses with [`ErrorKind::Busy`] before submitting if any IoRing
+    /// transfer is in flight (replacing the table would risk stale indices) or
+    /// the configured buffer table is full.
+    pub(crate) fn register_buffer(
+        &mut self,
+        base: NonNull<u8>,
+        len: usize,
+    ) -> Result<Pinning, Error> {
+        let Some(register_fn) = self.api.build_register_buffers else {
+            return Ok(Pinning::Unpinned);
+        };
+        let Some(buffers) = &mut self.buffers else {
+            return Ok(Pinning::Unpinned);
+        };
+        let length = u32::try_from(len)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        if buffers.contains(base, length) {
+            return Ok(Pinning::Pinned);
+        }
+        if self.in_flight > 0 || self.unsubmitted || buffers.is_full() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let Ok(tag) = usize::try_from(CompletionCookie::internal(REGISTER_BUFFERS_TAG).raw_value())
+        else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        // Drain any leftover internal cancel CQEs while the ring is quiescent.
+        loop {
+            let mut stale = IORING_CQE::default();
+            // SAFETY: the ring is live and `stale` is writable.
+            let popped = unsafe { (self.api.pop)(self.ring, &raw mut stale) };
+            if popped == S_FALSE || popped < 0 {
+                break;
+            }
+        }
+        buffers
+            .infos
+            .push(IORING_BUFFER_INFO { Address: base.as_ptr().cast::<c_void>(), Length: length });
+        let Ok(count) = u32::try_from(buffers.infos.len()) else {
+            buffers.infos.pop();
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        // SAFETY: `self.ring` is live, every slab in `buffers.infos` is
+        // borrowed for the engine's lifetime, and `self.in_flight == 0` so no
+        // transfer is referencing the previous table.
+        let built = unsafe { register_fn(self.ring, count, buffers.infos.as_ptr(), tag) };
+        if built < 0 {
+            buffers.infos.pop();
+            return Err(if built == IORING_E_SUBMISSION_QUEUE_FULL {
+                Error::with_os_code(ErrorKind::Busy, built)
+            } else {
+                hresult_error(built)
+            });
+        }
+        if let Err(error) = self.wait_register_buffers(tag) {
+            if let Some(buffers) = &mut self.buffers {
+                buffers.infos.pop();
+            }
+            return Err(error);
+        }
+        Ok(Pinning::Pinned)
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) const fn fixed_transfers(&self) -> u32 {
+        self.fixed_transfers
     }
 
     /// Records overlapped disk files left unassociated with the port.
@@ -419,9 +636,26 @@ impl<'env> Driver<'env> {
             Handle: IORING_HANDLE_REF_0 { Handle: handle },
         };
         let len = buf.len;
-        let data = IORING_BUFFER_REF {
-            Kind: IORING_REF_RAW,
-            Buffer: IORING_BUFFER_REF_0 { Address: buf.ptr.as_ptr().cast() },
+        let (data, fixed) = match self.buffers.as_ref().and_then(|buffers| buffers.locate(buf)) {
+            Some((index, offset)) => (
+                IORING_BUFFER_REF {
+                    Kind: IORING_REF_REGISTERED,
+                    Buffer: IORING_BUFFER_REF_0 {
+                        IndexAndOffset: IORING_REGISTERED_BUFFER {
+                            BufferIndex: index,
+                            Offset: offset,
+                        },
+                    },
+                },
+                true,
+            ),
+            None => (
+                IORING_BUFFER_REF {
+                    Kind: IORING_REF_RAW,
+                    Buffer: IORING_BUFFER_REF_0 { Address: buf.ptr.as_ptr().cast() },
+                },
+                false,
+            ),
         };
         let pending = Pending { _descriptor: descriptor, handle, len, op, canceling: false };
         if self.pending.insert(cookie, pending).is_err() {
@@ -471,6 +705,12 @@ impl<'env> Driver<'env> {
         }
         // Built entries run once submitted, so from here the operation is
         // accepted; a failed submit is retried by `poll`.
+        #[cfg(all(test, not(miri)))]
+        if fixed {
+            self.fixed_transfers = self.fixed_transfers.saturating_add(1);
+        }
+        #[cfg(not(all(test, not(miri))))]
+        let _ = fixed;
         self.in_flight = in_flight;
         _ = self.flush_submissions();
         if self.in_flight == 1 {

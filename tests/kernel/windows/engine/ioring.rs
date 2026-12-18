@@ -215,3 +215,292 @@ fn ioring_needs_the_port_primary() {
         .expect("engine");
     }
 }
+
+fn ioring_fixed_transfers<S: KernelSource>(engine: &Engine<'_, S>) -> u32 {
+    engine.drivers.ioring().map_or(0, crate::sys::ioring::Driver::fixed_transfers)
+}
+
+fn test_slab() -> Slab {
+    Slab::new(crate::slab::GranuleOrder::new(12).expect("order"), 8, crate::slab::PageSize::Base)
+        .expect("slab")
+}
+
+#[test]
+fn ioring_registered_buffers_lower_and_direct() {
+    use crate::slab::{Pinning, SlabSlice};
+
+    let slab = test_slab();
+    let unregistered = test_slab();
+    let cfg = config(IORING).with_registered_buffers(2);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        if engine.active_backends() != IORING {
+            assert_eq!(engine.active_backends(), IOCP, "only the IoRing probe may fail");
+            return;
+        }
+        assert_eq!(engine.register_slab(&slab).expect("register slab"), Pinning::Pinned);
+        // Re-registering the same slab is idempotent and does not consume a second slot.
+        assert_eq!(engine.register_slab(&slab).expect("re-register slab"), Pinning::Pinned);
+
+        let file =
+            engine.register_for_ioring(scratch_file("ioring-fixed", 0)).expect("register").id();
+
+        // Write, short EOF read, and past-EOF read lower to IORING_REF_REGISTERED.
+        let before = ioring_fixed_transfers(engine);
+        let mut wbuf = IoBuf::new(slab.take().expect("granule"));
+        wbuf.fill_from(b"registered-one");
+        let w = engine
+            .submit(SyscallOp::Write { target: file.into(), buf: wbuf, offset: Some(0) })
+            .expect("write slab");
+        assert_eq!(engine.backend_of(w.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(14));
+
+        let r = engine
+            .submit(SyscallOp::Read {
+                target: file.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+                offset: Some(10),
+            })
+            .expect("read slab");
+        assert_eq!(engine.backend_of(r.cookie()), Some(Backend::WinIoRing));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        let Done::Read(rbuf) = done.done else { panic!("not a read") };
+        assert_eq!(rbuf.as_slice(), b"-one");
+
+        let eof = engine
+            .submit(SyscallOp::Read {
+                target: file.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+                offset: Some(4096),
+            })
+            .expect("eof read slab");
+        assert_eq!(engine.backend_of(eof.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        assert_eq!(ioring_fixed_transfers(engine), before + 3);
+
+        // Unregistered slab still succeeds via IORING_REF_RAW without incrementing fixed count.
+        let raw_before = ioring_fixed_transfers(engine);
+        let raw = engine
+            .submit(SyscallOp::Read {
+                target: file.into(),
+                buf: IoBuf::new(unregistered.take().expect("granule")),
+                offset: Some(0),
+            })
+            .expect("read raw");
+        assert_eq!(engine.backend_of(raw.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(14));
+        assert_eq!(ioring_fixed_transfers(engine), raw_before);
+
+        // Direct transfers (ReadDirect / WriteDirect) also lower to IORING_REF_REGISTERED.
+        let direct = engine
+            .register_for_ioring(scratch_file("ioring-fixed-direct", FILE_FLAG_NO_BUFFERING))
+            .expect("register direct")
+            .id();
+        let direct_before = ioring_fixed_transfers(engine);
+        let mut dw = IoBuf::new(slab.take().expect("granule"));
+        dw.fill_from(&[0xA5; 4096]);
+        let wt = engine
+            .submit(SyscallOp::WriteDirect { target: direct.into(), buf: dw, offset: 0 })
+            .expect("write direct");
+        assert_eq!(engine.backend_of(wt.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4096));
+
+        let rt = engine
+            .submit(SyscallOp::ReadDirect {
+                target: direct.into(),
+                buf: IoBuf::new(slab.take().expect("granule")),
+                offset: 0,
+            })
+            .expect("read direct");
+        assert_eq!(engine.backend_of(rt.cookie()), Some(Backend::WinIoRing));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4096));
+        let Done::ReadDirect(drbuf) = done.done else { panic!("not a direct read") };
+        assert!(drbuf.as_slice().iter().all(|&b| b == 0xA5));
+        assert_eq!(ioring_fixed_transfers(engine), direct_before + 2);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn ioring_registered_buffers_replace_and_refuse() {
+    use crate::slab::{Pinning, SlabSlice};
+
+    let slab1 = test_slab();
+    let slab2 = test_slab();
+    let slab3 = test_slab();
+    let cfg = config(IORING).with_registered_buffers(2);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        if engine.active_backends() != IORING {
+            assert_eq!(engine.active_backends(), IOCP, "only the IoRing probe may fail");
+            return;
+        }
+        assert_eq!(engine.register_slab(&slab1).expect("register slab1"), Pinning::Pinned);
+        let file =
+            engine.register_for_ioring(scratch_file("ioring-replace", 0)).expect("register").id();
+        let mut init = IoBuf::new(slab1.take().expect("granule"));
+        init.fill_from(b"registered-one");
+        let _seed = engine
+            .submit(SyscallOp::Write { target: file.into(), buf: init, offset: Some(0) })
+            .expect("seed");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(14));
+
+        // Refusal before submission: registering a second slab while an IoRing transfer is
+        // in flight returns Busy so in-flight ops never observe a replaced table.
+        let inflight = engine
+            .submit(SyscallOp::Read {
+                target: file.into(),
+                buf: IoBuf::new(slab1.take().expect("granule")),
+                offset: Some(0),
+            })
+            .expect("in-flight read");
+        assert_eq!(engine.backend_of(inflight.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(
+            engine.register_slab(&slab2).expect_err("refused while in flight").kind(),
+            ErrorKind::Busy
+        );
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(14));
+
+        // Registration replacement: adding slab2 replaces the kernel table with [slab1, slab2].
+        assert_eq!(engine.register_slab(&slab2).expect("register slab2"), Pinning::Pinned);
+
+        // Refusal before submission: table is now full (capacity 2).
+        assert_eq!(
+            engine.register_slab(&slab3).expect_err("buffer table full").kind(),
+            ErrorKind::Busy
+        );
+
+        // Both slab1 (index 0) and slab2 (index 1) transfer via IORING_REF_REGISTERED.
+        let both_before = ioring_fixed_transfers(engine);
+        let mut w2 = IoBuf::new(slab2.take().expect("granule"));
+        w2.fill_from(b"registered-two");
+        let t2 = engine
+            .submit(SyscallOp::Write { target: file.into(), buf: w2, offset: Some(0) })
+            .expect("write slab2");
+        assert_eq!(engine.backend_of(t2.cookie()), Some(Backend::WinIoRing));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(14));
+
+        let t1 = engine
+            .submit(SyscallOp::Read {
+                target: file.into(),
+                buf: IoBuf::new(slab1.take().expect("granule")),
+                offset: Some(0),
+            })
+            .expect("read slab1 after replacement");
+        assert_eq!(engine.backend_of(t1.cookie()), Some(Backend::WinIoRing));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(14));
+        let Done::Read(rbuf) = done.done else { panic!("not a read") };
+        assert_eq!(rbuf.as_slice(), b"registered-two");
+        assert_eq!(ioring_fixed_transfers(engine), both_before + 2);
+    })
+    .expect("engine");
+
+    // Zero registered_buffers disables pinning cleanly without failing registration.
+    let zero_cfg = config(IORING).with_registered_buffers(0);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &zero_cfg, |engine| {
+        if engine.active_backends() != IORING {
+            return;
+        }
+        assert_eq!(engine.register_slab(&slab1).expect("unpinned"), Pinning::Unpinned);
+    })
+    .expect("engine");
+}
+
+#[test]
+fn ioring_queue_exhaustion_preserves_ownership_and_recovers() {
+    let cfg = config(IORING).with_capacity(8).with_ring_entries(2);
+    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+        if engine.active_backends() != IORING {
+            assert_eq!(engine.active_backends(), IOCP, "only the IoRing probe may fail");
+            return;
+        }
+        let file =
+            engine.register_for_ioring(scratch_file("ioring-exhaust", 0)).expect("register").id();
+        put_at(engine, file.into(), &[0x5A; 4096]);
+
+        let t1 = engine.submit(read_at(file.into(), 4096, 0)).expect("first");
+        let t2 = engine.submit(read_at(file.into(), 4096, 0)).expect("second");
+        assert!(on_ioring(engine, &t1));
+        assert!(on_ioring(engine, &t2));
+
+        // The 3rd submission hits the IoRing driver's limit (2), not the engine's (8),
+        // and must reject with Busy without spilling or losing the buffer.
+        let rejected =
+            engine.submit(read_at(file.into(), 4096, 0)).expect_err("ring queue full must reject");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+
+        // Drain the two in-flight reads, then re-submit the returned op.
+        for _ in 0..2 {
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4096));
+        }
+        let t3 = engine.submit(rejected.op).expect("resubmit after drain");
+        assert!(on_ioring(engine, &t3));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4096));
+        let Done::Read(buf) = done.done else { panic!("not a read") };
+        assert!(buf.as_slice().iter().all(|&b| b == 0x5A));
+    })
+    .expect("engine");
+}
+
+#[test]
+fn ioring_cancel_and_teardown_with_registered_buffers() {
+    use crate::slab::{Pinning, SlabSlice};
+
+    let slab1 = test_slab();
+    let slab2 = test_slab();
+    let cfg = config(IORING).with_registered_buffers(2);
+    Engine::<SlabSlice<'_>>::scope(&PCB, &cfg, |engine| {
+        if engine.active_backends() != IORING {
+            return;
+        }
+        assert_eq!(engine.register_slab(&slab1).expect("register slab1"), Pinning::Pinned);
+        let file = engine
+            .register_for_ioring(scratch_file("ioring-fixed-cancel", 0))
+            .expect("register")
+            .id();
+        let mut init = IoBuf::new(slab1.take().expect("granule"));
+        init.fill_from(&[0x3C; 4096]);
+        let _seed = engine
+            .submit(SyscallOp::Write { target: file.into(), buf: init, offset: Some(0) })
+            .expect("seed");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4096));
+
+        for _ in 0..8 {
+            let ticket = engine
+                .submit(SyscallOp::Read {
+                    target: file.into(),
+                    buf: IoBuf::new(slab1.take().expect("granule")),
+                    offset: Some(0),
+                })
+                .expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::WinIoRing));
+            let canceling = engine.cancel(ticket);
+            let done = only(engine);
+            assert_eq!(done.cookie, canceling.cookie());
+            assert!(matches!(
+                done.outcome,
+                TerminalOutcome::Completed(4096) | TerminalOutcome::Canceled(_)
+            ));
+            assert!(engine.reap().is_none());
+        }
+
+        // Replacing the buffer table after cancelled ops succeeds even if a stale
+        // internal cancel CQE was still in the completion queue.
+        assert_eq!(engine.register_slab(&slab2).expect("register slab2"), Pinning::Pinned);
+
+        // Leave registered-buffer reads in flight at scope exit to verify teardown drain.
+        for _ in 0..4 {
+            let ticket = engine
+                .submit(SyscallOp::Read {
+                    target: file.into(),
+                    buf: IoBuf::new(slab2.take().expect("granule")),
+                    offset: Some(0),
+                })
+                .expect("in-flight teardown read");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::WinIoRing));
+        }
+    })
+    .expect("engine");
+}

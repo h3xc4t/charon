@@ -166,12 +166,34 @@ conflicts with the IOCP route:
 The opt-in keeps P1–P10: the pool runs the opted-in file's other kinds
 with an `OVERLAPPED` and an event it waits on. The file loses the IOCP
 routes for those kinds, `ReadvDirect` and `WritevDirect` included. A
-parcel adopted by another engine is associated there again. On the
-emulated disk tested, an IoRing write returned from `SubmitIoRing` about
-as late as an overlapped `WriteFile` finished (1 to 256 MiB), so charon
-claims no speed-up. `tests/kernel/windows/engine/ioring.rs` covers
-transfers, EOF, the pool's share, ordinary registration, declines,
-cancellation, teardown and a task waiting in `Readiness`.
+parcel adopted by another engine is associated there again.
+
+`BuildIoRingRegisterBuffers` replaces the ring's entire registered-buffer
+table in one queued entry. `Engine::register_slab` appends the new slab
+and re-registers the full list, refusing with `ErrorKind::Busy` before
+submission whenever an IoRing transfer is in flight (so in-flight entries
+never observe a replaced table) or `Config::registered_buffers` is full.
+Positioned transfers (`Read`, `Write`, `ReadDirect`, `WriteDirect`) whose
+buffer lies inside a registered slab lower to `IORING_REF_REGISTERED`;
+other buffers stay on `IORING_REF_RAW`.
+
+A storage-only wait directly on `SetIoRingCompletionEvent` without IOCP
+was evaluated on Windows 11 ARM64 (build 26200, IoRing version 4,
+virtualised QEMU NVMe): 64 KiB unbuffered writes returned from
+`SubmitIoRing` asynchronously (~8 µs submit vs ~60 µs total), unlike the
+earlier emulated disk, but waiting directly with `WaitForSingleObject`
+saved only 1–4 µs/op on 4 KiB unbuffered reads (where IOCP remained
+faster: 48.5 vs 59.1 µs/op at QD=1, 19.9 vs 21.0 µs/op at QD=16) and
+showed no gain at 64 KiB QD=16 (`IoRing` via IOCP thread-pool wait
+reached 2.70 GB/s vs 2.61 GB/s direct event wait and 2.44 GB/s IOCP).
+`WinIoRing` therefore stays a secondary beside IOCP rather than
+duplicating wait/wakeup plumbing for four opcodes; bare-metal NVMe
+re-measurement remains open in the
+[native checklist](native-kernel-verification.md).
+`tests/kernel/windows/engine/ioring.rs` covers transfers, registered
+buffers (lowering, replacement, and refusal before submission), direct
+I/O, EOF, queue exhaustion, the pool's share, ordinary registration,
+declines, cancellation, teardown and a task waiting in `Readiness`.
 
 ## Windows RIO
 

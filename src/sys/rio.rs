@@ -229,6 +229,25 @@ impl<'env> Driver<'env> {
         Ok(Attachment::Rio(rq))
     }
 
+    /// Validates that `[base, base + len)` can be registered without touching
+    /// Winsock.
+    pub(crate) fn check_register_buffer(&self, base: NonNull<u8>, len: usize) -> Result<(), Error> {
+        let base_addr = base.as_ptr().addr();
+        if self.buffers.iter().any(|buffer| buffer.base == base_addr && buffer.len == len) {
+            return Ok(());
+        }
+        if self.buffers.len() == self.buffers.capacity() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        if u32::try_from(len).is_err() {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        if self.table.RIORegisterBuffer.is_none() {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        Ok(())
+    }
+
     /// Registers a slab with `RIORegisterBuffer`. Registering the same
     /// range again changes nothing.
     ///

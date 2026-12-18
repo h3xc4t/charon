@@ -159,7 +159,14 @@ separately on a NIC that supports launch time.
 - [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
   completion coexistence, registration lifetime and refusal when absent.
   Verify that an in-flight RIO send excludes disjoint slices of its own
-  registration until terminal completion.
+  registration until terminal completion. Windows 11 Pro 25H2 arm64
+  (10.0.26200, NTFS, IoRing v4, virtualised QEMU NVMe) verified 24/24
+  `ioring` + `coexistence` tests in debug and release plus 44/44
+  `ioring`/`rio`/`coexistence`/`slab` tests including registered buffers
+  (`BuildIoRingRegisterBuffers` / `IORING_REF_REGISTERED`), replacement,
+  in-flight/full refusal, and queue exhaustion; Windows Server x64,
+  bare-metal NVMe latency/throughput re-check, and absence-probe builds
+  remain open.
   [IoRing](https://github.com/h3xc4t/charon/pull/33) · [RIO](https://github.com/h3xc4t/charon/pull/35)
 - [x] Verify `LockFileEx` waits, cancellation, fail-immediately conflicts
   without a stray packet and whole-file locks; `ConnectNamedPipe` before and
