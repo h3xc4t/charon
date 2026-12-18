@@ -1132,8 +1132,9 @@ pub(crate) fn dissociate(handle: BorrowedHandle<'_>) -> Result<(), Error> {
 #[cfg(charon_hazmat)]
 pub(crate) const COMPRESSION_SIZE: u32 = 2;
 
-/// Whether an immediate success still posts a completion packet.
-#[cfg(charon_hazmat)]
+/// Whether an immediate success still posts a completion packet: false
+/// once `SetFileCompletionNotificationModes` set
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, which cannot be cleared.
 pub(super) fn posts_control_completion(handle: HANDLE) -> bool {
     use windows_sys::Wdk::Storage::FileSystem::{
         FileIoCompletionNotificationInformation, NtQueryInformationFile,
