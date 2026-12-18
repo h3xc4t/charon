@@ -1466,6 +1466,10 @@ impl<'env> Driver<'env> {
             udp::Message::Receive(recv) => {
                 message::udp_family(fd).map_err(Start::Rejected)?;
                 sqe.opcode = IoringOp::Recvmsg;
+                if recv.control == crate::net::ReceiveControl::TransmitTimestamps {
+                    // The kernel then waits for `POLLERR`, not `POLLIN`.
+                    sqe.op_flags.recv_flags = rustix::net::RecvFlags::ERRQUEUE;
+                }
                 Some(&recv.bufs)
             }
         };

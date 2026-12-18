@@ -27,6 +27,14 @@ use crate::op::{
 use crate::process::ProcessControlBlock;
 use crate::resource::ResourceKind;
 
+/// Which end of a socket a name query reads: `getsockname` or
+/// `getpeername`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameSide {
+    Local,
+    Peer,
+}
+
 /// A descriptor's number, owned elsewhere.
 #[cfg(unix)]
 pub(crate) type RawDescriptor = std::os::fd::RawFd;
@@ -344,6 +352,7 @@ pub(crate) struct SendMsg {
     pub(crate) destination: Option<core::net::SocketAddr>,
     pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
     pub(crate) segmentation: crate::net::SendSegmentation,
+    pub(crate) transmit_time: Option<Duration>,
 }
 
 /// The buffers and control selection for a datagram receive.

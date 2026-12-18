@@ -1957,6 +1957,7 @@ fn a_peer_memfd_maps_read_only_only_when_sealed() {
                 let send = SyscallOp::SendHandles {
                     target: transport.as_fd().into(),
                     marker: b'm',
+                    transfer: crate::op::HandleTransfer::Copy,
                     handles: handles.into_iter().collect(),
                 };
                 let _ticket = engine.submit(send).expect("send to parent");

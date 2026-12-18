@@ -234,8 +234,9 @@ pub(crate) fn classify(
     Ok(ResourceKind::Sequential)
 }
 
-/// Classifies a pipe, IP UDP socket, IP stream or connected `AF_UNIX`
-/// stream. Only IP streams can be registered as listeners.
+/// Classifies a pipe, IP UDP socket, IP or `AF_UNIX` stream, or another
+/// connected stream whose peer process is known. Only IP and `AF_UNIX`
+/// streams can be registered as listeners.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     use windows_sys::Win32::Networking::WinSock::{
         SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, SOL_SOCKET, WSAENOTSOCK,
@@ -250,7 +251,8 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
         Err(error) if error.os_code() == WSAENOTSOCK => return Ok(ResourceKind::Sequential),
         Err(error) => return Err(error),
     }
-    if !ip_stream(handle) {
+    let unix = stream_domain(handle) == Some(crate::op::SocketDomain::Unix);
+    if !ip_stream(handle) && !unix {
         return handles::peer_pid(handle)
             .map(|_| ResourceKind::Sequential)
             .map_err(|_| Error::new(ErrorKind::Unsupported));
@@ -1237,7 +1239,12 @@ pub(crate) const fn is_inline_device(_handle: BorrowedHandle<'_>) -> Result<bool
 }
 
 /// Performs `request` on `handle`, blocking until it is done. Used by pool
-/// workers, which only receive disk handles.
+/// workers, which receive disk handles and, for a bind to a Unix-domain
+/// path, registered sockets.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per request kind: exhaustive match (AGENTS.md §3)"
+)]
 pub(crate) fn perform_blocking(
     request: &Request<'_>,
     handle: BorrowedHandle<'_>,
@@ -1288,7 +1295,11 @@ pub(crate) fn perform_blocking(
         Request::RawFcntl { .. } | Request::RawIoctl { .. } | Request::RawUringCmd { .. } => {
             Err(Error::new(ErrorKind::Unsupported))
         }
-        // The pool takes no sockets, paths, pipes or allocations here, and
+        // A bind that creates a Unix-domain socket file.
+        Request::Bind { address: crate::net::SocketAddress::Unix(address), .. } => {
+            bind_unix(handle, address).map(|()| 0)
+        }
+        // The pool takes no other sockets, paths, pipes or allocations here, and
         // timeouts never reach it.
         Request::Timeout { .. }
         | Request::LinkTimeout { .. }
@@ -1320,7 +1331,7 @@ pub(crate) fn perform_blocking(
         | Request::RecvMultishot { .. }
         | Request::ReadMultishot { .. }
         | Request::Connect { .. }
-        | Request::Bind { .. }
+        | Request::Bind { address: crate::net::SocketAddress::Ip(_), .. }
         | Request::Listen { .. }
         | Request::SetOption { .. }
         | Request::Shutdown { .. }
@@ -1483,12 +1494,14 @@ pub(crate) fn new_socket(
     use crate::op::{SocketDomain, SocketType};
     use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSA_FLAG_NO_HANDLE_INHERIT,
-        WSA_FLAG_OVERLAPPED, WSASocketW,
+        AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM,
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSASocketW,
     };
-    let family = match (domain, kind) {
-        (SocketDomain::Ipv4, SocketType::Stream) => AF_INET,
-        (SocketDomain::Ipv6, SocketType::Stream) => AF_INET6,
+    // Windows `AF_UNIX` takes no protocol and has only stream sockets.
+    let (family, protocol) = match (domain, kind) {
+        (SocketDomain::Ipv4, SocketType::Stream) => (AF_INET, IPPROTO_TCP),
+        (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
+        (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
         (_, SocketType::Datagram) => return None,
     };
     // SAFETY: no protocol info is passed; the arguments are plain values.
@@ -1496,7 +1509,7 @@ pub(crate) fn new_socket(
         WSASocketW(
             family.into(),
             SOCK_STREAM,
-            IPPROTO_TCP,
+            protocol,
             ptr::null(),
             0,
             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
@@ -1529,6 +1542,17 @@ pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
 /// [`ip_stream`].
 pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
     ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
+}
+
+/// The domain of an IPv4, IPv6 or Unix-domain stream socket, read from
+/// `SO_PROTOCOL_INFOW` without changing the socket.
+pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
+    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCK_STREAM};
+    let info = socket_protocol(handle).ok()?;
+    if info.iAddressFamily == i32::from(AF_UNIX) && info.iSocketType == SOCK_STREAM {
+        return Some(crate::op::SocketDomain::Unix);
+    }
+    ip_stream_domain(handle)
 }
 
 /// Whether `handle` is an IPv4 or IPv6 TCP stream, read from
@@ -1625,14 +1649,19 @@ fn sockaddr(address: core::net::SocketAddr) -> (SOCKADDR_INET, i32) {
 }
 
 /// Room for what `AcceptEx` writes, the local and the remote address,
-/// each `SOCKADDR_IN6` plus the 16 bytes it requires; and for the address
-/// `ConnectEx` reads.
+/// each up to `SOCKADDR_UN` plus the 16 bytes it requires; and for the
+/// address `ConnectEx` reads.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub(crate) struct AddressRoom([u8; 2 * usize_from(ACCEPT_ADDRESS)]);
 
 /// The room `AcceptEx` takes for each address.
-const ACCEPT_ADDRESS: u32 = 28 + 16;
+const ACCEPT_ADDRESS: u32 = 110 + 16;
+
+const _: () = assert!(
+    size_of::<windows_sys::Win32::Networking::WinSock::SOCKADDR_UN>() + 16
+        == usize_from(ACCEPT_ADDRESS)
+);
 
 impl Default for AddressRoom {
     fn default() -> Self {
@@ -1826,6 +1855,118 @@ pub(crate) fn bind(
     // `raw` holds `len` initialized bytes of socket address.
     let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+/// Room for any socket address Winsock reports, aligned for the
+/// structures read out of it.
+#[repr(C, align(8))]
+struct NameRoom([u8; size_of::<windows_sys::Win32::Networking::WinSock::SOCKADDR_STORAGE>()]);
+
+/// `getsockname` or `getpeername` on `handle`, decoded as integers
+/// (AGENTS §10). Never waits.
+///
+/// # Errors
+///
+/// The call's error: `InvalidInput` (`WSAEINVAL`) for the local name of
+/// a socket neither bound nor connected, `NotConnected` for an unconnected peer. Also
+/// `InvalidInput` for a Unix-domain name too long for `sun_path`, and
+/// `Unsupported` for another family or a length that does not fit it.
+pub(crate) fn socket_name(
+    handle: BorrowedHandle<'_>,
+    side: super::NameSide,
+) -> Result<crate::net::SocketName, Error> {
+    use crate::net::SocketName;
+    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, getpeername, getsockname};
+    let mut room = NameRoom([0; size_of::<NameRoom>()]);
+    let mut len =
+        i32::try_from(size_of::<NameRoom>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let socket = handle.as_raw_handle().addr();
+    let raw = (&raw mut room).cast();
+    let rc = match side {
+        // SAFETY: the handle is valid for the borrow; `room` is writable
+        // for `len` bytes, which the call does not exceed, and `len` is
+        // writable.
+        super::NameSide::Local => unsafe { getsockname(socket, raw, &raw mut len) },
+        // SAFETY: as for `getsockname`.
+        super::NameSide::Peer => unsafe { getpeername(socket, raw, &raw mut len) },
+    };
+    if rc != 0 {
+        return Err(wsa_error());
+    }
+    let len = usize::try_from(len).unwrap_or(0).min(size_of::<NameRoom>());
+    let bytes = room.0.get(..len).unwrap_or_default();
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let family = bytes.get(..2).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
+    let family = u16::from_ne_bytes(*family);
+    if family == AF_UNIX {
+        return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
+    }
+    let port = bytes.get(2..4).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
+    super::lookup::address(i32::from(family), bytes, u16::from_be_bytes(*port))
+        .map(SocketName::Ip)
+        .ok_or_else(unsupported)
+}
+
+/// `bind` to a Unix-domain path, which creates the socket file.
+///
+/// # Errors
+///
+/// `bind`'s error.
+pub(crate) fn bind_unix(
+    handle: BorrowedHandle<'_>,
+    address: &crate::net::UnixAddress,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{SOCKADDR_UN, bind};
+    let raw = address.to_windows();
+    let len =
+        i32::try_from(size_of::<SOCKADDR_UN>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the handle is valid for the borrow, and `raw` is a whole
+    // `SOCKADDR_UN` of `len` bytes.
+    let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+/// A blocking `connect` to a Unix-domain path. `ConnectEx` needs a bound
+/// socket (`WSAEINVAL` otherwise), and `AF_UNIX` has no automatic bind:
+/// binding a client would create a socket file. On a nonblocking socket,
+/// which Winsock cannot report, `connect` returns `WSAEWOULDBLOCK` while
+/// the connection completes; this waits with `WSAPoll` and returns its
+/// `SO_ERROR`. A full backlog (`WSAENOBUFS`) and a path nobody listens on
+/// (`WSAECONNREFUSED`) fail at once, blocking or not.
+///
+/// # Errors
+///
+/// `connect`'s error, or the connection's.
+pub(crate) fn connect_unix(
+    handle: BorrowedHandle<'_>,
+    address: &crate::net::UnixAddress,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLWRNORM, SO_ERROR, SOCKADDR_UN, SOL_SOCKET, WSAEWOULDBLOCK, WSAPOLLFD, WSAPoll, connect,
+    };
+    let raw = address.to_windows();
+    let len =
+        i32::try_from(size_of::<SOCKADDR_UN>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let socket = handle.as_raw_handle().addr();
+    // SAFETY: the handle is valid for the borrow, and `raw` is a whole
+    // `SOCKADDR_UN` of `len` bytes.
+    if unsafe { connect(socket, (&raw const raw).cast(), len) } == 0 {
+        return Ok(());
+    }
+    let error = wsa_error();
+    if error.os_code() != WSAEWOULDBLOCK {
+        return Err(error);
+    }
+    let mut poll = WSAPOLLFD { fd: socket, events: POLLWRNORM, revents: 0 };
+    // SAFETY: `poll` is one writable entry for the call; -1 waits until
+    // the connect ends, which Q12 admits.
+    if unsafe { WSAPoll(&raw mut poll, 1, -1) } < 0 {
+        return Err(wsa_error());
+    }
+    match socket_option(handle, SOL_SOCKET, SO_ERROR)? {
+        0 => Ok(()),
+        code => Err(Error::from_win32(code.cast_unsigned())),
+    }
 }
 
 /// `listen`. Never blocks. A backlog past the system's limit is lowered

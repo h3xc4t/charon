@@ -69,6 +69,9 @@ pub enum NetOp<'e, S: KernelSource> {
         packet_info: Option<SendPacketInfo>,
         /// Socket-default segmentation or an explicit kernel offload.
         segmentation: SendSegmentation,
+        /// Requested transmit time, as for
+        /// [`SyscallOp::SendMsg`].
+        transmit_time: Option<core::time::Duration>,
     },
     /// Receive UDP data and its datagram boundaries.
     ReceiveDatagram {
@@ -93,13 +96,14 @@ impl<'e, S: KernelSource> NetOp<'e, S> {
             Self::Accept { socket } => SyscallOp::Accept { target: socket.into(), setup: None },
             Self::Send { socket, buf } => SyscallOp::Send { target: socket.into(), buf },
             Self::Receive { socket, buf } => SyscallOp::Recv { target: socket.into(), buf },
-            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation } => {
+            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation, transmit_time } => {
                 SyscallOp::SendMsg {
                     target: socket.into(),
                     bufs,
                     destination: peer,
                     packet_info,
                     segmentation,
+                    transmit_time,
                 }
             }
             Self::ReceiveDatagram { socket, bufs, control } => {
@@ -139,12 +143,44 @@ pub enum SendSegmentation {
 /// Which control data a UDP message receive requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceiveControl {
-    /// Receive the payload and source address without a control buffer.
+    /// Receive the payload and source address and report no packet info.
+    /// The control buffer is still supplied, for the segment size and the
+    /// per-datagram values.
     Ignore,
     /// Collect packet information. Enable `IP_PKTINFO` (`IP_RECVDSTADDR` on
     /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on
     /// Windows) for IPv6.
     PacketInfo,
+    /// Read one transmit timestamp report from the socket's error queue
+    /// (Linux `MSG_ERRQUEUE`) instead of a datagram, into
+    /// [`ReceivedMessage::transmit`] and [`ReceivedMessage::timestamp`].
+    /// Enable the reports with `options::linux::LinuxFlags::TX_TIMESTAMP`.
+    /// The receive waits until an entry is queued and copies no payload
+    /// from a report that carries none. Other systems refuse it with
+    /// `Unsupported` before receipt.
+    TransmitTimestamps,
+}
+
+/// Which send a transmit timestamp belongs to, and where it was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransmitReport {
+    /// The socket's send counter (`SOF_TIMESTAMPING_OPT_ID`): 0 for the
+    /// first send after the reports were enabled, then one more per send
+    /// call.
+    pub id: u32,
+    /// The point at which the kernel took the time.
+    pub stage: TransmitStage,
+}
+
+/// The point on the transmit path at which a timestamp was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransmitStage {
+    /// Entering the packet scheduler (`SCM_TSTAMP_SCHED`).
+    Scheduled,
+    /// Handed to the device driver (`SCM_TSTAMP_SND`).
+    Sent,
+    /// Acknowledged by the peer; TCP only (`SCM_TSTAMP_ACK`).
+    Acknowledged,
 }
 
 /// Destination information delivered with a UDP datagram.
@@ -180,6 +216,26 @@ pub struct ReceivedMessage {
     pub control: ReceivedControl,
     /// How the payload divides into datagrams.
     pub segments: ReceivedSegments,
+    /// The kernel's software receive time, as time since the Unix epoch on
+    /// the realtime clock, when the socket enabled
+    /// [`SocketFlags::RX_TIMESTAMP`](crate::options::SocketFlags::RX_TIMESTAMP)
+    /// and the record arrived complete. Microsecond resolution outside
+    /// Linux. `None` on Windows.
+    pub timestamp: Option<core::time::Duration>,
+    /// The datagram's IPv4 TTL or IPv6 hop limit, when the socket enabled
+    /// [`SocketFlags::RECV_HOP_LIMIT`](crate::options::SocketFlags::RECV_HOP_LIMIT)
+    /// and the record arrived complete.
+    pub hop_limit: Option<u8>,
+    /// The datagram's IPv4 TOS byte or IPv6 traffic class (DSCP and ECN
+    /// bits), when the socket enabled
+    /// [`SocketFlags::RECV_TRAFFIC_CLASS`](crate::options::SocketFlags::RECV_TRAFFIC_CLASS)
+    /// and the record arrived complete.
+    pub traffic_class: Option<u8>,
+    /// The report of a [`ReceiveControl::TransmitTimestamps`] receive; the
+    /// time is in [`timestamp`](Self::timestamp). `None` for a datagram and
+    /// for an error-queue entry that is no timestamp report, such as an
+    /// ICMP error with `IP_RECVERR`.
+    pub transmit: Option<TransmitReport>,
 }
 
 impl ReceivedMessage {
@@ -308,6 +364,46 @@ impl SocketAddress<'_> {
     }
 }
 
+/// A socket's own or its peer's address, as the system reports it:
+/// [`Engine::local_address`](crate::engine::Engine::local_address) and
+/// [`Engine::peer_address`](crate::engine::Engine::peer_address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SocketName {
+    /// An IPv4 or IPv6 address and port.
+    Ip(core::net::SocketAddr),
+    /// A Unix-domain path or Linux abstract name.
+    Unix(UnixAddress),
+    /// A Unix-domain socket without a name: one never bound, as most
+    /// clients are, or the peer of a server-side connection to one.
+    Unnamed,
+}
+
+impl SocketName {
+    /// The name in the `sun_path` bytes a system call reported, `path`
+    /// being the reported length less the family's. On Linux and Android
+    /// a leading NUL marks an abstract name, all of whose bytes count;
+    /// otherwise the path ends at the first NUL, since some systems
+    /// (OpenBSD) report the whole `sun_path`. No bytes, or a path that is
+    /// only NULs, is [`Unnamed`](Self::Unnamed).
+    ///
+    /// # Errors
+    ///
+    /// A name too long for this system's `sun_path`:
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind).
+    pub(crate) fn from_sun_path(path: &[u8]) -> Result<Self, Error> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some((&0, name)) = path.split_first() {
+            return UnixAddress::abstract_name(name).map(Self::Unix);
+        }
+        let end = path.iter().position(|&byte| byte == 0).unwrap_or(path.len());
+        match path.get(..end) {
+            None | Some([]) => Ok(Self::Unnamed),
+            Some(path) => UnixAddress::from_path_bytes(path).map(Self::Unix),
+        }
+    }
+}
+
 /// A Unix-domain socket address (`AF_UNIX`): a filesystem path, or on
 /// Linux and Android an abstract name.
 ///
@@ -353,10 +449,7 @@ impl UnixAddress {
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
         #[cfg(not(unix))]
         let bytes = path.to_str().ok_or_else(|| invalid(()))?.as_bytes();
-        if bytes.is_empty() || bytes.len() >= Self::SUN_PATH || bytes.contains(&0) {
-            return Err(invalid(()));
-        }
-        Self::copy(bytes, false)
+        Self::from_path_bytes(bytes)
     }
 
     /// A Linux abstract name: `name` without the leading NUL. Every byte
@@ -374,6 +467,15 @@ impl UnixAddress {
         Self::copy(name, true)
     }
 
+    /// A path's bytes, checked as [`path`](Self::path) checks them,
+    /// without asking that they be UTF-8 on Windows.
+    fn from_path_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() || bytes.len() >= Self::SUN_PATH || bytes.contains(&0) {
+            return Err(invalid(()));
+        }
+        Self::copy(bytes, false)
+    }
+
     fn copy(name: &[u8], is_abstract: bool) -> Result<Self, Error> {
         let mut bytes = [0; Self::CAPACITY];
         let len = u8::try_from(name.len()).map_err(invalid)?;
@@ -381,12 +483,29 @@ impl UnixAddress {
         Ok(Self { bytes, len, is_abstract })
     }
 
-    pub(crate) const fn is_abstract(&self) -> bool {
+    /// Whether this is a Linux abstract name rather than a path.
+    #[must_use]
+    pub const fn is_abstract(&self) -> bool {
         self.is_abstract
     }
 
-    fn name(&self) -> &[u8] {
+    /// The path's bytes, without a terminating NUL, or the abstract name's
+    /// bytes, without the leading NUL.
+    #[must_use]
+    pub fn name(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+    }
+
+    /// The `SOCKADDR_UN` Winsock takes: the path, NUL-terminated (the
+    /// path was checked to leave room for the NUL and hold none).
+    #[cfg(windows)]
+    pub(crate) fn to_windows(self) -> windows_sys::Win32::Networking::WinSock::SOCKADDR_UN {
+        use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCKADDR_UN};
+        let mut raw = SOCKADDR_UN { sun_family: AF_UNIX, sun_path: [0; 108] };
+        for (slot, &byte) in raw.sun_path.iter_mut().zip(self.name()) {
+            *slot = i8::from_ne_bytes([byte]);
+        }
+        raw
     }
 
     /// The `sockaddr_un` rustix passes to the kernel. Cannot fail for an

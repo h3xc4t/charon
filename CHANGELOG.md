@@ -13,6 +13,23 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux UDP transmit time: `SyscallOp::SendMsg`, `SendMsgZeroCopy` and
+  `NetOp::SendDatagram` take `transmit_time: Option<Duration>` (an
+  `SCM_TXTIME` record; refused with `Unsupported` elsewhere).
+- Per-datagram receive values: `ReceivedMessage::timestamp`,
+  `hop_limit` and `traffic_class` report the software receive time, the
+  IPv4 TTL or IPv6 hop limit and the TOS byte or traffic class of a socket
+  created with `SocketFlags::RX_TIMESTAMP` (Linux and the BSDs),
+  `RECV_HOP_LIMIT` or `RECV_TRAFFIC_CLASS`. Every UDP receive now supplies
+  the control buffer, whatever `ReceiveControl` says.
+- Linux software transmit timestamps: `LinuxFlags::TX_TIMESTAMP` queues
+  one report per send on the socket's error queue, and
+  `ReceiveControl::TransmitTimestamps` reads it into
+  `ReceivedMessage::transmit` (`TransmitReport`: send counter and
+  `TransmitStage`) and `timestamp`.
+- `SyscallOp::SendHandles` takes a `transfer: HandleTransfer`: `Copy`
+  returns the originals on every outcome; `MoveOnSuccess` closes them
+  after a completed send.
 - Fallible allocation throughout: engine, driver and task state is
   reserved with `try_reserve_exact`, so a refused allocation returns
   `ErrorKind::OutOfMemory` instead of aborting. `MetadataBuf`, `AddrBuf`,

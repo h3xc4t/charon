@@ -411,9 +411,9 @@ enum Held<S: KernelSource, P: Phase> {
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     RecvZeroCopy(IoBuf<S, InFlight<P>>),
     #[cfg(unix)]
-    SendHandles(crate::op::HandleList),
+    SendHandles(crate::op::HandleList, crate::op::HandleTransfer),
     #[cfg(windows)]
-    SendHandles(Box<crate::op::HandleList>),
+    SendHandles(Box<crate::op::HandleList>, crate::op::HandleTransfer),
     #[cfg(any(unix, windows))]
     RecvHandles(crate::net::HandleBuf),
     Socket,
@@ -616,7 +616,9 @@ impl<S: KernelSource> Held<S, Running> {
             }
             SyscallOp::RecvZeroCopy { buf, .. } => Self::RecvZeroCopy(buf.submit()),
             #[cfg(any(unix, windows))]
-            SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
+            SyscallOp::SendHandles { handles, transfer, .. } => {
+                Self::SendHandles(handles, transfer)
+            }
             #[cfg(unix)]
             SyscallOp::RecvHandles { buf, .. } => Self::RecvHandles(buf),
             #[cfg(windows)]
@@ -840,7 +842,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             Self::RecvZeroCopy(buf) => Held::RecvZeroCopy(buf.cancel()),
             #[cfg(any(unix, windows))]
-            Self::SendHandles(handles) => Held::SendHandles(handles),
+            Self::SendHandles(handles, transfer) => Held::SendHandles(handles, transfer),
             #[cfg(any(unix, windows))]
             Self::RecvHandles(buf) => Held::RecvHandles(buf),
             Self::Socket => Held::Socket,
@@ -938,7 +940,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => None,
+            Self::SendHandles(..) | Self::RecvHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
             #[cfg(feature = "crypto")]
@@ -1046,7 +1048,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
             Self::RecvZeroCopy(_) => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) => SyscallOpKind::SendHandles,
+            Self::SendHandles(..) => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
             Self::RecvHandles(_) => SyscallOpKind::RecvHandles,
             Self::Socket => SyscallOpKind::Socket,
@@ -1124,7 +1126,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn creates_descriptor(&self) -> bool {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => false,
+            Self::SendHandles(..) | Self::RecvHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
             #[cfg(feature = "crypto")]
@@ -1220,7 +1222,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => FailureEffect::NoEffect,
+            Self::SendHandles(..) | Self::RecvHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
             #[cfg(feature = "crypto")]
@@ -1345,7 +1347,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             #[cfg(any(unix, windows))]
-            Self::SendHandles(_) | Self::RecvHandles(_) => CancelEffect::NoEffect,
+            Self::SendHandles(..) | Self::RecvHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
             #[cfg(feature = "crypto")]
@@ -1509,7 +1511,16 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Done::RecvZeroCopy(unsafe { buf.complete_with_len(len) })
             }
             #[cfg(any(unix, windows))]
-            Self::SendHandles(handles) => Done::SendHandles(handles),
+            Self::SendHandles(mut handles, transfer) => {
+                // A completed send delivered every right; closing the
+                // originals turns the copy into a move.
+                if transfer == crate::op::HandleTransfer::MoveOnSuccess
+                    && matches!(outcome, TerminalOutcome::Completed(_))
+                {
+                    handles.clear();
+                }
+                Done::SendHandles(handles)
+            }
             #[cfg(any(unix, windows))]
             Self::RecvHandles(mut buf) => {
                 if !matches!(outcome, TerminalOutcome::Completed(_)) {
@@ -3849,6 +3860,48 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 }
 
 impl<'env, S: KernelSource> Engine<'env, S> {
+    /// The address the socket `target` is bound to (`getsockname`): an IP
+    /// address and port, a Unix-domain path or Linux abstract name, or
+    /// [`SocketName::Unnamed`](crate::net::SocketName::Unnamed) for a
+    /// Unix-domain socket never bound. On Unix an IP socket never bound
+    /// reports the wildcard address and port 0, and a Unix-domain one
+    /// `Unnamed`; on Windows a socket neither bound nor connected has no
+    /// name. Never waits, and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] for an id that is not registered (any
+    /// more); the system's error for a descriptor that is not a socket; on
+    /// Windows [`ErrorKind::InvalidInput`] (`WSAEINVAL`) for a socket
+    /// neither bound nor connected; [`ErrorKind::InvalidInput`] for a Unix-domain name too long
+    /// for this system's `sun_path`; [`ErrorKind::Unsupported`] for a
+    /// family other than IPv4, IPv6 and Unix-domain.
+    pub fn local_address<'fd>(
+        &self,
+        target: impl Into<TargetDescriptor<'env, 'fd>>,
+    ) -> Result<crate::net::SocketName, Error> {
+        let target = resolve(&self.files, target.into())?;
+        crate::sys::os::socket_name(target.descriptor, crate::sys::NameSide::Local)
+    }
+
+    /// The address of the socket `target` is connected to
+    /// (`getpeername`), as for [`local_address`](Self::local_address). An
+    /// accepted socket names the client that connected, which is
+    /// [`SocketName::Unnamed`](crate::net::SocketName::Unnamed) for a
+    /// Unix-domain client never bound. Never waits, and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for [`local_address`](Self::local_address), and
+    /// [`ErrorKind::NotConnected`] for a socket with no peer.
+    pub fn peer_address<'fd>(
+        &self,
+        target: impl Into<TargetDescriptor<'env, 'fd>>,
+    ) -> Result<crate::net::SocketName, Error> {
+        let target = resolve(&self.files, target.into())?;
+        crate::sys::os::socket_name(target.descriptor, crate::sys::NameSide::Peer)
+    }
+
     /// Takes a registered descriptor back.
     ///
     /// # Errors
@@ -9077,16 +9130,43 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Send { target, ref buf } => {
             Request::Send { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
-        SyscallOp::RecvMsg { target, ref bufs, control } => Request::RecvMsg {
-            target: resolve(files, target)?,
-            message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
-        },
-        SyscallOp::SendMsg { target, ref bufs, destination, packet_info, segmentation }
-        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info, segmentation } =>
-        {
+        SyscallOp::RecvMsg { target, ref bufs, control } => {
+            // Only Linux has a socket error queue.
+            if control == crate::net::ReceiveControl::TransmitTimestamps
+                && !cfg!(target_os = "linux")
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            Request::RecvMsg {
+                target: resolve(files, target)?,
+                message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
+            }
+        }
+        SyscallOp::SendMsg {
+            target,
+            ref bufs,
+            destination,
+            packet_info,
+            segmentation,
+            transmit_time,
+        }
+        | SyscallOp::SendMsgZeroCopy {
+            target,
+            ref bufs,
+            destination,
+            packet_info,
+            segmentation,
+            transmit_time,
+        } => {
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;
-            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info, segmentation };
+            let message = crate::sys::SendMsg {
+                bufs: raw,
+                destination,
+                packet_info,
+                segmentation,
+                transmit_time,
+            };
             if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) {
                 Request::SendMsgZeroCopy { target, message }
             } else {
@@ -9094,15 +9174,17 @@ fn describe<'a, S: KernelSource>(
             }
         }
         #[cfg(unix)]
-        SyscallOp::SendHandles { target, marker, ref handles } => Request::SendHandles {
+        SyscallOp::SendHandles { target, marker, ref handles, .. } => Request::SendHandles {
             target: resolve(files, target)?,
             rights: crate::sys::unix::rights::Send::new(marker, handles)?,
         },
         #[cfg(windows)]
-        SyscallOp::SendHandles { target, marker, ref handles, process } => Request::SendHandles {
-            target: resolve(files, target)?,
-            message: crate::sys::windows::handles::SendInput::new(process, marker, handles)?,
-        },
+        SyscallOp::SendHandles { target, marker, ref handles, process, .. } => {
+            Request::SendHandles {
+                target: resolve(files, target)?,
+                message: crate::sys::windows::handles::SendInput::new(process, marker, handles)?,
+            }
+        }
         #[cfg(unix)]
         SyscallOp::RecvHandles { target, ref buf } => {
             Request::RecvHandles { target: resolve(files, target)?, buf: buf.raw() }

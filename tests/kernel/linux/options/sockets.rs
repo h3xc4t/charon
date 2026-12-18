@@ -178,6 +178,27 @@ fn applies_unix_and_linux_tier_options() {
 }
 
 #[test]
+fn applies_receive_timestamps() {
+    let fd = udp_v4();
+    let mut setup = SocketSetup::default();
+    setup.common.flags = SocketFlags::RX_TIMESTAMP;
+    apply_socket(fd.as_fd(), &setup).expect("receive timestamps");
+    let mut on: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(size_of_val(&on)).expect("option length");
+    // SAFETY: the live socket, the integer and its length are borrowed for this call.
+    let result = unsafe {
+        libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&raw mut on).cast(),
+            &raw mut len,
+        )
+    };
+    assert_eq!((result, on), (0, 1));
+}
+
+#[test]
 fn applies_classic_reuseport_bpf_and_incoming_cpu() {
     let l1 = tcp_v4();
     let mut cpu_setup = SocketSetup::default();

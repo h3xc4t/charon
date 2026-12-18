@@ -96,6 +96,18 @@ pub const MAX_HANDLES: usize = 16;
 #[cfg(any(unix, windows))]
 pub type HandleList = heapless::Vec<OwnedDescriptor, MAX_HANDLES>;
 
+/// What [`SyscallOp::SendHandles`] does with the caller's originals.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleTransfer {
+    /// Send copies and return the originals on every outcome.
+    Copy,
+    /// Close the originals when the send completes; on rejection, failure
+    /// or cancellation return them unchanged. A completed send returns an
+    /// empty list.
+    MoveOnSuccess,
+}
+
 /// `handles` on the heap, for [`SyscallOp::SendHandles`] on Windows.
 ///
 /// # Errors
@@ -291,8 +303,8 @@ pub enum SocketDomain {
     /// IPv6 (`AF_INET6`).
     Ipv6,
     /// Unix-domain (`AF_UNIX`), addressed by a
-    /// [`UnixAddress`](crate::net::UnixAddress).
-    #[cfg(unix)]
+    /// [`UnixAddress`](crate::net::UnixAddress). Windows creates only
+    /// stream sockets in this domain.
     Unix,
 }
 
@@ -1436,17 +1448,26 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
+        /// Requested transmit time on the clock chosen by
+        /// `options::linux::LinuxSocketSetup::txtime`,
+        /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
+        /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
+        /// without `SO_TXTIME` fails with [`ErrorKind::InvalidInput`], sending nothing.
+        transmit_time: Option<Duration>,
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
     /// Windows requires a registered stream. Socket sources need
     /// `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
-    /// Returns the originals unchanged.
+    /// Returns the originals unchanged, or closes them after a completed
+    /// send under [`HandleTransfer::MoveOnSuccess`].
     SendHandles {
         /// Connected transport socket.
         target: TargetDescriptor<'e, 'fd>,
         /// One byte that carries the ancillary message.
         marker: u8,
+        /// Whether a completed send closes the originals.
+        transfer: HandleTransfer,
         #[cfg(unix)]
         /// One to `MAX_HANDLES` open descriptors.
         handles: HandleList,
@@ -1509,6 +1530,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         packet_info: Option<crate::net::SendPacketInfo>,
         /// Whether the kernel splits the payload into datagrams.
         segmentation: crate::net::SendSegmentation,
+        /// Requested transmit time on the clock chosen by
+        /// `options::linux::LinuxSocketSetup::txtime`,
+        /// as time since that clock's epoch: an `SCM_TXTIME` record. Linux only;
+        /// other targets refuse it with [`ErrorKind::Unsupported`]. A socket
+        /// without `SO_TXTIME` fails with [`ErrorKind::InvalidInput`], sending nothing.
+        transmit_time: Option<Duration>,
     },
     /// Receive on a socket without copying out of kernel buffers using the
     /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
@@ -2710,7 +2737,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     ) -> Result<(Self, (u64, u64)), Error> {
         let range = Self::checked_handle_range(source)?;
         let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
-        Ok((Self::SendHandles { target, marker, handles }, range))
+        Ok((Self::SendHandles { target, marker, transfer: HandleTransfer::Copy, handles }, range))
     }
 
     /// Prepare a Windows handle message for a descriptor-backed range.
@@ -2736,7 +2763,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         let slot = crate::fallible::uninit_box()?;
         let handle = OwnedDescriptor::Handle(source.descriptor().try_clone_to_owned()?);
         let handles = Box::write(slot, core::iter::once(handle).collect());
-        Ok((Self::SendHandles { target, marker, handles, process }, range))
+        Ok((
+            Self::SendHandles { target, marker, transfer: HandleTransfer::Copy, handles, process },
+            range,
+        ))
     }
 
     #[cfg(any(unix, windows))]
@@ -2831,7 +2861,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RecvMsg { target: t, bufs, control }
             }
-            Self::SendMsg { target, bufs, destination, packet_info, segmentation } => {
+            Self::SendMsg {
+                target,
+                bufs,
+                destination,
+                packet_info,
+                segmentation,
+                transmit_time,
+            } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsg {
                         target,
@@ -2839,11 +2876,26 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                         destination,
                         packet_info,
                         segmentation,
+                        transmit_time,
                     });
                 };
-                SyscallOp::SendMsg { target: t, bufs, destination, packet_info, segmentation }
+                SyscallOp::SendMsg {
+                    target: t,
+                    bufs,
+                    destination,
+                    packet_info,
+                    segmentation,
+                    transmit_time,
+                }
             }
-            Self::SendMsgZeroCopy { target, bufs, destination, packet_info, segmentation } => {
+            Self::SendMsgZeroCopy {
+                target,
+                bufs,
+                destination,
+                packet_info,
+                segmentation,
+                transmit_time,
+            } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsgZeroCopy {
                         target,
@@ -2851,6 +2903,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                         destination,
                         packet_info,
                         segmentation,
+                        transmit_time,
                     });
                 };
                 SyscallOp::SendMsgZeroCopy {
@@ -2859,12 +2912,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     destination,
                     packet_info,
                     segmentation,
+                    transmit_time,
                 }
             }
             #[cfg(any(unix, windows))]
             Self::SendHandles {
                 target,
                 marker,
+                transfer,
                 handles,
                 #[cfg(windows)]
                 process,
@@ -2873,6 +2928,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     return Err(Self::SendHandles {
                         target,
                         marker,
+                        transfer,
                         handles,
                         #[cfg(windows)]
                         process,
@@ -2881,6 +2937,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::SendHandles {
                     target: t,
                     marker,
+                    transfer,
                     handles,
                     #[cfg(windows)]
                     process,

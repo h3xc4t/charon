@@ -201,11 +201,15 @@ impl Inline {
         request: &Request<'_>,
         target: sys::Target<'_>,
     ) -> Start {
-        if !sys::os::ip_stream(target.descriptor) {
+        // `listen` never waits on any stream socket; a bind to an IP address
+        // touches no file system.
+        let ip = sys::os::ip_stream(target.descriptor);
+        if !ip && sys::os::stream_domain(target.descriptor).is_none() {
             return Start::Declined;
         }
         let result =
             if let Request::Bind { address: crate::net::SocketAddress::Ip(address), .. } = *request
+                && ip
             {
                 sys::os::bind(target.descriptor, address)
             } else if let Request::Listen { backlog, .. } = *request

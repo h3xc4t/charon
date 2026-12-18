@@ -27,7 +27,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
-| `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`) |
+| `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes, terminals and all socket families; terminal output drain and modem-line waits) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -769,6 +769,66 @@ it supports (`docs/sockets.md`):
   `datagram_messages`, and `iocp_offloaded_udp_message_splits_into_datagrams`.
   A Windows build without send offload is *unverified*.
   [Linux `udp(7)`](https://man7.org/linux/man-pages/man7/udp.7.html)
+- **UDP transmit time:** Linux `__sock_cmsg_send` refuses an
+  `SCM_TXTIME` record with `EINVAL` unless the socket enabled
+  `SO_TXTIME`, and no option reports whether it did:
+  `getsockopt(SO_TXTIME)` reads clock 0 and no flags both on a fresh
+  socket and on one enabled on `CLOCK_REALTIME` (kernel 6.8 guest). So
+  the engine cannot refuse earlier: `SendMsg::transmit_time` on such a socket
+  fails with `InvalidInput` and sends nothing. Other systems have no
+  per-send transmit time and refuse it with `Unsupported` before
+  sending. Tests: `datagram_messages::linux::transmit_time_needs_so_txtime`,
+  `datagram_messages::transmit_time_is_refused_off_linux`,
+  `datagram_messages::linux::transmit_time_is_paced_by_etf` (io_uring
+  and epoll on Linux 6.8 ARM64 via a software ETF qdisc).
+  [Linux `net/core/sock.c`](https://github.com/torvalds/linux/blob/master/net/core/sock.c)
+  (`__sock_cmsg_send`, `sk_getsockopt`)
+- **UDP receive timestamps:** Linux sends `SCM_TIMESTAMPNS` with the
+  old 32-bit or the 64-bit `timespec`, whichever matches the option
+  number; the libc crate selects `SO_TIMESTAMPNS` to match its own
+  `timespec`, and the decoder reads the fields by that layout's offsets
+  and widths. The BSDs and macOS send `SCM_TIMESTAMP` with a `timeval`
+  whose microsecond field is 8 bytes on FreeBSD and OpenBSD and 4 on
+  NetBSD and macOS arm64, decoded the same way. Winsock accepts
+  `SIO_TIMESTAMPING` and then reports a zero `SO_TIMESTAMP` counter for
+  every loopback datagram (Windows 11 arm64 guest). Its VirtIO Ethernet
+  adapter also returns `ERROR_NOT_SUPPORTED` from both interface timestamp
+  capability queries. Windows supplies QPC ticks or NIC-clock ticks, which
+  are different clock domains from the Unix realtime timestamp currently
+  exposed by Charon. The Windows receive flag remains `Unsupported`.
+  [Winsock timestamping](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-timestamping).
+  Tests:
+  `message::tests::receive_timestamp_is_decoded_and_bad_times_are_malformed`,
+  `datagram_messages::receive_reports_hop_limit_traffic_class_and_time_only_when_enabled`,
+  `windows_tests::iocp_reports_hop_limit_and_traffic_class_when_enabled`.
+  32-bit Linux is *unverified*.
+  [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
+- **Socket error queue readiness:** Linux reports a queued error or
+  transmit timestamp as `EPOLLERR`, which epoll delivers whatever the
+  registered interest and repeats until the queue is drained (kernel 6.8
+  guest). A `TransmitTimestamps` receive therefore wakes on epoll's
+  `EPOLLIN` registration; io_uring waits for `POLLERR` when the receive
+  carries `MSG_ERRQUEUE` (verified on 6.8; older kernels are
+  *unverified*). A datagram receive waiting on a socket whose
+  error queue is not drained wakes and finds no datagram, again and
+  again, so read every report of a `TX_TIMESTAMP` socket. With
+  `RX_TIMESTAMP` as well, each report also carries `SCM_TIMESTAMPNS`; the
+  control buffer is sized for both. Test:
+  `datagram_messages::linux::transmit_timestamps_report_each_send_from_the_error_queue`.
+  [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
+- **UDP hop limit and traffic class records:** the record widths differ.
+  Linux reports `IP_TTL` and the IPv6 values as an `int` but `IP_TOS` as
+  one byte; the BSDs and macOS report `IP_RECVTTL` and `IP_RECVTOS` as one
+  byte and the IPv6 values as an `int`; Winsock reports every one as an
+  `INT`. The decoder accepts one byte or a 32-bit integer up to 255.
+  NetBSD and OpenBSD have no IPv4 TOS record, so `RECV_TRAFFIC_CLASS` on an
+  IPv4 socket is refused with `Unsupported` before any option is set.
+  Winsock refuses `setsockopt(IP_TOS)` with `WSAEINVAL` on the sender, so
+  the Windows test reads a zero traffic class. macOS numbers
+  `IPV6_RECVTCLASS` 35 and `IPV6_TCLASS` 36 under RFC 3542, not 57 and
+  61 as on the other BSDs; the libc crate has the RFC 3542 values.
+  Tests: `message::tests::hop_limit_and_traffic_class_take_the_first_complete_record`
+  and the two receive tests above.
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four
@@ -779,8 +839,8 @@ it supports (`docs/sockets.md`):
   `recvmsg` cuts a control record short. Darwin can keep the full length
   even when fewer bytes were returned. `RecvMsg` preserves completed
   records, marks truncated control data and returns the copied payload.
-  With no control buffer the kernel flag varies, so the result reports
-  `NotRequested`. Winsock reports `ERROR_MORE_DATA` for either
+  `ReceiveControl::Ignore` reports `NotRequested` whatever the flag says,
+  since the caller asked for no packet info. Winsock reports `ERROR_MORE_DATA` for either
   truncation and can report a control length larger than the supplied
   buffer. IOCP retains the copied payload, uses `MSG_TRUNC` and
   `MSG_CTRUNC` separately and decodes at most the supplied control
@@ -789,7 +849,14 @@ it supports (`docs/sockets.md`):
 - **Unix-domain path lookup during `submit`:** see Q12.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
-  `Unsupported`.
+  `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).
+  `ConnectEx` refuses an unbound socket (`WSAEINVAL`), and `AF_UNIX` has
+  no automatic bind (binding the client would create a socket file), so
+  IOCP connects with a blocking `connect` under Q12. A nonblocking
+  `connect` returns `WSAEWOULDBLOCK` and completes later; a full backlog
+  (`WSAENOBUFS`) and a path without a listener (`WSAECONNREFUSED`) fail
+  at once (Windows 11 arm64, `a_unix_stream_binds_a_path_and_connects`). `AcceptEx` accepts with room for two
+  `SOCKADDR_UN` addresses.
 - **Privileged socket creation and binding:** `SOCK_RAW` (across IP,
   `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`), `AF_XDP`,
   and privileged `AF_NETLINK` multicast/protocol sockets fail with
@@ -1027,7 +1094,11 @@ may wait; with the flag they go to the engine's `Config::local_workers`
 epoll and kqueue start a connect on the engine thread, and io_uring's
 first non-blocking attempt runs inside `io_uring_enter`. For a
 Unix-domain path the kernel resolves the path in that call, so a path on
-a stalled network file system holds the engine thread (P6). No backend
+a stalled network file system holds the engine thread (P6). Windows
+IOCP cannot connect an unbound `AF_UNIX` socket with `ConnectEx`, so it
+runs a blocking `connect` during `submit`, waiting with `WSAPoll` on a
+nonblocking socket; the wait ends when the listener's backlog takes the
+connection. No backend
 connects off the engine thread: the pool's `Connect` is a planned T1 of
 its own. An abstract name has no path and is not affected.
 
@@ -1038,8 +1109,10 @@ its own. An abstract name has no path and is not affected.
 
 The gate is in the engine, before any primary sees the request, and covers
 linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both
-sides are tested on Linux io_uring and epoll and on FreeBSD and macOS arm64
-kqueue (`unix_domain::a_path_connect_needs_q12`). Linux tests abstract-name
+sides are tested on Linux io_uring and epoll, on FreeBSD and macOS arm64
+kqueue (`unix_domain::a_path_connect_needs_q12`), and on Windows 11
+arm64 IOCP (`a_path_connect_needs_q12` refused,
+`a_unix_stream_binds_a_path_and_connects` connected). Linux tests abstract-name
 connect without the flag (`an_abstract_name_connects_without_q12`).
 
 ## Q13: macOS marks received descriptors close-on-exec after `recvmsg`

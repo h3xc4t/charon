@@ -259,3 +259,7 @@ pub(super) unsafe fn receive_nowait(
     unsafe { slot.publish(out, bytes) };
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/linux/sys/unix/rights/linux.rs"]
+mod tests;

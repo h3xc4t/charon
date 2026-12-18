@@ -12,11 +12,9 @@ only once its platform behaviour can be verified natively.
   lacks it. Benchmark the io_uring setup flags (`IORING_SETUP_SQPOLL`,
   `COOP_TASKRUN`, `DEFER_TASKRUN`, `SINGLE_ISSUER`) before exposing any as
   a `Config` field.
-- [ ] **Descriptor-producing graph ports:** a graph hands one descriptor
-  from `OpBuilder::open_seekable` to `OpBuilder::read_opened` today
-  ([graphs](../architecture.md#graphs-and-streams)). Extend descriptor
-  edges to other nodes that yield a descriptor, such as accepts and opens
-  with write access, under the same rules: the graph owns the descriptor
+- [ ] **Descriptor-producing graph ports:** extend the
+  [shipped graph descriptor edges](../architecture.md#graphs-and-streams)
+  to socket and pipe creation. The graph owns the descriptor
   through the consumer's terminal event, a failed producer cancels its
   consumers, and a descriptor whose consumer ended first is closed when
   the producer completes. Pin cancellation at each edge, partial graphs

@@ -273,7 +273,6 @@ enum Work {
     },
     /// `bind(2)` to a Unix-domain path creates the socket file, as
     /// `mknod` would: filesystem work that terminates.
-    #[cfg(unix)]
     Bind {
         descriptor: HeldDescriptor,
         address: crate::net::UnixAddress,
@@ -654,8 +653,9 @@ impl Work {
             ))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
+            Self::Bind { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
-            Self::Bind { .. } | Self::Shutdown { .. } => self.run_on_descriptor(local),
+            Self::Shutdown { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::I2cControl { .. } => self.run_on_descriptor(local),
             Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
@@ -728,7 +728,6 @@ impl Work {
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
-            #[cfg(unix)]
             Self::Bind { ref descriptor, ref address } => {
                 (descriptor, Request::Bind { target: target(descriptor), address: address.into() })
             }
@@ -1028,6 +1027,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(Ok(Work::Pipe { setup, out }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
+    } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
+        *request
+    {
+        Some(target.persist().map(|descriptor| Work::Bind { descriptor, address: *address }))
     } else if let Request::MkdirAt { dir: Some(dir), path } = *request {
         Some(dir.persist().map(|dir| Work::MkdirAt { dir, path }))
     } else if let Request::OpenAt { dir: Some(dir), path, access, disposition, setup } = *request {

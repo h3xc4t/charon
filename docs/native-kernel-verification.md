@@ -55,6 +55,8 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
+  Give a 4 GiB Linux guest temporary swap for
+  `mem_advise_rejects_more_than_u32_bytes`.
 - [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
   `connect_setup_refuses_unsupported_options_before_connect`,
   `connect_setup_failure_reports_the_live_connection`,
@@ -101,6 +103,42 @@ summary checklist in the PR body to record sign-off.
   timeouts, SMBus block transfers, packet error checking and adapter
   removal on an adapter with `I2C_FUNC_I2C` and a controlled device. The
   local `i2c-stub` adapter reports SMBus functions only.
+
+- [x] #68: verify software ETF transmit-time pacing on Linux 6.8 ARM64
+  through io_uring and epoll in both profiles. Hardware offload remains
+  a separate fixture.
+
+### Software ETF fixture
+
+On a disposable Linux guest, use a veth pair across namespaces to exercise
+`SCM_TXTIME` scheduling through software ETF. The native test needs the
+peer namespace path and privileges to enter it. Install a static neighbor
+entry so ARP traffic does not pass through the ETF qdisc.
+
+```sh
+set -eu
+ns=charon-etf
+sudo ip netns add "$ns"
+trap 'sudo ip netns delete "$ns"; sudo ip link delete ch-etf-tx 2>/dev/null || true' EXIT
+sudo ip link add ch-etf-tx type veth peer name ch-etf-rx
+sudo ip link set ch-etf-rx netns "$ns"
+sudo ip link set ch-etf-tx address 02:00:00:00:68:01
+sudo ip netns exec "$ns" ip link set ch-etf-rx address 02:00:00:00:68:02
+sudo ip addr add 192.0.2.1/30 dev ch-etf-tx
+sudo ip link set ch-etf-tx txqueuelen 1000 up
+sudo ip netns exec "$ns" ip addr add 192.0.2.2/30 dev ch-etf-rx
+sudo ip netns exec "$ns" ip link set ch-etf-rx up
+sudo ip neigh replace 192.0.2.2 lladdr 02:00:00:00:68:02 nud permanent dev ch-etf-tx
+sudo tc qdisc replace dev ch-etf-tx root etf clockid CLOCK_TAI delta 100000000
+test_bin=$(cargo test --locked --lib --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.kind == ["lib"]) | .executable')
+test -x "$test_bin"
+sudo env CHARON_TEST_ETF_NETNS="/var/run/netns/$ns" "$test_bin" --ignored transmit_time_is_paced_by_etf
+tc -s qdisc show dev ch-etf-tx
+```
+
+Repeat with `--release` in the build command. Verify hardware offload
+separately on a NIC that supports launch time.
 
 ## NT
 

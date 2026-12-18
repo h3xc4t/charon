@@ -3631,3 +3631,87 @@ fn configure_serial(
         if restored { Moved::Nothing } else { Moved::Unknown },
     )
 }
+
+/// Room for any socket address the system reports, aligned for the
+/// `sockaddr` structures read out of it.
+#[repr(C, align(8))]
+struct NameRoom([u8; size_of::<libc::sockaddr_storage>()]);
+
+const _: () = assert!(align_of::<libc::sockaddr_storage>() <= align_of::<NameRoom>());
+
+/// `getsockname` or `getpeername` on `fd`, decoded as integers
+/// (AGENTS §10): the family first, then only as many bytes as the call
+/// reported. Never waits.
+///
+/// # Errors
+///
+/// The call's error (`NotConnected` for an unconnected peer, the
+/// system's code for a descriptor that is not a socket), `InvalidInput`
+/// for a Unix-domain name too long for `sun_path`, and `Unsupported` for
+/// another family or a length that does not fit it.
+pub(crate) fn socket_name(
+    fd: BorrowedFd<'_>,
+    side: super::NameSide,
+) -> Result<crate::net::SocketName, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut room = NameRoom([0; size_of::<libc::sockaddr_storage>()]);
+    let mut len = libc::socklen_t::try_from(size_of::<NameRoom>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let raw = (&raw mut room).cast::<libc::sockaddr>();
+    let rc = match side {
+        // SAFETY: `fd` is open for the borrow; `room` is writable for
+        // `len` bytes, which the call does not exceed, and `len` is
+        // writable.
+        super::NameSide::Local => unsafe { libc::getsockname(fd.as_raw_fd(), raw, &raw mut len) },
+        // SAFETY: as for `getsockname`.
+        super::NameSide::Peer => unsafe { libc::getpeername(fd.as_raw_fd(), raw, &raw mut len) },
+    };
+    if rc != 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    // A name longer than the room is reported at its full length.
+    let len = crate::num::usize_from(len).min(size_of::<NameRoom>());
+    decode_name(room.0.get(..len).unwrap_or_default())
+}
+
+/// The name in `bytes`, the reported part of a `sockaddr`.
+fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
+    use crate::net::SocketName;
+    use core::mem::offset_of;
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let family_at = offset_of!(libc::sockaddr, sa_family);
+    let family = match size_of::<libc::sa_family_t>() {
+        1 => bytes.get(family_at).map(|&byte| libc::c_int::from(byte)),
+        _ => bytes
+            .get(family_at..)
+            .and_then(<[u8]>::first_chunk::<2>)
+            .map(|pair| libc::c_int::from(u16::from_ne_bytes(*pair))),
+    };
+    match family.ok_or_else(unsupported)? {
+        libc::AF_INET if bytes.len() >= size_of::<libc::sockaddr_in>() => {
+            // SAFETY: `bytes` holds a whole `sockaddr_in`; read unaligned,
+            // as a slice promises no alignment.
+            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in>().read_unaligned() };
+            // `s_addr` and `sin_port` are in network order.
+            let ip = Ipv4Addr::from(raw.sin_addr.s_addr.to_ne_bytes());
+            let port = u16::from_be(raw.sin_port);
+            Ok(SocketName::Ip(SocketAddrV4::new(ip, port).into()))
+        }
+        libc::AF_INET6 if bytes.len() >= size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: as for `AF_INET`, a whole `sockaddr_in6`.
+            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in6>().read_unaligned() };
+            let ip = Ipv6Addr::from(raw.sin6_addr.s6_addr);
+            let port = u16::from_be(raw.sin6_port);
+            // As the standard library converts it.
+            let address = SocketAddrV6::new(ip, port, raw.sin6_flowinfo, raw.sin6_scope_id);
+            Ok(SocketName::Ip(address.into()))
+        }
+        libc::AF_UNIX => {
+            let path = bytes.get(offset_of!(libc::sockaddr_un, sun_path)..).unwrap_or_default();
+            SocketName::from_sun_path(path)
+        }
+        _ => Err(unsupported()),
+    }
+}

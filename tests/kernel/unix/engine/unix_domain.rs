@@ -112,6 +112,58 @@ fn a_unix_stream_binds_a_path_and_connects() {
     });
 }
 
+/// Registering blocking Unix-domain sockets sets the non-blocking mode a
+/// readiness primary needs for `Accept` and `Connect`, and unregistering
+/// puts the mode back: duplicates the caller kept are blocking again.
+/// io_uring changes no mode.
+#[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
+#[test]
+fn unix_registrations_restore_the_mode_of_a_duplicate() {
+    use rustix::net::{AddressFamily, SocketType as RawType};
+
+    each_q12(&pollers(), |engine| {
+        let readiness = engine.active_backends().intersects(BackendMask::ALL_READINESS);
+        let scratch = Scratch::new("unix-mode");
+        let path = scratch.path.join("listener.sock");
+        let listener = OwnedFd::from(
+            std::os::unix::net::UnixListener::bind(&path).expect("blocking listener"),
+        );
+        let kept_listener = listener.try_clone().expect("dup");
+        let client =
+            rustix::net::socket(AddressFamily::UNIX, RawType::STREAM, None).expect("socket");
+        let kept_client = client.try_clone().expect("dup");
+        assert!(!nonblocking(&kept_listener) && !nonblocking(&kept_client));
+        let listener = engine.register(listener).expect("register the listener");
+        let client = engine.register(client).expect("register the client");
+        assert_eq!(nonblocking(&kept_listener), readiness);
+        assert_eq!(nonblocking(&kept_client), readiness);
+
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.id().into(), setup: None })
+            .expect("accept");
+        let address = UnixAddress::path(&path).expect("address");
+        let _connect = engine
+            .submit(SyscallOp::Connect { target: client.id().into(), address: (&address).into() })
+            .expect("connect");
+        let mut accepted = None;
+        for _ in 0..2 {
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            if matches!(done.done, Done::Accept(_)) {
+                accepted = Some(created(done));
+            }
+        }
+        let accepted = accepted.expect("an accepted socket");
+        drop(engine.unregister(listener).expect("unregister the listener"));
+        drop(engine.unregister(client).expect("unregister the client"));
+        assert!(!nonblocking(&kept_listener), "unregister restores the listener");
+        assert!(!nonblocking(&kept_client), "unregister restores the client");
+        assert_eq!(rustix::io::write(&kept_client, b"obol"), Ok(4));
+        let mut got = [0; 4];
+        assert_eq!(rustix::io::read(&accepted, &mut got), Ok(4));
+    });
+}
+
 /// A second bind to a path in use fails with nothing changed: the socket
 /// stays unbound and binds elsewhere.
 #[test]
@@ -312,3 +364,61 @@ fn an_address_of_the_other_family_fails() {
 #[cfg(target_os = "linux")]
 #[path = "../../linux/engine/unix_domain.rs"]
 mod linux;
+
+/// The local and peer queries name a bound path, an unnamed client and
+/// the unnamed client an accepted socket faces, on borrowed and
+/// registered descriptors; a listener has no peer, and a stale id is
+/// refused.
+#[test]
+fn local_and_peer_addresses_name_each_end() {
+    use crate::net::SocketName;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    each(&with_inline(), |engine| {
+        let scratch = Scratch::new("unix-names");
+        let path = scratch.path.join("names.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let client = UnixStream::connect(&path).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let named = SocketName::Unix(UnixAddress::path(&path).expect("address"));
+        assert_eq!(engine.local_address(listener.as_fd()).expect("listener"), named);
+        assert_eq!(engine.peer_address(client.as_fd()).expect("client's peer"), named);
+        assert_eq!(engine.local_address(client.as_fd()).expect("client"), SocketName::Unnamed);
+        assert_eq!(
+            engine.peer_address(server.as_fd()).expect("server's peer"),
+            SocketName::Unnamed
+        );
+        let error = engine.peer_address(listener.as_fd()).expect_err("no peer");
+        assert_eq!(error.kind(), ErrorKind::NotConnected);
+        let id = engine.register(OwnedFd::from(server)).expect("register").id();
+        assert_eq!(engine.local_address(id).expect("registered"), named);
+        drop(engine.unregister(id).expect("unregister"));
+        let error = engine.local_address(id).expect_err("stale");
+        assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// IPv4 and IPv6 names come back with their ports; a descriptor that is
+/// not a socket is the system's error.
+#[test]
+fn ip_addresses_name_each_end() {
+    use crate::net::SocketName;
+    each(&with_inline(), |engine| {
+        for ip in [core::net::IpAddr::from([127, 0, 0, 1]), core::net::Ipv6Addr::LOCALHOST.into()] {
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let client = std::net::TcpStream::connect(address).expect("connect");
+            let local = client.local_addr().expect("client address");
+            assert_eq!(
+                engine.local_address(listener.as_fd()).expect("listener"),
+                SocketName::Ip(address)
+            );
+            assert_eq!(engine.peer_address(client.as_fd()).expect("peer"), SocketName::Ip(address));
+            assert_eq!(
+                engine.local_address(client.as_fd()).expect("client"),
+                SocketName::Ip(local)
+            );
+        }
+        let (read, _write) = rustix::pipe::pipe().expect("pipe");
+        engine.local_address(read.as_fd()).expect_err("not a socket");
+    });
+}

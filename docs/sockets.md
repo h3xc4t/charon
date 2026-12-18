@@ -16,10 +16,31 @@ listens on IP and Unix-domain sockets, except a bind to a Unix-domain
 path, which creates a file and runs on the pool. The primary connects
 to an abstract name by default and to a path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
-kernel looks the path up during `submit`. Every listed
-family/type pair is valid, so no compile-time pairing is needed yet.
-Windows `AF_UNIX` and all other families and socket types below are
-planned.
+kernel looks the path up during `submit`. Pairs are checked at run
+time; sealed family and type combinations are planned
+([typed socket families](roadmap/typed-socket-families.md)).
+On Windows, `Unix` is stream-only: a `Unix` datagram socket is
+`Unsupported`. The pool binds a path on a registered socket; `Inline`
+listens on an unregistered one, since a registered socket keeps its
+kind, so a listener is unregistered after its bind and registered again
+with `register_as::<Listener>`. IOCP accepts with `AcceptEx`. Under Q12
+it connects to a path with a blocking `connect` during `submit`,
+because `ConnectEx` needs a bound socket and `AF_UNIX` has no automatic
+bind; on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
+names. All other families and socket types below are planned.
+
+`Engine::local_address` and `Engine::peer_address` read a socket's own
+and its peer's name (`getsockname`, `getpeername`) as a
+`net::SocketName`: an IP address and port, a `UnixAddress`, or
+`Unnamed` for a Unix-domain socket never bound. They take a borrowed or
+registered target, never wait and change nothing. An accepted socket's
+peer is read the same way after `Accept`; the completion carries only
+the socket. The kernel's bytes are decoded as integers: the family
+first, then only the reported length, a path up to its first NUL
+(OpenBSD reports the whole `sun_path`), and on Linux a leading NUL as
+an abstract name. On Windows a socket neither bound nor connected has
+no local name (`InvalidInput`, `WSAEINVAL`); on Unix an unbound IP
+socket reports the wildcard address.
 
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
 `SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
@@ -36,6 +57,16 @@ interface selection is refused before sending. NetBSD has no
 datagram socket counts as UDP, the only datagram protocol both kernels
 offer in those families.
 Windows requires a registered overlapped UDP socket.
+
+`transmit_time` sets the requested transmit time of one send as an
+`SCM_TXTIME` record, on the clock the socket chose with `SO_TXTIME`
+(`LinuxSocketSetup::txtime`). Only Linux has it: other systems refuse
+it with `Unsupported` before sending, and a Linux socket without
+`SO_TXTIME` fails with `InvalidInput`, sending nothing
+([quirks](quirks.md)). A time past `u64::MAX` nanoseconds is refused
+with `InvalidInput`. Send completion reports kernel acceptance. Pacing
+requires a qdisc that honours the timestamp. Software ETF dequeues at
+the timestamp minus its configured delta. See the [native fixture](native-kernel-verification.md#software-etf-fixture).
 
 `NetOp::lower` preserves stream byte counts and datagram boundaries in
 the engine's ordinary completions. It also accepts registered listeners
@@ -57,8 +88,10 @@ report the destination only. Native NetBSD 11.1 and OpenBSD 8.0 snapshot
 runs pass the datagram message tests. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
-control buffer holds one packet-info record and, on Linux and Windows,
-one segment-size record. Other controls may fill it and cause truncation.
+control buffer holds one packet-info record, one hop-limit and one
+traffic-class record, on Linux and Windows one segment-size record, and
+on Unix one receive timestamp. Other controls may fill it and cause
+truncation.
 The engine rejects Unix datagram sockets before reading, so it cannot
 install queued descriptor rights.
 
@@ -67,14 +100,45 @@ With receive coalescing enabled (`SocketFlags::UDP_GRO` or
 on Windows), one completion can carry several datagrams of one flow.
 `ReceivedMessage::segments` reports `Single`, `Coalesced(size)` from the
 `UDP_GRO` or `UDP_COALESCED_INFO` record, or `Unknown` when truncated or
-malformed control data may have dropped that record. Linux and Windows
-always supply the control buffer, whatever `ReceiveControl` says, so the
-size is not lost. `ReceivedMessage::datagrams` splits the received bytes
+malformed control data may have dropped that record. Every receive
+supplies the control buffer, whatever `ReceiveControl` says, so the size
+is not lost. `ReceivedMessage::datagrams` splits the received bytes
 into datagram ranges, including one empty range for an empty datagram.
 A coalesced receive larger than the buffers sets `payload_truncated`: the
 last range is cut short and later datagrams are discarded, as one
 terminal outcome. Size the buffers for the coalescing limit to avoid it.
 Other systems never coalesce and report `Single`.
+
+Three setup flags add per-datagram values to `ReceivedMessage`, decoded
+whatever `ReceiveControl` says:
+
+| Flag | Field | Linux | FreeBSD, macOS | NetBSD, OpenBSD | Windows |
+|---|---|---|---|---|---|
+| `SocketFlags::RX_TIMESTAMP` | `timestamp` | `SO_TIMESTAMPNS`, nanoseconds | `SO_TIMESTAMP`, microseconds | same as FreeBSD | `Unsupported` |
+| `SocketFlags::RECV_HOP_LIMIT` | `hop_limit` | `IP_RECVTTL`, `IPV6_RECVHOPLIMIT` | same | same | `IP_HOPLIMIT`, `IPV6_HOPLIMIT` |
+| `SocketFlags::RECV_TRAFFIC_CLASS` | `traffic_class` | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only; IPv4 is `Unsupported` | `IP_RECVTOS`, `IPV6_RECVTCLASS` |
+
+The timestamp is the kernel's software receive time since the Unix epoch
+on the realtime clock. A caller that sets the native option itself gets
+the same field. A truncated record leaves its field `None`. A time before
+the epoch, a fraction of a second or more, or a hop limit or traffic
+class above 255 makes the control `Malformed`. Windows timestamp
+support remains planned. `SIO_TIMESTAMPING` delivers QPC or NIC-clock
+counters, which need a clock-aware representation and a capable adapter.
+See [quirks](quirks.md#socket-families-and-privileges).
+
+On Linux, a socket set up with `LinuxFlags::TX_TIMESTAMP` queues one
+software transmit timestamp per send on its error queue (`SO_TIMESTAMPING`
+with `SOF_TIMESTAMPING_TX_SOFTWARE`, `OPT_ID` and `OPT_TSONLY`).
+`RecvMsg` with `ReceiveControl::TransmitTimestamps` reads one entry
+(`MSG_ERRQUEUE`) on io_uring or epoll: it waits until an entry is
+queued, copies no payload, and reports `ReceivedMessage::transmit` (the
+send counter from 0 and the stage, `Sent` for these flags) beside the
+time in `timestamp`. An entry that is no timestamp report, such as an
+ICMP error under `IP_RECVERR`, leaves `transmit` `None`; an unknown stage
+makes the control `Malformed`. Other systems refuse the mode with
+`Unsupported` before receipt. Hardware timestamps (`SOF_TIMESTAMPING_RAW_HARDWARE`
+with `SIOCSHWTSTAMP`) are planned and need a NIC with a hardware clock.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can
@@ -153,13 +217,13 @@ refuse the operation intact.
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
     `AF_ALG`; copying fallback is a planned T1 opt-in).
-  - Planned extensions to `SendMsg` and `RecvMsg` include further
-    Windows routes (`WSASendTo`/`WSARecvFrom`, RIO `RIOSendEx`/
-    `RIOReceiveEx`) carrying
-    peer addresses and typed control messages (`cmsg`: `SCM_RIGHTS`,
-    `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
-    decoded through integer layouts (`AGENTS.md` §10), plus
-    `GetSockName`, `GetPeerName`, and peer-address return on `Accept`.
+  - IOCP carries addressed datagrams through `WSASendMsg` and
+    `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
+    read either end of a socket, an accepted one included. Planned:
+    RIO `RIOSendEx`/`RIOReceiveEx` routes and typed control messages
+    (`SIO_TIMESTAMPING`, `AF_ALG` headers), decoded through integer
+    layouts (`AGENTS.md` §10). Descriptor
+    rights travel only through `SendHandles` and `RecvHandles`.
   - `Bind` and `Listen` run `Inline` only where provably O(1) and
     non-blocking (`AF_INET`/`AF_INET6`, `AF_UNIX` abstract names and
     listen); `AF_UNIX` filesystem paths bind on `BlockingPool`, which
@@ -178,7 +242,7 @@ refuse the operation intact.
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
     Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
     so a registered socket closes with `closesocket`. Windows registers
-    IPv4 and IPv6 UDP and TCP sockets and connected `AF_UNIX` streams.
+    IPv4 and IPv6 UDP and TCP sockets and `AF_UNIX` streams.
     Other socket families are refused with `Unsupported`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
@@ -192,9 +256,12 @@ refuse the operation intact.
 On Linux io_uring and epoll, FreeBSD kqueue and macOS kqueue
 (deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
 copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
-or datagram socket. The engine keeps the originals open and returns
-them on every terminal outcome. Closing the originals after success
-makes the transfer a move at the application level.
+or datagram socket. Under `HandleTransfer::Copy` the engine keeps the
+originals open and returns them on every terminal outcome. Under
+`HandleTransfer::MoveOnSuccess` a completed send closes them and returns
+an empty list; rejection, failure and cancellation return them
+unchanged. Windows behaves the same: an uncertain partial frame is a
+failure, so the originals come back.
 `RecvHandles` consumes one marker byte on Linux io_uring and epoll and
 FreeBSD kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
 macOS kqueue (deployment target 11 or newer) refuses reception before

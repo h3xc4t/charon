@@ -103,7 +103,8 @@ dependencies succeed. An independent submission does not serialize with other
 in-flight operations on the socket. Inline also binds and listens on IP and
 Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
 on the pool; the primary connects to a path only with Q12, since the lookup
-runs on the engine thread ([sockets](sockets.md)). One primary owns the wait
+runs on the engine thread (Windows IOCP runs a blocking `connect`, since
+`ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
@@ -180,7 +181,12 @@ header after the terminal packet and bounds control data by the
 capacity supplied to Winsock.
 On Linux and Windows the control buffer is always supplied so a
 coalesced receive keeps its segment-size record; the decoder reports
-the batch layout in `ReceivedMessage::segments`.
+the batch layout in `ReceivedMessage::segments`. Linux and the supported
+BSD and macOS message routes report software receive time in
+`ReceivedMessage::timestamp` using the Unix realtime clock. A send packs
+its records (segment size, transmit time, packet info) in that order, each
+at its aligned control space, into one bounded buffer. See
+[socket message controls](sockets.md) for transmit scheduling and clock domains.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.

@@ -612,6 +612,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                         destination,
                         packet_info: Some(info),
                         segmentation: crate::net::SendSegmentation::Socket,
+                        transmit_time: None,
                     })
                     .expect("submit");
                 let done = only(engine);
@@ -632,6 +633,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                     destination: None,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time: None,
                 })
                 .expect("submit empty");
             let done = only(engine);
@@ -662,6 +664,7 @@ fn iocp_offloaded_udp_message_splits_into_datagrams() {
                     destination: Some(receiver.local_addr().expect("address")),
                     packet_info: Some(crate::net::SendPacketInfo { source: ip, interface: None }),
                     segmentation: crate::net::SendSegmentation::Offload(size),
+                    transmit_time: None,
                 })
                 .expect("submit");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
@@ -684,9 +687,11 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
         let source = udp.local_addr().expect("source address");
         let udp_id = engine.register(udp).expect("register").id();
         let wrong_family = SocketAddr::new(LOOPBACKS[1], 9);
-        for (id, peer, error) in [
-            (wrong_socket, source, ErrorKind::Unsupported),
-            (udp_id, wrong_family, ErrorKind::InvalidInput),
+        // Winsock has no per-send transmit time.
+        for (id, peer, transmit_time, error) in [
+            (wrong_socket, source, None, ErrorKind::Unsupported),
+            (udp_id, wrong_family, None, ErrorKind::InvalidInput),
+            (udp_id, source, Some(Duration::ZERO), ErrorKind::Unsupported),
         ] {
             let refused = engine
                 .submit(SyscallOp::SendMsg {
@@ -695,6 +700,7 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
                     destination: Some(peer),
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
+                    transmit_time,
                 })
                 .expect_err("wrong datagram target");
             assert_eq!(refused.error.kind(), error);
@@ -766,14 +772,26 @@ fn iocp_receives_udp_packet_info_and_truncated_payload() {
 #[test]
 fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
     use crate::net::{ReceiveControl, ReceivedControl, ReceivedSegments};
-    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTOS, IP_RECVTTL, IPPROTO_IP};
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_ORIGINAL_ARRIVAL_IF, IP_PKTINFO, IP_RECVDSTADDR, IP_RECVECN, IP_RECVIF, IP_RECVTOS,
+        IP_RECVTTL, IPPROTO_IP,
+    };
     each(&POLLERS, |engine| {
         let ip = LOOPBACKS[0];
         let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_PKTINFO);
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTTL);
-        // The buffer fits packet info and a segment size, so TTL alone fits beside.
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTOS);
+        // The buffer fits packet info, a segment size, a hop limit and a
+        // traffic class; loopback adds four more records beside them.
+        for option in [
+            IP_PKTINFO,
+            IP_RECVTTL,
+            IP_RECVTOS,
+            IP_RECVECN,
+            IP_RECVIF,
+            IP_RECVDSTADDR,
+            IP_ORIGINAL_ARRIVAL_IF,
+        ] {
+            set_udp_receive_option(&socket, IPPROTO_IP, option);
+        }
         let target = socket.local_addr().expect("receiver address");
         let id = engine.register(socket).expect("register").id();
         let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
@@ -800,7 +818,7 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             assert!(!message.payload_truncated);
             assert_eq!(message.segments, ReceivedSegments::Unknown);
             match mode {
-                ReceiveControl::PacketInfo => {
+                ReceiveControl::PacketInfo | ReceiveControl::TransmitTimestamps => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));
                 }
                 ReceiveControl::Ignore => {
@@ -808,6 +826,109 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
                 }
             }
         }
+    });
+}
+
+#[expect(unsafe_code, reason = "read an integer Winsock option of a live test socket")]
+fn udp_option(socket: &std::net::UdpSocket, level: i32, option: i32) -> i32 {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::getsockopt;
+
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Winsock socket value");
+    let mut value = 0_i32;
+    let mut len = i32::try_from(size_of::<i32>()).expect("option length");
+    // SAFETY: socket is open and value has len writable bytes.
+    let result = unsafe { getsockopt(raw, level, option, (&raw mut value).cast(), &raw mut len) };
+    assert_eq!(result, 0, "getsockopt {option}");
+    value
+}
+
+#[expect(unsafe_code, reason = "borrow a live test socket as the handle options take")]
+fn apply_udp_setup(
+    socket: &std::net::UdpSocket,
+    setup: &crate::options::SocketSetup<'_>,
+) -> Result<(), Error> {
+    use std::os::windows::io::{AsRawSocket as _, BorrowedHandle};
+
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Winsock socket value");
+    // SAFETY: the socket stays open through this call; a Winsock socket
+    // value is a kernel handle.
+    let handle = unsafe { BorrowedHandle::borrow_raw(core::ptr::without_provenance_mut(raw)) };
+    crate::options::apply_socket(handle, setup)
+}
+
+/// `SocketFlags::RECV_HOP_LIMIT` and `RECV_TRAFFIC_CLASS` report each
+/// datagram's hop limit and traffic class whatever `ReceiveControl` says.
+/// Winsock refuses to set a TOS byte, so loopback reports 0.
+/// `RX_TIMESTAMP` is refused before any option is set.
+#[test]
+fn iocp_reports_hop_limit_and_traffic_class_when_enabled() {
+    use crate::net::{ReceiveControl, ReceivedControl};
+    use crate::options::{SocketFlags, SocketSetup};
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_HOPLIMIT, IPPROTO_IP, IPPROTO_IPV6, IPV6_HOPLIMIT,
+    };
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            let mut setup = SocketSetup::default();
+            setup.common.flags = SocketFlags::RX_TIMESTAMP;
+            setup.common.flags |= SocketFlags::RECV_HOP_LIMIT;
+            let refused = apply_udp_setup(&socket, &setup).expect_err("no Winsock timestamps");
+            assert_eq!(refused.kind(), ErrorKind::Unsupported);
+            let (level, option) = if ip.is_ipv4() {
+                (IPPROTO_IP, IP_HOPLIMIT)
+            } else {
+                (IPPROTO_IPV6, IPV6_HOPLIMIT)
+            };
+            assert_eq!(udp_option(&socket, level, option), 0, "refused before any option was set");
+            setup.common.flags = SocketFlags::RECV_HOP_LIMIT | SocketFlags::RECV_TRAFFIC_CLASS;
+            apply_udp_setup(&socket, &setup).expect("receive records");
+            let target = socket.local_addr().expect("receiver address");
+            let id = engine.register(socket).expect("register").id();
+            let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            assert_eq!(sender.send_to(b"obol", target).expect("send"), 4);
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            let Done::RecvMsg { message: Some(message), .. } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(message.control, ReceivedControl::NotRequested);
+            assert_eq!(message.hop_limit, Some(128), "{ip}");
+            assert_eq!(message.traffic_class, Some(0), "{ip}");
+            assert_eq!(message.timestamp, None);
+        });
+    }
+}
+
+/// Winsock has no socket error queue: the receive is refused before
+/// receipt with its buffers intact.
+#[test]
+fn iocp_refuses_transmit_timestamp_receives_intact() {
+    use crate::net::ReceiveControl;
+    each(&POLLERS, |engine| {
+        let socket = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("socket");
+        let id = engine.register(socket).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: id.into(),
+                bufs: [filled(b"untouched")].into_iter().collect(),
+                control: ReceiveControl::TransmitTimestamps,
+            })
+            .expect_err("no error queue");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RecvMsg { bufs, .. } if bufs.first().expect("buffer").as_slice() == b"untouched"
+        );
+        assert!(engine.reap().is_none());
     });
 }
 
@@ -1829,6 +1950,8 @@ mod ioring;
 mod rio;
 #[path = "engine/tcp_setup.rs"]
 mod tcp_setup;
+#[path = "engine/unix_domain.rs"]
+mod unix_domain;
 
 /// Prefetch preserves bytes and checks the complete pages before submission.
 #[test]

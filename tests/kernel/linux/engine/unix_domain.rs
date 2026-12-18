@@ -32,6 +32,8 @@ fn an_abstract_name_binds_inline() {
         let bound = rustix::net::getsockname(&fd).expect("getsockname");
         let bound = rustix::net::SocketAddrUnix::try_from(bound).expect("a Unix address");
         assert_eq!(bound.abstract_name(), Some(name.as_bytes()));
+        let named = engine.local_address(fd.as_fd()).expect("local address");
+        assert_eq!(named, crate::net::SocketName::Unix(address));
     });
     let name = format!("charon-abstract-{}", std::process::id());
     let address = UnixAddress::abstract_name(name.as_bytes()).expect("name");

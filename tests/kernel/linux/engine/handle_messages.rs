@@ -116,6 +116,7 @@ fn ring_links_descriptor_messages_with_separate_slot_storage() {
                 SyscallOp::SendHandles {
                     target: sender.into(),
                     marker: b'l',
+                    transfer: crate::op::HandleTransfer::Copy,
                     handles: [OwnedFd::from(reader)].into_iter().collect(),
                 },
                 SyscallOp::RecvHandles {

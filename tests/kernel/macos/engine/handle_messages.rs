@@ -94,6 +94,7 @@ fn receive_without_q13_refuses_before_reading() {
             .submit(SyscallOp::SendHandles {
                 target: sender.as_fd().into(),
                 marker: b'q',
+                transfer: crate::op::HandleTransfer::Copy,
                 handles: [OwnedFd::from(reader)].into_iter().collect(),
             })
             .expect("send");

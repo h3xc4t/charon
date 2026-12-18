@@ -244,6 +244,13 @@ allocation).
 bytes and advances by its aligned length, even if the final record lacks
 padding.
 
+`send_record_bounds` covers the send-record builder in
+`sys::unix::message`. A record pushed at an aligned offset ends at an
+aligned offset inside the buffer, its padding is shorter than one
+alignment step, and its length field covers its header and data; a
+record that does not fit is refused. Its negative control drops the
+rounding to the alignment.
+
 `datagrams_partition_the_received_bytes` covers `net::Datagrams`. For
 received lengths up to 8 bytes and every segment size, the ranges start
 at zero, are contiguous and end at the received length. Each coalesced
