@@ -13,6 +13,17 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows `MemMap` and `MemUnmap` on the blocking pool (Windows 10 1803
+  and later): reservations are placeholders, a view of the file replaces
+  the granules' placeholder, and unmapping restores it. Into a
+  `KernelOnly` reservation, or a `ReadWrite` one on the caller's word
+  (`vm::Vouch`). Every failure leaves the granules reserved; an unmap
+  whose range cuts a view is `InvalidInput` with no effect.
+- Vouched CPU-visible views on macOS, FreeBSD and DragonFly BSD (with
+  `Quirks::MAP_MAY_LOSE_GRANULES`): `MemMap` into a `ReadWrite`
+  reservation wires every page with `mlock(2)` until unmap, and a refused
+  wiring reserves the granules again and fails with `LimitReached`.
+
 - Linux UDP transmit time: `SyscallOp::SendMsg`, `SendMsgZeroCopy` and
   `NetOp::SendDatagram` take `transmit_time: Option<Duration>` (an
   `SCM_TXTIME` record; refused with `Unsupported` elsewhere).

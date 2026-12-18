@@ -112,21 +112,19 @@ fn only_dont_need_fails_uncertainly() {
     }
 }
 
-/// Both changes may fail after part of their work (a commit's undo
-/// can fail too); neither has started when a cancel stops it.
-/// A map that failed says whether it left its granules unknown
-/// (`Moved::Unknown`), so its quiet failure did nothing; an unmap
-/// fails only when it could not reserve them again. Neither has
-/// started when a cancel stops it.
+/// A map or unmap that failed says whether it left its granules unknown
+/// (`Moved::Unknown`: a Unix unmap always does, a Windows unmap refusing
+/// a view that reaches outside its range does not), so its quiet
+/// failure did nothing. Neither has started when a cancel stops it.
 #[test]
-fn maps_fail_quietly_and_unmaps_uncertainly() {
+fn maps_and_unmaps_fail_quietly() {
     use crate::buf::Heap;
     use crate::vm::{VmId, VmRange};
     let region = VmId::new(0, 0);
     let range = VmRange { region, first: 0, count: NonZeroU32::MIN }.unbranded();
     let (map, unmap) = (Held::<Heap, Running>::MemMap(range), Held::MemUnmap(range));
     assert_eq!(map.quiet_failure(), FailureEffect::NoEffect);
-    assert_eq!(unmap.quiet_failure(), FailureEffect::Uncertain);
+    assert_eq!(unmap.quiet_failure(), FailureEffect::NoEffect);
     for held in [map, unmap] {
         assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
     }

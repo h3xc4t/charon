@@ -574,27 +574,45 @@ reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems, Q7
 enables fixed replacement of regular files in `KernelOnly` reservations.
 See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
 
-kqueue systems refuse CPU-visible file mappings with `Unsupported`. A CPU
-view needs every page mapped while the map can still fail. Planned: a
-vouched view wires every page with
+A CPU view needs every page mapped while the map can still fail. On
+kqueue systems a vouched view (`ReadWrite` reservation, `vm::Vouch`, T2,
+with Q7) wires every page with
 [`mlock(2)`](https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2)
-after mapping and keeps it wired until unmap. `mlock` reports a shortage
-at the call, so the route can unmap and return `LimitReached`. Wiring
+after mapping and keeps it wired until unmap, which unwires it first.
+`mlock` reports a shortage at the call, so the route reserves the
+granules again and returns `LimitReached` (`ENOMEM`, `EAGAIN`). Wiring
 counts against `RLIMIT_MEMLOCK` and `vm.max_user_wired`, and can be
-disabled for unprivileged users. FreeBSD's `MAP_PREFAULT_READ` maps
+disabled for unprivileged users (`EPERM`). Pinned by
+`wired_view_at_limit` (`tests/process/unix/limits.rs`). A `ReadOnly`
+reservation needs a sealed `memfd` and stays `Unsupported`. FreeBSD's `MAP_PREFAULT_READ` maps
 only pages already resident, for read access; other pages and first writes
 still fault later
 ([`mmap(2)`](https://man.freebsd.org/cgi/man.cgi?query=mmap&sektion=2)).
 A shortage would then surface at a later load or store instead of at the map.
 
-Windows has no file route yet (planned). Reservations come from
-`VirtualAlloc` without placeholders. [`MapViewOfFile3`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3)
-with `MEM_REPLACE_PLACEHOLDER` (Windows 10 1803) replaces only a
-placeholder whose address and size match the view exactly.
+On Windows 10 1803 and later a reservation is one placeholder
+(`VirtualAlloc2` with `MEM_RESERVE_PLACEHOLDER`; the calls are resolved
+from `kernelbase.dll`, so older systems keep plain `MEM_RESERVE`
+reservations, which map nothing).
+[`MapViewOfFile3`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3)
+with `MEM_REPLACE_PLACEHOLDER` replaces only a placeholder whose address
+and size match the view exactly, so a map first splits the placeholders
+at its range's edges and coalesces those inside it. A placeholder
+refuses `MEM_COMMIT` (`ERROR_INVALID_ADDRESS`), so a commit replaces one
+with `VirtualAlloc2`, and a decommit releases each allocation back to a
+placeholder with `MEM_PRESERVE_PLACEHOLDER`, one call per allocation.
 [`UnmapViewOfFile2`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile2)
-with `MEM_PRESERVE_PLACEHOLDER` restores the placeholder. A route needs
-placeholder reservations split to granules, and native tests of failed
-replacement.
+with `MEM_PRESERVE_PLACEHOLDER` restores a view's placeholder but takes
+only a whole view from its base, so an unmap whose range cuts a view is
+`InvalidInput` with no effect. Every failed split, coalesce or
+replacement leaves placeholders, so no route here needs Q7. Views fault
+pages in from the file on first touch; nothing is populated or wired.
+`MEM_RELEASE` frees one allocation, view or placeholder, so dropping a
+reservation releases each. Observed on Windows 11 arm64 build 26200:
+splits at 4 KiB, a 4 KiB file offset accepted, an exact-size split
+refused (`ERROR_INVALID_ADDRESS`), and a view past the end of the file
+refused (`ERROR_ACCESS_DENIED`). Pinned by
+`windows_placeholder_reservations_split_commit_and_map`.
 
 ### Link timeouts on worker-only operations
 
@@ -1054,7 +1072,10 @@ on the file sees bytes written through the mapping only after `MemUnmap`
 (probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
 reading and writing before mapping it into a `KernelOnly` reservation.
 It restores anonymous, inaccessible pages on unmap. Fixed replacement can
-remove the old mapping before returning an error. See the
+remove the old mapping before returning an error. A fixed replacement that fails
+with `ENOMEM` on DragonFly may already have removed the old mapping
+(*unverified*: no reproducer at the map-entry limit yet); like any failed
+replacement it is `Uncertain` and poisons the range. See the
 [XNU VM implementation](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_map.c)
 and [FreeBSD VM implementation](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/vm/vm_map.c).
 

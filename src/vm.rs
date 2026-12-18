@@ -226,14 +226,19 @@ pub(crate) enum View {
     /// Readable and writable, for the kernel only: nothing is populated,
     /// since no load from user code can fault.
     Kernel,
-    /// For user code, with this protection: every page is populated
-    /// before the granules change (`MADV_POPULATE_READ`).
+    /// For user code, with this protection: on Linux every page is
+    /// populated before the granules change (`MADV_POPULATE_READ`); on
+    /// kqueue systems every page is wired until unmap (`mlock(2)`); on
+    /// Windows pages come from the file on first touch.
     Cpu(Protection),
 }
 
 impl View {
     /// The pages' protection.
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(dead_code, reason = "only Linux, kqueue systems and Windows map")
+    )]
     pub(crate) const fn protection(self) -> Protection {
         match self {
             Self::Kernel => Protection::ReadWrite,
@@ -650,13 +655,11 @@ impl Drop for Granules {
         // a change still in flight: the memory may still be used. Keep it.
         // A poisoned granule may hold a mapping that is not ours; keep it
         // too, and release the rest.
-        let (granule, count) = (self.granule.bytes(), self.table.get_mut().len());
+        let granule = self.granule.bytes();
         let Some(runs) = releasable(self.table.get_mut()) else { return };
         for (first, run) in runs {
-            // Windows releases a reservation only whole, from its base.
-            if cfg!(windows) && run != count {
-                return;
-            }
+            // A plain Windows reservation (no placeholders) is one
+            // allocation, which `unmap` releases only whole.
             let (Some(offset), Some(len)) = (first.checked_mul(granule), run.checked_mul(granule))
             else {
                 return;

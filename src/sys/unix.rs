@@ -330,9 +330,14 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
 }
 
-/// As for `decommit`, for a range mapped from a file.
+/// As for `decommit`, for a range mapped from a file. A view wired by
+/// [`map_file`] is unwired first; one never wired makes `munlock` fail,
+/// which changes nothing.
 #[cfg(kqueue)]
 pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
+    // SAFETY: the range is the reservation's own; unwiring keeps the
+    // mapping.
+    unsafe { rustix::mm::munlock(range.ptr.as_ptr().cast(), range.len) }.ok();
     // SAFETY: the caller owns the changing range exclusively.
     unsafe { replace_with_reservation(range) }
 }
@@ -466,7 +471,19 @@ pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Maps a regular file into a kernel-only range by fixed replacement.
+/// Maps a regular file into a range by fixed replacement: readable and
+/// writable for a kernel view; for a view user code loads from, with the
+/// view's protection and every page wired (`mlock(2)`), so no load faults
+/// for want of memory. `mlock` reports a shortage at the call
+/// (`RLIMIT_MEMLOCK`, `vm.max_user_wired`, `EPERM` where unprivileged
+/// wiring is off), and the range is reserved again.
+///
+/// # Errors
+///
+/// The system's error, with what it left: a failed replacement leaves the
+/// range unknown (Q7); a refused wiring leaves it reserved, as
+/// [`ErrorKind::LimitReached`] for `ENOMEM` and `EAGAIN`, unless
+/// reserving it again failed too.
 ///
 /// # Safety
 ///
@@ -481,22 +498,34 @@ pub(crate) unsafe fn map_file(
     view: crate::vm::View,
 ) -> Result<u32, (Error, Left)> {
     use rustix::mm::{MapFlags, ProtFlags};
-    if !matches!(view, crate::vm::View::Kernel) {
-        return Err((Error::new(ErrorKind::Unsupported), Left::Reserved));
-    }
+    let access = match view.protection() {
+        crate::buf::Protection::ReadWrite => ProtFlags::READ | ProtFlags::WRITE,
+        crate::buf::Protection::ReadOnly => ProtFlags::READ,
+    };
+    let (target, len) = (range.ptr.as_ptr().cast(), range.len);
     // SAFETY: the caller owns the entire span and no view into it is live.
     unsafe {
-        rustix::mm::mmap(
-            range.ptr.as_ptr().cast(),
-            range.len,
-            ProtFlags::READ | ProtFlags::WRITE,
-            MapFlags::FIXED | MapFlags::SHARED,
-            fd,
-            offset,
-        )
+        rustix::mm::mmap(target, len, access, MapFlags::FIXED | MapFlags::SHARED, fd, offset)
     }
-    .map(|_| 0)
-    .map_err(|errno| (errno.into(), Left::Unknown))
+    .map_err(|errno| (errno.into(), Left::Unknown))?;
+    if matches!(view, crate::vm::View::Kernel) {
+        return Ok(0);
+    }
+    // SAFETY: the mapping just made, which nothing refers to; wiring
+    // faults its pages in and writes no byte.
+    let Err(errno) = (unsafe { rustix::mm::mlock(target, len) }) else { return Ok(0) };
+    let error = if matches!(errno, Errno::NOMEM | Errno::AGAIN) {
+        Error::with_os_code(ErrorKind::LimitReached, errno.raw_os_error())
+    } else {
+        errno.into()
+    };
+    // `mlock` may wire part before it fails; replacing the mapping drops
+    // that wiring with it.
+    // SAFETY: the caller's contract; the file's mapping is ours alone.
+    match unsafe { replace_with_reservation(range) } {
+        Ok(_) => Err((error, Left::Reserved)),
+        Err(_) => Err((error, Left::Unknown)),
+    }
 }
 
 /// The error of a change of mappings that changed nothing: `ENOMEM` as
@@ -632,7 +661,7 @@ pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Err
 ///
 /// [`ErrorKind::InvalidInput`] if it is not, or the system's error from
 /// `fstat`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
     let stat = rustix::fs::fstat(fd)?;
     let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
@@ -643,8 +672,8 @@ pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
     }
 }
 
-/// See the Linux version: nothing is mapped here (planned).
-#[cfg(not(target_os = "linux"))]
+/// See the Linux version: nothing is mapped here.
+#[cfg(not(any(target_os = "linux", kqueue)))]
 pub(crate) const fn reaches(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }

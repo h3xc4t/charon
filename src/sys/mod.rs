@@ -1254,22 +1254,22 @@ pub(crate) enum Request<'a> {
     /// long enough on the caller's word; populated for user code).
     MemMap {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         range: RawRange,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         view: crate::vm::View,

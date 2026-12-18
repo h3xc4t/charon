@@ -402,6 +402,11 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
+    // Views replace placeholders (Windows 10 1803), so a failure leaves
+    // the granules reserved without an opt-in.
+    if matches!(os, Os::Windows) {
+        set = set.union(KindSet::of(&[K::MemMap, K::MemUnmap]));
+    }
     if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
         set = set.union(KindSet::of(&[K::Statx]));
     }
@@ -642,18 +647,19 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         ) => Some(planned(OptInTier::T1)),
         // A file the CPU loads from and stores to, which another mapping
         // may write or a truncation take away, on the caller's word
-        // (`vm::Vouch`, T2): built on Linux, where the pool
-        // maps, planned elsewhere; granules poisoned at the map-count
-        // limit where the reservation cannot be named (Q7: T1, P10), built.
-        // A CPU-visible view wired with `mlock(2)` on the caller's word
-        // (T2), planned.
+        // (`vm::Vouch`, T2): built on Linux and Windows; granules poisoned
+        // at the map-count limit where the reservation cannot be named
+        // (Q7: T1, P10), built. On kqueue systems the vouched view is
+        // wired with `mlock(2)` (T2), built.
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
-            Some(planned(OptInTier::T2))
+            Some(built(OptInTier::T2))
         }
         (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
-        (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux | Os::Windows) => {
+            Some(built(OptInTier::T2))
+        }
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
         // that can wait needs Q11 (T1, P8).
