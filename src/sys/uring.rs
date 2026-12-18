@@ -1347,6 +1347,7 @@ impl<'env> Driver<'env> {
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
+            | Request::SerialControl { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
@@ -2299,6 +2300,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::Timeout { .. } => true,
         // `io_openat_force_async`: creating or truncating forces a worker.
         Request::OpenAt { disposition, .. } => !disposition.modifies(),
@@ -2419,6 +2421,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::PipeDisconnect
         | K::LockFile
         | K::UnlockFile
+        | K::SerialControl
         | K::SetOption => None,
     }
 }
@@ -2585,6 +2588,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
@@ -2692,6 +2696,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
+        | Request::SerialControl { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }

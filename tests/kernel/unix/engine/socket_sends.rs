@@ -84,6 +84,7 @@ fn sockets_send_and_receive() {
                 | Done::PipeDisconnect
                 | Done::LockFile
                 | Done::UnlockFile
+                | Done::SerialControl
                 | Done::ResolveDns { .. }
                 | Done::Readv(_)
                 | Done::Writev(_)

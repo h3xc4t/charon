@@ -216,7 +216,12 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
                 Os::Other => set,
             };
-            if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
+            // `RawFcntl` and terminal controls that cannot wait.
+            if os.is_unix() {
+                set.union(KindSet::of(&[K::RawFcntl, K::SerialControl]))
+            } else {
+                set
+            }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,

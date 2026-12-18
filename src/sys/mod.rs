@@ -891,6 +891,14 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         range: crate::op::LockRange,
     },
+    SerialControl {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(unix),
+            expect(dead_code, reason = "Windows communication ports are not routed yet")
+        )]
+        control: crate::op::SerialControl,
+    },
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
@@ -1407,6 +1415,7 @@ impl<'a> Request<'a> {
             | Self::PipeDisconnect { .. }
             | Self::LockFile { .. }
             | Self::UnlockFile { .. }
+            | Self::SerialControl { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -1493,6 +1502,7 @@ impl<'a> Request<'a> {
             Self::PipeDisconnect { .. } => SyscallOpKind::PipeDisconnect,
             Self::LockFile { .. } => SyscallOpKind::LockFile,
             Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
+            Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,

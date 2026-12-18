@@ -77,6 +77,7 @@ impl Inline {
             // waiting; a waiting lock belongs to the completion port.
             Request::LockFile { wait, .. } => cfg!(unix) && matches!(wait, LockWait::Fail),
             Request::UnlockFile { .. } => true,
+            Request::SerialControl { .. } => cfg!(unix),
             Request::PipeDisconnect { .. } => cfg!(windows),
             Request::PipeConnect { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
@@ -357,6 +358,14 @@ impl Driver for Inline {
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
+            #[cfg(unix)]
+            Request::SerialControl { target, control } => {
+                let (result, moved) = sys::unix::serial_control(target.descriptor, control);
+                self.ready.push_back(Event { moved, ..Event::new(cookie, result) });
+                return Start::Accepted;
+            }
+            #[cfg(not(unix))]
+            Request::SerialControl { .. } => return Start::Declined,
             Request::LockFile { .. } | Request::PipeConnect { .. } => return Start::Declined,
             #[cfg(unix)]
             Request::PipeDisconnect { .. } => return Start::Declined,
