@@ -12,11 +12,12 @@ pub(super) enum Record {
     /// A receive-coalescing segment size.
     Segment(NonZeroU16),
     /// A software receive time since the Unix epoch.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux decodes receive timestamps")
-    )]
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows decodes no receive timestamps"))]
     Timestamp(Duration),
+    /// The received IPv4 TTL or IPv6 hop limit.
+    HopLimit(u8),
+    /// The received IPv4 TOS byte or IPv6 traffic class.
+    TrafficClass(u8),
     /// A well-formed record of another kind.
     Other,
 }
@@ -41,9 +42,17 @@ pub(super) fn segment(data: &[u8]) -> Option<Record> {
     Some(Record::Segment(NonZeroU16::new(u16::try_from(raw).ok()?)?))
 }
 
-/// The control result, the datagram boundaries and the first complete
-/// receive timestamp of one receive.
-pub(super) type Decoded = (ReceivedControl, ReceivedSegments, Option<Duration>);
+/// The first complete record of each per-datagram value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Values {
+    pub(super) timestamp: Option<Duration>,
+    pub(super) hop_limit: Option<u8>,
+    pub(super) traffic_class: Option<u8>,
+}
+
+/// The control result, the datagram boundaries and the per-datagram values
+/// of one receive.
+pub(super) type Decoded = (ReceivedControl, ReceivedSegments, Values);
 
 /// Walks the returned records. Packet info is the first complete record;
 /// segments stay [`ReceivedSegments::Single`] only when the control data
@@ -58,7 +67,7 @@ pub(super) fn decode(
 ) -> Decoded {
     let mut packet = None;
     let mut segment = None;
-    let mut timestamp = None;
+    let mut values = Values::default();
     let lost = if coalesces { ReceivedSegments::Unknown } else { ReceivedSegments::Single };
     while !bytes.is_empty() {
         let Some((next, found)) = record(bytes) else {
@@ -67,12 +76,16 @@ pub(super) fn decode(
             } else {
                 ReceivedControl::Malformed
             };
-            return (control, segment.map_or(lost, ReceivedSegments::Coalesced), timestamp);
+            return (control, segment.map_or(lost, ReceivedSegments::Coalesced), values);
         };
         match found {
             Record::PacketInfo(info) => packet = packet.or(Some(info)),
             Record::Segment(size) => segment = segment.or(Some(size)),
-            Record::Timestamp(time) => timestamp = timestamp.or(Some(time)),
+            Record::Timestamp(time) => values.timestamp = values.timestamp.or(Some(time)),
+            Record::HopLimit(hops) => values.hop_limit = values.hop_limit.or(Some(hops)),
+            Record::TrafficClass(class) => {
+                values.traffic_class = values.traffic_class.or(Some(class));
+            }
             Record::Other => {}
         }
         // The kernel may omit padding on the final complete record.
@@ -87,7 +100,19 @@ pub(super) fn decode(
     } else {
         ReceivedControl::Complete(packet)
     };
-    (control, segments, timestamp)
+    (control, segments, values)
+}
+
+/// Decodes a one-byte value carried as a native-endian 32-bit integer
+/// (Linux `IP_TTL`, IPv6 hop limit and traffic class, every Winsock
+/// record) or as one byte (BSD `IP_RECVTTL` and `IP_RECVTOS`, Linux
+/// `IP_TOS`). A value above 255 is malformed.
+pub(super) fn byte_value(data: &[u8]) -> Option<u8> {
+    match *data {
+        [byte] => Some(byte),
+        [a, b, c, d] => u8::try_from(u32::from_ne_bytes([a, b, c, d])).ok(),
+        _ => None,
+    }
 }
 
 #[cfg(kani)]

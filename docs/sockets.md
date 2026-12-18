@@ -87,8 +87,10 @@ report the destination only. Native NetBSD 11.1 and OpenBSD 8.0 snapshot
 runs pass the datagram message tests. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
-control buffer holds one packet-info record, on Linux and Windows one
-segment-size record, and on Linux one receive timestamp. Other controls may fill it and cause truncation.
+control buffer holds one packet-info record, one hop-limit and one
+traffic-class record, on Linux and Windows one segment-size record, and
+on Unix one receive timestamp. Other controls may fill it and cause
+truncation.
 The engine rejects Unix datagram sockets before reading, so it cannot
 install queued descriptor rights.
 
@@ -97,24 +99,32 @@ With receive coalescing enabled (`SocketFlags::UDP_GRO` or
 on Windows), one completion can carry several datagrams of one flow.
 `ReceivedMessage::segments` reports `Single`, `Coalesced(size)` from the
 `UDP_GRO` or `UDP_COALESCED_INFO` record, or `Unknown` when truncated or
-malformed control data may have dropped that record. Linux and Windows
-always supply the control buffer, whatever `ReceiveControl` says, so the
-size is not lost. `ReceivedMessage::datagrams` splits the received bytes
+malformed control data may have dropped that record. Every receive
+supplies the control buffer, whatever `ReceiveControl` says, so the size
+is not lost. `ReceivedMessage::datagrams` splits the received bytes
 into datagram ranges, including one empty range for an empty datagram.
 A coalesced receive larger than the buffers sets `payload_truncated`: the
 last range is cut short and later datagrams are discarded, as one
 terminal outcome. Size the buffers for the coalescing limit to avoid it.
 Other systems never coalesce and report `Single`.
 
-On Linux, a socket created with `LinuxFlags::RX_TIMESTAMP` (or with
-`SO_TIMESTAMPNS` set by the caller) carries the kernel's software
-receive time in `ReceivedMessage::timestamp`, as time since the Unix
-epoch on `CLOCK_REALTIME`. The record is decoded whatever
-`ReceiveControl` says. A truncated record leaves it `None`; a time
-before the epoch or a nanosecond field of a second or more makes the
-control `Malformed`. Other systems report `None`. Hardware and transmit
-timestamps (`SO_TIMESTAMPING`, read from the error queue), BSD
-`SO_TIMESTAMP` and Windows `SIO_TIMESTAMPING` are planned.
+Three setup flags add per-datagram values to `ReceivedMessage`, decoded
+whatever `ReceiveControl` says:
+
+| Flag | Field | Linux | FreeBSD, macOS | NetBSD, OpenBSD | Windows |
+|---|---|---|---|---|---|
+| `SocketFlags::RX_TIMESTAMP` | `timestamp` | `SO_TIMESTAMPNS`, nanoseconds | `SO_TIMESTAMP`, microseconds | same as FreeBSD | `Unsupported` |
+| `SocketFlags::RECV_HOP_LIMIT` | `hop_limit` | `IP_RECVTTL`, `IPV6_RECVHOPLIMIT` | same | same | `IP_HOPLIMIT`, `IPV6_HOPLIMIT` |
+| `SocketFlags::RECV_TRAFFIC_CLASS` | `traffic_class` | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only; IPv4 is `Unsupported` | `IP_RECVTOS`, `IPV6_RECVTCLASS` |
+
+The timestamp is the kernel's software receive time since the Unix epoch
+on the realtime clock. A caller that sets the native option itself gets
+the same field. A truncated record leaves its field `None`. A time before
+the epoch, a fraction of a second or more, or a hop limit or traffic
+class above 255 makes the control `Malformed`. Windows receive
+timestamps (`SIO_TIMESTAMPING`) are planned; see
+[quirks](quirks.md#socket-families-and-privileges). Hardware and transmit
+timestamps (`SO_TIMESTAMPING`, read from the error queue) are planned.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can

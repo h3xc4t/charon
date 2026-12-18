@@ -196,6 +196,22 @@ bitflags! {
         /// Enable UDP receive coalescing (`UDP_GRO` on Linux,
         /// `UDP_RECV_MAX_COALESCED_SIZE` on Windows; `Unsupported` on BSD/Apple).
         const UDP_GRO = 1 << 4;
+        /// Report each received datagram's IPv4 TTL or IPv6 hop limit in
+        /// [`ReceivedMessage::hop_limit`](crate::net::ReceivedMessage::hop_limit)
+        /// (`IP_RECVTTL` / `IPV6_RECVHOPLIMIT`; Winsock `IP_HOPLIMIT` /
+        /// `IPV6_HOPLIMIT`).
+        const RECV_HOP_LIMIT = 1 << 5;
+        /// Report each received datagram's IPv4 TOS byte or IPv6 traffic
+        /// class in
+        /// [`ReceivedMessage::traffic_class`](crate::net::ReceivedMessage::traffic_class)
+        /// (`IP_RECVTOS` / `IPV6_RECVTCLASS`). IPv4 is `Unsupported` on
+        /// NetBSD, OpenBSD and `DragonFly`, which report no TOS.
+        const RECV_TRAFFIC_CLASS = 1 << 6;
+        /// Report each received datagram's software receive time in
+        /// [`ReceivedMessage::timestamp`](crate::net::ReceivedMessage::timestamp)
+        /// (`SO_TIMESTAMPNS` on Linux, `SO_TIMESTAMP` on BSD/Apple;
+        /// `Unsupported` on Windows).
+        const RX_TIMESTAMP = 1 << 7;
     }
 }
 
@@ -1107,10 +1123,6 @@ pub mod linux {
             /// Use linear retransmission timeouts on thin streams
             /// (`TCP_THIN_LINEAR_TIMEOUTS`).
             const THIN_LINEAR_TIMEOUTS = 1 << 1;
-            /// Report each received datagram's software receive time
-            /// (`SO_TIMESTAMPNS`) in
-            /// [`ReceivedMessage::timestamp`](crate::net::ReceivedMessage::timestamp).
-            const RX_TIMESTAMP = 1 << 2;
         }
     }
 
@@ -2389,8 +2401,74 @@ mod os {
             apply_fastopen(fd, false)?;
         }
         apply_multicast(fd, common)?;
+        apply_receive_records(fd, common.flags)?;
         apply_udp_gso_gro(fd, common.udp_gso_size, common.flags.contains(SocketFlags::UDP_GRO))
     }
+
+    /// Enables the per-datagram receive records that `flags` names.
+    #[cfg(any(target_os = "linux", kqueue))]
+    fn apply_receive_records(fd: BorrowedFd<'_>, flags: SocketFlags) -> Result<(), Error> {
+        let hop = flags.contains(SocketFlags::RECV_HOP_LIMIT);
+        let class = flags.contains(SocketFlags::RECV_TRAFFIC_CLASS);
+        // Resolve every option name before the first one is set.
+        let ip = if hop || class {
+            let (level, ttl, tos) = match socket_ip_family(fd)? {
+                IpFamily::V4 => (libc::IPPROTO_IP, RECV_TTL, RECV_TOS),
+                IpFamily::V6 => (libc::IPPROTO_IPV6, RECV_HOP_LIMIT, Some(libc::IPV6_RECVTCLASS)),
+            };
+            let tos =
+                if class { tos.ok_or(Error::new(ErrorKind::Unsupported)).map(Some)? } else { None };
+            Some((level, hop.then_some(ttl), tos))
+        } else {
+            None
+        };
+        if flags.contains(SocketFlags::RX_TIMESTAMP) {
+            let option = core::cfg_select! {
+                target_os = "linux" => libc::SO_TIMESTAMPNS,
+                _ => libc::SO_TIMESTAMP,
+            };
+            setsockopt_cint(fd, libc::SOL_SOCKET, option, 1)?;
+        }
+        let Some((level, ttl, tos)) = ip else { return Ok(()) };
+        for option in [ttl, tos].into_iter().flatten() {
+            setsockopt_cint(fd, level, option, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Per-datagram receive records need a system with typed decoding.
+    #[cfg(not(any(target_os = "linux", kqueue)))]
+    fn apply_receive_records(fd: BorrowedFd<'_>, flags: SocketFlags) -> Result<(), Error> {
+        let records = SocketFlags::RECV_HOP_LIMIT
+            | SocketFlags::RECV_TRAFFIC_CLASS
+            | SocketFlags::RX_TIMESTAMP;
+        let _ = fd;
+        if flags.intersects(records) { Err(Error::new(ErrorKind::Unsupported)) } else { Ok(()) }
+    }
+
+    /// `IP_RECVTTL`; libc lacks it for NetBSD (23) and OpenBSD (31, both
+    /// `netinet/in.h`).
+    #[cfg(any(target_os = "linux", kqueue))]
+    const RECV_TTL: libc::c_int = core::cfg_select! {
+        target_os = "netbsd" => 23,
+        target_os = "openbsd" => 31,
+        _ => libc::IP_RECVTTL,
+    };
+    /// RFC 3542's `IPV6_RECVHOPLIMIT`; libc lacks it for NetBSD and
+    /// OpenBSD (37, `netinet6/in6.h`).
+    #[cfg(any(target_os = "linux", kqueue))]
+    const RECV_HOP_LIMIT: libc::c_int = core::cfg_select! {
+        any(target_os = "netbsd", target_os = "openbsd") => 37,
+        _ => libc::IPV6_RECVHOPLIMIT,
+    };
+    /// `IP_RECVTOS`, where the system reports the IPv4 TOS byte.
+    #[cfg(any(target_os = "linux", kqueue))]
+    const RECV_TOS: Option<libc::c_int> = core::cfg_select! {
+        any(target_os = "linux", target_os = "freebsd", target_vendor = "apple") => {
+            Some(libc::IP_RECVTOS)
+        }
+        _ => None,
+    };
 
     fn apply_multicast(fd: BorrowedFd<'_>, common: &CommonSocketSetup) -> Result<(), Error> {
         if let Some(loop_v4) = common.multicast_loop_v4 {
@@ -2819,9 +2897,6 @@ mod os {
         }
         if opts.flags.contains(super::linux::LinuxFlags::PREFER_BUSY_POLL) {
             setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_PREFER_BUSY_POLL, 1)?;
-        }
-        if opts.flags.contains(super::linux::LinuxFlags::RX_TIMESTAMP) {
-            setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1)?;
         }
         if let Some(budget) = opts.busy_poll_budget {
             let val =
@@ -3305,6 +3380,41 @@ mod os {
                 W::UDP_RECV_MAX_COALESCED_SIZE,
                 &u32::from(u16::MAX),
             )?;
+        }
+        apply_receive_records(fd, common.flags)
+    }
+
+    /// Enables the per-datagram receive records that `flags` names. Winsock
+    /// receive timestamps need `SIO_TIMESTAMPING`, which is not wired.
+    fn apply_receive_records(fd: BorrowedHandle<'_>, flags: SocketFlags) -> Result<(), Error> {
+        if flags.contains(SocketFlags::RX_TIMESTAMP) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let hop = flags.contains(SocketFlags::RECV_HOP_LIMIT);
+        let class = flags.contains(SocketFlags::RECV_TRAFFIC_CLASS);
+        if !(hop || class) {
+            return Ok(());
+        }
+        // Only UDP sockets carry these records.
+        let domain = crate::sys::windows::message::udp_domain(fd)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
+        let v4 = domain == crate::op::SocketDomain::Ipv4;
+        let sock = socket_of(fd);
+        if hop {
+            let (level, option) = if v4 {
+                (W::IPPROTO_IP, W::IP_HOPLIMIT)
+            } else {
+                (W::IPPROTO_IPV6, W::IPV6_HOPLIMIT)
+            };
+            setsockopt_val(sock, level, option, &1_i32)?;
+        }
+        if class {
+            let (level, option) = if v4 {
+                (W::IPPROTO_IP, W::IP_RECVTOS)
+            } else {
+                (W::IPPROTO_IPV6, W::IPV6_RECVTCLASS)
+            };
+            setsockopt_val(sock, level, option, &1_i32)?;
         }
         Ok(())
     }

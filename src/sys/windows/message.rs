@@ -7,10 +7,11 @@ use core::ptr::{self, NonNull};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, CMSGHDR, IN_PKTINFO, IN6_PKTINFO, IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6,
-    IPPROTO_UDP, IPV6_PKTINFO, LPFN_WSARECVMSG, LPFN_WSASENDMSG, MSG_CTRUNC, MSG_TRUNC, SOCK_DGRAM,
-    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, UDP_COALESCED_INFO, UDP_SEND_MSG_SIZE,
-    WSA_IO_PENDING, WSABUF, WSAGetLastError, WSAID_WSARECVMSG, WSAID_WSASENDMSG, WSAMSG,
+    AF_INET, AF_INET6, CMSGHDR, IN_PKTINFO, IN6_PKTINFO, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IP,
+    IPPROTO_IPV6, IPPROTO_UDP, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS, LPFN_WSARECVMSG,
+    LPFN_WSASENDMSG, MSG_CTRUNC, MSG_TRUNC, SOCK_DGRAM, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
+    UDP_COALESCED_INFO, UDP_SEND_MSG_SIZE, WSA_IO_PENDING, WSABUF, WSAGetLastError,
+    WSAID_WSARECVMSG, WSAID_WSASENDMSG, WSAMSG,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -20,7 +21,7 @@ use crate::net::{
     SendPacketInfo, SendSegmentation,
 };
 use crate::op::{MAX_IOV, SocketDomain};
-use crate::sys::control::Record;
+use crate::sys::control::{Record, Values};
 use crate::sys::{RawBufs, RecvMsg, SendMsg};
 
 const HEADER: usize = size_of::<CMSGHDR>();
@@ -35,10 +36,12 @@ const V6_SPACE: usize = V6_LEN.next_multiple_of(ALIGN);
 /// segment size.
 const SEGMENT_LEN: usize = HEADER + size_of::<u32>();
 const SEGMENT_SPACE: usize = SEGMENT_LEN.next_multiple_of(ALIGN);
-/// Packet info and the segment size: every receive supplies it, so the
-/// segment size of a coalesced receive is never lost. A send writes the
-/// same two records.
-const CONTROL_SPACE: usize = V6_SPACE + SEGMENT_SPACE;
+/// Hop limit and traffic class records carry an `INT`.
+const VALUE_SPACE: usize = (HEADER + size_of::<i32>()).next_multiple_of(ALIGN);
+/// Packet info, the segment size, the hop limit and the traffic class:
+/// every receive supplies it, so the segment size of a coalesced receive
+/// is never lost. A send writes the first two records.
+const CONTROL_SPACE: usize = V6_SPACE + SEGMENT_SPACE + 2 * VALUE_SPACE;
 const LEVEL: usize = offset_of!(CMSGHDR, cmsg_level);
 const KIND: usize = offset_of!(CMSGHDR, cmsg_type);
 const I32_BYTES: usize = size_of::<i32>();
@@ -97,18 +100,17 @@ impl Control {
         space
     }
 
-    fn received(&self, reported: u32, truncated: bool) -> (ReceivedControl, ReceivedSegments) {
+    fn received(&self, reported: u32, truncated: bool) -> crate::sys::control::Decoded {
         let reported = crate::num::usize_from(reported);
         if reported > CONTROL_SPACE && !truncated {
-            return (ReceivedControl::Malformed, ReceivedSegments::Unknown);
+            return (ReceivedControl::Malformed, ReceivedSegments::Unknown, Values::default());
         }
-        let (control, segments, _) = crate::sys::control::decode(
+        crate::sys::control::decode(
             self.bytes.get(..reported).unwrap_or(&self.bytes),
             truncated,
             true,
             record,
-        );
-        (control, segments)
+        )
     }
 }
 
@@ -129,6 +131,12 @@ fn record(bytes: &[u8]) -> Option<(usize, Record)> {
         (IPPROTO_IPV6, IPV6_PKTINFO) => Record::PacketInfo(packet_info::<16>(data)?),
         (IPPROTO_UDP, kind) if kind.cast_unsigned() == UDP_COALESCED_INFO => {
             crate::sys::control::segment(data)?
+        }
+        (IPPROTO_IP, IP_TTL) | (IPPROTO_IPV6, IPV6_HOPLIMIT) => {
+            Record::HopLimit(crate::sys::control::byte_value(data)?)
+        }
+        (IPPROTO_IP, IP_TOS) | (IPPROTO_IPV6, IPV6_TCLASS) => {
+            Record::TrafficClass(crate::sys::control::byte_value(data)?)
         }
         _ => Record::Other,
     };
@@ -327,7 +335,8 @@ impl Room {
         {
             return Err(Error::from_win32(error));
         }
-        let (decoded, segments) = self.control.received(self.header.Control.len, control_truncated);
+        let (decoded, segments, values) =
+            self.control.received(self.header.Control.len, control_truncated);
         let control = if self.wants_control { decoded } else { ReceivedControl::NotRequested };
         Ok((
             bytes.min(self.receive_capacity),
@@ -336,7 +345,9 @@ impl Room {
                 payload_truncated,
                 control,
                 segments,
-                timestamp: None,
+                timestamp: values.timestamp,
+                hop_limit: values.hop_limit,
+                traffic_class: values.traffic_class,
             },
         ))
     }

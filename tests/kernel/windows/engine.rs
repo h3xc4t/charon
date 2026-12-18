@@ -772,14 +772,26 @@ fn iocp_receives_udp_packet_info_and_truncated_payload() {
 #[test]
 fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
     use crate::net::{ReceiveControl, ReceivedControl, ReceivedSegments};
-    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTOS, IP_RECVTTL, IPPROTO_IP};
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_ORIGINAL_ARRIVAL_IF, IP_PKTINFO, IP_RECVDSTADDR, IP_RECVECN, IP_RECVIF, IP_RECVTOS,
+        IP_RECVTTL, IPPROTO_IP,
+    };
     each(&POLLERS, |engine| {
         let ip = LOOPBACKS[0];
         let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_PKTINFO);
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTTL);
-        // The buffer fits packet info and a segment size, so TTL alone fits beside.
-        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTOS);
+        // The buffer fits packet info, a segment size, a hop limit and a
+        // traffic class; loopback adds four more records beside them.
+        for option in [
+            IP_PKTINFO,
+            IP_RECVTTL,
+            IP_RECVTOS,
+            IP_RECVECN,
+            IP_RECVIF,
+            IP_RECVDSTADDR,
+            IP_ORIGINAL_ARRIVAL_IF,
+        ] {
+            set_udp_receive_option(&socket, IPPROTO_IP, option);
+        }
         let target = socket.local_addr().expect("receiver address");
         let id = engine.register(socket).expect("register").id();
         let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
@@ -815,6 +827,61 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             }
         }
     });
+}
+
+#[expect(unsafe_code, reason = "borrow a live test socket as the handle options take")]
+fn apply_udp_setup(
+    socket: &std::net::UdpSocket,
+    setup: &crate::options::SocketSetup<'_>,
+) -> Result<(), Error> {
+    use std::os::windows::io::{AsRawSocket as _, BorrowedHandle};
+
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Winsock socket value");
+    // SAFETY: the socket stays open through this call; a Winsock socket
+    // value is a kernel handle.
+    let handle = unsafe { BorrowedHandle::borrow_raw(core::ptr::without_provenance_mut(raw)) };
+    crate::options::apply_socket(handle, setup)
+}
+
+/// `SocketFlags::RECV_HOP_LIMIT` and `RECV_TRAFFIC_CLASS` report each
+/// datagram's hop limit and traffic class whatever `ReceiveControl` says.
+/// Winsock refuses to set a TOS byte, so loopback reports 0.
+/// `RX_TIMESTAMP` is refused before any option is set.
+#[test]
+fn iocp_reports_hop_limit_and_traffic_class_when_enabled() {
+    use crate::net::{ReceiveControl, ReceivedControl};
+    use crate::options::{SocketFlags, SocketSetup};
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            let mut setup = SocketSetup::default();
+            setup.common.flags = SocketFlags::RX_TIMESTAMP;
+            let refused = apply_udp_setup(&socket, &setup).expect_err("no Winsock timestamps");
+            assert_eq!(refused.kind(), ErrorKind::Unsupported);
+            setup.common.flags = SocketFlags::RECV_HOP_LIMIT | SocketFlags::RECV_TRAFFIC_CLASS;
+            apply_udp_setup(&socket, &setup).expect("receive records");
+            let target = socket.local_addr().expect("receiver address");
+            let id = engine.register(socket).expect("register").id();
+            let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            assert_eq!(sender.send_to(b"obol", target).expect("send"), 4);
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            let Done::RecvMsg { message: Some(message), .. } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(message.control, ReceivedControl::NotRequested);
+            assert_eq!(message.hop_limit, Some(128), "{ip}");
+            assert_eq!(message.traffic_class, Some(0), "{ip}");
+            assert_eq!(message.timestamp, None);
+        });
+    }
 }
 
 #[test]

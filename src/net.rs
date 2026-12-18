@@ -143,7 +143,9 @@ pub enum SendSegmentation {
 /// Which control data a UDP message receive requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceiveControl {
-    /// Receive the payload and source address without a control buffer.
+    /// Receive the payload and source address and report no packet info.
+    /// The control buffer is still supplied, for the segment size and the
+    /// per-datagram values.
     Ignore,
     /// Collect packet information. Enable `IP_PKTINFO` (`IP_RECVDSTADDR` on
     /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on
@@ -185,10 +187,20 @@ pub struct ReceivedMessage {
     /// How the payload divides into datagrams.
     pub segments: ReceivedSegments,
     /// The kernel's software receive time, as time since the Unix epoch on
-    /// `CLOCK_REALTIME`, when the socket enabled
-    /// `options::linux::LinuxFlags::RX_TIMESTAMP`
-    /// and the `SCM_TIMESTAMPNS` record arrived complete. `None` elsewhere.
+    /// the realtime clock, when the socket enabled
+    /// [`SocketFlags::RX_TIMESTAMP`](crate::options::SocketFlags::RX_TIMESTAMP)
+    /// and the record arrived complete. Microsecond resolution outside
+    /// Linux. `None` on Windows.
     pub timestamp: Option<core::time::Duration>,
+    /// The datagram's IPv4 TTL or IPv6 hop limit, when the socket enabled
+    /// [`SocketFlags::RECV_HOP_LIMIT`](crate::options::SocketFlags::RECV_HOP_LIMIT)
+    /// and the record arrived complete.
+    pub hop_limit: Option<u8>,
+    /// The datagram's IPv4 TOS byte or IPv6 traffic class (DSCP and ECN
+    /// bits), when the socket enabled
+    /// [`SocketFlags::RECV_TRAFFIC_CLASS`](crate::options::SocketFlags::RECV_TRAFFIC_CLASS)
+    /// and the record arrived complete.
+    pub traffic_class: Option<u8>,
 }
 
 impl ReceivedMessage {

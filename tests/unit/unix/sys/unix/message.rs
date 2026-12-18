@@ -65,11 +65,11 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
     let coalesced = ReceivedSegments::Coalesced(NonZeroU16::new(1200).expect("nonzero"));
     assert_eq!(
         decode_control(&storage[..len], false),
-        (ReceivedControl::Complete(None), coalesced, None)
+        (ReceivedControl::Complete(None), coalesced, Values::default())
     );
     assert_eq!(
         decode_control(&storage[..len], true),
-        (ReceivedControl::Truncated(None), coalesced, None)
+        (ReceivedControl::Truncated(None), coalesced, Values::default())
     );
     // No record: one datagram, unless truncation could have dropped it.
     assert_eq!(decode_control(&[], false).1, ReceivedSegments::Single);
@@ -79,50 +79,94 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
         storage[HEADER..len].copy_from_slice(&raw.to_ne_bytes());
         assert_eq!(
             decode_control(&storage[..len], false),
-            (ReceivedControl::Malformed, ReceivedSegments::Unknown, None)
+            (ReceivedControl::Malformed, ReceivedSegments::Unknown, Values::default())
         );
     }
     set_header(&mut storage, len_u32 - 2, libc::SOL_UDP, libc::UDP_GRO);
     assert_eq!(decode_control(&storage[..len - 2], false).1, ReceivedSegments::Unknown);
 }
 
-#[cfg(target_os = "linux")]
-fn timespec_record(storage: &mut [u8], seconds: libc::time_t, nanos: libc::c_long) -> usize {
-    let len = HEADER.checked_add(size_of::<libc::timespec>()).expect("record length");
+#[allow(
+    clippy::useless_conversion,
+    reason = "time_t and the fraction field are i64 on some targets only"
+)]
+fn stamp_record(storage: &mut [u8], seconds: i64, fraction: i64) -> usize {
+    let len = HEADER.checked_add(size_of::<Stamp>()).expect("record length");
     set_header(
         storage,
         u32::try_from(len).expect("record length"),
         libc::SOL_SOCKET,
-        libc::SCM_TIMESTAMPNS,
+        TIMESTAMP_KIND,
     );
-    // SAFETY: timespec contains only integer fields.
-    let mut time: libc::timespec = unsafe { core::mem::zeroed() };
-    time.tv_sec = seconds;
-    time.tv_nsec = nanos;
-    // SAFETY: `time` is a fully initialized timespec, read as its bytes.
-    let bytes = unsafe {
-        core::slice::from_raw_parts((&raw const time).cast::<u8>(), size_of::<libc::timespec>())
-    };
+    let mut time = EMPTY_STAMP;
+    time.tv_sec = seconds.try_into().expect("seconds fit time_t");
+    #[cfg(target_os = "linux")]
+    {
+        time.tv_nsec = fraction.try_into().expect("fraction fits");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        time.tv_usec = fraction.try_into().expect("fraction fits");
+    }
+    // SAFETY: `time` is a fully initialized integer structure, read as its bytes.
+    let bytes =
+        unsafe { core::slice::from_raw_parts((&raw const time).cast::<u8>(), size_of::<Stamp>()) };
     storage[HEADER..len].copy_from_slice(bytes);
     len
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn receive_timestamp_is_decoded_and_bad_times_are_malformed() {
     let mut storage = [0_u8; CONTROL_BYTES];
-    let len = timespec_record(&mut storage, 5, 7);
+    let len = stamp_record(&mut storage, 5, 7);
+    let values = Values {
+        timestamp: Some(core::time::Duration::new(5, 7 * FRACTION_NANOS)),
+        ..Values::default()
+    };
     assert_eq!(
         decode_control(&storage[..len], false),
-        (
-            ReceivedControl::Complete(None),
-            ReceivedSegments::Single,
-            Some(core::time::Duration::new(5, 7))
-        )
+        (ReceivedControl::Complete(None), ReceivedSegments::Single, values)
     );
-    for (seconds, nanos) in [(5, 1_000_000_000), (-1, 0), (0, -1)] {
-        let len = timespec_record(&mut storage, seconds, nanos);
+    let second = i64::from(1_000_000_000 / FRACTION_NANOS);
+    for (seconds, fraction) in [(5, second), (-1, 0), (0, -1)] {
+        let len = stamp_record(&mut storage, seconds, fraction);
         assert_eq!(decode_control(&storage[..len], false).0, ReceivedControl::Malformed);
+    }
+}
+
+/// Writes one record at `at` and returns the next aligned offset.
+fn push_record(storage: &mut [u8], at: usize, level: i32, kind: i32, data: &[u8]) -> usize {
+    let len = HEADER.checked_add(data.len()).expect("record length");
+    let end = at.checked_add(len).expect("record end");
+    set_header(&mut storage[at..], u32::try_from(len).expect("record length"), level, kind);
+    storage[at.checked_add(HEADER).expect("data start")..end].copy_from_slice(data);
+    at.checked_add(len.next_multiple_of(CONTROL_ALIGN)).expect("next record")
+}
+
+#[test]
+fn hop_limit_and_traffic_class_take_the_first_complete_record() {
+    let mut storage = [0_u8; CONTROL_BYTES];
+    // A one-byte BSD TTL, then a later IPv6 hop limit that is ignored.
+    let mut end = push_record(&mut storage, 0, libc::IPPROTO_IP, TTL_KIND, &[64]);
+    end = push_record(&mut storage, end, libc::IPPROTO_IPV6, HOP_LIMIT_KIND, &9_i32.to_ne_bytes());
+    end = push_record(
+        &mut storage,
+        end,
+        libc::IPPROTO_IPV6,
+        libc::IPV6_TCLASS,
+        &46_i32.to_ne_bytes(),
+    );
+    let (control, _, values) = decode_control(&storage[..end], false);
+    assert_eq!(control, ReceivedControl::Complete(None));
+    assert_eq!((values.hop_limit, values.traffic_class), (Some(64), Some(46)));
+    if let Some(tos) = TOS_KIND {
+        let end = push_record(&mut storage, 0, libc::IPPROTO_IP, tos, &[0x2e]);
+        assert_eq!(decode_control(&storage[..end], false).2.traffic_class, Some(0x2e));
+    }
+    // An `int` above 255 and a two-byte value are malformed.
+    for data in [&256_i32.to_ne_bytes()[..], &[1, 2][..]] {
+        let end = push_record(&mut storage, 0, libc::IPPROTO_IPV6, HOP_LIMIT_KIND, data);
+        assert_eq!(decode_control(&storage[..end], false).0, ReceivedControl::Malformed);
     }
 }
 

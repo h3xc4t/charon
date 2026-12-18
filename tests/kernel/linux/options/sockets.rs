@@ -181,7 +181,7 @@ fn applies_unix_and_linux_tier_options() {
 fn applies_receive_timestamps() {
     let fd = udp_v4();
     let mut setup = SocketSetup::default();
-    setup.linux.flags = linux::LinuxFlags::RX_TIMESTAMP;
+    setup.common.flags = SocketFlags::RX_TIMESTAMP;
     apply_socket(fd.as_fd(), &setup).expect("receive timestamps");
     let mut on: libc::c_int = 0;
     let mut len = libc::socklen_t::try_from(size_of_val(&on)).expect("option length");

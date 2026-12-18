@@ -13,7 +13,7 @@ use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
 };
-use crate::sys::control::Record;
+use crate::sys::control::{Record, Values};
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 use crate::{
@@ -344,17 +344,16 @@ const SEGMENT_LEN: u32 = if COALESCES { 4 } else { 0 };
 const PACKET_INFO_SPACE: u32 = unsafe { libc::CMSG_SPACE(IPV6_LEN) };
 // SAFETY: the ABI's space for one segment-size record, on Linux only.
 const SEGMENT_SPACE: u32 = if COALESCES { unsafe { libc::CMSG_SPACE(SEGMENT_LEN) } } else { 0 };
-/// The software receive timestamp record carries a `timespec`: 16 bytes,
-/// or 8 with a 32-bit `time_t`.
-#[cfg(target_os = "linux")]
+/// The software receive timestamp record carries a `timespec` on Linux and
+/// a `timeval` elsewhere: 16 bytes, or 8 or 12 with a 32-bit `time_t`.
 const TIMESTAMP_LEN: u32 = 16;
-// SAFETY: the ABI's space for one timestamp record, on Linux only.
-const TIMESTAMP_SPACE: u32 = core::cfg_select! {
-    target_os = "linux" => unsafe { libc::CMSG_SPACE(TIMESTAMP_LEN) },
-    _ => 0,
-};
+// SAFETY: the ABI's space for one timestamp record.
+const TIMESTAMP_SPACE: u32 = unsafe { libc::CMSG_SPACE(TIMESTAMP_LEN) };
+/// Hop limit and traffic class records carry an `int` or one byte.
+// SAFETY: the ABI's space for one 32-bit record.
+const VALUE_SPACE: u32 = unsafe { libc::CMSG_SPACE(4) };
 const RECEIVE_BYTES: usize =
-    crate::num::usize_from(PACKET_INFO_SPACE + SEGMENT_SPACE + TIMESTAMP_SPACE);
+    crate::num::usize_from(PACKET_INFO_SPACE + SEGMENT_SPACE + TIMESTAMP_SPACE + 2 * VALUE_SPACE);
 /// One buffer serves both directions in a ring slot.
 const CONTROL_BYTES: usize =
     if RECEIVE_BYTES > SEND_CONTROL_BYTES { RECEIVE_BYTES } else { SEND_CONTROL_BYTES };
@@ -378,15 +377,8 @@ const _: () = {
     assert!(size_of::<libc::in_addr>() == crate::num::usize_from(IPV4_LEN));
     assert!(size_of::<libc::in6_pktinfo>() == crate::num::usize_from(IPV6_LEN));
     assert!(!COALESCES || size_of::<libc::c_int>() == crate::num::usize_from(SEGMENT_LEN));
-    #[cfg(target_os = "linux")]
-    assert!(size_of::<libc::timespec>() <= crate::num::usize_from(TIMESTAMP_LEN));
+    assert!(size_of::<Stamp>() <= crate::num::usize_from(TIMESTAMP_LEN));
 };
-
-/// Whether a receive in `mode` supplies the control buffer: always where
-/// the kernel can coalesce, so the segment size is never lost.
-fn wants_control(mode: ReceiveControl) -> bool {
-    COALESCES || mode == ReceiveControl::PacketInfo
-}
 
 #[repr(C)]
 struct ControlBuffer {
@@ -405,12 +397,10 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
     let name_len = u32::try_from(size_of::<libc::sockaddr_storage>()).map_err(|_| Errno::INVAL)?;
     header.msg_iov = vectors.as_mut_ptr();
     header.msg_iovlen = u16::try_from(count).map_err(|_| Errno::INVAL)?.into();
-    let control_len = if wants_control(message.control) {
-        header.msg_control = control.bytes.as_mut_ptr().cast();
-        u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?
-    } else {
-        0
-    };
+    // Every receive supplies the control buffer, so the segment size and
+    // per-datagram values are decoded whatever `ReceiveControl` says.
+    header.msg_control = control.bytes.as_mut_ptr().cast();
+    let control_len = u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?;
     let len = super::retry(|| {
         header.msg_namelen = name_len;
         header.msg_controllen = control_len.into();
@@ -435,17 +425,13 @@ fn received(
     len: u32,
 ) -> Ready {
     let bytes = len.min(limit);
-    let (decoded, segments, timestamp) = if wants_control(mode) {
-        let reported = u16::try_from(header.msg_controllen).ok().map(usize::from);
-        let truncated = header.msg_flags & libc::MSG_CTRUNC != 0;
-        reported
-            .and_then(|n| control.bytes.get(..n))
-            .map_or((ReceivedControl::Malformed, lost_segments(), None), |data| {
-                decode_control(data, truncated)
-            })
-    } else {
-        (ReceivedControl::NotRequested, ReceivedSegments::Single, None)
-    };
+    let reported = u16::try_from(header.msg_controllen).ok().map(usize::from);
+    let truncated = header.msg_flags & libc::MSG_CTRUNC != 0;
+    let (decoded, segments, values) = reported
+        .and_then(|n| control.bytes.get(..n))
+        .map_or((ReceivedControl::Malformed, lost_segments(), Values::default()), |data| {
+            decode_control(data, truncated)
+        });
     let control = match mode {
         ReceiveControl::Ignore => ReceivedControl::NotRequested,
         ReceiveControl::PacketInfo => decoded,
@@ -457,7 +443,9 @@ fn received(
             payload_truncated: header.msg_flags & libc::MSG_TRUNC != 0,
             control,
             segments,
-            timestamp,
+            timestamp: values.timestamp,
+            hop_limit: values.hop_limit,
+            traffic_class: values.traffic_class,
         }),
         tls_record_type: None,
     }
@@ -523,20 +511,70 @@ fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     if (level, kind) == (libc::SOL_UDP, libc::UDP_GRO) {
         return Some((next, crate::sys::control::segment(data)?));
     }
-    #[cfg(target_os = "linux")]
-    if (level, kind) == (libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS) {
-        return Some((next, timestamp(data)?));
-    }
-    let found = packet_info(level, kind, data).ok()?.map_or(Record::Other, Record::PacketInfo);
+    let found = match (level, kind) {
+        (libc::SOL_SOCKET, TIMESTAMP_KIND) => timestamp(data)?,
+        (libc::IPPROTO_IP, TTL_KIND) | (libc::IPPROTO_IPV6, HOP_LIMIT_KIND) => {
+            Record::HopLimit(crate::sys::control::byte_value(data)?)
+        }
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+            Record::TrafficClass(crate::sys::control::byte_value(data)?)
+        }
+        (libc::IPPROTO_IP, kind) if Some(kind) == TOS_KIND => {
+            Record::TrafficClass(crate::sys::control::byte_value(data)?)
+        }
+        _ => packet_info(level, kind, data).ok()?.map_or(Record::Other, Record::PacketInfo),
+    };
     Some((next, found))
 }
 
-// SAFETY: timespec contains only integer fields.
-#[cfg(target_os = "linux")]
-const EMPTY_TIMESPEC: libc::timespec = unsafe { core::mem::zeroed() };
+/// The IPv4 TTL record: Linux reports `IP_TTL`; the BSDs and macOS reuse
+/// the option name. libc lacks `IP_RECVTTL` for NetBSD (23) and OpenBSD
+/// (31, both `netinet/in.h`).
+const TTL_KIND: libc::c_int = core::cfg_select! {
+    target_os = "linux" => libc::IP_TTL,
+    target_os = "netbsd" => 23,
+    target_os = "openbsd" => 31,
+    _ => libc::IP_RECVTTL,
+};
+/// The IPv4 TOS record, where the system reports one: Linux `IP_TOS`,
+/// FreeBSD and macOS `IP_RECVTOS`. NetBSD and OpenBSD have none.
+const TOS_KIND: Option<libc::c_int> = core::cfg_select! {
+    target_os = "linux" => Some(libc::IP_TOS),
+    any(target_os = "freebsd", target_os = "macos") => Some(libc::IP_RECVTOS),
+    _ => None,
+};
+/// RFC 3542's `IPV6_HOPLIMIT` record; libc lacks it for NetBSD and
+/// OpenBSD (47, `netinet6/in6.h`).
+const HOP_LIMIT_KIND: libc::c_int = core::cfg_select! {
+    any(target_os = "netbsd", target_os = "openbsd") => 47,
+    _ => libc::IPV6_HOPLIMIT,
+};
+/// The software receive timestamp record and its layout: a `timespec`
+/// (`SCM_TIMESTAMPNS`) on Linux, a `timeval` (`SCM_TIMESTAMP`) elsewhere.
+const TIMESTAMP_KIND: libc::c_int = core::cfg_select! {
+    target_os = "linux" => libc::SCM_TIMESTAMPNS,
+    _ => libc::SCM_TIMESTAMP,
+};
+core::cfg_select! {
+    target_os = "linux" => {
+        type Stamp = libc::timespec;
+        const FRACTION_OFFSET: usize = core::mem::offset_of!(libc::timespec, tv_nsec);
+        const FRACTION_BYTES: usize = size_of_val(&EMPTY_STAMP.tv_nsec);
+        /// Nanoseconds per unit of the fraction field.
+        const FRACTION_NANOS: u32 = 1;
+    }
+    _ => {
+        type Stamp = libc::timeval;
+        const FRACTION_OFFSET: usize = core::mem::offset_of!(libc::timeval, tv_usec);
+        const FRACTION_BYTES: usize = size_of_val(&EMPTY_STAMP.tv_usec);
+        /// Nanoseconds per unit of the fraction field.
+        const FRACTION_NANOS: u32 = 1_000;
+    }
+}
+// SAFETY: timespec and timeval contain only integer fields.
+const EMPTY_STAMP: Stamp = unsafe { core::mem::zeroed() };
 
 /// Reads a native-endian signed integer of `width` bytes at `offset`.
-#[cfg(target_os = "linux")]
 fn signed(bytes: &[u8], offset: usize, width: usize) -> Option<i64> {
     match width {
         4 => Some(i64::from(i32::from_ne_bytes(field(bytes, offset)?))),
@@ -545,23 +583,16 @@ fn signed(bytes: &[u8], offset: usize, width: usize) -> Option<i64> {
     }
 }
 
-/// Decodes an `SCM_TIMESTAMPNS` record: a `timespec` with the C library's
-/// layout, which selects the matching kernel record. A time before the
-/// epoch or a nanosecond field of a second or more is malformed.
-#[cfg(target_os = "linux")]
+/// Decodes a software receive timestamp with the C library's layout, which
+/// selects the matching kernel record. A time before the epoch or a
+/// fraction of a second or more is malformed.
 fn timestamp(data: &[u8]) -> Option<Record> {
-    (data.len() == size_of::<libc::timespec>()).then_some(())?;
-    let seconds = signed(
-        data,
-        core::mem::offset_of!(libc::timespec, tv_sec),
-        size_of_val(&EMPTY_TIMESPEC.tv_sec),
-    )?;
-    let nanos = signed(
-        data,
-        core::mem::offset_of!(libc::timespec, tv_nsec),
-        size_of_val(&EMPTY_TIMESPEC.tv_nsec),
-    )?;
-    let nanos = u32::try_from(nanos).ok().filter(|nanos| *nanos < 1_000_000_000)?;
+    (data.len() == size_of::<Stamp>()).then_some(())?;
+    let seconds =
+        signed(data, core::mem::offset_of!(Stamp, tv_sec), size_of_val(&EMPTY_STAMP.tv_sec))?;
+    let fraction = signed(data, FRACTION_OFFSET, FRACTION_BYTES)?;
+    let nanos = u32::try_from(fraction).ok()?.checked_mul(FRACTION_NANOS)?;
+    (nanos < 1_000_000_000).then_some(())?;
     Some(Record::Timestamp(core::time::Duration::new(u64::try_from(seconds).ok()?, nanos)))
 }
 
@@ -590,7 +621,7 @@ pub(crate) mod ring {
 
     use super::{
         CONTROL_BYTES, ControlBuffer, Errno, IPV4_SPACE, Ready, ReceiveControl, RecvMsg,
-        SendControl, SendMsg, SocketAddrAny, received, wants_control,
+        SendControl, SendMsg, SocketAddrAny, received,
     };
 
     /// A request whose metadata must outlive SQ staging and execution.
@@ -708,17 +739,14 @@ pub(crate) mod ring {
             let empty = unsafe { core::mem::zeroed() };
             // SAFETY: this slot is reserved and the kernel cannot reach it yet.
             unsafe { name.write(empty) };
-            if wants_control(recv.control) {
-                // SAFETY: the reserved slot's buffer is unreachable to the kernel.
-                unsafe {
-                    self.control
-                        .get()
-                        .write(ControlBuffer { alignment: [], bytes: [0; CONTROL_BYTES] });
-                }
-                header.msg_control = self.control.get().cast();
-                header.msg_controllen =
-                    u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?.into();
+            // SAFETY: the reserved slot's buffer is unreachable to the kernel.
+            unsafe {
+                self.control
+                    .get()
+                    .write(ControlBuffer { alignment: [], bytes: [0; CONTROL_BYTES] });
             }
+            header.msg_control = self.control.get().cast();
+            header.msg_controllen = u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?.into();
             self.receive.set((recv.control, recv.bufs.total_bytes()));
             Ok(())
         }

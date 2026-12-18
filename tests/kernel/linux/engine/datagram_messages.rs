@@ -112,53 +112,6 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
     });
 }
 
-/// With `LinuxFlags::RX_TIMESTAMP` (`SO_TIMESTAMPNS`) the receive reports the kernel's software receive
-/// time on `CLOCK_REALTIME`; without it, none.
-#[test]
-fn receive_reports_the_software_receive_time_only_when_enabled() {
-    each(MESSAGE_BACKENDS, |engine| {
-        for enabled in [true, false] {
-            let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
-            let socket = UdpSocket::bind(local).expect("receive socket");
-            let peer = UdpSocket::bind(local).expect("peer");
-            if enabled {
-                let mut setup = SocketSetup::default();
-                setup.linux.flags = crate::options::linux::LinuxFlags::RX_TIMESTAMP;
-                crate::options::apply_socket(socket.as_fd(), &setup).expect("receive timestamps");
-            }
-            let epoch = std::time::SystemTime::UNIX_EPOCH;
-            let before = epoch.elapsed().expect("clock after epoch");
-            assert_eq!(
-                peer.send_to(b"obol", socket.local_addr().expect("address")).expect("send"),
-                4
-            );
-            let after = epoch.elapsed().expect("clock after epoch");
-            let _ticket = engine
-                .submit(SyscallOp::RecvMsg {
-                    target: socket.as_fd().into(),
-                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
-                    control: ReceiveControl::Ignore,
-                })
-                .expect("submit");
-            let done = only(engine);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            let Done::RecvMsg { message: Some(message), .. } = done.done else {
-                panic!("receive completion");
-            };
-            let Some(time) = message.timestamp else {
-                assert!(!enabled, "an enabled socket reports its receive time");
-                continue;
-            };
-            assert!(enabled, "a socket without SO_TIMESTAMPNS reports no time");
-            let slack = Duration::from_millis(50);
-            assert!(
-                time + slack >= before && time <= after + slack,
-                "{time:?} outside {before:?}..{after:?}"
-            );
-        }
-    });
-}
-
 /// A transmit time needs `SO_TXTIME`: without it the kernel refuses the
 /// send and nothing leaves; with it the datagram is sent. A time past
 /// `u64::MAX` nanoseconds is refused at admission.

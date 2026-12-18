@@ -138,7 +138,9 @@ verified by the tests that come with each field.
 | Hop limit, traffic class | `IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` | same | same | same | same | rustix, windows-sys (rustix leaves the traffic class out on Windows; whether Windows honours it is *unverified*) |
 | Broadcast, multicast membership, loop, TTL | `SO_BROADCAST`, `IP_ADD_MEMBERSHIP`, … | same | same | same | same | rustix, windows-sys |
 | Fast open | `TCP_FASTOPEN` | same | not in libc | `TCP_FASTOPEN` | `TCP_FASTOPEN` | libc, windows-sys; semantics differ per system (server queue length vs client flag): *unverified* |
-| Packet timestamps | `SO_TIMESTAMPING` | *unverified* | *unverified* | *unverified* | `SIO_TIMESTAMPING` | libc (`linux_uapi`), windows-sys; one result only if the two report the same clocks: *unverified* |
+| Software receive time (`SocketFlags::RX_TIMESTAMP`) | `SO_TIMESTAMPNS` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `Unsupported`; `SIO_TIMESTAMPING` planned | libc |
+| Received hop limit (`SocketFlags::RECV_HOP_LIMIT`) | `IP_RECVTTL`, `IPV6_RECVHOPLIMIT` | same | same | same | `IP_HOPLIMIT`, `IPV6_HOPLIMIT` | libc, windows-sys |
+| Received traffic class (`SocketFlags::RECV_TRAFFIC_CLASS`) | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only | same as Linux | same as Linux | libc, windows-sys |
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
 | `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `SIO_AF_UNIX_GETPEERPID` | *unverified* |
@@ -147,7 +149,10 @@ NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
 linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
 `IPV6_TCLASS`, `SO_RCVLOWAT` and `TCP_MAXSEG`. NetBSD also sets the TCP
 keepalive parameters. Packet information uses `IP_RECVDSTADDR` and
-`IPV6_RECVPKTINFO`. Fast open and the other
+`IPV6_RECVPKTINFO`. The receive time uses `SO_TIMESTAMP`, the hop limit
+`IP_RECVTTL` and `IPV6_RECVHOPLIMIT` (defined in charon: the libc crate
+lacks them there), and the traffic class `IPV6_RECVTCLASS`; IPv4 reports
+no TOS byte, so `RECV_TRAFFIC_CLASS` on an IPv4 socket is `Unsupported`. Fast open and the other
 system-specific rows, including `SharedPort`, are `Unsupported` there. Native NetBSD 11.1 and OpenBSD
 8.0 snapshot runs cover the connect-setup, keepalive and `SetOption` tests.
 
@@ -201,7 +206,6 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `Steering::Program(..)` | `SO_ATTACH_REUSEPORT_EBPF` with a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`, and the least-loaded mode below | libc (`linux_uapi`) |
 | Busy polling | `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL`, `SO_BUSY_POLL_BUDGET`; `SO_INCOMING_NAPI_ID` read back | libc (`linux_uapi`) |
 | Pacing | `SO_MAX_PACING_RATE`, `SO_TXTIME`; per-send `SCM_TXTIME` through `SendMsg::transmit_time` ([sockets](sockets.md)) | libc (`linux_uapi`), rustix |
-| Receive timestamps | `SO_TIMESTAMPNS` (`LinuxFlags::RX_TIMESTAMP`), read back in `ReceivedMessage::timestamp` | libc (`linux_uapi`) |
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_VERSION`, `PACKET_QDISC_BYPASS`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | *unverified* |

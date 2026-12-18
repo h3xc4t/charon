@@ -785,10 +785,31 @@ it supports (`docs/sockets.md`):
   old 32-bit or the 64-bit `timespec`, whichever matches the option
   number; the libc crate selects `SO_TIMESTAMPNS` to match its own
   `timespec`, and the decoder reads the fields by that layout's offsets
-  and widths. Tests: `message::tests::receive_timestamp_is_decoded_and_bad_times_are_malformed`,
-  `datagram_messages::linux::receive_reports_the_software_receive_time_only_when_enabled`.
+  and widths. The BSDs and macOS send `SCM_TIMESTAMP` with a `timeval`
+  whose microsecond field is 8 bytes on FreeBSD and OpenBSD and 4 on
+  NetBSD and macOS arm64, decoded the same way. Winsock accepts
+  `SIO_TIMESTAMPING` and then reports a zero `SO_TIMESTAMP` counter for
+  every loopback datagram (Windows 11 arm64 guest), so a conversion from
+  the performance counter cannot be checked there and
+  `SocketFlags::RX_TIMESTAMP` is `Unsupported` on Windows. Tests:
+  `message::tests::receive_timestamp_is_decoded_and_bad_times_are_malformed`,
+  `datagram_messages::receive_reports_hop_limit_traffic_class_and_time_only_when_enabled`,
+  `windows_tests::iocp_reports_hop_limit_and_traffic_class_when_enabled`.
   32-bit Linux is *unverified*.
   [Linux timestamping](https://docs.kernel.org/networking/timestamping.html)
+- **UDP hop limit and traffic class records:** the record widths differ.
+  Linux reports `IP_TTL` and the IPv6 values as an `int` but `IP_TOS` as
+  one byte; the BSDs and macOS report `IP_RECVTTL` and `IP_RECVTOS` as one
+  byte and the IPv6 values as an `int`; Winsock reports every one as an
+  `INT`. The decoder accepts one byte or a 32-bit integer up to 255.
+  NetBSD and OpenBSD have no IPv4 TOS record, so `RECV_TRAFFIC_CLASS` on an
+  IPv4 socket is refused with `Unsupported` before any option is set.
+  Winsock refuses `setsockopt(IP_TOS)` with `WSAEINVAL` on the sender, so
+  the Windows test reads a zero traffic class. macOS numbers
+  `IPV6_RECVTCLASS` 35 and `IPV6_TCLASS` 36 under RFC 3542, not 57 and
+  61 as on the other BSDs; the libc crate has the RFC 3542 values.
+  Tests: `message::tests::hop_limit_and_traffic_class_take_the_first_complete_record`
+  and the two receive tests above.
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four
@@ -799,8 +820,8 @@ it supports (`docs/sockets.md`):
   `recvmsg` cuts a control record short. Darwin can keep the full length
   even when fewer bytes were returned. `RecvMsg` preserves completed
   records, marks truncated control data and returns the copied payload.
-  With no control buffer the kernel flag varies, so the result reports
-  `NotRequested`. Winsock reports `ERROR_MORE_DATA` for either
+  `ReceiveControl::Ignore` reports `NotRequested` whatever the flag says,
+  since the caller asked for no packet info. Winsock reports `ERROR_MORE_DATA` for either
   truncation and can report a control length larger than the supplied
   buffer. IOCP retains the copied payload, uses `MSG_TRUNC` and
   `MSG_CTRUNC` separately and decodes at most the supplied control

@@ -213,15 +213,66 @@ fn message_preserves_kernel_refusal_of_an_invalid_interface() {
 }
 
 fn set_control_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
+    set_control_value(socket, level, option, 1);
+}
+
+fn set_control_value(socket: &UdpSocket, level: libc::c_int, option: libc::c_int, value: i32) {
     use std::os::fd::AsRawFd as _;
 
-    let on = 1_i32;
-    let len = libc::socklen_t::try_from(size_of_val(&on)).expect("option length");
+    let len = libc::socklen_t::try_from(size_of_val(&value)).expect("option length");
     // SAFETY: the live UDP socket and integer option value are borrowed for this call.
-    let result =
-        unsafe { libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const on).cast(), len) };
+    let result = unsafe {
+        libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const value).cast(), len)
+    };
     assert_eq!(result, 0);
 }
+
+/// IPv4 receive records that, beside packet info, overflow the control
+/// buffer, which holds packet info, a segment size, a timestamp, a hop
+/// limit and a traffic class. Measured on each system's loopback.
+const OVERFLOWING_RECORDS: &[(libc::c_int, libc::c_int, i32)] = core::cfg_select! {
+    target_os = "linux" => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1),
+        // A second, `SCM_TIMESTAMPING` software receive record.
+        (
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPING,
+            (libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE).cast_signed(),
+        ),
+    ],
+    target_os = "freebsd" => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVIF, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
+        (libc::SOL_SOCKET, libc::SO_BINTIME, 1),
+    ],
+    target_os = "netbsd" => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVIF, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVPKTINFO, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
+    ],
+    target_os = "openbsd" => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVIF, 1),
+        // `IP_RECVDSTPORT` (`netinet/in.h`), which libc leaves out.
+        (libc::IPPROTO_IP, 33, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
+    ],
+    _ => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVIF, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP_MONOTONIC, 1),
+    ],
+};
 
 #[test]
 fn receive_returns_source_packet_info_and_per_segment_lengths() {
@@ -269,6 +320,83 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
     });
 }
 
+/// NetBSD and OpenBSD report no IPv4 TOS byte.
+const IPV4_TRAFFIC_CLASS: bool = !cfg!(any(target_os = "netbsd", target_os = "openbsd"));
+
+/// `SocketFlags::RECV_HOP_LIMIT`, `RECV_TRAFFIC_CLASS` and `RX_TIMESTAMP`
+/// report the datagram's hop limit, traffic class and software receive
+/// time, whatever `ReceiveControl` says; without them, none.
+#[test]
+fn receive_reports_hop_limit_traffic_class_and_time_only_when_enabled() {
+    use crate::options::{SocketFlags, SocketSetup};
+
+    each(MESSAGE_BACKENDS, |engine| {
+        for (ip, enabled) in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)]
+            .into_iter()
+            .flat_map(|ip| [(ip, true), (ip, false)])
+        {
+            let local = SocketAddr::new(ip, 0);
+            let socket = UdpSocket::bind(local).expect("receive socket");
+            let peer = UdpSocket::bind(local).expect("peer");
+            let class = ip.is_ipv6() || IPV4_TRAFFIC_CLASS;
+            let (level, option) = match ip {
+                IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_TOS),
+                IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+            };
+            set_control_value(&peer, level, option, 0x2e);
+            if enabled {
+                let mut setup = SocketSetup::default();
+                setup.common.flags = SocketFlags::RECV_HOP_LIMIT
+                    | SocketFlags::RECV_TRAFFIC_CLASS
+                    | SocketFlags::RX_TIMESTAMP;
+                if !class {
+                    let refused = crate::options::apply_socket(socket.as_fd(), &setup)
+                        .expect_err("no IPv4 TOS record");
+                    assert_eq!(refused.kind(), ErrorKind::Unsupported);
+                    setup.common.flags.remove(SocketFlags::RECV_TRAFFIC_CLASS);
+                }
+                crate::options::apply_socket(socket.as_fd(), &setup).expect("receive records");
+            }
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            let before = epoch.elapsed().expect("clock after epoch");
+            assert_eq!(
+                peer.send_to(b"obol", socket.local_addr().expect("address")).expect("send"),
+                4
+            );
+            let after = epoch.elapsed().expect("clock after epoch");
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: socket.as_fd().into(),
+                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            let Done::RecvMsg { message: Some(message), .. } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(message.control, ReceivedControl::NotRequested);
+            if !enabled {
+                assert_eq!(
+                    (message.hop_limit, message.traffic_class, message.timestamp),
+                    (None, None, None)
+                );
+                continue;
+            }
+            // Loopback keeps the default hop limit of 64.
+            assert_eq!(message.hop_limit, Some(64), "{ip}");
+            assert_eq!(message.traffic_class, class.then_some(0x2e), "{ip}");
+            let time = message.timestamp.expect("an enabled socket reports its receive time");
+            let slack = Duration::from_millis(50);
+            assert!(
+                time + slack >= before && time <= after + slack,
+                "{time:?} outside {before:?}..{after:?}"
+            );
+        }
+    });
+}
+
 #[test]
 fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -276,13 +404,8 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
         let socket = UdpSocket::bind(local).expect("receive socket");
         let peer = UdpSocket::bind(local).expect("peer");
         set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO);
-        set_control_option(&socket, libc::IPPROTO_IP, IP_RECVTTL);
-        // Linux sizes its buffer for packet info, a segment size and a
-        // receive timestamp, which TTL and TOS alone would fit beside.
-        #[cfg(target_os = "linux")]
-        {
-            set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS);
-            set_control_option(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS);
+        for &(level, option, value) in OVERFLOWING_RECORDS {
+            set_control_value(&socket, level, option, value);
         }
         // Overflowing control data can hide a segment size where the
         // kernel coalesces.

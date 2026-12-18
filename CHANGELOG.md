@@ -13,12 +13,15 @@ pushed (docs/releasing.md).
 
 ### Added
 
-- Linux UDP transmit time and receive timestamps:
-  `SyscallOp::SendMsg`, `SendMsgZeroCopy` and `NetOp::SendDatagram`
-  take `transmit_time: Option<Duration>` (an `SCM_TXTIME` record;
-  refused with `Unsupported` elsewhere), and
-  `ReceivedMessage::timestamp` reports the software receive time of a
-  socket created with `LinuxFlags::RX_TIMESTAMP` (`SO_TIMESTAMPNS`).
+- Linux UDP transmit time: `SyscallOp::SendMsg`, `SendMsgZeroCopy` and
+  `NetOp::SendDatagram` take `transmit_time: Option<Duration>` (an
+  `SCM_TXTIME` record; refused with `Unsupported` elsewhere).
+- Per-datagram receive values: `ReceivedMessage::timestamp`,
+  `hop_limit` and `traffic_class` report the software receive time, the
+  IPv4 TTL or IPv6 hop limit and the TOS byte or traffic class of a socket
+  created with `SocketFlags::RX_TIMESTAMP` (Linux and the BSDs),
+  `RECV_HOP_LIMIT` or `RECV_TRAFFIC_CLASS`. Every UDP receive now supplies
+  the control buffer, whatever `ReceiveControl` says.
 - `SyscallOp::SendHandles` takes a `transfer: HandleTransfer`: `Copy`
   returns the originals on every outcome; `MoveOnSuccess` closes them
   after a completed send.

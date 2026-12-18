@@ -9,6 +9,8 @@ fn message(segments: ReceivedSegments) -> ReceivedMessage {
         control: ReceivedControl::NotRequested,
         segments,
         timestamp: None,
+        hop_limit: None,
+        traffic_class: None,
     }
 }
 
