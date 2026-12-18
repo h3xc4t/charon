@@ -174,13 +174,13 @@ refuse the operation intact.
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
     `AF_ALG`; copying fallback is a planned T1 opt-in).
-  - Planned extensions to `SendMsg` and `RecvMsg` include further
-    Windows routes (`WSASendTo`/`WSARecvFrom`, RIO `RIOSendEx`/
-    `RIOReceiveEx`) carrying
-    peer addresses and typed control messages (`cmsg`: `SCM_RIGHTS`,
-    `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
-    decoded through integer layouts (`AGENTS.md` §10), plus
-    `GetSockName`, `GetPeerName`, and peer-address return on `Accept`.
+  - IOCP carries addressed datagrams through `WSASendMsg` and
+    `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
+    read either end of a socket, an accepted one included. Planned:
+    RIO `RIOSendEx`/`RIOReceiveEx` routes and typed control messages
+    (`SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
+    decoded through integer layouts (`AGENTS.md` §10). Descriptor
+    rights travel only through `SendHandles` and `RecvHandles`.
   - `Bind` and `Listen` run `Inline` only where provably O(1) and
     non-blocking (`AF_INET`/`AF_INET6`, `AF_UNIX` abstract names and
     listen); `AF_UNIX` filesystem paths bind on `BlockingPool`, which
