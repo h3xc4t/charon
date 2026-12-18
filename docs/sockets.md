@@ -24,8 +24,8 @@ listens on an unregistered one, since a registered socket keeps its
 kind, so a listener is unregistered after its bind and registered again
 with `register_as::<Listener>`. IOCP accepts with `AcceptEx`. Under Q12
 it connects to a path with a blocking `connect` during `submit`,
-because `ConnectEx` refuses `AF_UNIX` (`WSAEINVAL`, no automatic bind);
-on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
+because `ConnectEx` needs a bound socket and `AF_UNIX` has no automatic
+bind; on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
 names. All other families and socket types below are planned.
 
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by

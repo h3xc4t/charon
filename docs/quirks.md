@@ -27,7 +27,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
-| `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue, macOS arm64 kqueue and Windows 11 arm64 IOCP (`a_path_connect_needs_q12`) |
+| `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`, a waiting Unix `LockFile`; reads and writes on pipes, terminals and all socket families; terminal output drain and modem-line waits) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -790,9 +790,12 @@ it supports (`docs/sockets.md`):
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).
-  `ConnectEx` refuses an `AF_UNIX` socket (`WSAEINVAL` when unbound;
-  `AF_UNIX` has no automatic bind), so IOCP connects with a blocking
-  `connect` under Q12. `AcceptEx` accepts with room for two
+  `ConnectEx` refuses an unbound socket (`WSAEINVAL`), and `AF_UNIX` has
+  no automatic bind (binding the client would create a socket file), so
+  IOCP connects with a blocking `connect` under Q12. A nonblocking
+  `connect` returns `WSAEWOULDBLOCK` and completes later; a full backlog
+  (`WSAENOBUFS`) and a path without a listener (`WSAECONNREFUSED`) fail
+  at once (Windows 11 arm64, `a_unix_stream_binds_a_path_and_connects`). `AcceptEx` accepts with room for two
   `SOCKADDR_UN` addresses.
 - **Privileged socket creation and binding:** `SOCK_RAW` (across IP,
   `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`), `AF_XDP`,
@@ -1032,9 +1035,10 @@ epoll and kqueue start a connect on the engine thread, and io_uring's
 first non-blocking attempt runs inside `io_uring_enter`. For a
 Unix-domain path the kernel resolves the path in that call, so a path on
 a stalled network file system holds the engine thread (P6). Windows
-IOCP has no overlapped `AF_UNIX` connect: `ConnectEx` refuses the
-socket, so IOCP runs a blocking `connect` during `submit`, waiting with
-`WSAPoll` on a nonblocking socket. No backend
+IOCP cannot connect an unbound `AF_UNIX` socket with `ConnectEx`, so it
+runs a blocking `connect` during `submit`, waiting with `WSAPoll` on a
+nonblocking socket; the wait ends when the listener's backlog takes the
+connection. No backend
 connects off the engine thread: the pool's `Connect` is a planned T1 of
 its own. An abstract name has no path and is not affected.
 
@@ -1046,7 +1050,9 @@ its own. An abstract name has no path and is not affected.
 The gate is in the engine, before any primary sees the request, and covers
 linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both
 sides are tested on Linux io_uring and epoll, on FreeBSD and macOS arm64
-kqueue, and on Windows 11 arm64 IOCP (`unix_domain::a_path_connect_needs_q12`). Linux tests abstract-name
+kqueue (`unix_domain::a_path_connect_needs_q12`), and on Windows 11
+arm64 IOCP (`a_path_connect_needs_q12` refused,
+`a_unix_stream_binds_a_path_and_connects` connected). Linux tests abstract-name
 connect without the flag (`an_abstract_name_connects_without_q12`).
 
 ## Q13: macOS marks received descriptors close-on-exec after `recvmsg`

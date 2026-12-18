@@ -88,6 +88,15 @@ fn a_unix_stream_binds_a_path_and_connects() {
         let client = engine.register(socket).expect("register").id();
         let connect = SyscallOp::Connect { target: client.into(), address: (&address).into() };
         assert_eq!(run(engine, connect), TerminalOutcome::Completed(0));
+
+        // A path nobody listens on refuses the connect at once.
+        let missing = UnixAddress::path(&socket_path("unix-missing")).expect("address");
+        let client = unix_socket(engine);
+        let connect = SyscallOp::Connect { target: client.into(), address: (&missing).into() };
+        let TerminalOutcome::Failed { error, .. } = run(engine, connect) else {
+            panic!("a connect to no listener succeeded")
+        };
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error:?}");
         std::fs::remove_file(&path).ok();
     })
     .expect("engine");

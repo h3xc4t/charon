@@ -1871,11 +1871,13 @@ pub(crate) fn bind_unix(
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
-/// A blocking `connect` to a Unix-domain path: Winsock's `ConnectEx`
-/// refuses `AF_UNIX` sockets (`WSAEINVAL` on one never bound, and
-/// `AF_UNIX` has no automatic bind). On a nonblocking socket, which
-/// Winsock cannot report, the connect continues after `WSAEWOULDBLOCK`;
-/// this waits for it with `WSAPoll` and returns its `SO_ERROR`.
+/// A blocking `connect` to a Unix-domain path. `ConnectEx` needs a bound
+/// socket (`WSAEINVAL` otherwise), and `AF_UNIX` has no automatic bind:
+/// binding a client would create a socket file. On a nonblocking socket,
+/// which Winsock cannot report, `connect` returns `WSAEWOULDBLOCK` while
+/// the connection completes; this waits with `WSAPoll` and returns its
+/// `SO_ERROR`. A full backlog (`WSAENOBUFS`) and a path nobody listens on
+/// (`WSAECONNREFUSED`) fail at once, blocking or not.
 ///
 /// # Errors
 ///
