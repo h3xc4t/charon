@@ -311,6 +311,16 @@ pub enum SocketDomain {
     /// virtio transports.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock,
+    /// Netlink socket (`AF_NETLINK`) on Linux, parameterized by its
+    /// [`NetlinkProtocol`](crate::net::NetlinkProtocol); requires
+    /// [`SocketType::Datagram`] or [`SocketType::Raw`].
+    #[cfg(target_os = "linux")]
+    Netlink(crate::net::NetlinkProtocol),
+    /// BSD, Apple and System V routing socket (`AF_ROUTE`), parameterized
+    /// by its [`RouteProtocol`](crate::net::RouteProtocol); requires
+    /// [`SocketType::Raw`].
+    #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+    Route(crate::net::RouteProtocol),
 }
 
 /// The address family [`SyscallOp::ResolveDns`] asks for.
@@ -556,8 +566,15 @@ pub enum SmbusBit {
 pub enum SocketType {
     /// A reliable byte stream (`SOCK_STREAM`; TCP for the IP families).
     Stream,
-    /// Datagrams (`SOCK_DGRAM`; UDP for the IP families).
+    /// Datagrams (`SOCK_DGRAM`; UDP for the IP families, and `SocketDomain::Netlink` on Linux).
     Datagram,
+    /// Uncooked network, control, or routing socket (`SOCK_RAW`).
+    ///
+    /// Required for `SocketDomain::Route`, accepted alongside
+    /// [`SocketType::Datagram`] for `SocketDomain::Netlink`, requires OS
+    /// privileges for raw IP/link families, and is refused with
+    /// `ErrorKind::Unsupported` on Windows and unsupported `(domain, kind)` pairs.
+    Raw,
 }
 
 /// What [`SyscallOp::MemAdvise`] tells the kernel about a buffer's memory.
@@ -1698,9 +1715,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         setup: &'fd ConnectSetup,
     },
     /// Give a socket its local address (`bind(2)`). Runs during `submit`
-    /// on an IP or Unix-domain socket unless the address is a Unix-domain
-    /// path, whose socket file the blocking pool creates; any other socket
-    /// has no route yet and is rejected with
+    /// on an IP, Unix-domain (abstract name) or VM socket unless the
+    /// address is a Unix-domain path (whose socket file the blocking pool
+    /// creates) or a Linux `NetlinkAddress` (bound on the blocking pool under
+    /// P6); any other socket has no route yet and is rejected with
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind). An address
     /// another socket holds fails with
     /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local

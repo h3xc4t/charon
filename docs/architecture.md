@@ -102,7 +102,8 @@ stream. A graph applies that update when its node starts after its
 dependencies succeed. An independent submission does not serialize with other
 in-flight operations on the socket. Inline also binds and listens on IP, Unix-domain and
 Linux/Apple VM (`AF_VSOCK`) sockets, but a bind to a Unix-domain path
-creates a file and runs on the pool; the primary connects to a path only
+creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
+under P6; the primary connects to a path only
 with Q12, since the lookup runs on the engine thread (Windows IOCP runs
 a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
@@ -718,8 +719,9 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families beyond IPv4/IPv6, Unix-domain and
-  Linux/Apple `AF_VSOCK` sockets (`AF_HYPERV` with a distinct GUID-pair
+- Extend typed socket families beyond IPv4/IPv6, Unix-domain,
+  Linux/Apple `AF_VSOCK`, Linux `AF_NETLINK`, and BSD/Apple/System V
+  `AF_ROUTE` sockets (`AF_HYPERV` with a distinct GUID-pair
   address, Bluetooth address portability, and remaining families),
   non-IP IOCP extension support, move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see

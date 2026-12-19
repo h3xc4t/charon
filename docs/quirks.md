@@ -1026,8 +1026,8 @@ it supports (`docs/sockets.md`):
   never emulated over `/dev/bpf*`, FreeBSD `Netmap` or STREAMS `DLPI`
   (P10).
 - **`SendZeroCopy` per family:** `IORING_OP_SEND_ZC` does not run on
-  every socket family (pinned as `Unsupported` for `AF_UNIX`; `AF_CAN`,
-  `AF_NETLINK` and `AF_ALG` *unverified* until built) and returns
+  every socket family (pinned as `Unsupported` for `AF_UNIX` and
+  `AF_NETLINK`; `AF_CAN` and `AF_ALG` *unverified* until built) and returns
   `Unsupported` rather than falling back to a copying send unless the
   planned T1 opt-in is set.
 - **`RecvZeroCopy` kernel primitives:** `SyscallOp::RecvZeroCopy` models

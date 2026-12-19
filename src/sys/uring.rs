@@ -1128,13 +1128,16 @@ impl<'env> Driver<'env> {
             // `Inline` creates a socket with a setup, before anything sees it.
             Request::Socket { setup: Some(_), .. } => return Err(Start::Declined),
             Request::Socket { domain, kind, setup: None } => {
+                let (family, kind, proto) = match super::unix::socket_parts(domain, kind) {
+                    Ok(parts) => parts,
+                    Err(error) => return Err(Start::Rejected(error)),
+                };
                 sqe.opcode = IoringOp::Socket;
-                let (family, kind) = super::unix::socket_parts(domain, kind);
                 sqe.fd = i32::from(family.as_raw());
                 // The type carries the creation flags, as for `socket(2)`.
                 sqe.off_or_addr2.off =
                     u64::from(kind.as_raw() | super::unix::socket_flags().bits());
-                // `len` (the protocol) stays 0: the domain's default.
+                sqe.len.len = proto;
             }
             Request::Accept { target } => {
                 sqe.opcode = IoringOp::Accept;
@@ -1180,6 +1183,10 @@ impl<'env> Driver<'env> {
                     SocketAddress::Vsock(vsock) => {
                         // SAFETY: as above.
                         unsafe { vsock.write_sockaddr(cell.get().cast()) }
+                    }
+                    SocketAddress::Netlink(nl) => {
+                        // SAFETY: as above.
+                        unsafe { nl.write_sockaddr(cell.get().cast()) }
                     }
                 };
                 sqe.opcode = IoringOp::Connect;

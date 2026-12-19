@@ -610,6 +610,12 @@ above:
   (io_uring, epoll, pool) and Apple (`cfg(target_vendor = "apple")`, kqueue, pool;
   bare macOS hosts lack a transport and refuse creation with `ENODEV`); Windows
   and FreeBSD `AF_HYPERV` remain planned with a distinct GUID-pair address.
+- **Netlink and routing sockets (`AF_NETLINK` / `NetlinkAddress`, `AF_ROUTE`):**
+  shipped on Linux (`SocketDomain::Netlink`, `Datagram`/`Raw`, `BlockingPool`
+  bind, `Connect`, `Send`/`Recv`, `NetlinkRecords`/`NetlinkReplyTracker`) and
+  BSD, Apple, and System V (`SocketDomain::Route`, `SocketType::Raw` only,
+  `Write`/`Recv`, `RouteRecords`/`RouteReplyTracker`); verified natively on
+  macOS and Linux arm64 (remaining BSD and System V targets tracked in #42).
 - **Linux:** `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and

@@ -2224,24 +2224,47 @@ fn set_socket_flags(fd: &std::os::fd::OwnedFd) -> Result<(), Errno> {
     rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)
 }
 
-/// The `socket(2)` arguments for a domain and type.
+/// The `socket(2)` arguments `(family, type, protocol)` for a domain and type,
+/// rejecting invalid `(domain, kind)` pairs with `ErrorKind::Unsupported`.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris")),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Linux and AF_ROUTE targets reject invalid (domain, kind) pairs"
+    )
+)]
 pub(crate) const fn socket_parts(
     domain: SocketDomain,
     kind: SocketType,
-) -> (rustix::net::AddressFamily, rustix::net::SocketType) {
+) -> Result<(rustix::net::AddressFamily, rustix::net::SocketType, u32), Error> {
     use rustix::net::{AddressFamily, SocketType as Type};
-    let family = match domain {
-        SocketDomain::Ipv4 => AddressFamily::INET,
-        SocketDomain::Ipv6 => AddressFamily::INET6,
-        SocketDomain::Unix => AddressFamily::UNIX,
+    let (family, protocol) = match domain {
+        SocketDomain::Ipv4 => (AddressFamily::INET, 0),
+        SocketDomain::Ipv6 => (AddressFamily::INET6, 0),
+        SocketDomain::Unix => (AddressFamily::UNIX, 0),
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        SocketDomain::Vsock => AddressFamily::VSOCK,
+        SocketDomain::Vsock => (AddressFamily::VSOCK, 0),
+        #[cfg(target_os = "linux")]
+        SocketDomain::Netlink(protocol) => {
+            if !matches!(kind, SocketType::Datagram | SocketType::Raw) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            (AddressFamily::NETLINK, protocol.as_raw())
+        }
+        #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+        SocketDomain::Route(protocol) => {
+            if !matches!(kind, SocketType::Raw) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            (crate::num::route_address_family(), protocol.as_raw())
+        }
     };
     let kind = match kind {
         SocketType::Stream => Type::STREAM,
         SocketType::Datagram => Type::DGRAM,
+        SocketType::Raw => Type::RAW,
     };
-    (family, kind)
+    Ok((family, kind, protocol))
 }
 
 /// Creates a non-blocking, close-on-exec socket, and hands it over as a
@@ -2255,14 +2278,15 @@ pub(crate) fn new_socket(
     domain: SocketDomain,
     kind: SocketType,
 ) -> Result<std::os::fd::OwnedFd, Error> {
-    let (family, kind) = socket_parts(domain, kind);
+    let (family, kind, proto) = socket_parts(domain, kind)?;
+    let protocol = core::num::NonZeroU32::new(proto).map(rustix::net::Protocol::from_raw);
     let fd = core::cfg_select! {
         target_vendor = "apple" => {{
-            let fd = rustix::net::socket(family, kind, None)?;
+            let fd = rustix::net::socket(family, kind, protocol)?;
             set_socket_flags(&fd)?;
             fd
         }}
-        _ => { rustix::net::socket_with(family, kind, socket_flags(), None)? }
+        _ => { rustix::net::socket_with(family, kind, socket_flags(), protocol)? }
     };
     Ok(fd)
 }
@@ -4135,6 +4159,13 @@ fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
             // as a slice promises no alignment.
             let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_vm>().read_unaligned() };
             Ok(SocketName::Vsock(crate::net::VsockAddress::new(raw.svm_cid, raw.svm_port)))
+        }
+        #[cfg(target_os = "linux")]
+        libc::AF_NETLINK if bytes.len() >= size_of::<libc::sockaddr_nl>() => {
+            // SAFETY: `bytes` holds a whole `sockaddr_nl`; read unaligned,
+            // as a slice promises no alignment.
+            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_nl>().read_unaligned() };
+            Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.nl_pid, raw.nl_groups)))
         }
         _ => Err(unsupported()),
     }

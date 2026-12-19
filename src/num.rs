@@ -64,6 +64,53 @@ pub(crate) const fn apple_vsock_family() -> libc::sa_family_t {
     libc::AF_VSOCK as libc::sa_family_t
 }
 
+/// Returns `AF_NETLINK` as Linux `sa_family_t` (`u16`).
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: Linux `AF_NETLINK` is asserted to fit `sa_family_t` (`u16`)"
+)]
+pub(crate) const fn netlink_family() -> libc::sa_family_t {
+    const _: () = assert!(libc::AF_NETLINK >= 0 && libc::AF_NETLINK <= 0xffff);
+    libc::AF_NETLINK as libc::sa_family_t
+}
+
+/// Returns `AF_ROUTE` as `rustix::net::AddressFamily`.
+#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: `AF_ROUTE` is asserted to fit `u16`"
+)]
+pub(crate) const fn route_address_family() -> rustix::net::AddressFamily {
+    const _: () = assert!(libc::AF_ROUTE >= 0 && libc::AF_ROUTE <= 0xffff);
+    rustix::net::AddressFamily::from_raw(libc::AF_ROUTE as u16)
+}
+
+/// Returns `RTM_VERSION` as `u8`.
+#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: `RTM_VERSION` is asserted to fit `u8`"
+)]
+pub(crate) const fn rtm_version() -> u8 {
+    const _: () = assert!(libc::RTM_VERSION >= 0 && libc::RTM_VERSION <= 0xff);
+    libc::RTM_VERSION as u8
+}
+
+/// Returns `AF_INET` and `AF_INET6` as `u32` for typed protocol selection.
+#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[expect(
+    clippy::as_conversions,
+    reason = "lossless: `AF_INET` and `AF_INET6` are small non-negative constants"
+)]
+pub(crate) const fn inet_families_u32() -> (u32, u32) {
+    const _: () = assert!(libc::AF_INET >= 0 && libc::AF_INET6 >= 0);
+    (libc::AF_INET as u32, libc::AF_INET6 as u32)
+}
+
 /// Widens a `u16` to `usize` in a `const fn`, where `From` cannot be called.
 #[cfg_attr(
     not(feature = "crypto"),
