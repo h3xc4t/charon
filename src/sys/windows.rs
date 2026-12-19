@@ -1569,7 +1569,7 @@ fn new_socket_with_flags(
         (SocketDomain::Ipv4, SocketType::Stream) => (AF_INET, IPPROTO_TCP),
         (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
-        (_, SocketType::Datagram) => return None,
+        (_, SocketType::Datagram | SocketType::Raw) => return None,
     };
     // SAFETY: no protocol info is passed; the arguments are plain values.
     let raw = unsafe { WSASocketW(family.into(), SOCK_STREAM, protocol, ptr::null(), 0, flags) };

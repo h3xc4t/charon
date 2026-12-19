@@ -134,6 +134,15 @@ summary checklist in the PR body to record sign-off.
   trips, local/peer CID and port reporting (noting connected Linux clients
   report `CID_ANY` locally), datagram `ENODEV` refusal, unbound-port and
   mismatched-family refusals, and duplicate blocking-mode restoration.
+- [x] #77: verify Linux `AF_NETLINK` (`SocketDomain::Netlink`,
+  `NetlinkProtocol`, `NetlinkAddress`, `NetlinkRecords`,
+  `NetlinkReplyTracker`) on Linux 6.8 ARM64 across io_uring, epoll,
+  pool-only and `Inline` in debug and release: `Datagram`/`Raw` socket
+  creation, `BlockingPool` bind (`NetlinkAddress::kernel()`), `local_address`
+  decoding, `Connect`/`Send`/`Recv` `RTM_GETLINK` multipart dumps, `Stream`
+  and `SendZeroCopy` refusals, unprivileged `RTM_NEWLINK` `PermissionDenied`,
+  cancellation, teardown and duplicate blocking-mode restoration (plus
+  x86_64 hosted re-check below with hosted images).
 
 ### Software ETF fixture
 
@@ -265,6 +274,12 @@ separately on a NIC that supports launch time.
   (`a_vsock_stream_binds_connects_and_names_each_end`) inside a macOS
   Virtualization.framework guest (bare macOS hosts lack a virtio-vsock
   transport and refuse socket creation with `ENODEV`).
+- [x] #77: verify macOS `AF_ROUTE` (`SocketDomain::Route`, `RouteProtocol`,
+  `SocketType::Raw`, `RouteRecords`, `RouteReplyTracker`) on macOS 27.3
+  arm64 across kqueue and pool-only in both profiles: loopback `RTM_GET`
+  queries filtering concurrent notifications, `Stream`/`Datagram` and
+  unprivileged `RTM_DELETE` refusals, cancellation, teardown and duplicate
+  blocking-mode restoration.
 
 ## FreeBSD
 
@@ -308,6 +323,12 @@ separately on a NIC that supports launch time.
   with `quic`).
 - [ ] #76 / #42: implement and verify FreeBSD `AF_HYPERV` (FreeBSD 15.2
   provides `AF_HYPERV` rather than `AF_VSOCK`) on an amd64 Hyper-V guest.
+- [x] #77: verify FreeBSD `AF_ROUTE` (`SocketDomain::Route`, `RouteProtocol`,
+  `SocketType::Raw`, `RouteRecords`, `RouteReplyTracker`) on FreeBSD 15.2
+  ARM64 (UFS) across kqueue and pool-only in debug and release: loopback
+  `RTM_GET` queries filtering notifications, non-raw and unprivileged
+  `RTM_DELETE` refusals, cancellation, teardown and duplicate blocking-mode
+  restoration.
 
 ## NetBSD
 
@@ -339,6 +360,7 @@ separately on a NIC that supports launch time.
   cancellation and teardown, and simultaneous engines. Done on NetBSD 11.1
   amd64 (TCG, FFS, Rust 1.100.1) in debug and release (22 focused library
   tests; native Clippy clean). [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
+- [ ] #77 / #42: run `route` kernel and unit tests natively on NetBSD 11.1.
 
 ## OpenBSD
 
@@ -364,6 +386,7 @@ separately on a NIC that supports launch time.
   `box_vec_non_null` enabled; `ulimit -d` raised for release LTO) in debug and
   release: 472 library (10 ignored), 12 integration and 81 doc tests. MSRV
   re-check remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
+- [ ] #77 / #42: run `route` kernel and unit tests natively on OpenBSD 8.0.
 
 ## DragonFly BSD
 
@@ -407,6 +430,7 @@ separately on a NIC that supports launch time.
   Rust 1.98.1 compatibility mode (`--ignore-rust-version`, `box_vec_non_null`
   enabled) in debug and release (22 focused library tests). MSRV re-check
   remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
+- [ ] #77 / #42: run `route` kernel and unit tests natively on DragonFly BSD.
 
 ## illumos
 
@@ -445,6 +469,7 @@ separately on a NIC that supports launch time.
   `ptem` and `ldterm` pushed: settings apply, `TIOCEXCL` is refused with
   `EINVAL`, and the controller sees no hangup. Native Clippy is clean at
   `2b0cc49`; the Unix engine suite that holds its tests is not built for illumos.
+- [ ] #77 / #42: run `AF_ROUTE` unit and kernel tests natively on OmniOS / illumos.
 
 ## Oracle Solaris
 
@@ -453,6 +478,7 @@ separately on a NIC that supports launch time.
 - [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
   [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
+- [ ] #77 / #42: run `AF_ROUTE` unit and kernel tests natively on Oracle Solaris.
 
 ## Redox
 

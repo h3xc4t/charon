@@ -4315,6 +4315,9 @@ mod serial;
 #[cfg(target_os = "linux")]
 #[path = "../linux/engine/i2c.rs"]
 mod i2c;
+#[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
+#[path = "engine/route.rs"]
+mod route;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/signals.rs"]
 mod signals;

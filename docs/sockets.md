@@ -9,14 +9,18 @@ configuration model, operations, resource kinds and quirks
 IPv4, IPv6, Unix-domain sockets (`SocketDomain::Ipv4`, `Ipv6`, `Unix`)
 with `SOCK_STREAM` and `SOCK_DGRAM` (`SocketType::Stream`, `Datagram`),
 and, on Linux and Apple, VM sockets (`SocketDomain::Vsock`) over stream
-transports (`AF_VSOCK`), plus `Send`, `Recv`, `Shutdown` and
-`SendZeroCopy` on connected or registered descriptors. `Bind` and
+transports (`AF_VSOCK`), plus Linux Netlink (`SocketDomain::Netlink`,
+`AF_NETLINK` with `Datagram` and `Raw`), BSD/Apple/Solaris/illumos
+routing sockets (`SocketDomain::Route`, `AF_ROUTE` with `SocketType::Raw`),
+plus `Send`, `Recv`, `Shutdown` and `SendZeroCopy` on connected or
+registered descriptors. `Bind` and
 `Connect` take a `net::SocketAddress`: an IP address, a
-`net::UnixAddress` path or Linux abstract name, or (on Linux and Apple)
-a `net::VsockAddress`. `Inline` binds and listens on IP, Unix-domain, and
+`net::UnixAddress` path or Linux abstract name, (on Linux and Apple) a
+`net::VsockAddress`, or (on Linux) a `net::NetlinkAddress`. `Inline` binds and listens on IP, Unix-domain, and
 Linux/Apple VM sockets, except a bind to a Unix-domain path, which creates
-a file and runs on the pool. The primary connects to an abstract name or
-a `VsockAddress` by default and to a Unix-domain path only with
+a file and runs on the pool, and a bind to `NetlinkAddress`, which declines
+`Inline` under P6 and runs on the pool. The primary connects to an abstract name,
+a `VsockAddress`, or a `NetlinkAddress` by default and to a Unix-domain path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
 kernel looks the path up during `submit`. On a macOS host outside a
 Virtualization.framework guest, `AF_VSOCK` socket creation fails with
@@ -41,9 +45,9 @@ names. All other families and socket types below are planned.
 `Engine::local_address` and `Engine::peer_address` read a socket's own
 and its peer's name (`getsockname`, `getpeername`) as a
 `net::SocketName`: an IP address and port, a `UnixAddress`,
-`Unnamed` for a Unix-domain socket never bound, or (on Linux and Apple) a
+`Unnamed` for a Unix-domain socket never bound, (on Linux and Apple) a
 `VsockAddress` (a connected Linux VSOCK client reports `CID_ANY` for its
-local CID). They take a borrowed or
+local CID), or (on Linux) a `NetlinkAddress`. They take a borrowed or
 registered target, never wait and change nothing. An accepted socket's
 peer is read the same way after `Accept`; the completion carries only
 the socket. The kernel's bytes are decoded as integers: the family
@@ -232,6 +236,10 @@ an ordinary `SendMsg`.
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
     `AF_ALG`; `Quirks::COPY_ZERO_COPY_SEND` permits an ordinary send).
+    Bounded record iterators and reply trackers (`NetlinkRecords` /
+    `NetlinkReplyTracker`, `RouteRecords` / `RouteReplyTracker`) decode
+    kernel bytes as integers, distinguish solicited replies from
+    concurrent notifications, and cap record counts (`LimitReached`).
   - IOCP carries addressed datagrams through `WSASendMsg` and
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. Planned:

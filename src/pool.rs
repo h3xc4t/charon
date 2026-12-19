@@ -131,6 +131,8 @@ enum PeerAddress {
     Unix(crate::net::UnixAddress),
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock(crate::net::VsockAddress),
+    #[cfg(target_os = "linux")]
+    Netlink(crate::net::NetlinkAddress),
 }
 
 #[cfg(any(target_os = "linux", kqueue))]
@@ -141,6 +143,26 @@ impl PeerAddress {
             Self::Unix(address) => crate::net::SocketAddress::Unix(address),
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(address) => crate::net::SocketAddress::Vsock(*address),
+            #[cfg(target_os = "linux")]
+            Self::Netlink(address) => crate::net::SocketAddress::Netlink(*address),
+        }
+    }
+}
+
+/// The address of a blocking-pool `Bind` must outlive the submission's borrow.
+#[derive(Debug, Clone, Copy)]
+enum BindAddress {
+    Unix(crate::net::UnixAddress),
+    #[cfg(target_os = "linux")]
+    Netlink(crate::net::NetlinkAddress),
+}
+
+impl BindAddress {
+    const fn borrow(&self) -> crate::net::SocketAddress<'_> {
+        match self {
+            Self::Unix(address) => crate::net::SocketAddress::Unix(address),
+            #[cfg(target_os = "linux")]
+            Self::Netlink(address) => crate::net::SocketAddress::Netlink(*address),
         }
     }
 }
@@ -362,10 +384,10 @@ enum Work {
         out: sys::RawPipeOut,
     },
     /// `bind(2)` to a Unix-domain path creates the socket file, as
-    /// `mknod` would: filesystem work that terminates.
+    /// `mknod` would, and Netlink binds on the pool under P6.
     Bind {
         descriptor: HeldDescriptor,
-        address: crate::net::UnixAddress,
+        address: BindAddress,
     },
     /// `I2C_SMBUS` waits for the bus lock and the bus driver's transfer,
     /// which the driver bounds.
@@ -876,9 +898,10 @@ impl Work {
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
-            Self::Bind { ref descriptor, ref address } => {
-                (descriptor, Request::Bind { target: target(descriptor), address: address.into() })
-            }
+            Self::Bind { ref descriptor, ref address } => (
+                descriptor,
+                Request::Bind { target: target(descriptor), address: address.borrow() },
+            ),
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
@@ -1067,11 +1090,21 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         }
         #[cfg(not(target_os = "linux"))]
         Request::I2cControl { .. } => return None,
-        // `Inline` binds anywhere else, during `submit`.
+        // `Inline` binds IP, abstract Unix-domain and VM sockets during `submit`.
         Request::Bind { target, address: crate::net::SocketAddress::Unix(address) }
             if !address.is_abstract() =>
         {
-            target.persist().map(|descriptor| Work::Bind { descriptor, address: *address })
+            target.persist().map(|descriptor| Work::Bind {
+                descriptor,
+                address: BindAddress::Unix(*address),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        Request::Bind { target, address: crate::net::SocketAddress::Netlink(address) } => {
+            target.persist().map(|descriptor| Work::Bind {
+                descriptor,
+                address: BindAddress::Netlink(address),
+            })
         }
         Request::OpenAt { dir, path, access, disposition, setup } => {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
@@ -1205,7 +1238,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
         *request
     {
-        Some(target.persist().map(|descriptor| Work::Bind { descriptor, address: *address }))
+        Some(
+            target
+                .persist()
+                .map(|descriptor| Work::Bind { descriptor, address: BindAddress::Unix(*address) }),
+        )
     } else if let Request::MkdirAt { dir: Some(dir), path } = *request {
         Some(dir.persist().map(|dir| Work::MkdirAt { dir, path }))
     } else if let Request::OpenAt { dir: Some(dir), path, access, disposition, setup } = *request {
@@ -1622,6 +1659,8 @@ impl Pool {
                 crate::net::SocketAddress::Unix(address) => PeerAddress::Unix(*address),
                 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
                 crate::net::SocketAddress::Vsock(address) => PeerAddress::Vsock(address),
+                #[cfg(target_os = "linux")]
+                crate::net::SocketAddress::Netlink(address) => PeerAddress::Netlink(address),
             })
         } else {
             None
