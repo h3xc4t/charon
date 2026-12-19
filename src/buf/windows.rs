@@ -42,7 +42,7 @@ impl MemorySection {
     /// Refuses empty or misaligned large-page extents, unsupported page sizes,
     /// or returns the OS creation error.
     pub fn try_new(capacity: usize, pages: PageSize) -> Result<Self, Error> {
-        checked_size(capacity)?;
+        super::checked_size(capacity)?;
         let flags = match pages {
             PageSize::Base => SEC_COMMIT,
             PageSize::Huge | PageSize::Giant => {
@@ -95,7 +95,7 @@ impl MemorySection {
         capacity: usize,
         pages: PageSize,
     ) -> Result<Self, (Error, OwnedHandle)> {
-        if let Err(error) = checked_size(capacity) {
+        if let Err(error) = super::checked_size(capacity) {
             return Err((error, handle));
         }
         if pages != PageSize::Base && !capacity.is_multiple_of(pages.bytes()) {
@@ -308,7 +308,7 @@ impl AwePages {
     /// Refuses invalid sizes; returns the system allocation error or
     /// `OutOfMemory` for a partial allocation, releasing any pages acquired.
     pub fn try_new(capacity: usize) -> Result<Self, Error> {
-        checked_size(capacity)?;
+        super::checked_size(capacity)?;
         let page = crate::sys::os::page_size();
         if !capacity.is_multiple_of(page) {
             return Err(Error::new(ErrorKind::InvalidInput));
@@ -460,13 +460,6 @@ unsafe impl MemorySource for AweMapping {}
 unsafe impl CpuAccessible for AweMapping {}
 // SAFETY: the exclusive AWE mapping is writable.
 unsafe impl CpuWritable for AweMapping {}
-
-fn checked_size(capacity: usize) -> Result<(), Error> {
-    if capacity == 0 || isize::try_from(capacity).is_err() {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
-    Ok(())
-}
 
 fn process() -> windows_sys::Win32::Foundation::HANDLE {
     // SAFETY: returns the current process's pseudo-handle.

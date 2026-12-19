@@ -9275,14 +9275,14 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Readv { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
-            reject_pin_target(target, bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin))?;
+            reject_pin_target(target, any_no_pin(bufs))?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
         }
         SyscallOp::Writev { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
-            reject_pin_target(target, bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin))?;
+            reject_pin_target(target, any_no_pin(bufs))?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
         }
@@ -9326,9 +9326,7 @@ fn describe<'a, S: KernelSource>(
             segmentation,
             transmit_time,
         } => {
-            if matches!(op, SyscallOp::SendMsgZeroCopy { .. })
-                && bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin)
-            {
+            if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) && any_no_pin(bufs) {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
@@ -11782,6 +11780,12 @@ fn direct_request<'a, S: KernelSource>(
     })
 }
 
+/// Whether any buffer refuses pinning, which direct I/O and zero-copy
+/// send would need.
+fn any_no_pin<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>]) -> bool {
+    bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin)
+}
+
 fn direct_vectored_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     target: TargetDescriptor<'_, 'a>,
@@ -11789,7 +11793,7 @@ fn direct_vectored_request<'a, S: KernelSource>(
     offset: u64,
     flow: Flow,
 ) -> Result<Request<'a>, Error> {
-    if bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin) {
+    if any_no_pin(bufs) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     let (target, align) = direct_align(files, target)?;

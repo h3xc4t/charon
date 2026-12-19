@@ -328,9 +328,7 @@ unsafe impl CpuAccessible for DmaCpuMapping<'_> {}
 unsafe impl CpuWritable for DmaCpuMapping<'_> {}
 
 fn checked_size(capacity: usize) -> Result<u64, Error> {
-    if capacity == 0 || isize::try_from(capacity).is_err() {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    super::checked_size(capacity)?;
     u64::try_from(capacity).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 

@@ -49,9 +49,7 @@ impl SystemVMemory {
     /// Refuses empty or oversized ranges; returns system errors for missing
     /// facilities, privilege, allocation, attachment or marking for removal.
     pub fn try_new(capacity: usize, kind: SystemVKind) -> Result<Self, Error> {
-        if capacity == 0 || isize::try_from(capacity).is_err() {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        super::checked_size(capacity)?;
         // SAFETY: IPC_PRIVATE creates a new segment of the requested size.
         let id = unsafe { libc::shmget(libc::IPC_PRIVATE, capacity, libc::IPC_CREAT | 0o600) };
         if id < 0 {

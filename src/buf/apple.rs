@@ -130,7 +130,7 @@ impl IoSurface {
     ///
     /// Returns an invalid-size or allocation error.
     pub fn try_new(capacity: usize) -> Result<Self, Error> {
-        checked_size(capacity)?;
+        super::checked_size(capacity)?;
         let size = i64::try_from(capacity).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         // SAFETY: CFNumberCreate copies the initialized SInt64 input.
         let number =
@@ -174,7 +174,7 @@ impl IoSurface {
     fn from_surface(surface: CfObject) -> Result<Self, Error> {
         // SAFETY: surface is a retained IOSurface reference.
         let capacity = unsafe { IOSurfaceGetAllocSize(surface.0.as_ptr()) };
-        checked_size(capacity)?;
+        super::checked_size(capacity)?;
         Ok(Self { surface, capacity })
     }
 
@@ -482,7 +482,7 @@ impl MetalBuffer {
     ///
     /// Returns invalid size, unavailable Metal device or allocation failure.
     pub fn try_shared(capacity: usize) -> Result<Self, Error> {
-        checked_size(capacity)?;
+        super::checked_size(capacity)?;
         let device = metal_device()?;
         let message: unsafe extern "C" fn() = objc_msgSend;
         // SAFETY: this is MTLDevice's newBufferWithLength:options: method,
@@ -511,7 +511,7 @@ impl MetalBuffer {
     /// Returns the retained pointer on an invalid extent.
     pub unsafe fn from_retained(object: NonNull<c_void>) -> Result<Self, (Error, NonNull<c_void>)> {
         let capacity = metal_usize(object, c"length");
-        if let Err(error) = checked_size(capacity) {
+        if let Err(error) = super::checked_size(capacity) {
             return Err((error, object));
         }
         Ok(Self {
@@ -720,15 +720,8 @@ unsafe impl<S: KernelSource> CpuAccessible for AppleCpuMapping<S> {}
 // SAFETY: the vouch establishes ordinary exclusive CPU writes.
 unsafe impl<S: KernelSource> CpuWritable for AppleCpuMapping<S> {}
 
-fn checked_size(capacity: usize) -> Result<(), Error> {
-    if capacity == 0 || isize::try_from(capacity).is_err() {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
-    Ok(())
-}
-
 fn checked_pages(capacity: usize) -> Result<(), Error> {
-    checked_size(capacity)?;
+    super::checked_size(capacity)?;
     if !capacity.is_multiple_of(crate::sys::os::page_size()) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }

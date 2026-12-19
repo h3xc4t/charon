@@ -1592,3 +1592,12 @@ mod tests;
 #[cfg(kani)]
 #[path = "../tests/kani/portable/buf.rs"]
 mod proofs;
+
+/// Refuses an empty extent or one larger than `isize::MAX`, the range
+/// every OS-backed allocation in this module accepts.
+fn checked_size(capacity: usize) -> Result<(), crate::error::Error> {
+    if capacity == 0 || isize::try_from(capacity).is_err() {
+        return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
