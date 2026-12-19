@@ -1357,19 +1357,18 @@ fn adopt_elsewhere(
     parcel: parcel::Descriptor<'static, crate::resource::Sequential>,
     mut peer: std::net::TcpStream,
 ) {
-    thread::Builder::new()
-        .spawn(move || {
-            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-                let id = engine.adopt(parcel).expect("adopt");
-                if backends == POLLERS[0] {
-                    recv_round_trip(engine, id.into(), &mut peer);
-                }
-            })
-            .expect("engine");
+    let run = move || {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let id = engine.adopt(parcel).expect("adopt");
+            if backends == POLLERS[0] {
+                recv_round_trip(engine, id.into(), &mut peer);
+            }
         })
-        .expect("spawn")
-        .join()
-        .expect("thread");
+        .expect("engine");
+    };
+    thread::scope(|scope| {
+        thread::Builder::new().spawn_scoped(scope, run).expect("spawn").join().expect("thread");
+    });
 }
 
 /// A registered socket leaves one engine as a parcel and serves the
@@ -2024,30 +2023,33 @@ fn descriptor_bundle_moves_to_another_completion_port() {
             engine.detach_bundle(&PCB, file, op).expect("detach")
         })
         .expect("source engine");
-        thread::Builder::new()
-            .spawn(move || {
-                Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
-                    let filler = engine
-                        .register(scratch_file("descriptor-bundle-filler", 0))
-                        .expect("register filler");
-                    let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
-                    assert_eq!(error.kind(), ErrorKind::Busy);
-                    drop(engine.unregister(filler).expect("unregister filler"));
+        let adopt = move || {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
+                let filler = engine
+                    .register(scratch_file("descriptor-bundle-filler", 0))
+                    .expect("register filler");
+                let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                drop(engine.unregister(filler).expect("unregister filler"));
 
-                    let adopted = engine.adopt_bundle(bundle).expect("adopt");
-                    let id = adopted.descriptor.id();
-                    assert_ne!(id, filler.id());
-                    assert_eq!(adopted.op.registrations(), [Some(id), None]);
-                    let _ticket = engine.submit(adopted.op).expect("read");
-                    let done = only(engine);
-                    assert_eq!(done.outcome, TerminalOutcome::Completed(2));
-                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
-                })
-                .expect("destination engine");
+                let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                let id = adopted.descriptor.id();
+                assert_ne!(id, filler.id());
+                assert_eq!(adopted.op.registrations(), [Some(id), None]);
+                let _ticket = engine.submit(adopted.op).expect("read");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+                core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
             })
-            .expect("spawn")
-            .join()
-            .expect("destination thread");
+            .expect("destination engine");
+        };
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .spawn_scoped(scope, adopt)
+                .expect("spawn")
+                .join()
+                .expect("destination thread");
+        });
     }
 }
 

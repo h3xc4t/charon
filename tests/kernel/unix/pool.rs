@@ -54,6 +54,13 @@ fn dropping_waits_for_outstanding_jobs() {
     process.share(NonZeroUsize::MIN, NonZeroUsize::MIN);
     let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
     *process.running.get_mut().expect("unpoisoned") = Some(Running { jobs, threads: Vec::new() });
+    let spawn = |builder: thread::Builder, worker: Worker| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "tests ProcessPool's unscoped start_workers path"
+        )]
+        builder.spawn(move || worker.run()).map(drop)
+    };
     thread::scope(|scope| {
         let mut pool =
             Pool::start(scope, &process, (0, 0), 1, remote, Quirks::empty()).expect("pool");
@@ -61,13 +68,9 @@ fn dropping_waits_for_outstanding_jobs() {
         let work = Work::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Datagram };
         assert!(matches!(pool.enqueue(cookie, work), Start::Accepted));
         pool.cancel(cookie);
-        let delayed = queue.clone();
-        let spawn = |builder: thread::Builder, worker: Worker| {
-            builder.spawn(move || worker.run()).map(drop)
-        };
-        scope.spawn(move || {
+        scope.spawn(|| {
             thread::sleep(Duration::from_millis(50));
-            start_workers(1, &delayed, spawn).expect("worker");
+            start_workers(1, &queue, spawn).expect("worker");
         });
         drop(pool);
         assert!(queue.is_empty(), "the job ran before the drop returned");

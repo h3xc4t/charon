@@ -2,13 +2,12 @@ use super::Driver;
 use crate::buf::KernelSource;
 use crate::engine::Engine;
 use crate::error::{Error, ErrorKind};
-use alloc::sync::Arc;
 use atomic_waker::AtomicWaker;
 use core::future::{Future, poll_fn};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
-use std::thread::{Builder, JoinHandle};
+use std::thread::{Builder, Scope, ScopedJoinHandle};
 
 #[derive(Debug)]
 pub(crate) enum WaitSource {
@@ -86,24 +85,57 @@ fn wait_fd(fd: &std::os::fd::OwnedFd, timeout: Option<Duration>) -> Result<(), E
 }
 
 #[derive(Debug)]
-pub(crate) struct Waiter {
+pub(crate) struct TaskSpawner<'scope, 'env> {
+    pub(crate) scope: &'scope Scope<'scope, 'env>,
+    pub(crate) waker: &'env AtomicWaker,
+}
+
+pub(crate) trait TaskScope<'s>: core::fmt::Debug {
+    fn waker(&self) -> &'s AtomicWaker;
+    fn spawn_waiter(
+        &self,
+        builder: Builder,
+        source: WaitSource,
+        requests: Receiver<Option<Duration>>,
+        results: Sender<Result<Notification, Error>>,
+    ) -> std::io::Result<ScopedJoinHandle<'s, ()>>;
+}
+
+impl<'s, 'scope: 's, 'env: 'scope> TaskScope<'s> for TaskSpawner<'scope, 'env> {
+    fn waker(&self) -> &'s AtomicWaker {
+        self.waker
+    }
+
+    fn spawn_waiter(
+        &self,
+        builder: Builder,
+        source: WaitSource,
+        requests: Receiver<Option<Duration>>,
+        results: Sender<Result<Notification, Error>>,
+    ) -> std::io::Result<ScopedJoinHandle<'s, ()>> {
+        let waker = self.waker;
+        builder.spawn_scoped(self.scope, move || {
+            Waiter::wait(&source, &requests, &results, waker);
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Waiter<'env> {
     armed: bool,
     arm: Sender<Option<Duration>>,
     ready: Receiver<Result<Notification, Error>>,
-    waker: Arc<AtomicWaker>,
-    thread: JoinHandle<()>,
+    waker: &'env AtomicWaker,
+    thread: ScopedJoinHandle<'env, ()>,
 }
 
-impl Waiter {
-    pub(crate) fn new(source: WaitSource) -> Result<Self, Error> {
+impl<'env> Waiter<'env> {
+    pub(crate) fn new(scope: &'env dyn TaskScope<'env>, source: WaitSource) -> Result<Self, Error> {
         let (arm, requests) = bounded(1);
         let (results, ready) = bounded(1);
-        let waker = Arc::new(AtomicWaker::new());
-        let notify = Arc::clone(&waker);
-        let thread = Builder::new()
-            .name("charon-readiness".into())
-            .spawn(move || Self::wait(&source, &requests, &results, &notify))?;
-        Ok(Self { armed: false, arm, ready, waker, thread })
+        let name = crate::fallible::string("charon-readiness")?;
+        let thread = scope.spawn_waiter(Builder::new().name(name), source, requests, results)?;
+        Ok(Self { armed: false, arm, ready, waker: scope.waker(), thread })
     }
 
     fn wait(
@@ -142,8 +174,8 @@ impl Waiter {
         Ok(())
     }
 
-    pub(crate) fn waker(&self) -> Arc<AtomicWaker> {
-        Arc::clone(&self.waker)
+    pub(crate) const fn waker(&self) -> &'env AtomicWaker {
+        self.waker
     }
 
     pub(crate) fn shutdown(self, interrupt: impl FnOnce()) -> Option<Notification> {
@@ -172,7 +204,7 @@ impl Waiter {
 #[must_use = "keep the registration alive while driving the engine"]
 pub struct Readiness<'e, 'env, S: KernelSource> {
     driver: Driver<'e, 'env, S>,
-    waker: Arc<AtomicWaker>,
+    waker: &'env AtomicWaker,
 }
 
 impl<'e, 'env, S: KernelSource> Readiness<'e, 'env, S> {

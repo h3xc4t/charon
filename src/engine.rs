@@ -2949,7 +2949,7 @@ pub struct Engine<'env, S: KernelSource> {
     drivers: Drivers<'env>,
     pool: Option<Pool>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
-    cpu: Option<CpuPool>,
+    cpu: Option<CpuPool<'env>>,
     /// Scratch staging queue populated by driver polls and sorted by
     /// [`sort_incoming`](Self::sort_incoming).
     incoming: VecDeque<Event>,
@@ -2966,8 +2966,10 @@ pub struct Engine<'env, S: KernelSource> {
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
     wake: Receiver<()>,
+    /// Scope used to spawn the optional task readiness waiter.
+    task_scope: &'env dyn crate::task::readiness::TaskScope<'env>,
     /// Owned here so scope teardown shuts it down even if the task forgot it.
-    task_waiter: Option<crate::task::readiness::Waiter>,
+    task_waiter: Option<crate::task::readiness::Waiter<'env>>,
     /// From [`Config::quirks`].
     quirks: Quirks,
     /// From [`Config::release_grace`].
@@ -3133,6 +3135,7 @@ impl<S: KernelSource> Engine<'_, S> {
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(Primary::notifier(allowed)?);
+        let task_waker = atomic_waker::AtomicWaker::new();
         let drivers = Drivers::open(config, usize_from(limit), shared.notifier(), pcb)?;
         let primary = drivers.primary();
         let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
@@ -3158,6 +3161,7 @@ impl<S: KernelSource> Engine<'_, S> {
             quirks: config.quirks,
             release_grace: config.release_grace,
             shared: &shared,
+            task_waker: &task_waker,
             pcb,
         };
         thread::scope(move |scope| parts.run(scope, drivers, f))
@@ -3190,6 +3194,7 @@ struct Parts<'env> {
     quirks: Quirks,
     release_grace: Duration,
     shared: &'env pool::Shared,
+    task_waker: &'env atomic_waker::AtomicWaker,
     pcb: &'env ProcessControlBlock,
 }
 
@@ -3215,7 +3220,6 @@ impl<'env> Parts<'env> {
         if self.workers > 0 && self.quirks.contains(Quirks::DNS_MAY_BLOCK) {
             self.pcb.winsock().start().ok();
         }
-        let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
@@ -3230,10 +3234,40 @@ impl<'env> Parts<'env> {
         if pool.is_some() {
             active |= BackendMask::BLOCKING_POOL;
         }
-        let cpu = core::cfg_select! {
-            feature = "rayon" => { self.cpu.then(|| CpuPool::new(cap_usize, Arc::clone(&remote))) }
-            _ => { None::<CpuPool> }
-        };
+        let spawner = crate::task::readiness::TaskSpawner { scope, waker: self.task_waker };
+        #[cfg(feature = "rayon")]
+        if self.cpu {
+            let (done, results) = crossbeam_channel::bounded(cap_usize);
+            let cpu_remote = Arc::clone(&remote);
+            return rayon::in_place_scope(|rayon_scope| {
+                let cpu_spawner = crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote);
+                let cpu = Some(CpuPool::new(&cpu_spawner, results));
+                let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
+                self.finish(active, inline, drivers, pool, cpu, remote, wake, task_scope, f)
+            });
+        }
+        let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
+        self.finish(active, inline, drivers, pool, None, remote, wake, task_scope, f)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal handoff inside Engine::scope")]
+    fn finish<'run, S: KernelSource, R>(
+        self,
+        mut active: BackendMask,
+        inline: Option<Inline>,
+        drivers: Drivers<'run>,
+        pool: Option<Pool>,
+        cpu: Option<CpuPool<'run>>,
+        remote: Arc<RemoteShared>,
+        wake: Receiver<()>,
+        task_scope: &'run dyn crate::task::readiness::TaskScope<'run>,
+        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+    ) -> Result<R, Error>
+    where
+        'env: 'run,
+    {
+        let cap_usize = usize_from(self.capacity);
+        let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         if cpu.is_some() {
             active |= BackendMask::CPU_BOUND;
         }
@@ -3264,6 +3298,7 @@ impl<'env> Parts<'env> {
             repeater_scratch: crate::fallible::vec(usize_from(self.repeaters))?,
             remote,
             wake,
+            task_scope,
             task_waiter: None,
             quirks: self.quirks,
             release_grace: self.release_grace,
@@ -6845,12 +6880,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.task_waiter.is_some()
     }
 
-    pub(crate) fn start_task_waiter(&mut self) -> Result<Arc<atomic_waker::AtomicWaker>, Error> {
+    pub(crate) fn start_task_waiter(&mut self) -> Result<&'env atomic_waker::AtomicWaker, Error> {
         if self.has_task_waiter() {
             return Err(Error::new(ErrorKind::Busy));
         }
         let source = self.drivers.primary().wait_source(&self.wake)?;
-        let waiter = crate::task::readiness::Waiter::new(source)?;
+        let waiter = crate::task::readiness::Waiter::new(self.task_scope, source)?;
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
         Ok(waker)
@@ -8714,7 +8749,7 @@ struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     drivers: &'a mut Drivers<'env>,
     pool: Option<&'a mut Pool>,
-    cpu: Option<&'a mut CpuPool>,
+    cpu: Option<&'a mut CpuPool<'env>>,
     quirks: Quirks,
     pipe_outs: &'a [PipeOutSlot],
 }

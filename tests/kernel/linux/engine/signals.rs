@@ -4,10 +4,14 @@ use crate::sys::signal::testing::{self, Thread};
 
 /// Sends `signal` to the calling thread from another thread, after
 /// `delay`, so that the engine is waiting when it arrives.
-fn send_later(signal: Signal, delay: Duration) -> thread::JoinHandle<()> {
+fn send_later<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    signal: Signal,
+    delay: Duration,
+) -> thread::ScopedJoinHandle<'scope, ()> {
     let target = Thread::current();
     thread::Builder::new()
-        .spawn(move || {
+        .spawn_scoped(scope, move || {
             thread::sleep(delay);
             target.send(signal);
         })
@@ -30,9 +34,12 @@ fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
-        let sender = send_later(Signal::User1, Duration::from_millis(20));
-        let done = only(engine);
-        sender.join().expect("sender");
+        let done = thread::scope(|scope| {
+            let sender = send_later(scope, Signal::User1, Duration::from_millis(20));
+            let done = only(engine);
+            sender.join().expect("sender");
+            done
+        });
         assert_eq!(done.outcome, TerminalOutcome::Completed(128));
         let (info, buf) = signal_of(done.done);
         let info = info.expect("a signal");
@@ -45,9 +52,12 @@ fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
         // The buffer serves the next wait.
         assert_eq!(buf.signals(), SignalSet::of(Signal::User1));
         let _ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("again");
-        let sender = send_later(Signal::User1, Duration::from_millis(20));
-        let done = only(engine);
-        sender.join().expect("sender");
+        let done = thread::scope(|scope| {
+            let sender = send_later(scope, Signal::User1, Duration::from_millis(20));
+            let done = only(engine);
+            sender.join().expect("sender");
+            done
+        });
         assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1.into()));
     });
 }
@@ -132,17 +142,23 @@ fn one_signal_ends_one_wait() {
         let first = engine.submit(wait_op(Signal::User1)).expect("first");
         let second = engine.submit(wait_op(Signal::User1)).expect("second");
         let waits = [first.cookie(), second.cookie()];
-        let sender = send_later(Signal::User1, Duration::from_millis(20));
-        let done = only(engine);
-        sender.join().expect("sender");
+        let done = thread::scope(|scope| {
+            let sender = send_later(scope, Signal::User1, Duration::from_millis(20));
+            let done = only(engine);
+            sender.join().expect("sender");
+            done
+        });
         assert!(waits.contains(&done.cookie));
         assert_eq!(done.outcome, TerminalOutcome::Completed(128));
         // The other goes on waiting, past a timer.
         let _timer = engine.submit(SyscallOp::Timeout { duration: Duration::from_millis(50) });
         core::assert_matches!(only(engine).done, Done::Timeout, "still waiting");
-        let sender = send_later(Signal::User1, Duration::from_millis(20));
-        let done = only(engine);
-        sender.join().expect("sender");
+        let done = thread::scope(|scope| {
+            let sender = send_later(scope, Signal::User1, Duration::from_millis(20));
+            let done = only(engine);
+            sender.join().expect("sender");
+            done
+        });
         assert!(waits.contains(&done.cookie));
         assert_eq!(done.outcome, TerminalOutcome::Completed(128));
     });
@@ -159,19 +175,22 @@ fn a_wait_outlasts_unwanted_signals() {
         testing::block_realtime();
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         let target = Thread::current();
-        let sender = thread::Builder::new()
-            .spawn(move || {
-                for _ in 0..300 {
-                    target.send_realtime();
-                    thread::sleep(Duration::from_micros(200));
-                }
-                thread::sleep(Duration::from_millis(20));
-                target.send(Signal::User1);
-            })
-            .expect("spawn");
-        let watchdog = engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(10) });
-        let done = only(engine);
-        sender.join().expect("sender");
+        let (watchdog, done) = thread::scope(|scope| {
+            let sender = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    for _ in 0..300 {
+                        target.send_realtime();
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    target.send(Signal::User1);
+                })
+                .expect("spawn");
+            let watchdog = engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(10) });
+            let done = only(engine);
+            sender.join().expect("sender");
+            (watchdog, done)
+        });
         assert_eq!(done.cookie, ticket.cookie(), "the wait ended first");
         assert_eq!(done.outcome, TerminalOutcome::Completed(128));
         assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1.into()));
@@ -281,15 +300,17 @@ fn a_wait_given_up_on_and_then_cancelled_ends() {
         testing::block_realtime();
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         let target = Thread::current();
-        let sender = thread::Builder::new()
-            .spawn(move || {
-                for _ in 0..300 {
-                    target.send_realtime();
-                    thread::sleep(Duration::from_micros(200));
-                }
-            })
-            .expect("spawn");
-        sender.join().expect("sender");
+        thread::scope(|scope| {
+            let sender = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    for _ in 0..300 {
+                        target.send_realtime();
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                })
+                .expect("spawn");
+            sender.join().expect("sender");
+        });
         // The kernel's retries run on this thread; give it time to
         // post `EAGAIN` before the cancel is asked for.
         thread::sleep(Duration::from_millis(50));

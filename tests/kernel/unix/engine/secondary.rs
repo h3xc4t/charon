@@ -86,18 +86,20 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
         );
 
         // Post completion from another thread while the engine blocks in wait().
-        let poster = ctrl.clone();
-        let handle = thread::Builder::new()
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(15));
-                poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
-                // Immediately inject a duplicate completion for the same cookie.
-                poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
-            })
-            .expect("spawn");
+        let done = thread::scope(|scope| {
+            let handle = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    thread::sleep(Duration::from_millis(15));
+                    ctrl.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+                    // Immediately inject a duplicate completion for the same cookie.
+                    ctrl.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+                })
+                .expect("spawn");
 
-        let done = engine.wait().expect("wait").expect("completion");
-        handle.join().expect("poster join");
+            let done = engine.wait().expect("wait").expect("completion");
+            handle.join().expect("poster join");
+            done
+        });
         assert_eq!(done.cookie, cookie);
         assert_eq!(done.outcome, TerminalOutcome::Completed(VnodeEvents::WRITE.bits()));
         core::assert_matches!(done.done, Done::WatchVnode(Some(ev)) if ev == VnodeEvents::WRITE);
@@ -519,14 +521,20 @@ fn registered_and_bridged_secondaries_share_one_wait_target() {
             let read_cookie = read.cookie();
             let watch_cookie = watch.cookie();
             assert!(engine.reap().is_none());
-            let producer = scope.spawn(move || {
-                thread::sleep(Duration::from_millis(10));
-                assert!(bridged.post(Event::new(watch_cookie, Ok(VnodeEvents::WRITE.bits()))));
-                forwarded_rx.recv_timeout(Duration::from_secs(3)).expect("bridge forwarded wake");
-                (registered, bridged)
+            thread::scope(|inner| {
+                let producer = inner.spawn(|| {
+                    thread::sleep(Duration::from_millis(10));
+                    assert!(bridged.post(Event::new(watch_cookie, Ok(VnodeEvents::WRITE.bits()))));
+                    forwarded_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("bridge forwarded wake");
+                });
+                assert_eq!(
+                    engine.wait().expect("bridged wait").expect("watch").cookie,
+                    watch_cookie
+                );
+                producer.join().expect("producer");
             });
-            assert_eq!(engine.wait().expect("bridged wait").expect("watch").cookie, watch_cookie);
-            let (registered, bridged) = producer.join().expect("producer");
             let _read = engine.cancel(read);
             let completion = engine.wait().expect("direct wait").expect("read");
             assert_eq!(completion.cookie, read_cookie);

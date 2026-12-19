@@ -241,9 +241,11 @@ headroom. Probe opcodes before use and retain fixed descriptors or buffers
 until their last dependent operation ends.
 
 The process block caches hardware capabilities and owns cross-engine socket
-mode accounting, signal state and OS startup state. With the Rayon feature,
-scope startup initializes or adopts the process-wide Rayon pool. Its tasks
-must finish before borrowed buffers leave scope. By default each engine
+mode accounting, signal state and OS startup state. With the Rayon feature, scope startup initializes or adopts the
+process-wide Rayon pool and runs `CpuBound` tasks inside
+`rayon::in_place_scope` (using `rayon::join` for chunked copies), borrowing
+the result channel sender and wakeup state so every task finishes before
+scope return. By default each engine
 starts its blocking pool's workers as scoped threads. A block built with
 `ProcessControlBlock::with_shared_pool` starts one set of workers, with one
 bounded job queue, for every engine on it, when the first such engine
@@ -672,7 +674,8 @@ registration, use `Readiness::poll_turn` for reactor integration or
 kernel. `Driver::turn` and `Driver::block_on` return `Busy` while the
 registration owns the wait.
 
-Each registration uses one helper thread and one result slot. On Unix the
+Each registration uses one scoped helper thread (bounded by the engine
+scope and joined on drop) and one result slot. On Unix the
 helper observes readiness on a duplicated descriptor. On Windows it can
 dequeue one IOCP packet and stage its key, slot address and byte count for
 validation and processing by the owner. The engine interrupts and joins the

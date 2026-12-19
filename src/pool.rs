@@ -1278,6 +1278,10 @@ impl ProcessPool {
         };
         let (sender, queue) = crossbeam_channel::bounded::<Job>(jobs.get());
         let spawned = start_workers(workers.get(), &queue, |builder, worker| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ProcessControlBlock has no enclosing thread::scope; Drop joins every worker"
+            )]
             threads.push(builder.spawn(move || worker.run())?);
             Ok(())
         });

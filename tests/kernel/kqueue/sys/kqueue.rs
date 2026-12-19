@@ -55,11 +55,10 @@ fn notifier_handles_saturation_and_wakes_again() -> Result<(), Error> {
 
     // After EV_CLEAR drains the coalesced trigger, a fresh trigger from
     // another thread must still wake a blocking poll.
-    let kq_dup = kq.try_clone().expect("clone kq");
     std::thread::scope(|scope| {
-        scope.spawn(move || {
+        scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(10));
-            notify(&kq_dup);
+            notify(&kq);
         });
         let started = Instant::now();
         driver.poll(&mut events, Wait::Yes).expect("poll after saturation");
@@ -77,7 +76,6 @@ fn notifier_delivers_every_wakeup_across_threads() -> Result<(), Error> {
     let kq = notifier()?;
     let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
     let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes).expect("driver");
-    let kq_dup = kq.try_clone().expect("clone kq");
     let posted = AtomicUsize::new(0);
     let observed = AtomicUsize::new(0);
 
@@ -90,12 +88,11 @@ fn notifier_delivers_every_wakeup_across_threads() -> Result<(), Error> {
     };
 
     std::thread::scope(|scope| {
-        let posted_ref = &posted;
-        scope.spawn(move || {
+        scope.spawn(|| {
             for round in 1..=ROUNDS {
                 // Post then notify (AGENTS.md §11).
-                posted_ref.store(round, Ordering::Release);
-                notify(&kq_dup);
+                posted.store(round, Ordering::Release);
+                notify(&kq);
                 wait_round(round);
             }
         });
