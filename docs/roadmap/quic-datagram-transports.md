@@ -60,8 +60,10 @@ its addressing, path handling and deployment are transport-specific.
 - Non-IP transports initially use single messages, no UDP GSO/GRO,
   no IP ECN or source-address ancillary data, and fixed safe MTU unless
   a transport exposes verified equivalents. Configure the protocol's
-  migration and MTU discovery accordingly. Respect real transport limits
-  for packet pacing, amplification and congestion control.
+  migration and MTU discovery accordingly. Refuse IP-specific preferred
+  addresses on non-IP endpoints so synthetic identities cannot enter wire
+  transport parameters. Respect real transport limits for packet pacing,
+  amplification and congestion control.
 
 ## Delivery order
 
