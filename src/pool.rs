@@ -548,6 +548,11 @@ impl Work {
             // UFS can back sparse blocks before hitting the limit.
             return (result, Moved::Unknown);
         }
+        #[cfg(target_os = "redox")]
+        if matches!(self, Self::SymlinkAt { .. }) && result.is_err() {
+            // relibc creates a symlink inode and writes its target separately.
+            return (result, Moved::Unknown);
+        }
         (result, Moved::Nothing)
     }
 
@@ -1540,7 +1545,8 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
-            || (cfg!(all(unix, not(target_os = "solaris"))) && matches!(kind, K::LockFile))
+            || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
+                && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
             || (cfg!(windows)
@@ -1934,6 +1940,11 @@ impl Driver for Pool {
             Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
                 (target, offset)
             }
+            #[cfg(target_os = "redox")]
+            Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. } => return Start::Declined,
             #[cfg(target_os = "solaris")]
             Request::Readv { offset: Some(_), .. }
             | Request::Writev { offset: Some(_), .. }
@@ -1941,9 +1952,10 @@ impl Driver for Pool {
             | Request::WritevDirect { .. } => return Start::Declined,
             Request::ReadDirect { target, offset, .. }
             | Request::WriteDirect { target, offset, .. } => (target, Some(offset)),
-            #[cfg(not(target_os = "solaris"))]
+            #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
             Request::ReadvDirect { target, offset, .. }
             | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
+            #[cfg(not(target_os = "redox"))]
             Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
                 (target, offset)
             }

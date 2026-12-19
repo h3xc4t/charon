@@ -45,7 +45,7 @@ fn main() {
         println!("cargo::rustc-cfg=posix_aio");
     }
     // illumos and Solaris offer only the per-file directio(3C) advice.
-    if os == "openbsd" || os == "illumos" || os == "solaris" {
+    if os == "openbsd" || os == "illumos" || os == "solaris" || os == "redox" {
         println!("cargo::rustc-cfg=no_direct_io");
     }
     if os != "macos" {

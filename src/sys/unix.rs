@@ -9,6 +9,8 @@
 pub(crate) mod apple_crypto;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 pub(crate) mod message;
+#[cfg(target_os = "redox")]
+mod redox;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) mod tls;
 
@@ -926,7 +928,7 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
-/// See the other versions: OpenBSD, illumos and Solaris have no direct I/O
+/// See the other versions: OpenBSD, illumos, Solaris and Redox have no direct I/O
 /// open mode.
 #[cfg(no_direct_io)]
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the other versions")]
@@ -1017,7 +1019,7 @@ pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
 fn classify_socket(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
     use rustix::net::SocketType;
     let kind = rustix::net::sockopt::socket_type(fd)?;
-    if kind == SocketType::DGRAM || kind == SocketType::RAW || kind == SocketType::RDM {
+    if message_socket(kind) {
         return Ok(ResourceKind::Datagram);
     }
     if listening(fd)? {
@@ -1029,19 +1031,24 @@ fn classify_socket(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
     Ok(ResourceKind::Sequential)
 }
 
+/// Datagram and raw socket types preserve empty messages.
+fn message_socket(kind: rustix::net::SocketType) -> bool {
+    use rustix::net::SocketType;
+    #[cfg(not(target_os = "redox"))]
+    if kind == SocketType::RDM {
+        return true;
+    }
+    kind == SocketType::DGRAM || kind == SocketType::RAW
+}
+
 /// What a zero-byte receive on `fd` means, by `SO_TYPE`.
 ///
 /// Anything that is not a message socket, including a descriptor that
 /// is not a socket or whose type cannot be read, reads zero bytes only
 /// at its end; that answer is the one that never loops.
 pub(crate) fn zero_read(fd: BorrowedFd<'_>) -> super::ZeroRead {
-    use rustix::net::SocketType;
     match rustix::net::sockopt::socket_type(fd) {
-        Ok(kind)
-            if kind == SocketType::DGRAM || kind == SocketType::RAW || kind == SocketType::RDM =>
-        {
-            super::ZeroRead::EmptyMessage
-        }
+        Ok(kind) if message_socket(kind) => super::ZeroRead::EmptyMessage,
         Ok(_) | Err(_) => super::ZeroRead::EndOfStream,
     }
 }
@@ -1595,7 +1602,7 @@ const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
 }
 
-// OpenBSD, illumos and Solaris have no direct I/O open mode; `open_at`
+// OpenBSD, illumos, Solaris and Redox have no direct I/O open mode; `open_at`
 // refuses `CacheMode::Direct` there instead.
 #[cfg(any(target_vendor = "apple", no_direct_io))]
 const fn direct_open_flag() -> rustix::fs::OFlags {
@@ -1626,7 +1633,11 @@ pub(crate) fn open_flags(
         crate::options::CacheMode::Cached => OFlags::empty(),
         crate::options::CacheMode::Direct => direct_open_flag(),
     };
-    access | disposition | cache | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK
+    let noctty = core::cfg_select! {
+        target_os = "redox" => OFlags::from_bits_retain(libc::O_NOCTTY.cast_unsigned()),
+        _ => OFlags::NOCTTY,
+    };
+    access | disposition | cache | OFlags::CLOEXEC | noctty | OFlags::NONBLOCK
 }
 
 /// The mode a created file gets, before the umask.
@@ -1657,8 +1668,11 @@ pub(crate) fn open_at(
     if !setup.resolve.is_empty() {
         return open_at2(dir, path, access, disposition, setup);
     }
-    let fd =
-        rustix::fs::openat(base(dir), path, open_flags(access, disposition, setup), open_mode())?;
+    let flags = open_flags(access, disposition, setup);
+    let fd = core::cfg_select! {
+        target_os = "redox" => redox::open_at(base(dir), path, flags, open_mode())?,
+        _ => rustix::fs::openat(base(dir), path, flags, open_mode())?,
+    };
     #[cfg(target_vendor = "apple")]
     if matches!(setup.cache, crate::options::CacheMode::Direct) {
         use std::os::fd::AsFd as _;
@@ -1876,7 +1890,11 @@ pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadat
 /// `mkdirat(2)` with mode `0o777` (less the umask).
 pub(crate) fn mkdir_at(dir: Option<BorrowedFd<'_>>, path: &CStr) -> Result<(), Error> {
     use rustix::fs::Mode;
-    Ok(rustix::fs::mkdirat(base(dir), path, Mode::RWXU | Mode::RWXG | Mode::RWXO)?)
+    let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+    core::cfg_select! {
+        target_os = "redox" => redox::mkdir_at(base(dir), path, mode),
+        _ => Ok(rustix::fs::mkdirat(base(dir), path, mode)?),
+    }
 }
 
 /// `unlinkat(2)`; `AT_REMOVEDIR` for a directory.
@@ -1885,10 +1903,14 @@ pub(crate) fn unlink_at(
     path: &CStr,
     kind: UnlinkKind,
 ) -> Result<(), Error> {
+    #[cfg(target_os = "redox")]
+    return redox::unlink_at(base(dir), path, kind);
+    #[cfg(not(target_os = "redox"))]
     let flags = match kind {
         UnlinkKind::File => rustix::fs::AtFlags::empty(),
         UnlinkKind::Directory => rustix::fs::AtFlags::REMOVEDIR,
     };
+    #[cfg(not(target_os = "redox"))]
     Ok(rustix::fs::unlinkat(base(dir), path, flags)?)
 }
 
@@ -1908,7 +1930,10 @@ pub(crate) fn symlink_at(
     dir: Option<BorrowedFd<'_>>,
     link: &CStr,
 ) -> Result<(), Error> {
-    Ok(rustix::fs::symlinkat(target, base(dir), link)?)
+    core::cfg_select! {
+        target_os = "redox" => redox::symlink_at(target, base(dir), link),
+        _ => Ok(rustix::fs::symlinkat(target, base(dir), link)?),
+    }
 }
 
 /// `linkat(2)`.
@@ -1919,10 +1944,14 @@ pub(crate) fn link_at(
     new_path: &CStr,
     symlinks: Symlinks,
 ) -> Result<(), Error> {
+    #[cfg(target_os = "redox")]
+    return redox::link_at(base(old_dir), old_path, base(new_dir), new_path, symlinks);
+    #[cfg(not(target_os = "redox"))]
     let flags = match symlinks {
         Symlinks::Follow => rustix::fs::AtFlags::SYMLINK_FOLLOW,
         Symlinks::DoNotFollow => rustix::fs::AtFlags::empty(),
     };
+    #[cfg(not(target_os = "redox"))]
     Ok(rustix::fs::linkat(base(old_dir), old_path, base(new_dir), new_path, flags)?)
 }
 
@@ -2986,6 +3015,7 @@ fn writev(fd: BorrowedFd<'_>, bufs: &RawBufs, offset: Option<u64>) -> Result<usi
     retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, None))
 }
 
+#[cfg(not(target_os = "redox"))]
 fn iov_limit() -> usize {
     let compiled = core::cfg_select! {
         kqueue => { usize::try_from(libc::IOV_MAX).unwrap_or(crate::op::MAX_IOV) }
@@ -2997,6 +3027,7 @@ fn iov_limit() -> usize {
     compiled.min(runtime).min(crate::op::MAX_IOV)
 }
 
+#[cfg(not(target_os = "redox"))]
 fn build_iovecs(
     bufs: &RawBufs,
     limit: Option<usize>,
@@ -3025,6 +3056,7 @@ fn build_iovecs(
     (vecs, count)
 }
 
+#[cfg(not(target_os = "redox"))]
 fn vectored_transfer_once(
     fd: BorrowedFd<'_>,
     bufs: &RawBufs,
@@ -3063,6 +3095,19 @@ fn vectored_transfer_once(
     counted(result)
 }
 
+// relibc gathers the destination iovecs before reading and scatters them
+// afterwards. Kernel-only or uninitialized destinations cannot be read.
+#[cfg(target_os = "redox")]
+const fn vectored_transfer_once(
+    _fd: BorrowedFd<'_>,
+    _bufs: &RawBufs,
+    _offset: Option<u64>,
+    _direction: Direction,
+    _limit: Option<usize>,
+) -> Result<usize, Errno> {
+    Err(Errno::OPNOTSUPP)
+}
+
 /// Repeats `call` while a signal interrupts it.
 fn retry(mut call: impl FnMut() -> Result<usize, Errno>) -> Result<usize, Errno> {
     loop {
@@ -3083,6 +3128,7 @@ fn counted(result: libc::ssize_t) -> Result<usize, Errno> {
 
 /// `offset` as the system's file offset; `EINVAL` past its range, as the
 /// kernel answers for a negative one.
+#[cfg(not(target_os = "redox"))]
 fn file_offset(offset: u64) -> Result<libc::off_t, Errno> {
     libc::off_t::try_from(offset).map_err(|_| Errno::INVAL)
 }
@@ -3094,6 +3140,7 @@ fn file_offset(offset: u64) -> Result<libc::off_t, Errno> {
 // byte it reaches and answers `EFAULT` for one it cannot.
 
 /// One `read(2)` or `pread(2)` into `buf`.
+#[cfg(not(target_os = "redox"))]
 fn read_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     use std::os::fd::AsRawFd;
     let (ptr, len) = (buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len));
@@ -3108,6 +3155,7 @@ fn read_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usi
 }
 
 /// One `write(2)` or `pwrite(2)` from `buf`.
+#[cfg(not(target_os = "redox"))]
 fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     use std::os::fd::AsRawFd;
     let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
@@ -3120,6 +3168,16 @@ fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<us
     counted(result)
 }
 
+#[cfg(target_os = "redox")]
+fn read_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    redox::transfer(fd, buf, offset, Direction::Read)
+}
+
+#[cfg(target_os = "redox")]
+fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    redox::transfer(fd, buf, offset, Direction::Write)
+}
+
 #[cfg(target_vendor = "apple")]
 fn fsync(fd: BorrowedFd<'_>, _data_only: bool) -> Result<(), Errno> {
     // XNU fsync(2) flushes the host cache. F_FULLFSYNC also flushes the drive.
@@ -3128,11 +3186,11 @@ fn fsync(fd: BorrowedFd<'_>, _data_only: bool) -> Result<(), Errno> {
 
 #[cfg(not(target_vendor = "apple"))]
 fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
-    #[cfg(not(target_os = "dragonfly"))]
+    #[cfg(not(any(target_os = "dragonfly", target_os = "redox")))]
     if data_only {
         return rustix::fs::fdatasync(fd);
     }
-    #[cfg(target_os = "dragonfly")]
+    #[cfg(any(target_os = "dragonfly", target_os = "redox"))]
     let _ = data_only;
     rustix::fs::fsync(fd)
 }
@@ -3414,7 +3472,7 @@ fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     event_ports
 )))]
 const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
-    Err(Errno::NOTSUP)
+    Err(Errno::OPNOTSUPP)
 }
 
 /// One `preadv2(2)` or `pwritev2(2)` with `RWF_NOWAIT`, at `offset` or at
@@ -3671,9 +3729,9 @@ mod datagrams_tests;
 )]
 pub(crate) fn check_lock_range(range: crate::op::LockRange) -> Result<(), Error> {
     match range {
-        #[cfg(target_os = "solaris")]
+        #[cfg(any(target_os = "solaris", target_os = "redox"))]
         crate::op::LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(not(target_os = "solaris"))]
+        #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
         crate::op::LockRange::WholeFile => Ok(()),
         #[cfg(target_os = "linux")]
         crate::op::LockRange::Bytes { offset, len } => {
@@ -3705,12 +3763,12 @@ pub(crate) fn lock_file(
     range: crate::op::LockRange,
     wait: bool,
 ) -> Result<u32, Error> {
-    #[cfg(not(target_os = "solaris"))]
+    #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
     use crate::op::LockMode;
     use crate::op::LockRange;
     check_lock_range(range)?;
     match range {
-        #[cfg(not(target_os = "solaris"))]
+        #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
         LockRange::WholeFile => {
             use rustix::fs::FlockOperation as F;
             let operation = match mode {
@@ -3753,7 +3811,7 @@ pub(crate) fn lock_file(
         }
         #[cfg(not(target_os = "linux"))]
         LockRange::Bytes { .. } => Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(target_os = "solaris")]
+        #[cfg(any(target_os = "solaris", target_os = "redox"))]
         LockRange::WholeFile => {
             let _ = (fd, mode, wait);
             Err(Error::new(ErrorKind::Unsupported))
@@ -3876,7 +3934,9 @@ pub(crate) fn serial_control(
     control: crate::op::SerialControl,
 ) -> (Result<u32, Error>, Moved) {
     use crate::op::{SerialAccess, SerialControl, SerialQueue};
-    use rustix::termios::{QueueSelector, ioctl_tiocexcl, ioctl_tiocnxcl, tcflush};
+    use rustix::termios::{QueueSelector, tcflush};
+    #[cfg(not(target_os = "redox"))]
+    use rustix::termios::{ioctl_tiocexcl, ioctl_tiocnxcl};
 
     let result = match control {
         SerialControl::Configure(config) => return configure_serial(fd, config),
@@ -3888,8 +3948,14 @@ pub(crate) fn serial_control(
                 SerialQueue::Both => QueueSelector::IOFlush,
             },
         ),
+        #[cfg(not(target_os = "redox"))]
         SerialControl::Access(SerialAccess::Exclusive) => ioctl_tiocexcl(fd),
+        #[cfg(not(target_os = "redox"))]
         SerialControl::Access(SerialAccess::Shared) => ioctl_tiocnxcl(fd),
+        #[cfg(target_os = "redox")]
+        SerialControl::Access(SerialAccess::Exclusive | SerialAccess::Shared) => {
+            Err(Errno::OPNOTSUPP)
+        }
     };
     (result.map(|()| 0).map_err(Error::from), Moved::Nothing)
 }
@@ -3897,7 +3963,11 @@ pub(crate) fn serial_control(
 /// The `c_cflag` bits [`SerialConfig`](crate::op::SerialConfig) sets.
 fn serial_control_mask() -> rustix::termios::ControlModes {
     use rustix::termios::ControlModes as C;
-    C::CSIZE | C::PARENB | C::PARODD | C::CSTOPB | C::CRTSCTS
+    let hardware = core::cfg_select! {
+        target_os = "redox" => C::empty(),
+        _ => C::CRTSCTS,
+    };
+    C::CSIZE | C::PARENB | C::PARODD | C::CSTOPB | hardware
 }
 
 /// `tcsetattr(TCSANOW)` in raw mode, then a read-back of every requested
@@ -3939,7 +4009,10 @@ fn configure_serial(
     };
     let (hardware, software) = match config.flow {
         FlowControl::None => (C::empty(), I::empty()),
+        #[cfg(not(target_os = "redox"))]
         FlowControl::Hardware => (C::CRTSCTS, I::empty()),
+        #[cfg(target_os = "redox")]
+        FlowControl::Hardware => return (Err(Error::new(ErrorKind::Unsupported)), Moved::Nothing),
         FlowControl::Software => (C::empty(), I::IXON | I::IXOFF),
     };
     wanted.control_modes.remove(serial_control_mask());

@@ -1,43 +1,26 @@
-# Redox OS target
+# Redox OS readiness
 
-Planned: build the pool-only engine for `x86_64-unknown-redox`, then
-evaluate a readiness backend on Redox's `event:` scheme. Redox is not a
-supported target today.
+The pool-only `x86_64-unknown-redox` build runs on Redox kernel 0.5.12.
+The native event scheme also reports pipe and Unix-stream readiness with
+registration cookies and explicit removal. A dedicated primary driver is
+feasible and remains planned.
 
-## Current state
+## Readiness driver plan
 
-`cargo clippy --all-targets --target x86_64-unknown-redox` fails with 32
-errors (Rust 1.100, rustix 1.1):
+- Open `/scheme/event` with nonblocking and close-on-exec flags. Encode
+  each registration as three machine words (descriptor, event flags,
+  completion cookie). Decode and validate returned records as integers.
+- Register the engine's wake descriptor and establish how to wait with a
+  deadline. Probe writable readiness, level/edge semantics, hangups and
+  whether removing an association also discards queued events.
+- Use generation-tagged operations and explicit registration removal to
+  implement one-shot delivery. Refuse blocking descriptors unless the
+  operation has a proven bounded call, and preserve partial transfer data.
+- Verify capacity, cancellation, stale events, teardown, socket and pipe
+  half-closes, and simultaneous engines. Keep the pool-only configuration
+  selectable. Extend the coverage matrix and engine routing tables.
+- Investigate safe vectored transfers separately from relibc's gather and
+  scatter implementation, and descriptor-relative metadata through relibc.
 
-| Gap | Where |
-|---|---|
-| rustix has no `openat`, `unlinkat`, `mkdirat`, `fdatasync` or `AtFlags` on Redox | `sys/unix.rs` path and sync operations |
-| rustix has no `OFlags::NOCTTY`, `Errno::NOTSUP` or `SocketType::RDM` on Redox | open flags, error mapping, socket types |
-| `libc` is not built for Redox | `sys/unix.rs` vectored and positioned calls, `sysconf` |
-| No direct I/O open mode | `probe_direct`, `direct_open_flag` |
-
-## Guest
-
-The Redox server image (`redox_server_x86_64_<date>_harddrive.img.zst`
-from `https://static.redox-os.org/img/x86_64/`, checked against
-`SHA256SUM`) boots under QEMU with KVM and OVMF from an NVMe drive. The
-bootloader waits for a key on the serial console; log in as `root`
-(password `password`). The image has no Rust toolchain, so tests are
-cross-built on the host and copied in.
-
-## Implementation and acceptance
-
-- [ ] Build the pool-only engine: call relibc through `libc` where rustix
-  has no Redox binding, refuse `CacheMode::Direct`, and gate the socket
-  types and error codes Redox lacks. Keep the default lints clean for the
-  target.
-- [ ] Link the library tests with the Redox cross toolchain, run them in
-  the guest in both profiles and record the run in
-  [native runs](../native-runs.md).
-- [ ] Probe the `event:` scheme for pipe and socket readiness and decide
-  whether a readiness driver is worth its own plan.
-
-Update the affected architecture, coverage and quirks alongside the route.
-Record native execution separately from cross-target checks.
-
-[Architecture](../architecture.md) · [Coverage](../coverage.md)
+Build and run against a matching SDK and guest. See [native runs](../native-runs.md)
+and the [native checklist](../native-kernel-verification.md).

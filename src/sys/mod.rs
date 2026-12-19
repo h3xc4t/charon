@@ -1339,23 +1339,17 @@ pub(crate) enum Request<'a> {
     },
     /// Wait for a child process to exit (observing or reaping).
     WaitChild {
-        #[cfg_attr(
-            any(target_os = "linux", windows, target_os = "illumos", target_os = "solaris"),
-            expect(
-                dead_code,
-                reason = "Linux uses pidfd; Windows uses handle; illumos and Solaris have no wait route yet"
-            )
-        )]
+        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue waits by PID"))]
         pid: u32,
         #[cfg(target_os = "linux")]
         pidfd: std::os::fd::BorrowedFd<'a>,
         #[cfg(windows)]
         handle: std::os::windows::io::BorrowedHandle<'a>,
         #[cfg_attr(
-            any(windows, target_os = "illumos", target_os = "solaris"),
+            not(any(target_os = "linux", kqueue)),
             expect(
                 dead_code,
-                reason = "Windows handles WaitMode in the engine; illumos and Solaris have no wait route yet"
+                reason = "Windows handles WaitMode in the engine; other targets lack a wait route"
             )
         )]
         mode: crate::process::WaitMode,

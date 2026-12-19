@@ -807,7 +807,16 @@ a lock differs by system.
 | --- | --- | --- | --- | --- |
 | Linux | `flock(2)` | `F_OFD_SETLK` | Open file description | Advisory |
 | Apple, FreeBSD, NetBSD, OpenBSD, DragonFly | `flock(2)` | Refused (`Unsupported`) | Open file description | Advisory |
+| Redox | Refused (`Unsupported`) | Refused (`Unsupported`) | — | — |
 | Windows | `LockFileEx` on bytes `0..u64::MAX` | `LockFileEx` | Handle | Mandatory for other handles' reads and writes |
+
+Redox relibc currently returns success from `flock` without acquiring a
+lock, so the engine refuses both lock and unlock requests. Its vectored
+I/O also reads destination memory before transferring. Charon declines
+that route to preserve P1 and P10 for uninitialized and kernel-only
+buffers. Scalar transfers bypass relibc's Rust byte references. A Redox
+`SymlinkAt` failure reports uncertain effects because relibc creates the
+inode before writing its target.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never

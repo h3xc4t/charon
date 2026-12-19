@@ -12063,6 +12063,10 @@ mod outcome_tests;
 #[path = "../tests/kernel/linux/engine.rs"]
 mod tests;
 
+#[cfg(all(test, target_os = "redox", not(miri)))]
+#[path = "../tests/kernel/redox/engine.rs"]
+mod redox_tests;
+
 #[cfg(all(test, event_ports, not(miri)))]
 #[expect(clippy::expect_used, reason = "test helpers fail by panicking")]
 #[path = "../tests/kernel/illumos/engine.rs"]

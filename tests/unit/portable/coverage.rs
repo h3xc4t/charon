@@ -27,7 +27,7 @@ fn worse_takes_the_tier_then_the_missing_one() {
 
 /// The columns of the matrix: each backend with a driver, and the
 /// system it is shown for.
-const COLUMNS: [(&str, Backend, Os); 14] = [
+const COLUMNS: [(&str, Backend, Os); 16] = [
     ("Inline (Unix)", Backend::Inline, Os::Linux),
     ("Inline (Windows)", Backend::Inline, Os::Windows),
     ("io_uring", Backend::LinuxIoUring, Os::Linux),
@@ -40,6 +40,8 @@ const COLUMNS: [(&str, Backend, Os); 14] = [
     ("pool (BSD)", Backend::BlockingPool, Os::Bsd),
     ("event ports", Backend::SolarisEventPorts, Os::Solaris),
     ("pool (illumos/Solaris)", Backend::BlockingPool, Os::Solaris),
+    ("Inline (Redox)", Backend::Inline, Os::Redox),
+    ("pool (Redox)", Backend::BlockingPool, Os::Redox),
     ("IOCP", Backend::WinIocp, Os::Windows),
     ("pool (Windows)", Backend::BlockingPool, Os::Windows),
 ];
@@ -197,4 +199,27 @@ fn named_opt_ins_are_classified() {
     );
     assert_eq!(at(K::ReadDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
     assert_eq!(at(K::WriteDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
+}
+
+#[test]
+fn redox_refuses_unavailable_or_unsafe_transfer_mechanisms() {
+    use SyscallOpKind as K;
+    let pool = native(Backend::BlockingPool, Os::Redox);
+    let inline = native(Backend::Inline, Os::Redox);
+    for kind in [K::Read, K::Write, K::OpenAt, K::MkdirAt, K::UnlinkAt, K::FsSync] {
+        assert!(pool.contains(kind), "{kind:?}");
+    }
+    for kind in [
+        K::Readv,
+        K::Writev,
+        K::ReadDirect,
+        K::WriteDirect,
+        K::ReadvDirect,
+        K::WritevDirect,
+        K::LockFile,
+        K::UnlockFile,
+    ] {
+        assert!(!pool.contains(kind), "{kind:?}");
+        assert!(!inline.contains(kind), "{kind:?}");
+    }
 }
