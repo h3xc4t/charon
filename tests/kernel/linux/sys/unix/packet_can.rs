@@ -62,3 +62,18 @@ fn can_socket_creation_probes_kernel_support() {
         Ok(SocketName::Can(address))
     );
 }
+
+#[test]
+fn isotp_socket_name_probes_kernel_protocol() {
+    use crate::net::{CanId, CanProtocol};
+    let socket = match new_socket(SocketDomain::Can(CanProtocol::IsoTp), SocketType::Datagram) {
+        Ok(socket) => socket,
+        Err(error) if error.kind() == ErrorKind::Unsupported => return,
+        Err(error) => panic!("ISO-TP socket: {error}"),
+    };
+    let id = CanId::standard(0).expect("zero ID");
+    assert_eq!(
+        socket_name(socket.as_fd(), super::super::NameSide::Local),
+        Ok(SocketName::Can(CanAddress::iso_tp(None, id, id)))
+    );
+}
