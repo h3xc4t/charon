@@ -443,14 +443,14 @@ separately on a NIC that supports launch time.
 - [x] #54: Run the library tests in debug and release on the guest. Verify
   explicit and current file offsets, descriptor-relative path operations
   and direct-I/O refusal.
-- [ ] #54: Expand native coverage for cancellation, exhaustion, descriptor
+- [x] #54: Expand native coverage for cancellation, exhaustion, descriptor
   errors, symlink failure effects and scoped teardown.
 - [x] #54: Probe `/scheme/event` for pipe and socket readability and
   registration removal. A dedicated readiness primary is feasible.
 - [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
   The serial runs passed on TCG; one parallel debug run missed an already
   due timer. Investigate monotonic-clock behavior if it recurs.
-- [ ] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
+- [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
   task adapters, cancellation, stale events, exhaustion and stream EOF.
 
 ## CI and sign-off
