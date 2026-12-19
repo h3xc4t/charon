@@ -195,6 +195,37 @@ fn sends_a_typed_handle_range_with_caller_framing() {
     });
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn sends_a_shrink_sealed_memfd_range() {
+    use crate::buf::{HandleSource, MemfdRange};
+    each(&ROUTES, |engine| {
+        let (tx, rx) = UnixDatagram::pair().expect("datagrams");
+        let file = MemfdRange::try_new(4096).expect("owned memfd");
+        assert_eq!(rustix::io::pwrite(file.descriptor(), b"charon", 128).expect("populate"), 6);
+        let duplicate = rustix::io::dup(file.descriptor()).expect("duplicate");
+        let range = MemfdRange::try_from_descriptor(duplicate, 128, 6).expect("subrange");
+        let (op, (offset, length)) =
+            SyscallOp::send_handle_range(tx.as_fd().into(), b'r', &range).expect("send range");
+        assert_eq!((offset, length), (128, 6));
+        drop((range, file));
+        let _ticket = engine.submit(op).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        let (marker, handles) = receive_rights(&rx);
+        assert_eq!(marker, b'r');
+        let [received] = handles.into_array().expect("one descriptor");
+        let received = MemfdRange::try_from_descriptor(
+            received,
+            offset,
+            usize::try_from(length).expect("len"),
+        )
+        .expect("received range");
+        let mut bytes = [0; 6];
+        assert_eq!(rustix::io::pread(received.descriptor(), &mut bytes, offset).expect("read"), 6);
+        assert_eq!(&bytes, b"charon");
+    });
+}
+
 #[test]
 fn refuses_a_non_unix_transport_and_returns_the_handles() {
     each(&ROUTES, |engine| {

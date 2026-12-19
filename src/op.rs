@@ -2479,6 +2479,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `ReadOnly` reservation, or a system without placeholders, is
     /// [`ErrorKind::Unsupported`].
     ///
+    /// A Linux `Reservation<KernelOnly>` created with `with_dax`
+    /// requires `MAP_SHARED_VALIDATE | MAP_SYNC` for every file mapping.
     /// Other platforms return [`ErrorKind::Unsupported`]. Cancellation
     /// takes effect only before a worker starts the operation.
     MemMap {

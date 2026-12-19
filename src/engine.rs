@@ -9028,7 +9028,8 @@ fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, flow: Flow) -> Result<RawBu
         (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => RawBuf::new(address, len),
         (Flow::In, Protection::ReadWrite) => RawBuf::new(address, capacity),
         (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
-    })
+    }
+    .with_pin_policy(buf.pin_policy()))
 }
 
 fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Result<RawBufs, Error> {
@@ -9048,7 +9049,7 @@ fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Resu
         (seg_bytes != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let seg_len = u32::try_from(seg_bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         total = total.checked_add(seg_len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-        *dst = RawBuf::new(address, seg_bytes);
+        *dst = RawBuf::new(address, seg_bytes).with_pin_policy(buf.pin_policy());
     }
     Ok(RawBufs::new(array, len, total))
 }
@@ -9690,7 +9691,7 @@ fn transfer_route<'a, S: KernelSource>(
     has_copy_file_range: bool,
     has_splice: bool,
 ) -> Result<TransferRoute<'a>, Error> {
-    let capped = |buf, flow| raw(buf, flow).map(|raw| RawBuf { len: raw.len.min(len), ..raw });
+    let capped = |buf, flow| raw(buf, flow).map(|raw| raw.capped(len));
     match (from, to) {
         (Endpoint::Buffer(from), Endpoint::Buffer(to)) => {
             Ok(TransferRoute::Direct(Request::MemCopy { copy: MemCopy::new(from, to, len)? }))
@@ -11258,7 +11259,7 @@ fn start_node_request<'a, S: KernelSource>(
             {
                 let target = resolve(files, (*stream).into())?;
                 let raw_out = raw(out, Flow::In)?;
-                let buf = RawBuf { len: raw_out.len.min(*max_len), ..raw_out };
+                let buf = raw_out.capped(*max_len);
                 Ok((Request::TlsRecv { target, buf }, Expect::Success))
             }
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -11698,6 +11699,8 @@ fn map_request<'a>(
         .ok_or_else(invalid)?;
     let fd = target.descriptor;
     let view = match (granules.backs(), assurance) {
+        #[cfg(target_os = "linux")]
+        (Backs::AnyFile, _) if granules.dax() => View::Dax,
         (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => View::Kernel,
         (Backs::SealedFile, Assurance::Checked) => {
             crate::sys::os::sealed_for_reading(fd, end)?;

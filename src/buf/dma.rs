@@ -137,8 +137,9 @@ impl DmaBuf {
     ///
     /// # Safety
     ///
-    /// `file` must be a genuine DMA-BUF descriptor, supporting the documented
-    /// DMA-BUF seek, mapping and synchronization protocol for its lifetime.
+    /// `file` must be a genuine DMA-BUF descriptor for its lifetime. Supported
+    /// operations must follow the DMA-BUF UAPI; an exporter may refuse mapping
+    /// or synchronization when it has no CPU-access path.
     ///
     /// # Errors
     ///

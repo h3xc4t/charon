@@ -46,18 +46,9 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD.
 
-`buf::MemfdRange` supplies descriptor-backed buffers on Linux and FreeBSD.
-It requires a shrink seal and a valid extent, independently of the active
-engine backend.
-Linux `buf::DmaBuf` allocates system and default CMA heap buffers, exports
-shrink-sealed memfd ranges through udmabuf, and adopts external DMA-BUF
-descriptors under a T2 obligation. `DmaMapping` exposes kernel-address I/O,
-with CPU access available through its T2 synchronization vouch.
-Linux `SecretMemory` permits copying transfers and refuses pinning operations.
-Linux slabs support transparent huge-page advice, 2 MiB and 1 GiB hugetlb
-pages, and single-node binding. Windows slabs request a matching large-page
-size and can set a NUMA preference. Explicit large-page requests never fall
-back to base pages.
+The [buffer backing catalogue](buffer-allocation.md#backings) records
+platform allocation, ownership and registration support independently of
+the active completion backend.
 
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.

@@ -1085,6 +1085,32 @@ See the [socket catalogue](sockets.md) for the current routes.
   Linux binds future allocation to a requested node; Windows sets a
   preference that can fall back to another node. `numa_node()` reports
   the requested node, not an observation of physical placement.
+- **DAX:** Linux `Reservation<KernelOnly>::with_dax` admits only file maps
+  accepted with `MAP_SHARED_VALIDATE | MAP_SYNC`. It preserves the
+  kernel-only memory contract and fails without replacing the range when
+  the file does not support DAX. It grants no CPU persistence guarantee.
+- **Windows sections and external device handles:** `MemorySection` has
+  kernel-only shared mappings by default. `SectionMapping::vouch` requires
+  exclusive access (T2). `DeviceMemoryHandle::from_exported` requires an
+  owned NT handle and a stable, caller-verified memory extent (T2).
+  AWE, large pages and explicit nonpageable allocation require sufficient
+  physical memory and the lock-pages privilege. AWE exposes its CPU address
+  only in the mapped state, with no contiguity guarantee.
+- **macOS shared memory:** IOSurface locks bound synchronized access but
+  do not exclude other readers or writers. Mach memory entries and shared
+  Metal buffers can also have other accessors. Their CPU vouches require
+  initialized, exclusive ordinary memory and completion of device work (T2).
+  Mach and Objective-C object adoption requires a live owned right or
+  retained reference and a valid extent (T2). Intel macOS supports explicit
+  2 MiB superpages. Apple Silicon refuses the XNU superpage flag.
+- **System V and netmap:** `SystemVMemory::vouch` and `NetmapBuffer::vouch`
+  require exclusive ordinary CPU access and a valid initialized extent (T2).
+  The netmap owner holds extra buffers outside kernel rings and restores the
+  free list on teardown. Outstanding leaked buffers retain the allocation.
+- **External memory and IOMMUFD:** external owner/address adoption and direct
+  CPU access require the caller's ownership, initialization and synchronization
+  obligations (T2). IOVA mappings retain their IOAS. Stop device use before
+  release, and retain backing memory when unmapping cannot be established.
 
 ### Zero-byte receives on receive streams
 

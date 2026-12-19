@@ -1584,6 +1584,9 @@ impl<'env> Driver<'env> {
         };
         let mut common = None;
         for buf in bufs.iter() {
+            if !buf.may_pin() {
+                return (None, false);
+            }
             let Some(index) = fixed.containing(buf.ptr.as_ptr().addr(), buf.len) else {
                 return (None, false);
             };
@@ -1758,6 +1761,9 @@ impl<'env> Driver<'env> {
         plain: IoringOp,
         fixed: IoringOp,
     ) -> IoringOp {
+        if !buf.may_pin() {
+            return plain;
+        }
         let index = self
             .fixed_buffers
             .as_ref()

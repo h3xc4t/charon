@@ -471,6 +471,9 @@ impl<'env> Driver<'env> {
 
     /// The registration holding all of `buf`, and the offset of `buf` in it.
     fn locate(&self, buf: RawBuf) -> Option<(usize, u32)> {
+        if !buf.may_pin() {
+            return None;
+        }
         let start = buf.ptr.as_ptr().addr();
         let end = start.checked_add(crate::num::usize_from(buf.len))?;
         self.buffers.iter().enumerate().find_map(|(index, buffer)| {

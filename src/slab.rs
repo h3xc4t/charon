@@ -37,9 +37,8 @@ use crate::sys;
 pub enum PageSize {
     /// The system's base pages.
     Base,
-    /// 2 MiB huge pages from the kernel's reserved pool (`MAP_HUGETLB` on
-    /// Linux). Creating the slab fails if the pool cannot supply them; it
-    /// never falls back to base pages.
+    /// 2 MiB large pages, requested explicitly from the system. Allocation
+    /// fails if the platform or its available memory cannot supply them.
     Huge,
     /// 1 GiB huge pages from a reserved pool. Never falls back to smaller pages.
     Giant,
@@ -176,6 +175,25 @@ impl Slab {
     ) -> Result<Self, Error> {
         Self::allocate(order, count, pages, Some(node), |mapped| {
             sys::os::map_anonymous_on_node(mapped, pages, node)
+        })
+    }
+
+    /// Commits nonpageable Windows memory through `VirtualAlloc2`, optionally
+    /// preferring a NUMA node. Explicit large and giant page requests do not fall back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation or unsupported-feature error, including if the
+    /// required privilege or requested page size is unavailable.
+    #[cfg(windows)]
+    pub fn new_nonpaged(
+        order: GranuleOrder,
+        count: u32,
+        pages: PageSize,
+        node: Option<u32>,
+    ) -> Result<Self, Error> {
+        Self::allocate(order, count, pages, node, |mapped| {
+            sys::os::vm::map_nonpaged(mapped, pages, node)
         })
     }
 

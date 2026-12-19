@@ -73,3 +73,7 @@ fn a_leaked_slice_keeps_the_mapping() {
 #[cfg(all(target_os = "linux", not(miri)))]
 #[path = "../../kernel/linux/slab.rs"]
 mod linux;
+
+#[cfg(all(target_os = "freebsd", not(miri)))]
+#[path = "../../kernel/freebsd/slab.rs"]
+mod freebsd;

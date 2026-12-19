@@ -83,6 +83,9 @@ use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
 
+mod external;
+pub use external::{DeviceMemory, ExternalHostMemory, ExternalReadMemory, ExternalWriteMemory};
+
 #[cfg(target_os = "linux")]
 mod dma;
 #[cfg(target_os = "linux")]
@@ -91,6 +94,49 @@ pub use dma::{DmaBuf, DmaCpuMapping, DmaHeap, DmaMapping};
 mod secret;
 #[cfg(target_os = "linux")]
 pub use secret::SecretMemory;
+#[cfg(target_os = "linux")]
+mod iommu;
+#[cfg(target_os = "linux")]
+pub use iommu::{IoAddressSpace, IovaAccess, IovaAddress, IovaCpuMemory, IovaFile, IovaMemory};
+#[cfg(target_os = "freebsd")]
+mod netmap;
+#[cfg(target_os = "freebsd")]
+pub use netmap::{NetmapBuffer, NetmapCpuBuffer, NetmapPool};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{
+    AweMapping, AwePages, DeviceMemoryHandle, MemorySection, SectionCpuMapping, SectionMapping,
+};
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(target_os = "macos")]
+pub use apple::{
+    AppleCpuMapping, IoSurface, IoSurfaceMapping, MachMemoryEntry, MachMemoryMapping,
+    MachSendRight, MetalBuffer, MetalMapping, MetalNoCopy,
+};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+mod sysv;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+pub use sysv::{SystemVCpuMemory, SystemVKind, SystemVMemory};
 
 /// Memory a value holds, which this process may have no address for: the
 /// least an [`IoBuf`] needs.
@@ -385,6 +431,7 @@ pub struct MemfdRange {
     file: crate::op::OwnedDescriptor,
     offset: u64,
     capacity: usize,
+    pages: Option<PageSize>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -396,16 +443,34 @@ impl MemfdRange {
     ///
     /// Returns the system error if creation, sizing or sealing fails.
     pub fn try_new(capacity: usize) -> Result<Self, crate::error::Error> {
+        Self::try_with_pages(capacity, PageSize::Base)
+    }
+
+    /// Allocates a sealed anonymous file with the exact requested page size.
+    /// Explicit large-page extents must be nonempty and page-aligned in length.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid extents or returns the OS creation, allocation or seal error.
+    pub fn try_with_pages(capacity: usize, pages: PageSize) -> Result<Self, crate::error::Error> {
+        use crate::error::{Error, ErrorKind};
         use rustix::fs::{MemfdFlags, SealFlags};
-        let size = u64::try_from(capacity)
-            .map_err(|_| crate::error::Error::new(crate::error::ErrorKind::InvalidInput))?;
+        let flags = match pages {
+            PageSize::Base => MemfdFlags::empty(),
+            PageSize::Huge => MemfdFlags::HUGETLB | MemfdFlags::HUGE_2MB,
+            PageSize::Giant => MemfdFlags::HUGETLB | MemfdFlags::HUGE_1GB,
+        };
+        if pages != PageSize::Base && (capacity == 0 || !capacity.is_multiple_of(pages.bytes())) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let size = u64::try_from(capacity).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         let file = rustix::fs::memfd_create(
             "charon-buffer",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | flags,
         )?;
         rustix::fs::ftruncate(&file, size)?;
         rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK)?;
-        Ok(Self { file, offset: 0, capacity })
+        Ok(Self { file, offset: 0, capacity, pages: Some(pages) })
     }
 
     /// Takes ownership of an existing shrink-sealed file and a byte range.
@@ -442,7 +507,13 @@ impl MemfdRange {
         if let Err(error) = validate() {
             return Err((error, file));
         }
-        Ok(Self { file, offset, capacity })
+        Ok(Self { file, offset, capacity, pages: None })
+    }
+
+    /// Page size selected at creation, or `None` for an adopted descriptor.
+    #[must_use]
+    pub const fn allocated_page_size(&self) -> Option<PageSize> {
+        self.pages
     }
 }
 
@@ -456,6 +527,10 @@ unsafe impl OpaqueSource for MemfdRange {
 
     fn initially_initialized(&self) -> usize {
         self.capacity
+    }
+
+    fn contiguous(&self) -> bool {
+        self.pages.is_some_and(|pages| pages != PageSize::Base && self.capacity <= pages.bytes())
     }
 }
 

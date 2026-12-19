@@ -40,3 +40,14 @@ fn raw_buf_subrange_checks_bounds_and_offsets_pointer() {
     assert!(raw.subrange(3, 2).is_none());
     assert!(raw.subrange(u32::MAX, 1).is_none());
 }
+
+#[test]
+fn raw_buffer_subranges_preserve_pin_refusal() {
+    let raw = RawBuf::new(NonNull::dangling(), 8).with_pin_policy(crate::buf::PinPolicy::NoPin);
+    assert!(!raw.may_pin());
+    assert!(!raw.capped(4).may_pin());
+    let mut bytes = [0; 8];
+    let raw = RawBuf::new(NonNull::new(bytes.as_mut_ptr()).unwrap(), 8)
+        .with_pin_policy(crate::buf::PinPolicy::NoPin);
+    assert!(!raw.subrange(1, 4).unwrap().may_pin());
+}

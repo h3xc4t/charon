@@ -1923,6 +1923,61 @@ fn maps_refuse_what_cannot_start() {
     }
 }
 
+#[test]
+fn dax_reservation_refuses_a_non_dax_file_without_losing_granules() {
+    let reservation =
+        Reservation::<KernelOnly>::with_dax(crate::slab::GranuleOrder::new(16).unwrap(), 1)
+            .expect("reserve");
+    let file = mappable();
+    Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(POOL), |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let range = granules(id, 0, 1);
+        let outcome = map(engine, &file, 0, range);
+        core::assert_matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+            if error.kind() == ErrorKind::Unsupported);
+        assert!(reservation.take(0).is_none());
+        assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+    }).expect("engine");
+}
+
+#[test]
+#[ignore = "requires CHARON_DAX_DIR on a MAP_SYNC-capable DAX filesystem"]
+fn dax_reservation_maps_and_unmaps_persistent_memory() {
+    let dir = std::env::var_os("CHARON_DAX_DIR").expect("DAX fixture directory");
+    let path = std::path::PathBuf::from(dir).join(format!("charon-dax-{}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("create DAX test file");
+    std::fs::remove_file(path).expect("unlink scratch file");
+    file.write_all_at(&vec![0x5a; GRANULE], 0).expect("populate DAX file");
+    file.sync_all().expect("sync");
+    let reservation =
+        Reservation::<KernelOnly>::with_dax(crate::slab::GranuleOrder::new(16).unwrap(), 1)
+            .expect("reserve");
+    let sink = File::from(memfd());
+    Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(POOL), |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let range = granules(id, 0, 1);
+        assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+        let mut buffer = IoBuf::new(reservation.take(0).expect("DAX mapping"));
+        buffer.set_len(16);
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: sink.as_fd().into(), buf: buffer, offset: Some(0) })
+            .expect("copy from DAX");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(16));
+        drop(done);
+        let mut latest = [0; 16];
+        sink.read_exact_at(&mut latest, 0).expect("read sink");
+        assert_eq!(latest, [0x5a; 16]);
+        assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+    })
+    .expect("engine");
+}
+
 /// Write and shrink seals: what a read-only view needs.
 const SEALED: rustix::fs::SealFlags =
     rustix::fs::SealFlags::WRITE.union(rustix::fs::SealFlags::SHRINK);
@@ -3233,6 +3288,35 @@ fn secret_buffer_refuses_pinning_operations_before_submission() {
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         let SyscallOp::SendZeroCopy { buf, .. } = rejected.op else { panic!("lost operation") };
         assert_eq!(buf.as_slice(), b"secret");
+        let scratch = DirectScratch::new("no-pin");
+        let fd = rustix::fs::openat(
+            &scratch.dir,
+            "direct",
+            rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::DIRECT
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("direct file");
+        let rejected = engine
+            .submit(SyscallOp::ReadDirect { target: fd.as_fd().into(), buf, offset: 0 })
+            .expect_err("direct pinning refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::ReadDirect { buf, .. } = rejected.op else { panic!("lost operation") };
+        let rejected = engine
+            .submit(SyscallOp::Read { target: fd.as_fd().into(), buf, offset: Some(0) })
+            .expect_err("borrowed direct file pinning refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Read { buf, .. } = rejected.op else { panic!("lost operation") };
+        let mut bufs = heapless::Vec::new();
+        bufs.push(buf).expect("segment");
+        let rejected = engine
+            .submit(SyscallOp::ReadvDirect { target: fd.as_fd().into(), bufs, offset: 0 })
+            .expect_err("vectored pinning refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::ReadvDirect { bufs, .. } = rejected.op else { panic!("lost operation") };
+        assert_eq!(bufs.first().expect("buffer returned").as_slice(), b"secret");
         assert_eq!(engine.in_flight(), 0);
     })
     .expect("engine");

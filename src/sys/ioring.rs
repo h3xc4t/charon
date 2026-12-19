@@ -286,6 +286,9 @@ impl RegisteredBuffers {
 
     /// The `(BufferIndex, Offset)` holding all of `buf`, if any.
     fn locate(&self, buf: RawBuf) -> Option<(u32, u32)> {
+        if !buf.may_pin() {
+            return None;
+        }
         let start = buf.ptr.as_ptr().addr();
         let end = start.checked_add(crate::num::usize_from(buf.len))?;
         self.infos.iter().enumerate().find_map(|(index, info)| {

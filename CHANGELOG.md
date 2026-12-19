@@ -21,6 +21,12 @@ pushed (docs/releasing.md).
 - Buffer placement and pin-policy queries, Linux `SecretMemory`, 1 GiB
   hugetlb slabs, transparent huge-page advice, Windows large-page allocations
   and Linux/Windows NUMA slab placement.
+- FreeBSD large-page files and slabs, Intel macOS superpages, Linux DAX
+  reservations, Windows sections and AWE memory, Windows nonpageable slabs,
+  and macOS IOSurface, Mach memory entries and Metal storage.
+- Linux IOMMUFD address registrations, FreeBSD netmap extra-buffer pools,
+  System V memory including illumos ISM/DISM, and generic external device
+  and host-memory ownership.
 
 - `MemAdvise` opt-ins: `Quirks::MEM_ADVISE_ROUNDS_OUT` rounds a buffer that
   is not whole pages out to the pages it touches for advice that keeps the

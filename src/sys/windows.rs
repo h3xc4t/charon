@@ -34,6 +34,9 @@ use crate::slab::PageSize;
 /// Commits `len` zeroed, readable and writable bytes for a slab.
 pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc};
+    if pages == PageSize::Giant {
+        return vm::map_nonpaged(len, pages, None);
+    }
     let flags = slab_allocation_flags(pages)?;
     // SAFETY: a new allocation at an address the system chooses replaces
     // nothing that exists.
@@ -68,6 +71,9 @@ pub(crate) fn map_anonymous_on_node(
         Memory::{PAGE_READWRITE, VirtualAllocExNuma},
         Threading::GetCurrentProcess,
     };
+    if pages == PageSize::Giant {
+        return vm::map_nonpaged(len, pages, Some(node));
+    }
     let flags = slab_allocation_flags(pages)?;
     // SAFETY: GetCurrentProcess returns a process pseudohandle requiring no close.
     let process = unsafe { GetCurrentProcess() };
