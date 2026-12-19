@@ -137,6 +137,13 @@ enum PeerAddress {
     Packet(crate::net::PacketAddress),
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     Can(crate::net::CanAddress),
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    Bluetooth(crate::net::BluetoothAddress),
 }
 
 #[cfg(any(target_os = "linux", kqueue))]
@@ -153,6 +160,13 @@ impl PeerAddress {
             Self::Packet(address) => crate::net::SocketAddress::Packet(*address),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(address) => crate::net::SocketAddress::Can(*address),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            Self::Bluetooth(address) => crate::net::SocketAddress::Bluetooth(*address),
         }
     }
 }
@@ -1722,6 +1736,13 @@ impl Pool {
                 crate::net::SocketAddress::Packet(address) => PeerAddress::Packet(address),
                 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
                 crate::net::SocketAddress::Can(address) => PeerAddress::Can(address),
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                crate::net::SocketAddress::Bluetooth(address) => PeerAddress::Bluetooth(address),
             })
         } else {
             None

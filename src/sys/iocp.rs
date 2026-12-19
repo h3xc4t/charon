@@ -1179,13 +1179,21 @@ impl<'env> Driver<'env> {
             Ok(found) => found,
             Err(start) => return start,
         };
-        let socket = if domain != crate::op::SocketDomain::Unix
-            && super::windows::is_rio_flagged_listener(target.descriptor)
-        {
-            super::windows::new_rio_socket(domain, crate::op::SocketType::Stream)
-        } else {
-            super::windows::new_socket(domain, crate::op::SocketType::Stream)
-        };
+        if matches!(domain, crate::op::SocketDomain::Bluetooth(_)) {
+            match super::windows::has_accept_ex(target.descriptor) {
+                Ok(true) => {}
+                Ok(false) => return Start::Declined,
+                Err(error) => return Start::Rejected(error),
+            }
+        }
+        let socket =
+            if matches!(domain, crate::op::SocketDomain::Ipv4 | crate::op::SocketDomain::Ipv6)
+                && super::windows::is_rio_flagged_listener(target.descriptor)
+            {
+                super::windows::new_rio_socket(domain, crate::op::SocketType::Stream)
+            } else {
+                super::windows::new_socket(domain, crate::op::SocketType::Stream)
+            };
         let socket = match socket {
             Some(Ok(socket)) => socket,
             Some(Err(error)) => return Start::Rejected(error),
@@ -1225,8 +1233,7 @@ impl<'env> Driver<'env> {
         let wildcard = match domain {
             crate::op::SocketDomain::Ipv4 => SocketAddr::from(([0; 4], 0)),
             crate::op::SocketDomain::Ipv6 => SocketAddr::from(([0_u16; 8], 0)),
-            // An IP address cannot name a Unix-domain peer.
-            crate::op::SocketDomain::Unix => {
+            crate::op::SocketDomain::Unix | crate::op::SocketDomain::Bluetooth(_) => {
                 return Start::Rejected(Error::new(ErrorKind::InvalidInput));
             }
         };
@@ -1245,6 +1252,53 @@ impl<'env> Driver<'env> {
         // packet; `pending` keeps the socket open.
         let started =
             unsafe { super::windows::connect_ex(target.descriptor, address, room, entry) };
+        if let Err(error) = started {
+            self.fail_socket_call(cookie, error);
+        }
+        Start::Accepted
+    }
+
+    fn start_connect_bluetooth(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        address: crate::net::BluetoothAddress,
+    ) -> Start {
+        let (socket, domain, entry, room) = match self.socket_target(cookie, target) {
+            Ok(found) => found,
+            Err(start) => return start,
+        };
+        if domain != crate::op::SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm) {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        }
+        if !address.is_connectable() {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        }
+        match super::windows::has_connect_ex(target.descriptor) {
+            Ok(true) => {}
+            Ok(false) => return Start::Declined,
+            Err(error) => return Start::Rejected(error),
+        }
+        if !self.reserve_socket_call(cookie, socket, SocketCall::Connect) {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        if !super::windows::is_bound(target.descriptor) {
+            let Some(wildcard) =
+                crate::net::BluetoothAddress::rfcomm(crate::net::BluetoothDeviceAddress::ANY, 0)
+            else {
+                return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+            };
+            if let Err(error) = super::windows::bind_bluetooth(target.descriptor, wildcard) {
+                self.fail_socket_call(cookie, error);
+                return Start::Accepted;
+            }
+        }
+        // SAFETY: the slot's entry is not in use and lies inside the array.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: the room, entry and socket remain live until the packet.
+        let started = unsafe {
+            super::windows::connect_ex_bluetooth(target.descriptor, address, room, entry)
+        };
         if let Err(error) = started {
             self.fail_socket_call(cookie, error);
         }
@@ -2041,6 +2095,9 @@ impl DriverTrait for Driver<'_> {
             }
             Request::Connect { target, address: crate::net::SocketAddress::Unix(address) } => {
                 self.connect_unix(cookie, target, address)
+            }
+            Request::Connect { target, address: crate::net::SocketAddress::Bluetooth(address) } => {
+                self.start_connect_bluetooth(cookie, target, address)
             }
             Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
             Request::WaitChild { handle, .. } => self.start_wait_child(cookie, handle),

@@ -1,4 +1,4 @@
-use core::num::NonZeroU16;
+use core::num::{NonZeroU8, NonZeroU16};
 
 use super::*;
 
@@ -42,6 +42,7 @@ fn datagrams_partition_the_received_bytes() {
             assert!(len > 0 && len <= u32::from(size.get()));
             shorter = len < u32::from(size.get());
         }
+
         cursor = range.end;
         count += 1;
     }
@@ -49,5 +50,32 @@ fn datagrams_partition_the_received_bytes() {
     assert!(datagrams.next().is_none());
     if segments == ReceivedSegments::Single {
         assert_eq!(count, 1);
+    }
+}
+
+#[kani::proof]
+fn bluetooth_rfcomm_constructor_enforces_channel_range() {
+    let channel: u8 = kani::any();
+    match BluetoothAddress::rfcomm(BluetoothDeviceAddress::ANY, channel) {
+        Some(address) => {
+            assert!(channel <= 30);
+            assert_eq!(address.channel(), NonZeroU8::new(channel));
+        }
+        None => assert!(channel > 30),
+    }
+}
+
+#[kani::proof]
+fn bluetooth_l2cap_constructor_enforces_psm_bits() {
+    let psm: u16 = kani::any();
+    match BluetoothAddress::l2cap(BluetoothDeviceAddress::ANY, psm) {
+        Some(address) => {
+            assert_eq!(address.psm(), NonZeroU16::new(psm));
+            assert!(psm == 0 || psm & 0x0101 == 1);
+        }
+        None => {
+            assert_ne!(psm, 0);
+            assert_ne!(psm & 0x0101, 1);
+        }
     }
 }

@@ -125,6 +125,43 @@ pub(crate) const fn can_address_family() -> rustix::net::AddressFamily {
     rustix::net::AddressFamily::from_raw(35)
 }
 
+/// Returns `AF_BLUETOOTH` as a rustix address family.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "AF_BLUETOOTH is asserted to fit rustix's u16 family field"
+)]
+pub(crate) const fn bluetooth_address_family() -> rustix::net::AddressFamily {
+    const _: () = assert!(libc::AF_BLUETOOTH >= 0 && libc::AF_BLUETOOTH <= 0xffff);
+    rustix::net::AddressFamily::from_raw(libc::AF_BLUETOOTH as u16)
+}
+
+/// Returns `AF_BLUETOOTH` in the target `sockaddr` family field.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "AF_BLUETOOTH is asserted to fit the target sockaddr family field"
+)]
+pub(crate) const fn bluetooth_sockaddr_family() -> libc::sa_family_t {
+    #[cfg(target_os = "linux")]
+    const _: () = assert!(libc::AF_BLUETOOTH >= 0 && libc::AF_BLUETOOTH <= 0xffff);
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))]
+    const _: () = assert!(libc::AF_BLUETOOTH >= 0 && libc::AF_BLUETOOTH <= 0xff);
+    libc::AF_BLUETOOTH as libc::sa_family_t
+}
+
 /// Returns `AF_ROUTE` as `rustix::net::AddressFamily`.
 #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
 #[expect(

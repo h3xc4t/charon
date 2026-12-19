@@ -100,18 +100,20 @@ Inline handles bounded work during submission. On Linux, Windows, FreeBSD,
 DragonFly and Apple systems, it can update `TCP_NODELAY` on a registered TCP
 stream. A graph applies that update when its node starts after its
 dependencies succeed. An independent submission does not serialize with other
-in-flight operations on the socket. Inline also binds and listens on IP, Unix-domain and
-Linux/Apple VM (`AF_VSOCK`) sockets, but a bind to a Unix-domain path
+in-flight operations on the socket. Inline also binds and listens on IP,
+Unix-domain, supported Bluetooth and Linux/Apple VM (`AF_VSOCK`) sockets;
+Windows supports RFCOMM only. A bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
 under P6. Linux packet and CAN binds also decline Inline under P6 and run
 on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
 raw `CanAddress` share the socket bind/connect and name-decoding paths;
-`socket_parts` checks packet raw/cooked and CAN protocol/type pairs before
-creation. AF_XDP ring execution remains deferred to its
+`socket_parts` checks packet raw/cooked, CAN and Bluetooth protocol/type
+pairs before creation. Windows IOCP probes RFCOMM `ConnectEx` and
+`AcceptEx` independently; Windows L2CAP is absent. AF_XDP ring execution remains deferred to its
 [dedicated plan](roadmap/af-xdp.md). The primary connects to a path only
-with Q12, since the lookup runs on the engine thread (Windows IOCP runs
-a blocking `connect`, since
-`ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
+with Q12, since the lookup runs on the engine thread (Windows IOCP runs a blocking `connect`, since
+`ConnectEx` needs a bound socket). Bluetooth connects use the primary;
+Windows RFCOMM uses IOCP extension probes (see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
 Solaris, the event scheme on Redox, IOCP on Windows). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
@@ -769,8 +771,8 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 - Extend typed socket families beyond IPv4/IPv6, Unix-domain,
   Linux/Apple `AF_VSOCK`, Linux `AF_NETLINK`, and BSD/Apple/System V
   `AF_ROUTE` sockets (`AF_HYPERV` with a distinct GUID-pair
-  address, Bluetooth address portability, and remaining families),
-  non-IP IOCP extension support, move-on-success ownership, and kqueue
+  address and remaining families), non-IP IOCP extension support,
+  move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
 - Add remaining secondary and target backends: Linux `AF_XDP` and RDMA verbs. Each new

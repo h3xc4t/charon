@@ -64,6 +64,14 @@ and retain native priority; a copying pool send also requires
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
+Bluetooth sockets use the existing socket-operation routes. Unix creation
+requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
+listen are bounded inline calls, while connect uses the selected primary.
+Windows currently creates RFCOMM streams only. IOCP probes `ConnectEx` and
+`AcceptEx` independently before admitting those operations; Windows L2CAP
+and Bluetooth datagram sockets are absent. Cross-target compilation does
+not verify radio availability or peer behavior; see the native checklist.
+
 ## Compatibility backends
 
 The compatibility candidates below have no active driver. Their names in

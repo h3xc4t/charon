@@ -149,6 +149,13 @@ summary checklist in the PR body to record sign-off.
   and `SendZeroCopy` refusals, unprivileged `RTM_NEWLINK` `PermissionDenied`,
   cancellation, teardown and duplicate blocking-mode restoration (plus
   x86_64 hosted re-check below with hosted images).
+- [ ] #79: verify Bluetooth RFCOMM and L2CAP independently on Linux and
+  each available BSD adapter, including socket creation, address/name
+  conversion, missing-adapter and permission refusal, peer loss,
+  cancellation and teardown. On Windows, verify RFCOMM creation and
+  `ConnectEx`/`AcceptEx` capability refusal with a radio; Windows L2CAP and
+  Bluetooth datagram sockets are intentionally unsupported. Record
+  cross-target checks separately from native adapter evidence.
 
 ### Software ETF fixture
 

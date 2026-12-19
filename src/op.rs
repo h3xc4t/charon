@@ -326,6 +326,16 @@ pub enum SocketDomain {
     /// [`UnixAddress`](crate::net::UnixAddress). Windows creates only
     /// stream sockets in this domain.
     Unix,
+    /// Bluetooth (`AF_BLUETOOTH` or Windows `AF_BTH`), parameterized by
+    /// RFCOMM or L2CAP.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows
+    ))]
+    Bluetooth(crate::net::BluetoothProtocol),
     /// VM socket (`AF_VSOCK`), addressed by a
     /// [`VsockAddress`](crate::net::VsockAddress); stream only on the
     /// virtio transports.
@@ -601,6 +611,8 @@ pub enum SocketType {
     /// Datagrams (`SOCK_DGRAM`; UDP for the IP families, cooked `AF_PACKET`,
     /// ISO-TP and J1939 for `AF_CAN`, and `SocketDomain::Netlink` on Linux).
     Datagram,
+    /// Sequenced packets (`SOCK_SEQPACKET`), used by Bluetooth L2CAP.
+    SeqPacket,
     /// Uncooked network, control, or routing socket (`SOCK_RAW`).
     ///
     /// Required for `SocketDomain::Route`, accepted alongside

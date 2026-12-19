@@ -63,8 +63,10 @@ different check:
 Formal verification can only reach the third kind: it reasons about
 charon's source, not about the kernel. Within it, what pays off is a
 property that has to hold for *every* input (every 64-bit cookie, every slot
-order, every granule index), where tests can only sample. Packet and CAN
-`sockaddr_*` conversions and CAN frame decoding now have bounded unit tests.
+order, every granule index), where tests can only sample. Packet, CAN and
+Bluetooth `sockaddr_*` conversions and CAN frame decoding have bounded unit
+tests; Kani proves the RFCOMM channel and L2CAP PSM validators for every
+input.
 Remaining non-IP `sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
 length/alignment via `CMSG_SPACE`/`CMSG_LEN` and fd-count decoding into
 `HandleBuf`) and zero-copy socket ring bookkeeping (`AF_XDP` UMEM and ring
