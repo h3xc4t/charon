@@ -83,6 +83,11 @@ use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
 
+#[cfg(target_os = "linux")]
+mod dma;
+#[cfg(target_os = "linux")]
+pub use dma::{DmaBuf, DmaCpuMapping, DmaHeap, DmaMapping};
+
 /// Memory a value holds, which this process may have no address for: the
 /// least an [`IoBuf`] needs.
 ///

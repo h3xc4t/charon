@@ -314,7 +314,10 @@ provides a kernel address and protection. `HandleSource` names an object range
 by descriptor. On Linux and FreeBSD, `MemfdRange` owns a shrink-sealed
 anonymous file or a checked subrange. The seal is checked before the file
 size, so other descriptors cannot invalidate the extent. It has no CPU
-access promise. Outbound operations read only `0..len` (always within
+access promise. Linux `DmaBuf` owns a heap allocation or exported DMA-BUF,
+and `DmaMapping` brackets its kernel-address mapping with DMA-BUF START
+and END synchronization. CPU access requires a T2 vouch for initialized
+memory and exclusion of every other accessor. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to
 `capacity` and advance `initialized` on terminal completion (`complete_with_len`),
 while failed or cancelled unread completions reset `len` without advancing

@@ -1068,6 +1068,14 @@ See the [socket catalogue](sockets.md) for the current routes.
   keeps its extent valid with a permanent shrink seal. Views via `MemMap` are
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe
   `CpuAccessible`/`CpuWritable` memory (P1).
+- **Linux DMA-BUF:** `DmaBuf::from_exported` requires a T2 vouch that the
+  supplied descriptor is a real DMA-BUF. `DmaMapping` brackets mapped access
+  with `DMA_BUF_IOCTL_SYNC` and grants `KernelSource` by default. Cache
+  synchronization does not exclude other accessors. `DmaMapping::vouch`
+  (T2) requires the caller to exclude all other access, wait for device
+  work and establish initialized, ordinary CPU-accessible memory (P1).
+  Use `finish` to check END before submitting device work. Drop attempts
+  END and unmaps, but cannot report errors.
 
 ### Zero-byte receives on receive streams
 

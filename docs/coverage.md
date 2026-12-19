@@ -49,6 +49,10 @@ macOS and FreeBSD.
 `buf::MemfdRange` supplies descriptor-backed buffers on Linux and FreeBSD.
 It requires a shrink seal and a valid extent, independently of the active
 engine backend.
+Linux `buf::DmaBuf` allocates system and default CMA heap buffers, exports
+shrink-sealed memfd ranges through udmabuf, and adopts external DMA-BUF
+descriptors under a T2 obligation. `DmaMapping` exposes kernel-address I/O,
+with CPU access available through its T2 synchronization vouch.
 
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
