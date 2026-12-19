@@ -1,7 +1,7 @@
 //! Non-cryptographic buffer checksums (`checksum` feature, off by default).
 //!
 //! Strictly separated from cryptographic primitives in
-//! [`crate::crypto`]: these algorithms detect accidental corruption only and
+//! `charon::crypto`: these algorithms detect accidental corruption only and
 //! provide no collision or preimage resistance.
 
 use core::hash::Hasher as _;
