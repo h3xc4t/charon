@@ -447,6 +447,9 @@ separately on a NIC that supports launch time.
   errors, symlink failure effects and scoped teardown.
 - [x] #54: Probe `/scheme/event` for pipe and socket readability and
   registration removal. A dedicated readiness primary is feasible.
+- [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
+  The serial runs passed on TCG; one parallel debug run missed an already
+  due timer. Investigate monotonic-clock behavior if it recurs.
 - [ ] Redox readiness: complete the [driver plan](roadmap/redox.md), including
   wakeup integration, then run its native suite.
 
