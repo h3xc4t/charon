@@ -19,6 +19,12 @@ to an abstract name by default and to a path only with
 kernel looks the path up during `submit`. Pairs are checked at run
 time; sealed family and type combinations are planned
 ([typed socket families](roadmap/typed-socket-families.md)).
+On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
+on connected nonblocking stream sockets. It uses raw nonblocking kernel
+transfers to preserve buffer ownership. Listener acceptance needs atomic
+close-on-exec admission, and IP `connect` in relibc replaces the descriptor
+rather than changing its shared open-file description. These routes need
+additional scheme-specific ownership work.
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
 listens on an unregistered one, since a registered socket keeps its

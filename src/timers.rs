@@ -1,5 +1,5 @@
 //! A queue of deadlines for drivers whose kernel interface has no timer of
-//! its own (epoll, event ports, completion ports). The earliest deadline becomes the
+//! its own (epoll, event ports, Redox event scheme, completion ports). The earliest deadline becomes the
 //! timeout of the driver's wait, so timers use no descriptors.
 
 use alloc::collections::{BinaryHeap, VecDeque};

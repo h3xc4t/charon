@@ -93,8 +93,12 @@ struct Pending {
 impl Pending {
     const fn flags(&self) -> EventFlags {
         match self.direction {
-            Direction::Read => EventFlags::EVENT_READ,
-            Direction::Write => EventFlags::EVENT_WRITE,
+            Direction::Read => {
+                EventFlags::EVENT_READ.union(EventFlags::EVENT_HUP).union(EventFlags::EVENT_ERR)
+            }
+            Direction::Write => {
+                EventFlags::EVENT_WRITE.union(EventFlags::EVENT_HUP).union(EventFlags::EVENT_ERR)
+            }
         }
     }
 
@@ -280,20 +284,22 @@ impl DriverTrait for Driver<'_> {
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
         };
-        let stat = match fstat(target.descriptor) {
-            Ok(stat) => stat,
-            Err(error) => return Start::Rejected(error.into()),
-        };
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        if kind == FileType::Socket {
-            // Raw read/write implement connected stream socket semantics only.
-            if rustix::net::sockopt::socket_type(target.descriptor)
-                != Ok(rustix::net::SocketType::STREAM)
-            {
+        // TCP does not implement fstat; relibc's SO_TYPE identifies TCP
+        // and Unix stream scheme handles by their path. Only ordinary pipe
+        // I/O needs the file type probe.
+        if rustix::net::sockopt::socket_type(target.descriptor)
+            != Ok(rustix::net::SocketType::STREAM)
+        {
+            if socket_only {
                 return Start::Declined;
             }
-        } else if socket_only || kind != FileType::Fifo {
-            return Start::Declined;
+            let stat = match fstat(target.descriptor) {
+                Ok(stat) => stat,
+                Err(error) => return Start::Rejected(error.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Fifo {
+                return Start::Declined;
+            }
         }
         match super::unix::is_nonblocking(target.descriptor) {
             Ok(true) => {}

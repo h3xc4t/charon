@@ -106,7 +106,7 @@ on the pool; the primary connects to a path only with Q12, since the lookup
 runs on the engine thread (Windows IOCP runs a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
-Solaris, IOCP on Windows). The engine
+Solaris, the event scheme on Redox, IOCP on Windows). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
 the primary wait target. A compatible backend binds its wakeup to that target

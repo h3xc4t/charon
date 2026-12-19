@@ -1,11 +1,11 @@
-//! Pool-only contracts on the Redox kernel.
+//! Pool and event-scheme readiness contracts on the Redox kernel.
 
 use super::*;
 use crate::buf::Heap;
 use crate::op::{Disposition, FileAccess, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
 use std::io::{Seek as _, SeekFrom};
-use std::os::fd::AsFd as _;
+use std::os::fd::AsFd;
 
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -228,11 +228,30 @@ fn readiness_pipe_write_and_access_error() {
 }
 
 #[test]
-fn readiness_stream_send_receive_and_peer_close() {
-    use std::io::Read as _;
+fn readiness_unix_stream_send_receive_and_peer_close() {
     use std::os::unix::net::UnixStream;
-    let (socket, mut peer) = UnixStream::pair().expect("socket pair");
+    let (socket, peer) = UnixStream::pair().expect("socket pair");
     socket.set_nonblocking(true).expect("nonblocking");
+    exercise_stream(socket, peer, drop);
+}
+
+#[test]
+fn readiness_tcp_stream_send_receive_and_peer_close() {
+    use core::net::Ipv4Addr;
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+    let socket = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (peer, _) = listener.accept().expect("accept");
+    socket.set_nonblocking(true).expect("nonblocking");
+    // Redox's smolnetd delivers TCP EOF readiness on shutdown(Write) rather than bare close.
+    exercise_stream(socket, peer, |peer| {
+        peer.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        drop(peer);
+    });
+}
+
+#[expect(clippy::expect_used, reason = "test helper fails by panicking")]
+fn exercise_stream<P: std::io::Read>(socket: impl AsFd, mut peer: P, close_peer: impl FnOnce(P)) {
     let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
     Engine::<Heap>::scope(&PCB, &config, |engine| {
         let target = socket.as_fd().into();
@@ -253,9 +272,14 @@ fn readiness_stream_send_receive_and_peer_close() {
                 buf: IoBuf::try_heap(4).expect("buffer"),
             })
             .expect("receive");
-        drop(peer);
+        close_peer(peer);
+        let timer = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
+            .expect("deadline");
         let done = engine.wait().expect("wait").expect("EOF");
-        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.cookie, ticket.cookie(), "EOF must arrive before the deadline");
+        let _cancel = engine.cancel(timer);
+        let _done = engine.wait().expect("drain timer");
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         core::assert_matches!(done.done, Done::Recv(buf) if buf.as_slice().is_empty());
     })

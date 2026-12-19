@@ -6,7 +6,8 @@
 //! [`Event`].
 //!
 //! The primary owns the engine thread's wait (io_uring or epoll on Linux,
-//! kqueue on macOS and FreeBSD, an I/O completion port on Windows). Other
+//! kqueue on macOS and FreeBSD, event ports on illumos, the event scheme on
+//! Redox, an I/O completion port on Windows). Other
 //! drivers attach a kernel wakeup to it or use a scoped wait bridge. Pool
 //! workers wake the primary through its [`Notifier`].
 #![allow(unsafe_code, reason = "raw views of in-flight memory for drivers")]

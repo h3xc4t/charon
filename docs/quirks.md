@@ -823,6 +823,8 @@ Relibc's IPv4 `connect` replaces the descriptor through `dup2`, so connecting
 an engine duplicate would leave the original unconnected. The readiness
 primary declines connect until descriptor identity and cancellation can be
 preserved. Accept additionally needs atomic close-on-exec admission.
+Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
+rather than bare close of the peer handle.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never
