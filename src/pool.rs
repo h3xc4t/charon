@@ -129,6 +129,8 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
 enum PeerAddress {
     Ip(core::net::SocketAddr),
     Unix(crate::net::UnixAddress),
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Vsock(crate::net::VsockAddress),
 }
 
 #[cfg(any(target_os = "linux", kqueue))]
@@ -137,6 +139,8 @@ impl PeerAddress {
         match self {
             Self::Ip(address) => crate::net::SocketAddress::Ip(*address),
             Self::Unix(address) => crate::net::SocketAddress::Unix(address),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::Vsock(address) => crate::net::SocketAddress::Vsock(*address),
         }
     }
 }
@@ -1616,6 +1620,8 @@ impl Pool {
             Some(match address {
                 crate::net::SocketAddress::Ip(address) => PeerAddress::Ip(address),
                 crate::net::SocketAddress::Unix(address) => PeerAddress::Unix(*address),
+                #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                crate::net::SocketAddress::Vsock(address) => PeerAddress::Vsock(address),
             })
         } else {
             None

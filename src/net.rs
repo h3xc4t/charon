@@ -319,6 +319,9 @@ pub enum SocketAddress<'a> {
     /// A Unix-domain address, borrowed for the submission only. No
     /// Windows backend binds or connects one yet.
     Unix(&'a UnixAddress),
+    /// A VM socket (`AF_VSOCK`) CID and port.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Vsock(VsockAddress),
 }
 
 impl From<core::net::SocketAddr> for SocketAddress<'_> {
@@ -333,6 +336,13 @@ impl<'a> From<&'a UnixAddress> for SocketAddress<'a> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+impl From<VsockAddress> for SocketAddress<'_> {
+    fn from(address: VsockAddress) -> Self {
+        Self::Vsock(address)
+    }
+}
+
 impl SocketAddress<'_> {
     /// Whether this names a filesystem path: binding creates an entry,
     /// which no backend that runs during `submit` may do, and connecting
@@ -342,6 +352,8 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(_) => false,
             Self::Unix(unix) => !unix.is_abstract(),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::Vsock(_) => false,
         }
     }
 
@@ -351,6 +363,8 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(ref ip) => rustix::net::connect(fd, ip),
             Self::Unix(unix) => rustix::net::connect(fd, &unix.to_rustix()?),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::Vsock(ref vsock) => rustix::net::connect(fd, vsock),
         }
     }
 
@@ -360,6 +374,8 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(ref ip) => rustix::net::bind(fd, ip),
             Self::Unix(unix) => rustix::net::bind(fd, &unix.to_rustix()?),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::Vsock(ref vsock) => rustix::net::bind(fd, vsock),
         }
     }
 }
@@ -377,6 +393,9 @@ pub enum SocketName {
     /// A Unix-domain socket without a name: one never bound, as most
     /// clients are, or the peer of a server-side connection to one.
     Unnamed,
+    /// A VM socket (`AF_VSOCK`) CID and port.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Vsock(VsockAddress),
 }
 
 impl SocketName {
@@ -529,6 +548,95 @@ impl core::fmt::Debug for UnixAddress {
         } else {
             write!(f, "UnixAddress(\"{name}\")")
         }
+    }
+}
+
+/// A VM socket address (`AF_VSOCK`), pairing a 32-bit context identifier
+/// (CID) and port.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VsockAddress {
+    cid: u32,
+    port: u32,
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+impl VsockAddress {
+    /// Matches any local CID on bind, or reports an unbound CID
+    /// (`VMADDR_CID_ANY`).
+    pub const CID_ANY: u32 = u32::MAX;
+    /// Targets the hypervisor (`VMADDR_CID_HYPERVISOR`).
+    pub const CID_HYPERVISOR: u32 = 0;
+    /// Targets the Linux loopback transport (`vsock_loopback`,
+    /// `VMADDR_CID_LOCAL`); reserved on macOS.
+    pub const CID_LOCAL: u32 = 1;
+    /// Targets the host (`VMADDR_CID_HOST`).
+    pub const CID_HOST: u32 = 2;
+    /// Asks the kernel to assign an unused ephemeral port on bind
+    /// (`VMADDR_PORT_ANY`).
+    pub const PORT_ANY: u32 = u32::MAX;
+
+    /// A VM socket address from a CID and port.
+    #[must_use]
+    pub const fn new(cid: u32, port: u32) -> Self {
+        Self { cid, port }
+    }
+
+    /// The 32-bit context identifier.
+    #[must_use]
+    pub const fn cid(&self) -> u32 {
+        self.cid
+    }
+
+    /// The 32-bit port number.
+    #[must_use]
+    pub const fn port(&self) -> u32 {
+        self.port
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[expect(unsafe_code, reason = "implements rustix's unsafe SocketAddrArg trait for sockaddr_vm")]
+// SAFETY: `with_sockaddr` passes a pointer to an initialized
+// `libc::sockaddr_vm` on the stack together with its exact byte length.
+unsafe impl rustix::net::addr::SocketAddrArg for VsockAddress {
+    unsafe fn with_sockaddr<R>(
+        &self,
+        f: impl FnOnce(
+            *const rustix::net::addr::SocketAddrOpaque,
+            rustix::net::addr::SocketAddrLen,
+        ) -> R,
+    ) -> R {
+        #[cfg(target_os = "linux")]
+        let (raw, len) = {
+            const _: () = assert!(size_of::<libc::sockaddr_vm>() == 16);
+            (
+                libc::sockaddr_vm {
+                    svm_family: rustix::net::AddressFamily::VSOCK.as_raw(),
+                    svm_reserved1: 0,
+                    svm_port: self.port,
+                    svm_cid: self.cid,
+                    svm_zero: [0; 4],
+                },
+                16_u32,
+            )
+        };
+        #[cfg(target_vendor = "apple")]
+        let (raw, len) = {
+            const _: () = assert!(size_of::<libc::sockaddr_vm>() == 12);
+            (
+                libc::sockaddr_vm {
+                    svm_len: 12,
+                    svm_family: crate::num::apple_vsock_family(),
+                    svm_reserved1: 0,
+                    svm_port: self.port,
+                    svm_cid: self.cid,
+                },
+                12_u32,
+            )
+        };
+        let ptr: *const libc::sockaddr_vm = &raw const raw;
+        f(ptr.cast(), len)
     }
 }
 

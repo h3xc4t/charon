@@ -52,6 +52,18 @@ pub(crate) const fn u32_from_u8(value: u8) -> u32 {
     value as u32
 }
 
+/// Returns `AF_VSOCK` as Apple's `sa_family_t` (`u8`).
+#[cfg(target_vendor = "apple")]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: Apple `AF_VSOCK` is asserted to fit `sa_family_t` (`u8`)"
+)]
+pub(crate) const fn apple_vsock_family() -> libc::sa_family_t {
+    const _: () = assert!(libc::AF_VSOCK >= 0 && libc::AF_VSOCK <= 255);
+    libc::AF_VSOCK as libc::sa_family_t
+}
+
 /// Widens a `u16` to `usize` in a `const fn`, where `From` cannot be called.
 #[cfg_attr(
     not(feature = "crypto"),

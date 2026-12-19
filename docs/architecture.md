@@ -100,10 +100,11 @@ Inline handles bounded work during submission. On Linux, Windows, FreeBSD,
 DragonFly and Apple systems, it can update `TCP_NODELAY` on a registered TCP
 stream. A graph applies that update when its node starts after its
 dependencies succeed. An independent submission does not serialize with other
-in-flight operations on the socket. Inline also binds and listens on IP and
-Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
-on the pool; the primary connects to a path only with Q12, since the lookup
-runs on the engine thread (Windows IOCP runs a blocking `connect`, since
+in-flight operations on the socket. Inline also binds and listens on IP, Unix-domain and
+Linux/Apple VM (`AF_VSOCK`) sockets, but a bind to a Unix-domain path
+creates a file and runs on the pool; the primary connects to a path only
+with Q12, since the lookup runs on the engine thread (Windows IOCP runs
+a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
 Solaris, the event scheme on Redox, IOCP on Windows). The engine
@@ -717,10 +718,11 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families beyond IPv4/IPv6 and Unix-domain sockets,
-  resolve Bluetooth and VM address portability, non-IP IOCP extension
-  support, move-on-success ownership, and kqueue identity keys for non-IP
-  families beyond Unix-domain sockets (see
+- Extend typed socket families beyond IPv4/IPv6, Unix-domain and
+  Linux/Apple `AF_VSOCK` sockets (`AF_HYPERV` with a distinct GUID-pair
+  address, Bluetooth address portability, and remaining families),
+  non-IP IOCP extension support, move-on-success ownership, and kqueue
+  identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
 - Add remaining secondary and target backends: Linux `AF_XDP` and RDMA verbs. Each new
   route must meet the same admission and completion contract.

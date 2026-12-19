@@ -1177,6 +1177,10 @@ impl<'env> Driver<'env> {
                         // SAFETY: as above.
                         unsafe { unix.write_sockaddr(cell.get().cast()) }
                     }
+                    SocketAddress::Vsock(vsock) => {
+                        // SAFETY: as above.
+                        unsafe { vsock.write_sockaddr(cell.get().cast()) }
+                    }
                 };
                 sqe.opcode = IoringOp::Connect;
                 set_target(&mut sqe, target);
