@@ -399,13 +399,26 @@ separately on a NIC that supports launch time.
 - [x] Provision native access and establish a build: the pool-only engine
   builds and is Clippy-clean on OmniOS r151060 at the MSRV, and the
   library tests pass ([native runs](native-runs.md#recorded-runs)).
-- [ ] Add event-port and `/dev/poll` probes. Pin notification, rearm and
-  hangup behavior. Until a readiness driver ships, the pool declines pipes
-  and sockets, so the two pipe doctests fail with `Unsupported`.
-- [ ] Verify the scoped pipe and socket routes for capacity, stale events,
-  cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
-  separately from event ports.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
+- [x] Probe event ports and `/dev/poll`: notification, rearm, hangup,
+  `SHUT_WR` and removal behave as [coverage](coverage.md#event-ports)
+  records. [#38](https://github.com/h3xc4t/charon/pull/38)
+- [x] Verify the event-port pipe and socket routes for capacity, stale
+  events after cancellation, re-association, EOF, wakeup, teardown, send,
+  accept/connect with blocking-mode restore, connected-socket transfer,
+  refused connect and vectored write in both profiles
+  (`engine::illumos_tests`). The `/dev/poll` TCG measurement is recorded
+  separately ([coverage](coverage.md#event-ports)); a hardware or KVM
+  measurement stays open.
+- [ ] Run the Unix engine suite (`tests/kernel/unix`), which is not built
+  for illumos. In a trial run after fixing `send_nowait`, 136 passed, 44
+  failed and two hung (`locks::waiting_pool_locks_a_registered_file_after_the_holder_releases_it`
+  and `repeaters::a_lane_frees_only_when_its_event_is_taken`, which waits
+  in `read_exact` after the refused blocking-pipe write). The failures are
+  blocking pipes without `POOL_MAY_WAIT` (24), operations not wired on
+  illumos (`Statx`, `MemAdvise`, `ResolveDns`, `RawFcntl`, direct I/O and
+  waiting-pool socket routes; 13), and illumos test assumptions (`ioctl(FIONBIO)`
+  setting `O_NDELAY` `0x04` instead of `O_NONBLOCK` `0x80` on OmniOS,
+  `flock` and pty `EINVAL`, and a borrowed blocking Unix-domain connect; 7).
 - [x] Build and run the pool-only engine with the lock, process, pipe and
   futex operations. Done on OmniOS r151060 amd64 at `d8643c1` in debug and
   release: 211 library, 12 integration and 81 doc tests, and native
@@ -413,7 +426,7 @@ separately on a NIC that supports launch time.
 - [x] Build `SerialControl` and probe pseudoterminal termios with
   `ptem` and `ldterm` pushed: settings apply, `TIOCEXCL` is refused with
   `EINVAL`, and the controller sees no hangup. Native Clippy is clean at
-  `2b0cc49`; the engine suite has no illumos primary to run it on.
+  `2b0cc49`; the Unix engine suite that holds its tests is not built for illumos.
 
 ## Oracle Solaris
 

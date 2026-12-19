@@ -12,7 +12,7 @@ use std::thread::{Builder, JoinHandle};
 
 #[derive(Debug)]
 pub(crate) enum WaitSource {
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     Fd(std::os::fd::OwnedFd),
     #[cfg(windows)]
     Port(std::os::windows::io::OwnedHandle),
@@ -47,7 +47,7 @@ impl WaitSource {
         #[cfg(not(any(target_os = "linux", kqueue, windows)))]
         let _ = timeout;
         match self {
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::Fd(fd) => {
                 wait_fd(fd, timeout)?;
             }
@@ -62,7 +62,7 @@ impl WaitSource {
     }
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 fn wait_fd(fd: &std::os::fd::OwnedFd, timeout: Option<Duration>) -> Result<(), Error> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;

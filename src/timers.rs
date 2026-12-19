@@ -1,5 +1,5 @@
 //! A queue of deadlines for drivers whose kernel interface has no timer of
-//! its own (epoll, completion ports). The earliest deadline becomes the
+//! its own (epoll, event ports, completion ports). The earliest deadline becomes the
 //! timeout of the driver's wait, so timers use no descriptors.
 
 use alloc::collections::{BinaryHeap, VecDeque};
@@ -13,8 +13,8 @@ use crate::sys::Event;
 
 #[derive(Debug)]
 #[cfg_attr(
-    not(any(target_os = "linux", windows, test)),
-    expect(dead_code, reason = "only epoll and IOCP keep their own timers")
+    not(any(target_os = "linux", windows, event_ports, test)),
+    expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
 )]
 pub(crate) struct Timers {
     /// Deadlines, earliest first. Cancelled entries stay until they surface.
@@ -24,8 +24,8 @@ pub(crate) struct Timers {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", windows, test)),
-    expect(dead_code, reason = "only epoll and IOCP keep their own timers")
+    not(any(target_os = "linux", windows, event_ports, test)),
+    expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
 )]
 impl Timers {
     /// Room for one timer per engine slot.

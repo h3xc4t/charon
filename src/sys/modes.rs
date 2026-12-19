@@ -25,7 +25,7 @@ pub(crate) struct SocketKey {
 
 /// The table under the lock it is read and changed with, together with
 /// the modes it records. Every access writes, so a plain mutex.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) type Lock = std::sync::Mutex<Shared>;
 
 /// What [`Shared::leave`] found.
@@ -70,7 +70,7 @@ impl Shared {
     }
 
     /// Adds two optional claims, leaving both counts unchanged on overflow.
-    #[cfg(any(target_os = "linux", kqueue, test, kani))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
     pub(crate) fn join_pair(&mut self, keys: [Option<SocketKey>; 2]) -> Option<()> {
         let counts = keys.map(|key| key.map(|key| self.count(key)));
         let same_key = matches!(keys, [Some(first), Some(second)] if first == second);
@@ -103,7 +103,7 @@ impl Shared {
     }
 
     /// The number of registrations counted for `key`.
-    #[cfg(any(target_os = "linux", kqueue, test, kani))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
     fn count(&self, key: SocketKey) -> u32 {
         self.entries
             .iter()
@@ -114,7 +114,7 @@ impl Shared {
 
 /// Whether both claims fit the current counts. When both name one key,
 /// both counts were read from the same entry.
-#[cfg(any(target_os = "linux", kqueue, test, kani))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
 fn claims_fit([first, second]: [Option<u32>; 2], same_key: bool) -> bool {
     match (first, second) {
         (Some(count), Some(_)) if same_key => count.checked_add(2).is_some(),

@@ -3461,7 +3461,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`register_as`](Self::register_as) also accepts a stream socket with
     /// no peer as a [`Listener`](crate::resource::Listener) on Apple systems.
     ///
-    /// A readiness primary (epoll, kqueue) needs a socket non-blocking for
+    /// A readiness primary (epoll, kqueue, event ports) needs a socket non-blocking for
     /// `Accept` and `Connect`; registering one in blocking mode there sets
     /// `O_NONBLOCK`, and [`unregister`](Self::unregister), or the end of
     /// the scope, clears it again once no other registration of the
@@ -12001,7 +12001,7 @@ const fn advised<S: KernelSource>(
     Err(Error::new(ErrorKind::Unsupported))
 }
 
-#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
 #[path = "../tests/support/portable/engine.rs"]
 mod portable_test_support;
 
@@ -12028,10 +12028,14 @@ mod outcome_tests;
 #[path = "../tests/kernel/linux/engine.rs"]
 mod tests;
 
-#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[cfg(all(test, event_ports, not(miri)))]
+#[expect(clippy::expect_used, reason = "test helpers fail by panicking")]
+#[path = "../tests/kernel/illumos/engine.rs"]
+mod illumos_tests;
+#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
 #[path = "../tests/kernel/portable/engine.rs"]
 mod shared_tests;
-#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
 #[path = "../tests/kernel/portable/task_readiness.rs"]
 mod task_readiness_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]

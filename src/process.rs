@@ -50,7 +50,7 @@ pub struct ProcessControlBlock {
     /// The sockets registration made non-blocking, and how many
     /// registrations need them so (`sys::modes`). Read and changed with
     /// the mode, under the lock.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     modes: crate::sys::modes::Lock,
     /// The signal NetBSD or pre-26 macOS kernel AIO completions raise, or 0
     /// before [`claim_aio_signal`](Self::claim_aio_signal).
@@ -88,7 +88,7 @@ impl ProcessControlBlock {
             console: crate::sys::console::Block::new(),
             #[cfg(windows)]
             winsock: crate::sys::lookup::Winsock::new(),
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
             #[cfg(any(target_os = "netbsd", target_os = "macos"))]
             aio_signal: portable_atomic::AtomicI32::new(0),
@@ -241,7 +241,7 @@ impl ProcessControlBlock {
 
     /// The sockets registration made non-blocking, for readiness
     /// primaries.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     pub(crate) const fn modes(&self) -> &crate::sys::modes::Lock {
         &self.modes
     }

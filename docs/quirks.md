@@ -32,7 +32,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned with [AF_XDP](https://github.com/h3xc4t/charon/pull/36) and [packet rings](https://github.com/h3xc4t/charon/pull/82) |
 | Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
-| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
+| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
 | Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
 | Rings over 32768 entries, clamped at the io_uring limit | T1 | P10 (a parameter substituted) | `Quirks::CLAMP_RING_ENTRIES` |
@@ -1053,8 +1053,8 @@ See the [socket catalogue](sockets.md) for the current routes.
   routes close process descriptors attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
-  races a concurrent `fork`+`exec`. See Q13 for macOS; Solaris and
-  illumos wait for their readiness backends.
+  races a concurrent `fork`+`exec`. See Q13 for macOS; the Solaris and
+  illumos event-port route for handles is planned.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
@@ -1178,6 +1178,26 @@ Tested on Windows Server 2025 over IPv4 and IPv6 loopback
 `a_socket_registers_again_after_unregister`,
 `a_detached_socket_moves_between_engines`).
 
+### Blocking descriptors on event ports
+
+illumos and Solaris event ports report readiness without a byte count, and
+`read(2)` and `write(2)` take no per-call flag that refuses to wait. A
+transfer on a blocking pipe or terminal could therefore block the engine
+thread after a readiness event (P6), where Linux uses `RWF_NOWAIT` and
+kqueue the reported amount.
+
+| Case | Default | Alternative |
+|---|---|---|
+| Pipe, terminal or other descriptor in non-blocking mode | Event ports | – |
+| Socket `Recv` or `Send` | Event ports, with `MSG_DONTWAIT` | – |
+| Socket `Accept` or `Connect` | Event ports, after registration sets `O_NONBLOCK` (Q8) | – |
+| Blocking pipe or terminal | Declined by the port; the pool refuses peer-dependent work, so the submit fails with `Unsupported` and the operation comes back | Set `O_NONBLOCK`, or opt into `Quirks::POOL_MAY_WAIT` (T1, P8) |
+
+The mode is checked when the operation starts. Clearing `O_NONBLOCK` on the
+open file while an operation waits can block the engine thread; the caller
+must not do that. Tested on OmniOS r151060
+(`event_ports_take_only_transfers_that_cannot_block`).
+
 ## Q7: file map or unmap may lose granules
 
 Linux `mremap(2)` can return `ENOMEM` before or after unmapping the
@@ -1217,7 +1237,7 @@ open file description, so duplicates, including those passed to another
 process, observe mode changes. A caller reading a duplicate can receive
 `WouldBlock` while the registration is live.
 
-Epoll and kqueue set the mode at registration when needed. Every engine
+Epoll, kqueue and event ports set the mode at registration when needed. Every engine
 must share one `ProcessControlBlock`. Its per-socket count covers registrations,
 in-flight accept/connect requests and detached parcels until adoption or drop.
 Only the final release restores a mode Charon changed. Other processes cannot
@@ -1230,6 +1250,7 @@ before registration retain their original mode.
 | FreeBSD | `fcntl(F_KINFO)` supplies `kf_sock_pcb`. Missing or forbidden lookup prevents changing a blocking socket. |
 | macOS | `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` supplies a salted 64-bit hash in `soi_so`. A hash collision could restore a live socket's mode prematurely. Sandbox restrictions can prevent lookup. |
 | Other Apple targets | Registering a blocking socket on kqueue is `Unsupported`. |
+| illumos, Solaris | Device and inode from `fstat`. OmniOS r151060 gives distinct inodes to IPv4, IPv6 and Unix-domain sockets and a shared inode per duplicate; Solaris is unverified. |
 | NetBSD, OpenBSD | Device and inode from `fstat`, which numbers Unix-domain sockets only (`unp_ino`). Registering a blocking internet socket is `Unsupported`. Native NetBSD 11.1 runs show distinct Unix socket inodes, a shared inode per duplicate and inode 0 for IPv4; OpenBSD is unverified. |
 
 Callers may supply already non-blocking sockets where lookup prevents a mode

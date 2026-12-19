@@ -17,7 +17,7 @@ names its exceptions and the caller's obligations in [Operating-system quirks](q
 | P3 | Immediate rejection returns the original operation or graph intact. Exhausted capacity yields `Busy`, stale registrations yield `BadDescriptor`, and unavailable routes yield `Unsupported`. |
 | P4 | Every resource outlives its last native access. Teardown drains work and joins workers, including during unwinding. When quiescence cannot be established, retain the affected memory indefinitely. |
 | P5 | Admission reserves space for terminal results, including cancellation, wakeups, zero-copy notifications and multishot headroom. Report effective capacity to the caller. |
-| P6 | The engine thread performs bounded work apart from explicit waits. Inline accepts only targets known to finish promptly. Readiness drivers check nonblocking status or bound transfers using the platform's guarantees. A blocking kqueue descriptor needs exclusive access or nonblocking mode if another reader can drain it. |
+| P6 | The engine thread performs bounded work apart from explicit waits. Inline accepts only targets known to finish promptly. Readiness drivers check nonblocking status or bound transfers using the platform's guarantees. A blocking kqueue descriptor needs exclusive access or nonblocking mode if another reader can drain it. Event ports take only descriptors already nonblocking, socket calls with `MSG_DONTWAIT`, and sockets registration made nonblocking. |
 | P7 | Check access mode before a readiness wait. A transfer incompatible with the descriptor fails immediately. |
 | P8 | Workers accept terminating work by default. Operations that may block indefinitely require a documented opt-in. |
 | P9 | Kernel associations require explicit registration, including Windows pipes and sockets attached to an IOCP; unregistering removes the association. |
@@ -105,7 +105,8 @@ Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
 on the pool; the primary connects to a path only with Q12, since the lookup
 runs on the engine thread (Windows IOCP runs a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
-(io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). The engine
+(io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
+Solaris, IOCP on Windows). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
 the primary wait target. A compatible backend binds its wakeup to that target
@@ -424,6 +425,20 @@ under caller control. Nonblocking datagram transfers use the caller's length,
 independent of kqueue's readiness byte estimate. FreeBSD blocking pipe writes
 are capped at 512 bytes to avoid waiting for a reader in the direct-write path.
 
+illumos and Solaris use event ports for readiness and the blocking pool for
+filesystem work. A `PORT_SOURCE_FD` association is one-shot: the port removes it
+when it delivers the event, and a transfer that would still block associates
+again. The port reports no byte count, and `read(2)` and `write(2)` take no
+per-call non-blocking flag, so the driver takes only transfers that cannot
+block: reads and writes on descriptors already non-blocking, socket `Recv` and
+`Send` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), and `Accept` and `Connect` on sockets
+that registration made non-blocking (Q8). A blocking pipe or terminal goes to
+the pool. Each association carries the whole completion cookie, so an event for
+an ended operation finds no slot with its generation; cancellation dissociates,
+which also drops an event the port already queued. Wakeups are `port_send` user
+events, and timers bound `port_getn`. `/dev/poll` has no driver; see
+[coverage](coverage.md#event-ports).
+
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace
 each other. It completes with the requested events seen, plus `REVOKE`. This
@@ -675,10 +690,9 @@ with native tests and distinguish execution from cross-target type checking.
 Use loom for concurrent state and Miri for Rust-side memory safety. See
 [verification](verification.md) for the proof inventory and commands.
 
-The illumos and Solaris builds use the blocking pool for regular-file I/O
-until a readiness driver is available. Solaris declines positioned
-vectored file transfers at admission to support releases without those
-libc entry points.
+The illumos and Solaris builds use the blocking pool for regular-file I/O.
+Solaris declines positioned vectored file transfers at admission to support
+releases without those libc entry points.
 
 ## Open work
 
@@ -694,8 +708,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   support, move-on-success ownership, and kqueue identity keys for non-IP
   families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends: Linux `AF_XDP`, RDMA verbs,
-  and illumos/Solaris readiness backends. Each new
+- Add remaining secondary and target backends: Linux `AF_XDP` and RDMA verbs. Each new
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.

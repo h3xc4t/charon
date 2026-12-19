@@ -1,4 +1,5 @@
-//! Selects kqueue on targets with `EVFILT_USER`, names the BSDs whose UDP
+//! Selects kqueue on targets with `EVFILT_USER`, event ports on 64-bit
+//! illumos and Solaris, names the BSDs whose UDP
 //! sends and receives carry the IPv4 address alone (`IP_SENDSRCADDR`,
 //! `IP_RECVDSTADDR`) as `bsd_dstaddr` and the systems with kernel AIO as
 //! `posix_aio`, the systems with no direct I/O open mode as `no_direct_io`,
@@ -19,6 +20,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(bsd_dstaddr)");
     println!("cargo::rustc-check-cfg=cfg(posix_aio)");
     println!("cargo::rustc-check-cfg=cfg(no_direct_io)");
+    println!("cargo::rustc-check-cfg=cfg(event_ports)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -30,6 +32,11 @@ fn main() {
         || os == "openbsd"
     {
         println!("cargo::rustc-cfg=kqueue");
+    }
+    // An event carries its operation's 64-bit cookie in `portev_user`.
+    let wide = std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").is_ok_and(|width| width == "64");
+    if (os == "illumos" || os == "solaris") && wide {
+        println!("cargo::rustc-cfg=event_ports");
     }
     if os == "freebsd" || os == "netbsd" || os == "openbsd" {
         println!("cargo::rustc-cfg=bsd_dstaddr");
