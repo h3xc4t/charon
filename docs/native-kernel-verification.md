@@ -50,6 +50,12 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [ ] [#118](https://github.com/h3xc4t/charon/pull/118): run typed TIPC
+  and IEEE 802.15.4 on a supporting kernel, then verify the AF_ALG compatibility
+  policy and accepted operation socket lifetime if admitted. Initial Linux
+  arm64 probes returned `EAFNOSUPPORT` for TIPC/802.15.4 and passed AF_ALG
+  SHA-256. See [family catalogue](sockets.md#remaining-system-socket-families).
+
 - [ ] Run `cargo test --lib -- packet_can_kernel_tests` with and without
   `CAP_NET_RAW`: verify raw and cooked `AF_PACKET` bind/name round-trips,
   exact privilege refusal, and the `AF_CAN` raw-family probe/name decoding.
@@ -248,6 +254,11 @@ separately on a NIC that supports launch time.
   `WSAENETDOWN`).
 
 ## XNU
+
+- [ ] [#118](https://github.com/h3xc4t/charon/pull/118): verify kernel-event
+  filters, message boundaries and cancellation; an isolated kernel control
+  connection and release; privileged NDRV attach/detach. Initial Darwin
+  arm64 probes passed event filter and control lookup; NDRV returned `EPERM`.
 
 - [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
   Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and

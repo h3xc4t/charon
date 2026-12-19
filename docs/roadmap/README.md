@@ -18,6 +18,7 @@ stack (see [stacks](../github-workflow.md#pull-request-stacks)):
 
 | Work | Pull requests | Needs |
 |---|---|---|
+| Remaining system socket families | [#118](https://github.com/h3xc4t/charon/pull/118) | Isolated Apple kernel-event/control and link fixtures; Linux TIPC/802.15.4 kernels and AF_ALG compatibility policy |
 | Device operations | [#92](https://github.com/h3xc4t/charon/pull/92) | Linux SPI controller and device |
 
 ## Dependencies
