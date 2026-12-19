@@ -336,6 +336,18 @@ pub enum SocketDomain {
     /// [`SocketType::Datagram`] or [`SocketType::Raw`].
     #[cfg(target_os = "linux")]
     Netlink(crate::net::NetlinkProtocol),
+    /// Linux packet socket (`AF_PACKET`), parameterized by its
+    /// [`PacketProtocol`](crate::net::PacketProtocol); requires
+    /// [`SocketType::Datagram`] for cooked packets or [`SocketType::Raw`]
+    /// for link-layer frames.
+    #[cfg(target_os = "linux")]
+    Packet(crate::net::PacketProtocol),
+    /// Linux or NetBSD CAN socket (`AF_CAN`), parameterized by its
+    /// [`CanProtocol`](crate::net::CanProtocol). Linux ISO-TP and J1939
+    /// require [`SocketType::Datagram`]; raw CAN requires
+    /// [`SocketType::Raw`]. NetBSD exposes only raw CAN.
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    Can(crate::net::CanProtocol),
     /// BSD, Apple and System V routing socket (`AF_ROUTE`), parameterized
     /// by its [`RouteProtocol`](crate::net::RouteProtocol); requires
     /// [`SocketType::Raw`].
@@ -586,13 +598,15 @@ pub enum SmbusBit {
 pub enum SocketType {
     /// A reliable byte stream (`SOCK_STREAM`; TCP for the IP families).
     Stream,
-    /// Datagrams (`SOCK_DGRAM`; UDP for the IP families, and `SocketDomain::Netlink` on Linux).
+    /// Datagrams (`SOCK_DGRAM`; UDP for the IP families, cooked `AF_PACKET`,
+    /// ISO-TP and J1939 for `AF_CAN`, and `SocketDomain::Netlink` on Linux).
     Datagram,
     /// Uncooked network, control, or routing socket (`SOCK_RAW`).
     ///
     /// Required for `SocketDomain::Route`, accepted alongside
     /// [`SocketType::Datagram`] for `SocketDomain::Netlink`, requires OS
-    /// privileges for raw IP/link families, and is refused with
+    /// privileges for raw IP/link families (`AF_PACKET` also requires
+    /// `CAP_NET_RAW` on Linux), and is refused with
     /// `ErrorKind::Unsupported` on Windows and unsupported `(domain, kind)` pairs.
     Raw,
 }

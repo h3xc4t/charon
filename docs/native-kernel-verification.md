@@ -50,6 +50,12 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [ ] Run `cargo test --lib -- packet_can_kernel_tests` with and without
+  `CAP_NET_RAW`: verify raw and cooked `AF_PACKET` bind/name round-trips,
+  exact privilege refusal, and the `AF_CAN` raw-family probe/name decoding.
+  On a vcan fixture, record interface and protocol availability separately;
+  ISO-TP/J1939 and kernel-enabled CAN FD need the matching kernel modules and
+  FD option. No native packet/CAN run is recorded yet.
 - [ ] Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
   multi-node NUMA placement (including
   `numa_huge_pages_are_exact_or_out_of_memory` with huge pages free on
@@ -332,6 +338,10 @@ separately on a NIC that supports launch time.
 
 ## NetBSD
 
+- [ ] Run `cargo test --lib -- packet_can_kernel_tests` on NetBSD 11.1:
+  record whether raw `AF_CAN` creation is supported and verify the address
+  name when it is. The family exposes only classic raw CAN; FD, ISO-TP and
+  J1939 are Linux-only.
 - [x] Provision native access and establish the toolchain, kqueue build
   and runtime probe. Pin notifier behavior, fd identity, signals and
   supported filters. [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)

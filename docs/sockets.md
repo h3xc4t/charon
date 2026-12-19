@@ -1,4 +1,4 @@
-# Sockets per system (planned)
+# Sockets per system
 
 Catalogue of operating-system socket families (`AF_*`) and socket types
 (`SOCK_*`) that charon aims to cover, mapped onto charon's three-tier
@@ -12,26 +12,44 @@ and, on Linux and Apple, VM sockets (`SocketDomain::Vsock`) over stream
 transports (`AF_VSOCK`), plus Linux Netlink (`SocketDomain::Netlink`,
 `AF_NETLINK` with `Datagram` and `Raw`), BSD/Apple/Solaris/illumos
 routing sockets (`SocketDomain::Route`, `AF_ROUTE` with `SocketType::Raw`),
+Linux packet sockets (`SocketDomain::Packet`, raw or cooked) and Linux/NetBSD
+CAN sockets (`SocketDomain::Can`, raw CAN on NetBSD; raw, ISO-TP and J1939 on
+Linux),
 plus `Send`, `Recv`, `Shutdown` and `SendZeroCopy` on connected or
 registered descriptors. `Bind` and
 `Connect` take a `net::SocketAddress`: an IP address, a
 `net::UnixAddress` path or Linux abstract name, (on Linux and Apple) a
-`net::VsockAddress`, or (on Linux) a `net::NetlinkAddress`. `Inline` binds and listens on IP, Unix-domain, and
+`net::VsockAddress`, a Linux `net::NetlinkAddress` or `net::PacketAddress`,
+or a Linux/NetBSD `net::CanAddress`. `Inline` binds and listens on IP, Unix-domain, and
 Linux/Apple VM sockets, except a bind to a Unix-domain path, which creates
 a file and runs on the pool, and a bind to `NetlinkAddress`, which declines
-`Inline` under P6 and runs on the pool. The primary connects to an abstract name,
-a `VsockAddress`, or a `NetlinkAddress` by default and to a Unix-domain path only with
+`Inline` under P6 and runs on the pool. Packet and CAN binds likewise run
+on the pool. The primary connects to an abstract name, a `VsockAddress`
+or a `NetlinkAddress` by default and to a Unix-domain path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
 kernel looks the path up during `submit`. On a macOS host outside a
 Virtualization.framework guest, `AF_VSOCK` socket creation fails with
 `ENODEV` (`NoEffect`). Pairs are checked at run time; sealed family and
-type combinations are planned ([typed socket families](roadmap/typed-socket-families.md)).
+type combinations remain planned ([typed socket families](roadmap/typed-socket-families.md)).
 On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
 on connected nonblocking stream sockets. It uses raw nonblocking kernel
 transfers to preserve buffer ownership. Listener acceptance needs atomic
 close-on-exec admission, and IP `connect` in relibc replaces the descriptor
 rather than changing its shared open-file description. These routes need
 additional scheme-specific ownership work.
+Linux packet and CAN addresses use the ordinary bind/connect conversion;
+the kernel decides whether a particular protocol supports `connect`.
+On Linux, `PacketProtocol` selects the `AF_PACKET` protocol and
+`PacketAddress` selects an optional interface. `SocketType::Raw` carries
+link-layer headers; `SocketType::Datagram` is cooked and omits them. Opening
+either packet socket requires `CAP_NET_RAW`. `CanProtocol` selects raw CAN,
+ISO-TP or J1939; `CanAddress` carries the interface and protocol-specific
+IDs or J1939 fields. `CanFrame` validates classical CAN frames on Linux and
+NetBSD and CAN FD frames on Linux. NetBSD exposes only raw classical CAN;
+socket creation probes the kernel and may return `Unsupported`. AF_XDP rings
+remain deferred in the [AF_XDP plan](roadmap/af-xdp.md); AF_PACKET
+`PACKET_MMAP` remains unimplemented.
+
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
 listens on an unregistered one, since a registered socket keeps its
@@ -40,14 +58,16 @@ with `register_as::<Listener>`. IOCP accepts with `AcceptEx`. Under Q12
 it connects to a path with a blocking `connect` during `submit`,
 because `ConnectEx` needs a bound socket and `AF_UNIX` has no automatic
 bind; on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
-names. All other families and socket types below are planned.
+names. The tables below catalogue OS capabilities, not implementation status;
+see [coverage](coverage.md) for remaining routes.
 
 `Engine::local_address` and `Engine::peer_address` read a socket's own
 and its peer's name (`getsockname`, `getpeername`) as a
 `net::SocketName`: an IP address and port, a `UnixAddress`,
 `Unnamed` for a Unix-domain socket never bound, (on Linux and Apple) a
 `VsockAddress` (a connected Linux VSOCK client reports `CID_ANY` for its
-local CID), or (on Linux) a `NetlinkAddress`. They take a borrowed or
+local CID), a Linux `NetlinkAddress` or `PacketAddress`, or a Linux/NetBSD
+`CanAddress`. They take a borrowed or
 registered target, never wait and change nothing. An accepted socket's
 peer is read the same way after `Accept`; the completion carries only
 the socket. The kernel's bytes are decoded as integers: the family
@@ -220,17 +240,16 @@ an ordinary `SendMsg`.
     design question.
   - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
     Linux-only `AF_PACKET`, `AF_XDP`, `AF_NETLINK`, `AF_IEEE802154`,
-    `AF_TIPC`, `AF_ALG`, and Linux-specific `AF_CAN` sub-protocols
-    (`CAN_BCM`, `CAN_ISOTP`, `CAN_J1939`); Apple-only `AF_SYSTEM` and
+    `AF_TIPC`, `AF_ALG`, and Linux-specific `AF_CAN` protocols
+    (`CAN_RAW`, `CAN_ISOTP`, `CAN_J1939`); Apple-only `AF_SYSTEM` and
     `AF_NDRV`. Naming a system-only family on another target fails to
     compile (`AGENTS.md` §1).
-- **Compile-time `(Family, Type, Protocol, Address)` pairing:** socket
-  creation, `Bind`, `Connect`, `Accept`, `SendMsg`/`RecvMsg` and
-  `SocketSetup`/`AcceptSetup`/`ConnectSetup` pair each family with its
-  valid socket types, sub-protocols and `SocketAddress` variants so
-  invalid combinations (such as an IPv4 address on `AF_CAN` or `SOCK_RDM`
-  on `AF_UNIX`) are rejected at compile time rather than only at submit
-  (`AGENTS.md` §1–§3).
+- **Runtime `(Family, Type, Protocol, Address)` pairing:** socket
+  creation, `Bind` and `Connect` select typed protocol and address values.
+  `socket_parts` refuses unsupported family/type pairs before the system
+  call; mismatched address families are rejected by the kernel. Sealed
+  compile-time family/type combinations remain planned
+  ([typed socket families](roadmap/typed-socket-families.md)).
 - **Operations and backend boundaries:**
   - `Socket`, `Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `Send`,
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without

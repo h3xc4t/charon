@@ -133,6 +133,10 @@ enum PeerAddress {
     Vsock(crate::net::VsockAddress),
     #[cfg(target_os = "linux")]
     Netlink(crate::net::NetlinkAddress),
+    #[cfg(target_os = "linux")]
+    Packet(crate::net::PacketAddress),
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    Can(crate::net::CanAddress),
 }
 
 #[cfg(any(target_os = "linux", kqueue))]
@@ -145,6 +149,10 @@ impl PeerAddress {
             Self::Vsock(address) => crate::net::SocketAddress::Vsock(*address),
             #[cfg(target_os = "linux")]
             Self::Netlink(address) => crate::net::SocketAddress::Netlink(*address),
+            #[cfg(target_os = "linux")]
+            Self::Packet(address) => crate::net::SocketAddress::Packet(*address),
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            Self::Can(address) => crate::net::SocketAddress::Can(*address),
         }
     }
 }
@@ -155,6 +163,10 @@ enum BindAddress {
     Unix(crate::net::UnixAddress),
     #[cfg(target_os = "linux")]
     Netlink(crate::net::NetlinkAddress),
+    #[cfg(target_os = "linux")]
+    Packet(crate::net::PacketAddress),
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    Can(crate::net::CanAddress),
 }
 
 impl BindAddress {
@@ -163,6 +175,10 @@ impl BindAddress {
             Self::Unix(address) => crate::net::SocketAddress::Unix(address),
             #[cfg(target_os = "linux")]
             Self::Netlink(address) => crate::net::SocketAddress::Netlink(*address),
+            #[cfg(target_os = "linux")]
+            Self::Packet(address) => crate::net::SocketAddress::Packet(*address),
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            Self::Can(address) => crate::net::SocketAddress::Can(*address),
         }
     }
 }
@@ -1127,6 +1143,20 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 address: BindAddress::Netlink(address),
             })
         }
+        #[cfg(target_os = "linux")]
+        Request::Bind { target, address: crate::net::SocketAddress::Packet(address) } => {
+            target.persist().map(|descriptor| Work::Bind {
+                descriptor,
+                address: BindAddress::Packet(address),
+            })
+        }
+        #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+        Request::Bind { target, address: crate::net::SocketAddress::Can(address) } => {
+            target.persist().map(|descriptor| Work::Bind {
+                descriptor,
+                address: BindAddress::Can(address),
+            })
+        }
         Request::OpenAt { dir, path, access, disposition, setup } => {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
@@ -1688,6 +1718,10 @@ impl Pool {
                 crate::net::SocketAddress::Vsock(address) => PeerAddress::Vsock(address),
                 #[cfg(target_os = "linux")]
                 crate::net::SocketAddress::Netlink(address) => PeerAddress::Netlink(address),
+                #[cfg(target_os = "linux")]
+                crate::net::SocketAddress::Packet(address) => PeerAddress::Packet(address),
+                #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+                crate::net::SocketAddress::Can(address) => PeerAddress::Can(address),
             })
         } else {
             None

@@ -103,7 +103,12 @@ dependencies succeed. An independent submission does not serialize with other
 in-flight operations on the socket. Inline also binds and listens on IP, Unix-domain and
 Linux/Apple VM (`AF_VSOCK`) sockets, but a bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
-under P6; the primary connects to a path only
+under P6. Linux packet and CAN binds also decline Inline under P6 and run
+on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
+raw `CanAddress` share the socket bind/connect and name-decoding paths;
+`socket_parts` checks packet raw/cooked and CAN protocol/type pairs before
+creation. AF_XDP ring execution remains deferred to its
+[dedicated plan](roadmap/af-xdp.md). The primary connects to a path only
 with Q12, since the lookup runs on the engine thread (Windows IOCP runs
 a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait

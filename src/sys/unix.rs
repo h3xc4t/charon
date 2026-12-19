@@ -2233,7 +2233,13 @@ fn set_socket_flags(fd: &std::os::fd::OwnedFd) -> Result<(), Errno> {
 /// The `socket(2)` arguments `(family, type, protocol)` for a domain and type,
 /// rejecting invalid `(domain, kind)` pairs with `ErrorKind::Unsupported`.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris")),
+    not(any(
+        target_os = "linux",
+        target_os = "netbsd",
+        kqueue,
+        target_os = "illumos",
+        target_os = "solaris"
+    )),
     expect(
         clippy::unnecessary_wraps,
         reason = "Linux and AF_ROUTE targets reject invalid (domain, kind) pairs"
@@ -2256,6 +2262,27 @@ pub(crate) const fn socket_parts(
                 return Err(Error::new(ErrorKind::Unsupported));
             }
             (AddressFamily::NETLINK, protocol.as_raw())
+        }
+        #[cfg(target_os = "linux")]
+        SocketDomain::Packet(protocol) => {
+            if !matches!(kind, SocketType::Datagram | SocketType::Raw) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            (AddressFamily::PACKET, protocol.socket_raw())
+        }
+        #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+        SocketDomain::Can(protocol) => {
+            let supported_kind = match protocol {
+                crate::net::CanProtocol::Raw => matches!(kind, SocketType::Raw),
+                #[cfg(target_os = "linux")]
+                crate::net::CanProtocol::IsoTp | crate::net::CanProtocol::J1939 => {
+                    matches!(kind, SocketType::Datagram)
+                }
+            };
+            if !supported_kind {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            (crate::num::can_address_family(), protocol.as_raw())
         }
         #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
         SocketDomain::Route(protocol) => {
@@ -4125,23 +4152,83 @@ pub(crate) fn socket_name(
     }
     // A name longer than the room is reported at its full length.
     let len = crate::num::usize_from(len).min(size_of::<NameRoom>());
-    decode_name(room.0.get(..len).unwrap_or_default())
+    let bytes = room.0.get(..len).unwrap_or_default();
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    let can_protocol = if socket_family(bytes) == Some(crate::num::can_family_number()) {
+        #[cfg(target_os = "linux")]
+        {
+            Some(can_socket_protocol(fd)?)
+        }
+        #[cfg(target_os = "netbsd")]
+        {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+    let can_protocol = None;
+    if can_protocol.is_some() {
+        decode_name_with_can_protocol(bytes, can_protocol)
+    } else {
+        decode_name(bytes)
+    }
 }
 
 /// The name in `bytes`, the reported part of a `sockaddr`.
 fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
-    use crate::net::SocketName;
-    use core::mem::offset_of;
-    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
-    let unsupported = || Error::new(ErrorKind::Unsupported);
-    let family_at = offset_of!(libc::sockaddr, sa_family);
-    let family = match size_of::<libc::sa_family_t>() {
+    decode_name_with_can_protocol(bytes, None)
+}
+
+fn socket_family(bytes: &[u8]) -> Option<libc::c_int> {
+    let family_at = core::mem::offset_of!(libc::sockaddr, sa_family);
+    match size_of::<libc::sa_family_t>() {
         1 => bytes.get(family_at).map(|&byte| libc::c_int::from(byte)),
         _ => bytes
             .get(family_at..)
             .and_then(<[u8]>::first_chunk::<2>)
             .map(|pair| libc::c_int::from(u16::from_ne_bytes(*pair))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn can_socket_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut protocol = 0_i32;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the live descriptor is borrowed for this call and both output
+    // pointers name initialized, writable storage of the lengths passed.
+    let result = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PROTOCOL,
+            (&raw mut protocol).cast(),
+            &raw mut len,
+        )
     };
+    if result != 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    if usize::try_from(len).ok() != Some(size_of::<libc::c_int>()) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    u32::try_from(protocol).map_err(|_| Error::new(ErrorKind::Unsupported))
+}
+
+fn decode_name_with_can_protocol(
+    bytes: &[u8],
+    can_protocol: Option<u32>,
+) -> Result<crate::net::SocketName, Error> {
+    use crate::net::SocketName;
+    use core::mem::offset_of;
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let _ = can_protocol;
+    let family = socket_family(bytes);
     match family.ok_or_else(unsupported)? {
         libc::AF_INET if bytes.len() >= size_of::<libc::sockaddr_in>() => {
             // SAFETY: `bytes` holds a whole `sockaddr_in`; read unaligned,
@@ -4179,6 +4266,32 @@ fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
             let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_nl>().read_unaligned() };
             Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.nl_pid, raw.nl_groups)))
         }
+        #[cfg(target_os = "linux")]
+        libc::AF_PACKET if bytes.len() >= size_of::<libc::sockaddr_ll>() => {
+            // SAFETY: `bytes` holds a whole `sockaddr_ll`; read unaligned,
+            // as a slice promises no alignment.
+            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_ll>().read_unaligned() };
+            crate::net::PacketAddress::from_sockaddr(
+                raw.sll_ifindex,
+                raw.sll_protocol,
+                raw.sll_halen,
+            )
+            .map(SocketName::Packet)
+        }
+        #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+        family if family == crate::num::can_family_number() => {
+            #[cfg(target_os = "linux")]
+            {
+                let protocol = can_protocol
+                    .and_then(crate::net::CanProtocol::from_raw)
+                    .ok_or_else(unsupported)?;
+                crate::net::CanAddress::decode_sockaddr(bytes, protocol).map(SocketName::Can)
+            }
+            #[cfg(target_os = "netbsd")]
+            {
+                crate::net::CanAddress::decode_sockaddr(bytes).map(SocketName::Can)
+            }
+        }
         _ => Err(unsupported()),
     }
 }
@@ -4186,3 +4299,15 @@ fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 #[path = "../../tests/unit/unix/sys/unix_name.rs"]
 mod name_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "netbsd")))]
+#[path = "../../tests/unit/unix/sys/unix_packet_can.rs"]
+mod packet_can_unit_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/kernel/linux/sys/unix/packet_can.rs"]
+mod packet_can_kernel_tests;
+
+#[cfg(all(test, target_os = "netbsd"))]
+#[path = "../../tests/kernel/netbsd/sys/unix/packet_can.rs"]
+mod packet_can_kernel_tests;

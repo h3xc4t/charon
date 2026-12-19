@@ -633,7 +633,17 @@ above:
   BSD, Apple, and System V (`SocketDomain::Route`, `SocketType::Raw` only,
   `Write`/`Recv`, `RouteRecords`/`RouteReplyTracker`); verified natively on
   macOS and Linux arm64 (remaining BSD and System V targets tracked in #42).
-- **Linux:** `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
+- **Linux packet and CAN sockets:** `AF_PACKET` raw and cooked sockets with
+  typed `PacketAddress`/`PacketProtocol`, and `AF_CAN` raw, ISO-TP and J1939
+  domains with typed `CanAddress`/`CanProtocol` plus classical and FD frame
+  codecs. `Inline` declines packet and CAN binds, so they run on the
+  pool; connects use the existing platform route. Kernel tests exercise the
+  packet privilege boundary and probe CAN support.
+  NetBSD exposes only the raw classical CAN boundary and probes the family at
+  socket creation; native NetBSD results remain unverified.
+- **Linux packet rings:** AF_XDP UMEM/rings remain deferred in the
+  [AF_XDP plan](roadmap/af-xdp.md); AF_PACKET `PACKET_MMAP`/`TPACKET_V3`
+  remains unimplemented.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.

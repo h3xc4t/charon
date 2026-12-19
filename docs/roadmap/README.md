@@ -28,7 +28,9 @@ opcodes and queue management internal. Land descriptor and buffer ownership
 before dependent graph, registered I/O and packet routes. Probe host and
 device capabilities before enabling a backend.
 
-Typed packet addresses precede AF_XDP. Verify remote memory permissions before one-sided RDMA.
+Typed packet and CAN addresses are shipped. AF_XDP ring execution remains
+deferred to its [dedicated plan](af-xdp.md); verify remote memory permissions
+before one-sided RDMA.
 
 Collect [native evidence](../native-kernel-verification.md) with each
 implementation. Complete native sign-off before freezing the C ABI.

@@ -29,7 +29,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
-| Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned with [AF_XDP](https://github.com/h3xc4t/charon/pull/36) and [packet rings](https://github.com/h3xc4t/charon/pull/82) |
+| Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Deferred to the [AF_XDP ring plan](roadmap/af-xdp.md) and separate packet-ring work |
 | Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
@@ -893,6 +893,21 @@ and refusals on pseudoterminals.
 Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)
 it supports (`docs/sockets.md`):
 
+- **Packet and CAN addresses:** Linux `AF_PACKET` accepts `SOCK_RAW` for
+  link-layer frames or `SOCK_DGRAM` for cooked packets; creating either
+  requires `CAP_NET_RAW` and the kernel can refuse it with `PermissionDenied`.
+  `PacketAddress` carries the network-order protocol and an optional positive
+  interface index. Linux `AF_CAN` supports typed raw, ISO-TP and J1939
+  protocol/address layouts; `CanFrame::decode` rejects short, oversized and
+  invalid-ID frames before exposing data. Its CAN FD codec describes the
+  native FD layout; this API does not enable `CAN_RAW_FD_FRAMES`. NetBSD's
+  `AF_CAN` boundary is limited to raw classical frames; `socket(2)` probes
+  support and may return `Unsupported`. NetBSD's family value and sockaddr
+  layout follow [`sys/socket.h`](https://github.com/NetBSD/src/blob/trunk/sys/sys/socket.h)
+  and [`netcan/can.h`](https://github.com/NetBSD/src/blob/trunk/sys/netcan/can.h);
+  Linux follows [`packet(7)`](https://man7.org/linux/man-pages/man7/packet.7.html)
+  and [`can(7)`](https://man7.org/linux/man-pages/man7/can.7.html).
+  AF_XDP rings and AF_PACKET `PACKET_MMAP` remain unimplemented.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux
