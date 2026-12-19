@@ -1,9 +1,9 @@
 //! Engine & `OpGraph` tests for compression, checksum, and buffer crypto ops.
-#![expect(
-    clippy::similar_names,
-    clippy::too_many_lines,
-    reason = "end-to-end transform and graph tests use protocol-standard names"
+#![cfg_attr(
+    feature = "crypto",
+    expect(clippy::similar_names, reason = "crypto tests use protocol-standard names")
 )]
+#![expect(clippy::too_many_lines, reason = "end-to-end transform and graph tests")]
 
 use super::*;
 use crate::buf::Heap;
