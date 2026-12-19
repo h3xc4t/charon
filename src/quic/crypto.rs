@@ -3,9 +3,8 @@
 //! quinn-proto ships this glue only with `ring` or `aws-lc-rs`. Here every
 //! primitive comes from the rustls `CryptoProvider` that the caller's TLS
 //! configuration carries (system OpenSSL through `rustls-openssl` on Linux
-//! and FreeBSD). The one exception is the Retry integrity tag: rustls 0.23
-//! cannot build its 16-byte `AeadKey` outside the crate, so that tag calls
-//! OpenSSL directly. Only QUIC version 1 (RFC 9000) is accepted.
+//! and FreeBSD). Endpoint Retry integrity, stateless reset and address
+//! validation use shared Charon crypto. Only QUIC version 1 (RFC 9000) is accepted.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -21,11 +20,16 @@ use quinn_proto::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErrorCode};
 use rustls::crypto::CryptoProvider;
-use rustls::crypto::tls13::{Hkdf, OkmBlock};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::quic::{self as tls, KeyChange, Secrets, Suite, Version};
 use rustls::{CipherSuite, Tls13CipherSuite};
 use subtle::ConstantTimeEq as _;
+
+use crate::crypto::{
+    AEAD_MAX_PLAINTEXT_LEN, AeadAlgorithm, AeadKey, KdfAlgorithm, KdfKey, KdfParams, MacAlgorithm,
+    MacKey, aead_open_in_place, aead_seal, aead_seal_in_place, kdf_derive, mac_into, mac_verify,
+};
+use crate::error::{Error, ErrorKind};
 
 /// QUIC version 1, the only version accepted.
 const QUIC_V1: u32 = 1;
@@ -77,8 +81,6 @@ const fn tls_side(side: Side) -> rustls::Side {
 struct Suites {
     /// AES-128-GCM-SHA256: Initial packet keys and their HKDF.
     initial: Suite,
-    /// AES-256-GCM-SHA384: address-validation token sealing.
-    token: &'static Tls13CipherSuite,
 }
 
 impl Suites {
@@ -89,9 +91,9 @@ impl Suites {
     }
 
     fn from_provider(provider: &CryptoProvider) -> Option<Self> {
+        Self::find(provider, CipherSuite::TLS13_AES_256_GCM_SHA384)?;
         Some(Self {
             initial: Self::find(provider, CipherSuite::TLS13_AES_128_GCM_SHA256)?.quic_suite()?,
-            token: Self::find(provider, CipherSuite::TLS13_AES_256_GCM_SHA384)?,
         })
     }
 }
@@ -99,28 +101,19 @@ impl Suites {
 /// RFC 9001 §5.8: AES-128-GCM over the Retry pseudo-packet with the fixed
 /// key and nonce and an empty plaintext.
 fn retry_tag(orig_dst_cid: &ConnectionId, parts: &[&[u8]]) -> Option<[u8; TAG_LEN]> {
-    let mut aad = Vec::new();
+    let len = parts
+        .iter()
+        .try_fold(orig_dst_cid.len().checked_add(1)?, |len, part| len.checked_add(part.len()))?;
+    let mut aad = crate::fallible::vec(len).ok()?;
     aad.push(u8::try_from(orig_dst_cid.len()).ok()?);
     aad.extend_from_slice(orig_dst_cid);
     for part in parts {
         aad.extend_from_slice(part);
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    {
-        let mut tag = [0_u8; TAG_LEN];
-        openssl::symm::encrypt_aead(
-            openssl::symm::Cipher::aes_128_gcm(),
-            &RETRY_KEY,
-            Some(&RETRY_NONCE),
-            &aad,
-            &[],
-            &mut tag,
-        )
-        .ok()?;
-        Some(tag)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    super::provider::aes128_gcm_tag(&RETRY_KEY, &RETRY_NONCE, &aad)
+    let key = AeadKey::from_slice(AeadAlgorithm::Aes128Gcm, &RETRY_KEY).ok()?;
+    let mut tag = [0; TAG_LEN];
+    aead_seal(&key, &RETRY_NONCE, &aad, &[], &mut tag).ok()?;
+    Some(tag)
 }
 
 struct HeaderKey(Box<dyn tls::HeaderProtectionKey>);
@@ -510,10 +503,9 @@ impl crypto::ServerConfig for ServerConfig {
     }
 }
 
-/// HMAC-SHA256 through the provider's HKDF, for stateless reset tokens.
+/// HMAC-SHA256 through Charon crypto, for stateless reset tokens.
 pub(crate) struct HmacKey {
-    hkdf: &'static dyn Hkdf,
-    key: OkmBlock,
+    key: MacKey,
 }
 
 impl core::fmt::Debug for HmacKey {
@@ -523,21 +515,19 @@ impl core::fmt::Debug for HmacKey {
 }
 
 impl HmacKey {
-    /// `secret` is 32 random bytes the endpoint keeps private. `None` when
-    /// the provider lacks TLS 1.3 AES-128-GCM-SHA256.
-    pub(crate) fn new(provider: &CryptoProvider, secret: &[u8; HMAC_LEN]) -> Option<Self> {
-        let hkdf = Suites::find(provider, CipherSuite::TLS13_AES_128_GCM_SHA256)?.hkdf_provider;
-        Some(Self { hkdf, key: OkmBlock::new(secret) })
+    /// `secret` is 32 random bytes the endpoint keeps private.
+    pub(crate) fn new(provider: &CryptoProvider, secret: &[u8; HMAC_LEN]) -> Result<Self, Error> {
+        Suites::find(provider, CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
+        Ok(Self { key: MacKey::from_slice(MacAlgorithm::HmacSha256, secret)? })
     }
 }
 
 impl crypto::HmacKey for HmacKey {
     fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
-        let tag = self.hkdf.hmac_sign(&self.key, data);
-        let Some(out) = signature_out.get_mut(..HMAC_LEN) else {
-            crypto_step_failed("HMAC layout")
-        };
-        out.copy_from_slice(tag.as_ref());
+        if mac_into(&self.key, data, signature_out).is_err() {
+            crypto_step_failed("HMAC layout");
+        }
     }
 
     fn signature_len(&self) -> usize {
@@ -545,8 +535,7 @@ impl crypto::HmacKey for HmacKey {
     }
 
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-        let tag = self.hkdf.hmac_sign(&self.key, data);
-        bool::from(tag.as_ref().ct_eq(signature)).then_some(()).ok_or(CryptoError)
+        mac_verify(&self.key, data, signature).map_err(|_| CryptoError)
     }
 }
 
@@ -554,8 +543,7 @@ impl crypto::HmacKey for HmacKey {
 /// AES-256-GCM with a zero nonce. Each token's random bytes give it its
 /// own key, so the nonce never repeats under one key.
 pub(crate) struct TokenKey {
-    suites: Suites,
-    secret: [u8; 32],
+    secret: KdfKey,
 }
 
 impl core::fmt::Debug for TokenKey {
@@ -565,10 +553,10 @@ impl core::fmt::Debug for TokenKey {
 }
 
 impl TokenKey {
-    /// `secret` is 32 random bytes the server keeps private. `None` when
-    /// the provider lacks the QUIC suites.
-    pub(crate) fn new(provider: &CryptoProvider, secret: [u8; 32]) -> Option<Self> {
-        Some(Self { suites: Suites::from_provider(provider)?, secret })
+    /// `secret` is 32 random bytes the server keeps private.
+    pub(crate) fn new(provider: &CryptoProvider, secret: &[u8; 32]) -> Result<Self, Error> {
+        Suites::from_provider(provider).ok_or(Error::new(ErrorKind::Unsupported))?;
+        Ok(Self { secret: KdfKey::from_slice(KdfAlgorithm::HkdfSha256, secret)? })
     }
 }
 
@@ -578,24 +566,32 @@ impl crypto::HandshakeTokenKey for TokenKey {
         reason = "quinn-proto's `crypto` trait returns `Box<dyn …>` with no error channel"
     )]
     fn aead_from_hkdf(&self, random_bytes: &[u8]) -> Box<dyn crypto::AeadKey> {
-        let expander =
-            self.suites.initial.suite.hkdf_provider.extract_from_secret(None, &self.secret);
-        let mut key = [0_u8; 32];
-        if expander.expand_slice(&[random_bytes], &mut key).is_err() {
+        let Ok(params) = KdfParams::new(&[], random_bytes, 32) else {
+            crypto_step_failed("token key parameters")
+        };
+        let mut key = zeroize::Zeroizing::new([0_u8; 32]);
+        if kdf_derive(&self.secret, &params, &mut *key).is_err() {
             crypto_step_failed("token key derivation");
         }
-        let Some(quic) = self.suites.token.quic else { crypto_step_failed("token key") };
-        Box::new(TokenAead(quic.packet_key(key.into(), [0_u8; 12].into())))
+        let Ok(key) = AeadKey::from_slice(AeadAlgorithm::Aes256Gcm, &*key) else {
+            crypto_step_failed("token key")
+        };
+        Box::new(TokenAead(key))
     }
 }
 
-/// AES-256-GCM with a zero nonce: a zero IV and packet number 0.
-struct TokenAead(Box<dyn tls::PacketKey>);
+/// AES-256-GCM with a zero nonce. Each token has its own derived key.
+struct TokenAead(AeadKey);
 
 impl crypto::AeadKey for TokenAead {
     fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), CryptoError> {
-        let tag = self.0.encrypt_in_place(0, additional_data, data).map_err(|_| CryptoError)?;
-        data.extend_from_slice(tag.as_ref());
+        if data.len() > AEAD_MAX_PLAINTEXT_LEN {
+            return Err(CryptoError);
+        }
+        data.try_reserve_exact(TAG_LEN).map_err(|_| CryptoError)?;
+        let tag = aead_seal_in_place(&self.0, &[0; 12], additional_data, data)
+            .map_err(|_| CryptoError)?;
+        data.extend_from_slice(&tag);
         Ok(())
     }
 
@@ -604,8 +600,15 @@ impl crypto::AeadKey for TokenAead {
         data: &'a mut [u8],
         additional_data: &[u8],
     ) -> Result<&'a mut [u8], CryptoError> {
-        let len = self.0.decrypt_in_place(0, additional_data, data).map_err(|_| CryptoError)?.len();
-        data.get_mut(..len).ok_or(CryptoError)
+        let len = data.len().checked_sub(TAG_LEN).ok_or(CryptoError)?;
+        if len > AEAD_MAX_PLAINTEXT_LEN {
+            return Err(CryptoError);
+        }
+        let (body, tag) = data.split_at_mut(len);
+        let tag = (&*tag).try_into().map_err(|_| CryptoError)?;
+        aead_open_in_place(&self.0, &[0; 12], additional_data, body, tag)
+            .map_err(|_| CryptoError)?;
+        Ok(body)
     }
 }
 

@@ -185,6 +185,9 @@ and datagram resources. The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 on the engine thread and uses UDP message operations and an engine timer.
+Retry integrity, stateless reset and address-validation tokens reuse the
+shared crypto implementation. TLS and QUIC packet keys use the selected
+rustls provider.
 
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the

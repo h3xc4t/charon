@@ -156,8 +156,7 @@ impl<'e> Endpoint<'e> {
             .secure_random
             .fill(&mut *secret)
             .map_err(|_| Error::new(ErrorKind::Unsupported))?;
-        let key =
-            HmacKey::new(&provider, &secret).ok_or_else(|| Error::new(ErrorKind::Unsupported))?;
+        let key = HmacKey::new(&provider, &secret)?;
         let mut configuration = EndpointConfig::new(Arc::new(key));
         configuration.supported_versions(crate::fallible::to_vec(&[1])?);
         let rx = IoBuf::try_heap(UDP_CAPACITY)?;

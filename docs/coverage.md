@@ -76,6 +76,10 @@ Apple `AF_SYSTEM` and `AF_NDRV`, Linux `AF_TIPC`, `AF_IEEE802154` and
 `AF_ALG` have no typed routes. See the [family contracts](sockets.md#remaining-system-socket-families)
 for native availability, individual implementation boundaries and privilege constraints.
 
+The optional [QUIC adapter](quic.md) shares AES-GCM, HKDF-SHA256 and
+HMAC-SHA256 endpoint primitives through `crypto`. TLS provider, negotiated
+QUIC suites and per-descriptor native kTLS support remain independent.
+
 ## Compatibility backends
 
 The compatibility candidates below have no active driver. Their names in

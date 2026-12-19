@@ -71,8 +71,8 @@ pub fn server_config(
     let provider = Arc::new(crypto::os_provider());
     let mut secret = zeroize::Zeroizing::new([0; 32]);
     provider.secure_random.fill(&mut *secret).map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
-    let tokens = crypto::TokenKey::new(&provider, *secret).ok_or_else(|| {
-        rustls::Error::General("QUIC address token encryption unavailable".into())
+    let tokens = crypto::TokenKey::new(&provider, &secret).map_err(|err| {
+        rustls::Error::General(alloc::format!("QUIC address token encryption: {err}"))
     })?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?

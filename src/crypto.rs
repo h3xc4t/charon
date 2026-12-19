@@ -1162,7 +1162,7 @@ fn open_parts<'c, 'o, T>(
     Ok((ct, tag, dst))
 }
 
-fn aead_seal_in_place(
+pub(crate) fn aead_seal_in_place(
     key: &AeadKey,
     nonce: &[u8],
     aad: &[u8],
@@ -1171,7 +1171,7 @@ fn aead_seal_in_place(
     seal_inout(key, nonce, aad, InOutBuf::from(buf))
 }
 
-fn aead_open_in_place(
+pub(crate) fn aead_open_in_place(
     key: &AeadKey,
     nonce: &[u8],
     aad: &[u8],
