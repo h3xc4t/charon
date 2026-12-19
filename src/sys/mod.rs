@@ -49,6 +49,8 @@ pub(crate) mod console;
 mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
+#[cfg(event_ports)]
+pub(crate) mod event_ports;
 pub(crate) mod fcntl;
 #[cfg(any(windows, kani))]
 mod handle_wire;
@@ -66,7 +68,7 @@ pub(crate) mod libaio;
 pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", test, kani))]
 pub(crate) mod maps;
-#[cfg(any(target_os = "linux", kqueue, test, kani))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
 #[cfg(posix_aio)]
@@ -258,7 +260,7 @@ pub(crate) enum Direction {
 /// descriptor and buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) enum Transfer {
@@ -269,7 +271,7 @@ pub(crate) enum Transfer {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 impl Transfer {
@@ -295,7 +297,7 @@ impl Transfer {
 /// What a readiness driver does once a descriptor is ready.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
@@ -343,7 +345,7 @@ pub(crate) enum Attempt {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 impl Attempt {
@@ -510,7 +512,7 @@ pub(crate) enum ModeChange {
     /// needs for `accept` and `connect` (`unix::ready_check`), counted
     /// under its key until this registration lets go. An accept or
     /// connect in flight counts too (`unix::Hold`).
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     Nonblocking(modes::SocketKey),
 }
 
@@ -518,7 +520,7 @@ impl ModeChange {
     /// Takes two possible readiness claims with up to two kernel changes.
     /// On error, the returned modes are the claims that still stand.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(clippy::missing_const_for_fn, reason = "only readiness drivers change the mode")
     )]
     pub(crate) fn for_socket_pair(
@@ -526,7 +528,7 @@ impl ModeChange {
         pcb: &ProcessControlBlock,
     ) -> Result<[Self; 2], (Error, [Self; 2])> {
         core::cfg_select! {
-            any(target_os = "linux", kqueue) => {
+            any(target_os = "linux", kqueue, event_ports) => {
                 os::nonblocking_socket_pair(descriptors.map(std::os::fd::AsFd::as_fd), pcb.modes())
             }
             _ => {
@@ -543,7 +545,7 @@ impl ModeChange {
     ///
     /// If `fcntl` refuses; the registration then still counts.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(
             unused_variables,
             clippy::unnecessary_wraps,
@@ -558,7 +560,7 @@ impl ModeChange {
     ) -> Result<(), Error> {
         match self {
             Self::Kept => Ok(()),
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::Nonblocking(key) => {
                 os::restore_blocking(std::os::fd::AsFd::as_fd(descriptor), key, pcb.modes())
             }
@@ -1390,7 +1392,7 @@ impl<'a> Request<'a> {
     /// What a readiness driver waits to do for it, if anything. A
     /// `Connect` is started by the driver; the attempt collects its result.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(dead_code, reason = "no readiness driver on this target")
     )]
     #[expect(
@@ -1726,7 +1728,7 @@ impl Event {
         }
     }
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     pub(crate) const fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
         match result {
             Ok(ready) => Self {
@@ -1740,14 +1742,14 @@ impl Event {
 }
 
 /// A successful readiness attempt.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) struct Ready {
     pub(crate) bytes: u32,
     pub(crate) message: Option<crate::net::ReceivedMessage>,
     pub(crate) tls_record_type: Option<crate::net::TlsContentType>,
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 impl From<u32> for Ready {
     fn from(bytes: u32) -> Self {
         Self { bytes, message: None, tls_record_type: None }
@@ -1767,7 +1769,7 @@ pub(crate) enum Wait {
 pub(crate) trait Driver {
     /// The backend this driver implements.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
         expect(dead_code, reason = "no driver is built for this target")
     )]
     fn backend(&self) -> Backend;
@@ -1798,13 +1800,16 @@ pub(crate) enum Notifier {
     /// The kqueue itself, with an `EVFILT_USER` registration.
     #[cfg(kqueue)]
     Kqueue(OwnedDescriptor),
+    /// The event port itself, woken with `port_send`.
+    #[cfg(event_ports)]
+    EventPort(OwnedDescriptor),
     /// The completion port itself.
     #[cfg(windows)]
     Port(std::os::windows::io::OwnedHandle),
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows)),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1827,6 +1832,8 @@ impl Notifier {
             Self::EventFd(fd) => Self::EventFd(fd.try_clone()?),
             #[cfg(kqueue)]
             Self::Kqueue(kq) => Self::Kqueue(kq.try_clone()?),
+            #[cfg(event_ports)]
+            Self::EventPort(port) => Self::EventPort(port.try_clone()?),
             #[cfg(windows)]
             Self::Port(port) => Self::Port(port.try_clone()?),
         })
@@ -1844,6 +1851,8 @@ impl Notifier {
             }
             #[cfg(kqueue)]
             Self::Kqueue(kq) => kqueue::notify(kq),
+            #[cfg(event_ports)]
+            Self::EventPort(port) => event_ports::notify(port),
             #[cfg(windows)]
             Self::Port(port) => iocp::notify(port),
         }
@@ -1868,6 +1877,8 @@ pub(crate) enum Primary<'env> {
     Epoll(epoll::Driver<'env>),
     #[cfg(kqueue)]
     Kqueue(kqueue::Driver<'env>),
+    #[cfg(event_ports)]
+    EventPorts(event_ports::Driver<'env>),
     #[cfg(windows)]
     Iocp(iocp::Driver<'env>),
     #[doc(hidden)]
@@ -1875,7 +1886,7 @@ pub(crate) enum Primary<'env> {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows)),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1895,6 +1906,8 @@ impl Primary<'_> {
             Self::Epoll(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(kqueue)]
             Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            #[cfg(event_ports)]
+            Self::EventPorts(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(windows)]
             Self::Iocp(driver) => WaitSource::Port(driver.readiness_port()?),
             _ => WaitSource::Pool(wake.clone()),
@@ -1907,6 +1920,8 @@ impl Primary<'_> {
             Self::Epoll(driver) => driver.readiness_timeout(),
             #[cfg(kqueue)]
             Self::Kqueue(driver) => driver.readiness_timeout(),
+            #[cfg(event_ports)]
+            Self::EventPorts(driver) => driver.readiness_timeout(),
             #[cfg(windows)]
             Self::Iocp(driver) => driver.readiness_timeout(),
             _ => None,
@@ -1941,6 +1956,8 @@ macro_rules! with_primary {
             Primary::Epoll($driver) => $body,
             #[cfg(kqueue)]
             Primary::Kqueue($driver) => $body,
+            #[cfg(event_ports)]
+            Primary::EventPorts($driver) => $body,
             #[cfg(windows)]
             Primary::Iocp($driver) => $body,
             Primary::_Phantom(_, never) => match *never {},
@@ -1949,7 +1966,7 @@ macro_rules! with_primary {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows)),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1976,9 +1993,11 @@ impl<'env> Primary<'env> {
         };
         #[cfg(kqueue)]
         return kqueue::notifier().map(Notifier::Kqueue);
+        #[cfg(event_ports)]
+        return event_ports::notifier().map(Notifier::EventPort);
         #[cfg(windows)]
         return iocp::notifier().map(Notifier::Port);
-        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+        #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
         Ok(Notifier::None)
     }
 
@@ -1989,10 +2008,10 @@ impl<'env> Primary<'env> {
     /// Drivers keep per-operation state for `capacity` slots, the most the
     /// engine can use.
     #[cfg_attr(
-        not(any(kqueue, windows)),
+        not(any(kqueue, event_ports, windows)),
         expect(
             clippy::unnecessary_wraps,
-            reason = "only the kqueue and IOCP drivers allocate here"
+            reason = "only the kqueue, event-port and IOCP drivers allocate here"
         )
     )]
     pub(crate) fn open(
@@ -2002,13 +2021,13 @@ impl<'env> Primary<'env> {
         )]
         config: &crate::engine::Config,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "only the native drivers size per-slot state")
         )]
         capacity: usize,
         notifier: &'env Notifier,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "only IOCP and the readiness drivers serve it")
         )]
         pcb: &'env ProcessControlBlock,
@@ -2034,6 +2053,11 @@ impl<'env> Primary<'env> {
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
+            }
+            #[cfg(event_ports)]
+            Notifier::EventPort(port) => {
+                use std::os::fd::AsFd as _;
+                Self::EventPorts(event_ports::Driver::new(port.as_fd(), capacity, pcb.modes())?)
             }
             // An IoRing or RIO secondary alone also creates the port; both
             // need the IOCP primary.
@@ -2186,7 +2210,7 @@ impl<'env> Primary<'env> {
     pub(crate) fn supports(
         &self,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "no primary is built for this target")
         )]
         kind: SyscallOpKind,
@@ -2195,7 +2219,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -2203,7 +2227,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn cancel(&mut self, cookie: CompletionCookie) {
@@ -2287,7 +2311,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
@@ -2329,6 +2353,8 @@ impl<'env> Primary<'env> {
             Self::Epoll(_) => socket_kind,
             #[cfg(kqueue)]
             Self::Kqueue(_) => socket_kind,
+            #[cfg(event_ports)]
+            Self::EventPorts(_) => socket_kind,
             _ => {
                 let _ = socket_kind;
                 false
@@ -2340,10 +2366,11 @@ impl<'env> Primary<'env> {
     /// says what it changed: readiness drivers need sockets non-blocking
     /// for `accept` and `connect`; io_uring and completion ports work in
     /// either mode, and transfers on pipes and terminals never wait on
-    /// a readiness driver (`RWF_NOWAIT`, or kqueue's reported amount), so
+    /// a readiness driver (`RWF_NOWAIT`, kqueue's reported amount, or
+    /// event ports taking only descriptors already non-blocking), so
     /// those are left alone.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(
             clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
@@ -2357,7 +2384,7 @@ impl<'env> Primary<'env> {
         kind: ResourceKind,
         pcb: &ProcessControlBlock,
     ) -> Result<ModeChange, Error> {
-        #[cfg(any(target_os = "linux", kqueue))]
+        #[cfg(any(target_os = "linux", kqueue, event_ports))]
         if self.may_adopt_mode(kind) {
             return os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes());
         }

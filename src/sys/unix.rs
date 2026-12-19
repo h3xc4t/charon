@@ -19,7 +19,7 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 use super::{Attempt, Ready, Target};
 use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
@@ -1135,7 +1135,7 @@ pub(crate) fn accepts(
 
 /// Whether `fd` was opened for transfers in `direction`.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn allows(fd: BorrowedFd<'_>, direction: Direction) -> Result<bool, Error> {
@@ -2264,7 +2264,7 @@ pub(crate) fn shutdown(fd: BorrowedFd<'_>, how: std::net::Shutdown) -> Result<()
 }
 
 /// Whether a readiness driver can run an attempt, from [`ready_check`].
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug)]
 pub(crate) enum Readiness<'m> {
     /// It can wait for readiness. An accept or connect on a socket that a
@@ -2288,7 +2288,7 @@ pub(crate) enum Readiness<'m> {
 ///
 /// If `fcntl`, `fstat` or the socket's identity fails, the socket blocks,
 /// or the count would overflow; nothing is then counted.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn ready_check<'m>(
     fd: BorrowedFd<'_>,
     attempt: &Attempt,
@@ -2346,7 +2346,7 @@ pub(crate) fn ready_check<'m>(
 
 /// An accept's or connect's share in charon's non-blocking mode of a
 /// socket: counted like a registration, released with [`Hold::release`].
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug)]
 #[must_use = "a hold keeps the socket non-blocking until it is released"]
 pub(crate) struct Hold<'m> {
@@ -2354,7 +2354,7 @@ pub(crate) struct Hold<'m> {
     modes: &'m super::modes::Lock,
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 impl Hold<'_> {
     /// Counts the hold out, restoring blocking mode on `fd` (the held
     /// socket or a duplicate) if it was the last.
@@ -2369,7 +2369,7 @@ impl Hold<'_> {
 
 /// Checks that `fd` is non-blocking, under the lock of `modes`, and
 /// counts a hold if a registration made it so.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 fn hold_nonblocking<'m>(
     fd: BorrowedFd<'_>,
     modes: &'m super::modes::Lock,
@@ -2397,7 +2397,7 @@ fn hold_nonblocking<'m>(
 /// Whether `fd` is in non-blocking mode, which readiness drivers need for
 /// `accept` and `connect`: those take no per-call "do not wait" flag.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
@@ -2406,7 +2406,7 @@ pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 
 /// Sets or clears `O_NONBLOCK` on `fd`.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error> {
@@ -2416,14 +2416,14 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error>
     Ok(rustix::fs::fcntl_setfl(fd, flags)?)
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug)]
 struct SocketModeProbe<'fd> {
     fd: BorrowedFd<'fd>,
     key: Result<super::modes::SocketKey, Error>,
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug, Clone, Copy)]
 struct SocketModeClaim<'fd> {
     fd: BorrowedFd<'fd>,
@@ -2431,7 +2431,7 @@ struct SocketModeClaim<'fd> {
     blocking: bool,
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 impl<'fd> SocketModeProbe<'fd> {
     fn socket(fd: BorrowedFd<'fd>) -> Result<Option<Self>, Error> {
         let stat = rustix::fs::fstat(fd)?;
@@ -2464,7 +2464,7 @@ impl<'fd> SocketModeProbe<'fd> {
 ///
 /// If a probe or flag change fails, or the mode claim would overflow.
 /// The mode and its count are unchanged on error.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn nonblocking_socket(
     fd: BorrowedFd<'_>,
     modes: &super::modes::Lock,
@@ -2492,7 +2492,7 @@ pub(crate) fn nonblocking_socket(
 /// counts are unchanged on error, except when undoing the first of two flag
 /// changes fails: that socket stays nonblocking and the returned modes keep
 /// its claim for the caller to release later.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn nonblocking_socket_pair<'fd>(
     fds: [BorrowedFd<'fd>; 2],
     modes: &super::modes::Lock,
@@ -2554,7 +2554,7 @@ pub(crate) fn nonblocking_socket_pair<'fd>(
 /// # Errors
 ///
 /// If `fcntl` fails; the registration is then counted again.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn restore_blocking(
     fd: BorrowedFd<'_>,
     key: super::modes::SocketKey,
@@ -2577,8 +2577,11 @@ pub(crate) fn restore_blocking(
 /// # Errors
 ///
 /// None here; the signature is FreeBSD's and Apple's.
-#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
-#[expect(clippy::useless_conversion, reason = "`u64` on Linux; `dev_t` is `u32` on DragonFly")]
+#[cfg(any(target_os = "linux", target_os = "dragonfly", event_ports))]
+#[expect(
+    clippy::useless_conversion,
+    reason = "`u64` on Linux and illumos; `dev_t` is `u32` on DragonFly"
+)]
 #[expect(clippy::unnecessary_wraps, reason = "FreeBSD's and Apple's versions can fail")]
 fn socket_key(
     _fd: BorrowedFd<'_>,
@@ -2829,7 +2832,7 @@ impl KinfoFile {
 /// interrupted connect also continues in the kernel (a retry would report
 /// `EALREADY`), so `EINTR` is reported as `EINPROGRESS`.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn start_connect(
@@ -2881,7 +2884,7 @@ pub(crate) fn wait_peer(
 /// Performs `attempt` on a descriptor a readiness poller reported ready.
 /// Returns [`Errno::AGAIN`] if it is not ready after all. `limit` is as
 /// for [`perform_ready`].
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn attempt_ready(
     attempt: &Attempt,
     fd: BorrowedFd<'_>,
@@ -2930,7 +2933,7 @@ pub(crate) fn attempt_ready(
 /// Accepts one connection on a non-blocking listener, as a result the
 /// engine [`adopt`]s.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
@@ -2953,7 +2956,7 @@ fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
 /// writable before the handshake ends, so "no error" counts only once the
 /// socket has a peer; until then the attempt is not ready (`EAGAIN`).
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
@@ -3146,7 +3149,7 @@ mod sync_tests;
 /// `RWF_NOWAIT`). Returns [`Errno::AGAIN`] if the descriptor is not ready
 /// after all.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn perform_ready(
@@ -3373,7 +3376,7 @@ pub(crate) fn wait_pid_nonblocking(
 
 /// Receives without waiting (`MSG_DONTWAIT`).
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 fn recv_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
@@ -3386,7 +3389,12 @@ fn recv_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
 }
 
 /// Sends without waiting and without `SIGPIPE` (`MSG_NOSIGNAL`).
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
 fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     use std::os::fd::AsRawFd;
     let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
@@ -3402,7 +3410,8 @@ fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
 #[cfg(not(any(
     target_os = "linux",
     all(kqueue, not(target_vendor = "apple")),
-    darwin_msg_nosignal
+    darwin_msg_nosignal,
+    event_ports
 )))]
 const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
     Err(Errno::NOTSUP)
@@ -3466,7 +3475,7 @@ fn write_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
+    not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 fn perform_ready_vectored(
@@ -3696,7 +3705,9 @@ pub(crate) fn lock_file(
     range: crate::op::LockRange,
     wait: bool,
 ) -> Result<u32, Error> {
-    use crate::op::{LockMode, LockRange};
+    #[cfg(not(target_os = "solaris"))]
+    use crate::op::LockMode;
+    use crate::op::LockRange;
     check_lock_range(range)?;
     match range {
         #[cfg(not(target_os = "solaris"))]
@@ -3743,7 +3754,10 @@ pub(crate) fn lock_file(
         #[cfg(not(target_os = "linux"))]
         LockRange::Bytes { .. } => Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(target_os = "solaris")]
-        LockRange::WholeFile => Err(Error::new(ErrorKind::Unsupported)),
+        LockRange::WholeFile => {
+            let _ = (fd, mode, wait);
+            Err(Error::new(ErrorKind::Unsupported))
+        }
     }
 }
 

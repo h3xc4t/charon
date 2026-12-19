@@ -87,6 +87,8 @@ pub enum Os {
     Bsd,
     /// Windows.
     Windows,
+    /// illumos and Oracle Solaris (64-bit, the event-port builds).
+    Solaris,
     /// Anything else: no primary driver, only `Inline` and the pool.
     Other,
 }
@@ -101,6 +103,8 @@ impl Os {
         Self::Bsd
     } else if cfg!(windows) {
         Self::Windows
+    } else if cfg!(event_ports) {
+        Self::Solaris
     } else {
         Self::Other
     };
@@ -109,7 +113,7 @@ impl Os {
     /// the pool's path operations are.
     const fn is_unix(self) -> bool {
         match self {
-            Self::Linux | Self::Apple | Self::Bsd => true,
+            Self::Linux | Self::Apple | Self::Bsd | Self::Solaris => true,
             Self::Windows => false,
             Self::Other => cfg!(unix),
         }
@@ -218,7 +222,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
                 Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
-                Os::Other => set,
+                Os::Solaris | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.
             if os.is_unix() {
@@ -293,6 +297,20 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::WaitChild,
             ]))
         }
+        // Pipes, terminals and other descriptors the caller made
+        // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
+        // accepts and connects on non-blocking sockets.
+        (Backend::SolarisEventPorts, Os::Solaris) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::Readv,
+            K::Writev,
+            K::Recv,
+            K::Send,
+            K::Accept,
+            K::Connect,
+            K::Timeout,
+        ]),
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
         // signal): positioned transfers, vectored direct transfers where
@@ -380,7 +398,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::AeadDecrypt,
         K::Hash,
     ]);
-    if !cfg!(target_os = "solaris") || !matches!(os, Os::Other) {
+    if !cfg!(target_os = "solaris") || !matches!(os, Os::Solaris | Os::Other) {
         set = set.union(KindSet::of(&[K::ReadvDirect, K::WritevDirect]));
     }
     if matches!(os, Os::Windows) {
@@ -492,6 +510,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)
     .union(BackendMask::BSD_KERNEL_AIO)
+    .union(BackendMask::SOLARIS_EVENT_PORTS)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 
@@ -618,7 +637,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         | (K::SendHandles, B::WinIocp)
         | (
             K::Connect,
-            B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue | B::WinIocp,
+            B::LinuxIoUring
+            | B::LinuxEpoll
+            | B::DarwinKqueue
+            | B::BsdKqueue
+            | B::SolarisEventPorts
+            | B::WinIocp,
         ) => Some(built(OptInTier::T1)),
         // A peer-supplied Windows handle value needs an ownership vouch,
         // on the port and on the waiting pool alike.
@@ -655,7 +679,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendZeroCopy
             | K::SendMsgZeroCopy,
             B::BlockingPool,
-        ) if !matches!(os, Os::Other) => Some(built(OptInTier::T1)),
+        ) if !matches!(os, Os::Solaris | Os::Other) => Some(built(OptInTier::T1)),
         // A bounded positional user-space copy after Linux EXDEV (P10).
         (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
             Some(built(OptInTier::T1))
@@ -696,7 +720,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
-        (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) if !matches!(os, Os::Other) => {
+        (K::MemAdvise, B::LinuxIoUring | B::BlockingPool)
+            if !matches!(os, Os::Solaris | Os::Other) =>
+        {
             Some(built(OptInTier::T2))
         }
         (K::ResolveDns, B::BlockingPool) if matches!(os, Os::Windows) => Some(built(OptInTier::T1)),
@@ -786,11 +812,13 @@ const _: () = {
     check_refusals(Os::Apple);
     check_refusals(Os::Bsd);
     check_refusals(Os::Windows);
+    check_refusals(Os::Solaris);
     check_refusals(Os::Other);
     check_native(Os::Linux);
     check_native(Os::Apple);
     check_native(Os::Bsd);
     check_native(Os::Windows);
+    check_native(Os::Solaris);
     check_native(Os::Other);
 };
 

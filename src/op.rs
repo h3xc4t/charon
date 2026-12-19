@@ -1636,7 +1636,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Accept one connection on a listening socket. The new socket is
     /// non-blocking and closed on `exec`, and comes back in
     /// [`Done::Accept`]; the peer's address is not returned (ask the socket
-    /// for it). Readiness backends (epoll, kqueue) accept only on a
+    /// for it). Readiness backends (epoll, kqueue, event ports) accept only on a
     /// non-blocking listener, since the connection a readiness event
     /// announced may be gone by the time `accept` runs: a blocking one is
     /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind).

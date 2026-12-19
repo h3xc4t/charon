@@ -101,90 +101,89 @@ operation's admission and routing as shown in the matrix.
 ## Matrix
 
 <!-- matrix:begin -->
-| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | IOCP | pool (Windows) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 |
-| `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 |
-| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | – | N T1 |
-| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | – | N T1 |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | N |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N |
-| `Close` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N |
-| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | N | – |
-| `UnlockFile` | N | N | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – |
-| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P |
-| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
-| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | R T1 |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N |
-| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 |
-| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 | R T1 |
-| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N T1 | R T1 |
-| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | N T2 | R T2 |
-| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
-| `PipeConnect` | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | N | – |
-| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – |
-| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – |
-| `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
-| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
-| `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 |
-| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
-| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
-| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N |
-| `WaitChild` | – | – | N | N | – | – | N | N | – | – | N | – |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P |
-| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1 |
-| `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
-| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
-| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – |
-| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
-| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
-| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N |
+| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | event ports | pool (illumos/Solaris) | IOCP | pool (Windows) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
+| `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N T1 |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | P | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | N |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | N |
+| `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | N |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
+| `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
+| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | P |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
+| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | N | – |
+| `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | N | – |
+| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | – | – |
+| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | – | P |
+| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | – | P |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | N T1 | R T1 |
+| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | – | N |
+| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | – | – |
+| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | N | R T1 |
+| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | N | R T1 |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
+| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | R T1 | R T1 |
+| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | R T1 | R T1 |
+| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | N T1 | R T1 |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | N T2 | R T2 |
+| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | N | P |
+| `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
+| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | N | – |
+| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – |
+| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – |
+| `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
+| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | N |
+| `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | R T1 |
+| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
+| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | N T1 | – |
+| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | – | N |
+| `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | N | – |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | – | P |
+| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | N | R T1 |
+| `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | – | – |
+| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | R T3 | – |
+| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | – | – |
+| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
+| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
+| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`, `Timeout`
 - `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
 - `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
@@ -550,6 +549,42 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |
 <!-- kqueue:end -->
 
+### Event ports
+
+illumos and Solaris use event ports as the primary (`SolarisEventPorts`,
+`src/sys/event_ports.rs`). The driver takes `Read`, `Write`, `Readv` and
+`Writev` on descriptors already non-blocking, `Recv` and `Send` on sockets
+(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `Accept` and `Connect` on non-blocking
+sockets, and `Timeout`. It declines storage, and blocking pipes and
+terminals, which the pool takes only behind `POOL_MAY_WAIT`. Native runs
+cover OmniOS r151060 amd64 under QEMU emulation
+([native runs](native-runs.md#recorded-runs)). Oracle Solaris is
+cross-checked with Clippy only.
+
+| Source or mechanism | Use |
+|---|---|
+| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
+| `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
+| `PORT_SOURCE_FILE` | Planned `WatchVnode` route |
+| `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
+| `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
+| `/dev/poll` | Evaluated, no driver (below) |
+
+`SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, the multishot kinds and
+`WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
+event-port route.
+
+`/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot
+contract costs a removal write after each event where event ports drop the
+association on delivery. A probe on OmniOS r151060 confirmed level-triggered
+reporting, removal after draining, `POLLHUP` after the writer closes and
+withdrawal after `POLLREMOVE`. A one-shot round trip over non-blocking pipes
+(arm, write one byte each, wait, read, disarm; batched removals) measured
+`/dev/poll` cheaper at 0.76 of the event-port cost per event with 64 pipes and
+0.96 with 8, under QEMU TCG emulation. Because TCG distorts system-call cost,
+the result is inconclusive; the route stays without a driver until a
+measurement on hardware or KVM (deferred to #42) shows a benefit.
+
 ### Socket families and message I/O
 
 Full socket-family coverage (`docs/sockets.md`) wires the
@@ -565,5 +600,5 @@ above:
   kqueue), macOS (kqueue; receive requires Q13) and Windows (IOCP over registered
   `AF_UNIX` streams with `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see
   the matrix and [socket catalogue](sockets.md).
-- **Target OS drivers not built yet:** Solaris/illumos
-  (`SolarisEventPorts`, `SolarisDevPoll`).
+- **Target OS drivers not built yet:** Solaris/illumos `/dev/poll`
+  (`SolarisDevPoll`); see [event ports](#event-ports).

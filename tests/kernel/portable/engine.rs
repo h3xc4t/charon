@@ -42,6 +42,13 @@ pub(super) const ALL: [BackendMask; 2] = [KQUEUE, POOL];
 #[cfg(target_os = "freebsd")]
 pub(super) const ALL: [BackendMask; 3] = [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POOL];
 
+#[cfg(event_ports)]
+pub(super) const EVENT_PORTS: BackendMask = BackendMask::SOLARIS_EVENT_PORTS.union(POOL);
+#[cfg(event_ports)]
+pub(super) const POLLERS: [BackendMask; 1] = [EVENT_PORTS];
+#[cfg(event_ports)]
+pub(super) const ALL: [BackendMask; 2] = [EVENT_PORTS, POOL];
+
 #[cfg(windows)]
 pub(super) const IOCP: BackendMask = BackendMask::WIN_IOCP.union(POOL);
 #[cfg(windows)]

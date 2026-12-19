@@ -27,7 +27,7 @@ fn worse_takes_the_tier_then_the_missing_one() {
 
 /// The columns of the matrix: each backend with a driver, and the
 /// system it is shown for.
-const COLUMNS: [(&str, Backend, Os); 12] = [
+const COLUMNS: [(&str, Backend, Os); 14] = [
     ("Inline (Unix)", Backend::Inline, Os::Linux),
     ("Inline (Windows)", Backend::Inline, Os::Windows),
     ("io_uring", Backend::LinuxIoUring, Os::Linux),
@@ -38,6 +38,8 @@ const COLUMNS: [(&str, Backend, Os); 12] = [
     ("kqueue (BSD)", Backend::BsdKqueue, Os::Bsd),
     ("pool (Apple)", Backend::BlockingPool, Os::Apple),
     ("pool (BSD)", Backend::BlockingPool, Os::Bsd),
+    ("event ports", Backend::SolarisEventPorts, Os::Solaris),
+    ("pool (illumos/Solaris)", Backend::BlockingPool, Os::Solaris),
     ("IOCP", Backend::WinIocp, Os::Windows),
     ("pool (Windows)", Backend::BlockingPool, Os::Windows),
 ];

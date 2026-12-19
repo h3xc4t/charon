@@ -183,6 +183,8 @@ impl BackendMask {
             Self::BSD_KQUEUE.union(Self::BSD_KERNEL_AIO)
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
+        } else if cfg!(event_ports) {
+            Self::SOLARIS_EVENT_PORTS
         } else if cfg!(windows) {
             Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO)
         } else {
@@ -356,7 +358,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
-            .union(B::SOLARIS_EVENT_PORTS) // PORT_SOURCE_TIMER
+            .union(B::SOLARIS_EVENT_PORTS) // timer queue bounding port_getn
             .union(B::BLOCKING_POOL),
         K::LinkTimeout => B::LINUX_IO_URING,
         // Memory: IORING_OP_MADVISE, or madvise(2) on a worker.
