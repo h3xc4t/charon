@@ -1196,6 +1196,10 @@ impl<'env> Driver<'env> {
                         // SAFETY: as above.
                         unsafe { can.write_sockaddr(cell.get().cast()) }
                     }
+                    SocketAddress::Bluetooth(bluetooth) => {
+                        // SAFETY: as above.
+                        unsafe { bluetooth.write_sockaddr(cell.get().cast()) }
+                    }
                 };
                 sqe.opcode = IoringOp::Connect;
                 set_target(&mut sqe, target);

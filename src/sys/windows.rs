@@ -1379,6 +1379,7 @@ pub(crate) fn perform_blocking(
         | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { address: crate::net::SocketAddress::Ip(_), .. }
+        | Request::Bind { address: crate::net::SocketAddress::Bluetooth(_), .. }
         | Request::Listen { .. }
         | Request::SetOption { .. }
         | Request::Shutdown { .. }
@@ -1527,9 +1528,9 @@ pub(crate) fn release(socket: std::os::windows::io::OwnedSocket) -> Result<u32, 
     })
 }
 
-/// Creates an overlapped, non-inheritable IPv4 or IPv6 TCP socket, or
-/// `None` for any other domain and type, which no Windows backend
-/// creates. Never blocks. Winsock must have started.
+/// Creates an overlapped, non-inheritable IPv4/IPv6 TCP or RFCOMM socket,
+/// or `None` for any other domain and type, which no Windows backend
+/// creates. L2CAP is not supported. Never blocks. Winsock must have started.
 ///
 /// # Errors
 ///
@@ -1567,6 +1568,7 @@ fn new_socket_with_flags(
 ) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
     use crate::op::{SocketDomain, SocketType};
     use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+    use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM};
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSASocketW,
     };
@@ -1575,7 +1577,10 @@ fn new_socket_with_flags(
         (SocketDomain::Ipv4, SocketType::Stream) => (AF_INET, IPPROTO_TCP),
         (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
-        (_, SocketType::Datagram | SocketType::Raw) => return None,
+        (SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm), SocketType::Stream) => {
+            (AF_BTH, i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0))
+        }
+        _ => return None,
     };
     // SAFETY: no protocol info is passed; the arguments are plain values.
     let raw = unsafe { WSASocketW(family.into(), SOCK_STREAM, protocol, ptr::null(), 0, flags) };
@@ -1621,13 +1626,20 @@ pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::
     ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
 }
 
-/// The domain of an IPv4, IPv6 or Unix-domain stream socket, read from
-/// `SO_PROTOCOL_INFOW` without changing the socket.
+/// The domain of an IPv4, IPv6, Unix-domain or RFCOMM stream socket, read
+/// from `SO_PROTOCOL_INFOW` without changing the socket.
 pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
+    use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM};
     use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCK_STREAM};
     let info = socket_protocol(handle).ok()?;
     if info.iAddressFamily == i32::from(AF_UNIX) && info.iSocketType == SOCK_STREAM {
         return Some(crate::op::SocketDomain::Unix);
+    }
+    if info.iAddressFamily == i32::from(AF_BTH)
+        && info.iSocketType == SOCK_STREAM
+        && info.iProtocol == i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
+    {
+        return Some(crate::op::SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm));
     }
     ip_stream_domain(handle)
 }
@@ -2017,6 +2029,14 @@ pub(crate) unsafe fn accept_ex(
     Err(wsa_error())
 }
 
+pub(crate) fn has_accept_ex(listener: BorrowedHandle<'_>) -> Result<bool, Error> {
+    use windows_sys::Win32::Networking::WinSock::{LPFN_ACCEPTEX, WSAID_ACCEPTEX};
+    // SAFETY: `LPFN_ACCEPTEX` is the type of the extension named by this GUID;
+    // the lookup is synchronous and changes no socket state.
+    unsafe { extension::<LPFN_ACCEPTEX>(listener, WSAID_ACCEPTEX) }
+        .map(|function| function.is_some())
+}
+
 /// Starts a `ConnectEx` of the bound socket `socket` to `address`, which
 /// is copied into `room`, sending no data.
 ///
@@ -2063,6 +2083,63 @@ pub(crate) unsafe fn connect_ex(
     Err(wsa_error())
 }
 
+pub(crate) fn has_connect_ex(socket: BorrowedHandle<'_>) -> Result<bool, Error> {
+    use windows_sys::Win32::Networking::WinSock::{LPFN_CONNECTEX, WSAID_CONNECTEX};
+    // SAFETY: `LPFN_CONNECTEX` is the type of the extension named by this GUID;
+    // the lookup is synchronous and changes no socket state.
+    unsafe { extension::<LPFN_CONNECTEX>(socket, WSAID_CONNECTEX) }
+        .map(|function| function.is_some())
+}
+
+/// Starts an overlapped `ConnectEx` to a Bluetooth RFCOMM channel.
+///
+/// # Errors
+///
+/// The extension lookup error, or the call's error when it fails at once.
+///
+/// # Safety
+///
+/// `room` and `entry` stay valid and the socket stays open until its packet.
+pub(crate) unsafe fn connect_ex_bluetooth(
+    socket: BorrowedHandle<'_>,
+    address: crate::net::BluetoothAddress,
+    room: *mut AddressRoom,
+    entry: *mut OVERLAPPED,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
+    use windows_sys::Win32::Networking::WinSock::{
+        LPFN_CONNECTEX, WSA_IO_PENDING, WSAGetLastError, WSAID_CONNECTEX,
+    };
+    // SAFETY: `LPFN_CONNECTEX` is the type of `WSAID_CONNECTEX`.
+    let function = unsafe { extension::<LPFN_CONNECTEX>(socket, WSAID_CONNECTEX) };
+    let Some(function) = function? else { return Err(Error::new(ErrorKind::Unsupported)) };
+    let raw = bluetooth_sockaddr(address, true)?;
+    let name = room.cast::<SOCKADDR_BTH>();
+    // SAFETY: AddressRoom is aligned to 8, SOCKADDR_BTH is packed to 1,
+    // and this slot is reserved and unused until the completion packet.
+    unsafe { name.write(raw) };
+    // SAFETY: the caller keeps the room and entry valid and the socket open
+    // until the completion packet; `name` is a whole SOCKADDR_BTH.
+    let ok = unsafe {
+        function(
+            socket.as_raw_handle().addr(),
+            name.cast(),
+            i32::try_from(size_of::<SOCKADDR_BTH>())
+                .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            entry,
+        )
+    };
+    // SAFETY: reads Winsock's thread-local error after the call.
+    if ok != 0 || unsafe { WSAGetLastError() } == WSA_IO_PENDING {
+        Ok(())
+    } else {
+        Err(wsa_error())
+    }
+}
+
 /// Gives an accepted or connected socket the state `getpeername`,
 /// `shutdown` and the like need (`SO_UPDATE_ACCEPT_CONTEXT` with the
 /// listener, `SO_UPDATE_CONNECT_CONTEXT` with nothing).
@@ -2096,9 +2173,9 @@ pub(crate) fn update_context(
 /// Whether `handle` has a local address: `getsockname` fails with
 /// `WSAEINVAL` on a socket never bound.
 pub(crate) fn is_bound(handle: BorrowedHandle<'_>) -> bool {
-    use windows_sys::Win32::Networking::WinSock::getsockname;
-    let mut raw = SOCKADDR_INET::default();
-    let mut len = i32::try_from(size_of::<SOCKADDR_INET>()).unwrap_or(0);
+    use windows_sys::Win32::Networking::WinSock::{SOCKADDR_STORAGE, getsockname};
+    let mut raw = SOCKADDR_STORAGE::default();
+    let mut len = i32::try_from(size_of::<SOCKADDR_STORAGE>()).unwrap_or(0);
     // SAFETY: the handle is valid for the duration of the borrow; `raw`
     // and `len` are writable, and `len` is `raw`'s size.
     let result =
@@ -2119,6 +2196,44 @@ pub(crate) fn bind(
     let (raw, len) = sockaddr(address);
     // SAFETY: the handle is valid for the duration of the borrow, and
     // `raw` holds `len` initialized bytes of socket address.
+    let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+fn bluetooth_sockaddr(
+    address: crate::net::BluetoothAddress,
+    connecting: bool,
+) -> Result<windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH, Error> {
+    use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, SOCKADDR_BTH};
+
+    let crate::net::BluetoothAddress::Rfcomm { device, channel } = address else {
+        return Err(Error::new(ErrorKind::Unsupported));
+    };
+    if connecting && !address.is_connectable() {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let mut octets = [0; 8];
+    octets[2..].copy_from_slice(&device.octets());
+    Ok(SOCKADDR_BTH {
+        addressFamily: AF_BTH,
+        btAddr: u64::from_be_bytes(octets),
+        serviceClassId: windows_sys::core::GUID::default(),
+        port: u32::from(channel.map_or(0, core::num::NonZeroU8::get)),
+    })
+}
+
+/// `bind` to a Bluetooth RFCOMM endpoint.
+pub(crate) fn bind_bluetooth(
+    handle: BorrowedHandle<'_>,
+    address: crate::net::BluetoothAddress,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
+    use windows_sys::Win32::Networking::WinSock::bind;
+    let raw = bluetooth_sockaddr(address, false)?;
+    let len = i32::try_from(size_of::<SOCKADDR_BTH>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the handle is valid for this call and `raw` is an initialized
+    // `SOCKADDR_BTH` of the length passed.
     let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
@@ -2164,6 +2279,29 @@ pub(crate) fn socket_name(
     let unsupported = || Error::new(ErrorKind::Unsupported);
     let family = bytes.get(..2).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
     let family = u16::from_ne_bytes(*family);
+    #[cfg(any(windows, test))]
+    if family == windows_sys::Win32::Devices::Bluetooth::AF_BTH {
+        use windows_sys::Win32::Devices::Bluetooth::{BTHPROTO_RFCOMM, SOCKADDR_BTH};
+        let protocol = socket_protocol(handle)?;
+        if protocol.iAddressFamily != i32::from(family)
+            || protocol.iSocketType != windows_sys::Win32::Networking::WinSock::SOCK_STREAM
+            || protocol.iProtocol != i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
+            || bytes.len() < size_of::<SOCKADDR_BTH>()
+        {
+            return Err(unsupported());
+        }
+        // SAFETY: the length check covers this packed sockaddr; unaligned
+        // reads match the byte-slice alignment guarantee.
+        let raw = unsafe { bytes.as_ptr().cast::<SOCKADDR_BTH>().read_unaligned() };
+        let octets = raw.btAddr.to_be_bytes();
+        let device = crate::net::BluetoothDeviceAddress::new(
+            octets.get(2..).and_then(|bytes| bytes.try_into().ok()).ok_or_else(unsupported)?,
+        );
+        let channel = u8::try_from(raw.port).map_err(|_| unsupported())?;
+        return crate::net::BluetoothAddress::rfcomm(device, channel)
+            .map(SocketName::Bluetooth)
+            .ok_or_else(unsupported);
+    }
     if family == AF_UNIX {
         return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
     }

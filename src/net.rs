@@ -7,12 +7,14 @@
 //! check: a mismatch fails a bind with no effect, and a connect
 //! `Uncertain`, like any failed connect.
 
+pub(crate) mod bluetooth;
 #[cfg(any(unix, windows))]
 mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 mod packet_can;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
+pub use bluetooth::*;
 #[cfg(any(unix, windows))]
 pub(crate) use handles::RawHandleBuf;
 #[cfg(windows)]
@@ -327,6 +329,15 @@ pub enum SocketAddress<'a> {
     /// A Unix-domain address, borrowed for the submission only. No
     /// Windows backend binds or connects one yet.
     Unix(&'a UnixAddress),
+    /// A Bluetooth RFCOMM or L2CAP endpoint.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows
+    ))]
+    Bluetooth(BluetoothAddress),
     /// A VM socket (`AF_VSOCK`) CID and port.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock(VsockAddress),
@@ -350,6 +361,19 @@ impl From<core::net::SocketAddr> for SocketAddress<'_> {
 impl<'a> From<&'a UnixAddress> for SocketAddress<'a> {
     fn from(address: &'a UnixAddress) -> Self {
         Self::Unix(address)
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    windows
+))]
+impl From<BluetoothAddress> for SocketAddress<'_> {
+    fn from(address: BluetoothAddress) -> Self {
+        Self::Bluetooth(address)
     }
 }
 
@@ -390,6 +414,14 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(_) => false,
             Self::Unix(unix) => !unix.is_abstract(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+                windows
+            ))]
+            Self::Bluetooth(_) => false,
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(_) => false,
             #[cfg(target_os = "linux")]
@@ -407,6 +439,18 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(ref ip) => rustix::net::connect(fd, ip),
             Self::Unix(unix) => rustix::net::connect(fd, &unix.to_rustix()?),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            Self::Bluetooth(address) => {
+                if !address.is_connectable() {
+                    return Err(rustix::io::Errno::INVAL);
+                }
+                rustix::net::connect(fd, &address)
+            }
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(ref vsock) => rustix::net::connect(fd, vsock),
             #[cfg(target_os = "linux")]
@@ -424,6 +468,13 @@ impl SocketAddress<'_> {
         match *self {
             Self::Ip(ref ip) => rustix::net::bind(fd, ip),
             Self::Unix(unix) => rustix::net::bind(fd, &unix.to_rustix()?),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            Self::Bluetooth(address) => rustix::net::bind(fd, &address),
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(ref vsock) => rustix::net::bind(fd, vsock),
             #[cfg(target_os = "linux")]
@@ -446,6 +497,15 @@ pub enum SocketName {
     Ip(core::net::SocketAddr),
     /// A Unix-domain path or Linux abstract name.
     Unix(UnixAddress),
+    /// A Bluetooth RFCOMM or L2CAP endpoint.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows
+    ))]
+    Bluetooth(BluetoothAddress),
     /// A Unix-domain socket without a name: one never bound, as most
     /// clients are, or the peer of a server-side connection to one.
     Unnamed,

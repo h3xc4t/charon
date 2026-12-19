@@ -6,11 +6,11 @@
 //! `/dev/null`, `/dev/zero`, `/dev/full`, recognised by device number when
 //! registered, not by path), and only up to [`MAX_BYTES`], so the copy is
 //! bounded. Borrowed descriptors are never probed for transfers and never
-//! run them inline. `bind` and `listen` run inline on an IP socket, which
-//! they never block, and a socket that comes with a setup is created and
-//! set up inline (`socket` and `setsockopt` never wait). On Windows, where
-//! no other backend creates one, every IPv4 or IPv6 TCP socket is created
-//! here. A timeout runs
+//! run them inline. `bind` and `listen` run inline on IP and supported
+//! Bluetooth sockets, which they never block, and a socket that comes with
+//! a setup is created and set up inline (`socket` and `setsockopt` never
+//! wait). On Windows, where no other backend creates one, every IPv4 or
+//! IPv6 TCP and RFCOMM socket is created here. A timeout runs
 //! inline only if its duration is zero. Everything else is declined,
 //! untouched, and the next backend is offered it.
 
@@ -168,8 +168,8 @@ impl Inline {
         Start::Accepted
     }
 
-    /// `bind` or `listen`, run at once on an IP or Unix-domain socket and
-    /// declined on anything else ([`sys::os::inline_socket`]), and for a
+    /// `bind` or `listen`, run at once on an IP, Unix-domain, Bluetooth or
+    /// VM socket and declined on anything else ([`sys::os::inline_socket`]), and for a
     /// bind that would create a socket file. Borrowed sockets are asked
     /// too: one `getsockname` costs little beside the call itself, which
     /// a socket makes once.
@@ -196,10 +196,8 @@ impl Inline {
         Start::Accepted
     }
 
-    /// `bind` to an IP address or `listen`, run at once on an IPv4 or
-    /// IPv6 stream socket ([`sys::os::ip_stream`]) and declined on
-    /// anything else: Windows sockets of other families are outside what
-    /// charon routes.
+    /// `bind` to an IP or RFCOMM address, or `listen`, run at once on a
+    /// supported stream socket and declined on anything else.
     #[cfg(windows)]
     fn socket_call(
         &mut self,
@@ -207,10 +205,11 @@ impl Inline {
         request: &Request<'_>,
         target: sys::Target<'_>,
     ) -> Start {
-        // `listen` never waits on any stream socket; a bind to an IP address
-        // touches no file system.
+        // `listen` never waits on a supported stream socket; a bind to an IP
+        // or RFCOMM address touches no file system.
         let ip = sys::os::ip_stream(target.descriptor);
-        if !ip && sys::os::stream_domain(target.descriptor).is_none() {
+        let domain = sys::os::stream_domain(target.descriptor);
+        if !ip && domain.is_none() {
             return Start::Declined;
         }
         let result =
@@ -218,6 +217,13 @@ impl Inline {
                 && ip
             {
                 sys::os::bind(target.descriptor, address)
+            } else if let Request::Bind {
+                address: crate::net::SocketAddress::Bluetooth(address),
+                ..
+            } = *request
+                && domain == Some(SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm))
+            {
+                sys::os::bind_bluetooth(target.descriptor, address)
             } else if let Request::Listen { backlog, .. } = *request
             // As on Unix, a registered socket keeps its kind.
             && target.registered.is_none()
@@ -233,8 +239,7 @@ impl Inline {
     /// `socket` with its setup, if any, both of which never wait.
     /// A setup that fails closes the socket and rejects the operation:
     /// nothing is left of it. A failure to create the socket is the
-    /// operation's own, reported as for any backend. Windows creates IPv4
-    /// and IPv6 TCP sockets only and declines the rest.
+    /// operation's own, reported as for any backend.
     fn set_up_socket(
         &mut self,
         cookie: CompletionCookie,

@@ -893,6 +893,21 @@ and refusals on pseudoterminals.
 Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)
 it supports (`docs/sockets.md`):
 
+- **Bluetooth:** RFCOMM is a stream on Linux and the supported BSDs, and
+  Windows `AF_BTH` implements RFCOMM only. L2CAP is a sequenced-packet
+  socket on Unix targets; Windows L2CAP and Bluetooth datagram sockets are
+  not exposed. Address constructors reject RFCOMM channels above 30 and
+  L2CAP PSMs with bit 0 clear or bit 8 set; zero requests automatic local
+  assignment. Unix ABI addresses reverse the display-order device
+  octets; Linux and FreeBSD encode L2CAP PSM/CID values in little-endian
+  order, while NetBSD and DragonFlyBSD use host order. Windows uses
+  `SOCKADDR_BTH`'s `port` for the
+  RFCOMM channel. Kernel calls remain the capability probe, and Winsock
+  checks `ConnectEx` and `AcceptEx` independently. Adapter availability,
+  permissions, peer loss and cancellation still need native fixture
+  evidence in the [kernel checklist](native-kernel-verification.md).
+  [Linux Bluetooth sockets](https://man7.org/linux/man-pages/man7/bluetooth.7.html) ·
+  [Windows Bluetooth and Winsock](https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-winsock)
 - **Packet and CAN addresses:** Linux `AF_PACKET` accepts `SOCK_RAW` for
   link-layer frames or `SOCK_DGRAM` for cooked packets; creating either
   requires `CAP_NET_RAW` and the kernel can refuse it with `PermissionDenied`.

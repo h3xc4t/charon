@@ -1,4 +1,4 @@
-use core::num::NonZeroU16;
+use core::num::{NonZeroU8, NonZeroU16};
 
 use super::*;
 
@@ -64,4 +64,54 @@ fn a_leading_nul_is_abstract_only_on_linux() {
     } else {
         assert_eq!(reported, SocketName::Unnamed);
     }
+}
+
+#[test]
+fn bluetooth_addresses_validate_channels_and_psms() {
+    let device = BluetoothDeviceAddress::new([1, 2, 3, 4, 5, 6]);
+    assert_eq!(BluetoothDeviceAddress::ANY.octets(), [0; 6]);
+    assert_eq!(BluetoothAddress::rfcomm(device, 0).expect("automatic channel").channel(), None);
+    assert!(BluetoothAddress::rfcomm(device, 30).is_some());
+    assert!(BluetoothAddress::rfcomm(device, 31).is_none());
+    for psm in [1, 3, 0x1001, 0x1003] {
+        assert!(BluetoothAddress::l2cap(device, psm).is_some(), "PSM {psm:#06x}");
+    }
+    for psm in [2, 4, 0x0101] {
+        assert!(BluetoothAddress::l2cap(device, psm).is_none(), "PSM {psm:#06x}");
+    }
+    assert_eq!(BluetoothAddress::l2cap(device, 0).expect("automatic PSM").psm(), None);
+}
+
+#[test]
+fn bluetooth_native_addresses_round_trip_octet_order_and_l2cap_values() {
+    let device = BluetoothDeviceAddress::new([1, 2, 3, 4, 5, 6]);
+    assert_eq!(device.to_native(), [6, 5, 4, 3, 2, 1]);
+    let rfcomm =
+        BluetoothAddress::from_rfcomm_raw([6, 5, 4, 3, 2, 1], 30).expect("valid RFCOMM address");
+    assert_eq!(rfcomm.device().octets(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(rfcomm.channel().map(NonZeroU8::get), Some(30));
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let (psm, cid) = (0x1001_u16.to_le(), 0x0040_u16.to_le());
+    #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
+    let (psm, cid) = (0x1001_u16, 0x0040_u16);
+    #[cfg(all(
+        test,
+        not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    let (psm, cid) = (0x1001_u16.to_le(), 0x0040_u16.to_le());
+    let l2cap = BluetoothAddress::from_l2cap_raw([6, 5, 4, 3, 2, 1], psm, cid)
+        .expect("valid L2CAP address");
+    assert_eq!(l2cap.device().octets(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(l2cap.psm().map(NonZeroU16::get), Some(0x1001));
+    assert_eq!(l2cap.cid().map(NonZeroU16::get), Some(0x0040));
+    assert!(
+        BluetoothAddress::from_l2cap_raw([0; 6], 0x0101_u16.to_le(), 0).is_err(),
+        "invalid PSM from the OS is rejected"
+    );
 }

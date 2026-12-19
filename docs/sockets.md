@@ -14,18 +14,23 @@ transports (`AF_VSOCK`), plus Linux Netlink (`SocketDomain::Netlink`,
 routing sockets (`SocketDomain::Route`, `AF_ROUTE` with `SocketType::Raw`),
 Linux packet sockets (`SocketDomain::Packet`, raw or cooked) and Linux/NetBSD
 CAN sockets (`SocketDomain::Can`, raw CAN on NetBSD; raw, ISO-TP and J1939 on
-Linux),
-plus `Send`, `Recv`, `Shutdown` and `SendZeroCopy` on connected or
-registered descriptors. `Bind` and
+Linux), and Bluetooth sockets (`SocketDomain::Bluetooth`): RFCOMM streams and L2CAP
+sequenced packets on Linux and the supported BSD targets, and RFCOMM streams
+on Windows. `net::BluetoothAddress` validates RFCOMM channels and L2CAP
+PSMs; Windows L2CAP is not implemented. `Send`, `Recv`, `Shutdown` and
+`SendZeroCopy` also run on connected or registered descriptors. `Bind` and
 `Connect` take a `net::SocketAddress`: an IP address, a
 `net::UnixAddress` path or Linux abstract name, (on Linux and Apple) a
 `net::VsockAddress`, a Linux `net::NetlinkAddress` or `net::PacketAddress`,
-or a Linux/NetBSD `net::CanAddress`. `Inline` binds and listens on IP, Unix-domain, and
-Linux/Apple VM sockets, except a bind to a Unix-domain path, which creates
+or a Linux/NetBSD `net::CanAddress`, or a `net::BluetoothAddress`. `Inline`
+binds and listens on IP, Unix-domain, Linux/Apple VM and supported Unix
+Bluetooth sockets, except a bind to a Unix-domain path, which creates
 a file and runs on the pool, and a bind to `NetlinkAddress`, which declines
 `Inline` under P6 and runs on the pool. Packet and CAN binds likewise run
-on the pool. The primary connects to an abstract name, a `VsockAddress`
-or a `NetlinkAddress` by default and to a Unix-domain path only with
+on the pool. Windows `Inline` binds and listens on RFCOMM sockets; IOCP uses
+`AcceptEx` and `ConnectEx` only when Winsock exposes each extension.
+The primary connects to an abstract name, a `VsockAddress`, a
+`NetlinkAddress` or a Bluetooth address by default and to a Unix-domain path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
 kernel looks the path up during `submit`. On a macOS host outside a
 Virtualization.framework guest, `AF_VSOCK` socket creation fails with
@@ -187,7 +192,7 @@ an ordinary `SendMsg`.
 |---|---|---|---|---|
 | **Linux** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_PACKET`, `AF_NETLINK`, `AF_CAN` (SocketCAN: raw/FD/XL, ISO-TP, J1939), `AF_BLUETOOTH`, `AF_XDP`, `AF_VSOCK`, `AF_IEEE802154`, `AF_TIPC`, `AF_ALG` | `AF_PACKET`, `AF_XDP` | `AF_CAN` | First-class kernel socket families for IPC, L2/packet, CAN, kernel netlink, wireless, VM, cluster and crypto |
 | **macOS** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_SYSTEM`, `AF_NDRV`, `AF_VSOCK` | `AF_NDRV` | None | Raw Layer-2 beyond `AF_NDRV` uses `/dev/bpf*` character devices, which are not sockets |
-| **Windows** | `AF_INET`, `AF_INET6`, `AF_UNIX` (`SOCK_STREAM` only), `AF_BTH`, `AF_HYPERV` | None | None | Winsock `SOCKET` descriptors close with `closesocket` (not `CloseHandle`); `AF_UNIX` lacks `SOCK_DGRAM` and `SOCK_SEQPACKET` |
+| **Windows** | `AF_INET`, `AF_INET6`, `AF_UNIX` (`SOCK_STREAM` only), `AF_BTH` (RFCOMM only), `AF_HYPERV` | None | None | Winsock `SOCKET` descriptors close with `closesocket` (not `CloseHandle`); `AF_UNIX` lacks `SOCK_DGRAM` and `SOCK_SEQPACKET`; L2CAP is absent |
 | **FreeBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_HYPERV` (Hyper-V guest) | None | None in mainline | No `AF_VSOCK` in FreeBSD 15.2; raw Layer-2 uses `/dev/bpf*` and `Netmap` character devices, which are not sockets |
 | **OpenBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE` | None | None | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
 | **NetBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_CAN` (limited / experimental) | None | `AF_CAN` (limited) | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
@@ -217,7 +222,7 @@ an ordinary `SendMsg`.
 | Type | Semantics | Families where used | `ResourceKind` | Notes |
 |---|---|---|---|---|
 | `Stream` (`SOCK_STREAM`) | Connection-oriented, reliable byte stream | `AF_INET`/`AF_INET6` (TCP), `AF_UNIX`, `AF_VSOCK`, `AF_HYPERV`, `AF_BLUETOOTH`/`AF_BTH` (RFCOMM), `AF_TIPC` | `Sequential` (or `Listener` once listening) | Ordered stream without message boundaries |
-| `Datagram` (`SOCK_DGRAM`) | Connectionless messages keeping boundaries | `AF_INET`/`AF_INET6` (UDP), `AF_UNIX` (Unix only), `AF_PACKET` (cooked L2), `AF_NETLINK`, `AF_CAN` (ISO-TP/J1939 where applicable), `AF_IEEE802154`, `AF_BLUETOOTH` (L2CAP dgram), `AF_TIPC` | `Datagram` | Windows `AF_UNIX` refuses `SOCK_DGRAM` (`Unsupported`) |
+| `Datagram` (`SOCK_DGRAM`) | Connectionless messages keeping boundaries | `AF_INET`/`AF_INET6` (UDP), `AF_UNIX` (Unix only), `AF_PACKET` (cooked L2), `AF_NETLINK`, `AF_CAN` (ISO-TP/J1939 where applicable), `AF_IEEE802154`, `AF_TIPC` | `Datagram` | Windows `AF_UNIX` refuses `SOCK_DGRAM` (`Unsupported`); Bluetooth datagram sockets are not exposed |
 | `SeqPacket` (`SOCK_SEQPACKET`) | Connection-oriented messages keeping boundaries | `AF_UNIX` (Unix only), `AF_INET`/`AF_INET6` (SCTP), `AF_VSOCK`, `AF_BLUETOOTH` (L2CAP), `AF_TIPC`, `AF_ALG` (operation sockets) | `Datagram` (or `Listener` once listening) | Preserves record boundaries across `Accept`/`Connect` |
 | `Raw` (`SOCK_RAW`) | Uncooked network, link or bus frames | `AF_INET`/`AF_INET6`, `AF_PACKET` (raw L2), `AF_CAN` (`CAN_RAW`), `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`, `AF_XDP`, `AF_IEEE802154` | `Datagram` | Typically needs OS privilege (`CAP_NET_RAW`, root, `Administrator`), else `PermissionDenied` (`NoEffect`) |
 | `Rdm` (`SOCK_RDM`) | Reliably delivered connectionless messages | `AF_TIPC` (Linux) | `Datagram` | `Unsupported` where absent |
@@ -235,9 +240,9 @@ an ordinary `SendMsg`.
     `AF_HYPERV`. `AF_VSOCK` uses `#[cfg(any(target_os = "linux", target_vendor = "apple"))]`
     with `SocketDomain::Vsock` and `VsockAddress` (CID and port).
     `AF_HYPERV` (Windows and FreeBSD guests, planned) uses a distinct
-    GUID-pair address rather than a shared portable VM wrapper. Whether
-    Bluetooth gains a shared Tier-1 intent/address wrapper is an open
-    design question.
+    GUID-pair address rather than a shared portable VM wrapper. Bluetooth
+    has a typed address wrapper; Windows currently supports only RFCOMM,
+    while L2CAP is absent.
   - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
     Linux-only `AF_PACKET`, `AF_XDP`, `AF_NETLINK`, `AF_IEEE802154`,
     `AF_TIPC`, `AF_ALG`, and Linux-specific `AF_CAN` protocols
@@ -247,7 +252,8 @@ an ordinary `SendMsg`.
 - **Runtime `(Family, Type, Protocol, Address)` pairing:** socket
   creation, `Bind` and `Connect` select typed protocol and address values.
   `socket_parts` refuses unsupported family/type pairs before the system
-  call; mismatched address families are rejected by the kernel. Sealed
+  call; Bluetooth requires RFCOMM with `Stream` or L2CAP with `SeqPacket`,
+  and mismatched address families are rejected by the kernel. Sealed
   compile-time family/type combinations remain planned
   ([typed socket families](roadmap/typed-socket-families.md)).
 - **Operations and backend boundaries:**

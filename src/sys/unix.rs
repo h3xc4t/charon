@@ -2284,6 +2284,22 @@ pub(crate) const fn socket_parts(
             }
             (crate::num::can_address_family(), protocol.as_raw())
         }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        SocketDomain::Bluetooth(protocol) => {
+            let supported_kind = match protocol {
+                crate::net::BluetoothProtocol::Rfcomm => matches!(kind, SocketType::Stream),
+                crate::net::BluetoothProtocol::L2cap => matches!(kind, SocketType::SeqPacket),
+            };
+            if !supported_kind {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            (crate::num::bluetooth_address_family(), protocol.as_raw())
+        }
         #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
         SocketDomain::Route(protocol) => {
             if !matches!(kind, SocketType::Raw) {
@@ -2295,6 +2311,7 @@ pub(crate) const fn socket_parts(
     let kind = match kind {
         SocketType::Stream => Type::STREAM,
         SocketType::Datagram => Type::DGRAM,
+        SocketType::SeqPacket => Type::SEQPACKET,
         SocketType::Raw => Type::RAW,
     };
     Ok((family, kind, protocol))
@@ -2324,8 +2341,8 @@ pub(crate) fn new_socket(
     Ok(fd)
 }
 
-/// Whether `fd` is an IP, Unix-domain or VM socket (`AF_VSOCK` on Linux
-/// and Apple), on which `listen`, and `bind` to anything but a
+/// Whether `fd` is an IP, Unix-domain, Bluetooth or VM socket (`AF_VSOCK`
+/// on Linux and Apple), on which `listen`, and `bind` to anything but a
 /// Unix-domain path, never wait: they take the socket's lock, which no
 /// holder keeps across a sleep, and touch no file system. Anything that is
 /// not a socket, or whose address cannot be read, is not.
@@ -2336,6 +2353,13 @@ pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
         let ip_or_unix = family == AddressFamily::INET
             || family == AddressFamily::INET6
             || family == AddressFamily::UNIX;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let ip_or_unix = ip_or_unix || family == crate::num::bluetooth_address_family();
         core::cfg_select! {
             any(target_os = "linux", target_vendor = "apple") => {
                 ip_or_unix || family == AddressFamily::VSOCK
@@ -4153,6 +4177,16 @@ pub(crate) fn socket_name(
     // A name longer than the room is reported at its full length.
     let len = crate::num::usize_from(len).min(size_of::<NameRoom>());
     let bytes = room.0.get(..len).unwrap_or_default();
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    if socket_family(bytes) == Some(libc::AF_BLUETOOTH) {
+        return crate::net::bluetooth::decode_unix_sockaddr(bytes, bluetooth_socket_protocol(fd)?)
+            .map(crate::net::SocketName::Bluetooth);
+    }
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     let can_protocol = if socket_family(bytes) == Some(crate::num::can_family_number()) {
         #[cfg(target_os = "linux")]
@@ -4172,6 +4206,43 @@ pub(crate) fn socket_name(
         decode_name_with_can_protocol(bytes, can_protocol)
     } else {
         decode_name(bytes)
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn bluetooth_socket_protocol(fd: BorrowedFd<'_>) -> Result<crate::net::BluetoothProtocol, Error> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut kind = 0_i32;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the live descriptor is borrowed for this call and both output
+    // pointers name initialized, writable storage of the lengths passed.
+    let result = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &raw mut len,
+        )
+    };
+    if result != 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    if usize::try_from(len).ok() != Some(size_of::<libc::c_int>()) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    match kind {
+        libc::SOCK_STREAM => Ok(crate::net::BluetoothProtocol::Rfcomm),
+        libc::SOCK_SEQPACKET => Ok(crate::net::BluetoothProtocol::L2cap),
+        _ => Err(Error::new(ErrorKind::Unsupported)),
     }
 }
 
@@ -4300,6 +4371,12 @@ fn decode_name_with_can_protocol(
 #[path = "../../tests/unit/unix/sys/unix_name.rs"]
 mod name_tests;
 
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")
+))]
+#[path = "../../tests/unit/unix/sys/unix_bluetooth.rs"]
+mod bluetooth_unit_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "netbsd")))]
 #[path = "../../tests/unit/unix/sys/unix_packet_can.rs"]
 mod packet_can_unit_tests;
