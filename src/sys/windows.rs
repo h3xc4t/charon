@@ -1315,6 +1315,12 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => Err(Error::new(ErrorKind::InvalidInput)),
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;

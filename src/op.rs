@@ -290,8 +290,28 @@ flat_enum! {
         AeadEncrypt,
         /// Authenticate and decrypt ciphertext with an audited AEAD (`crypto` feature).
         AeadDecrypt,
-        /// Compute a SHA-2 digest over a buffer (`crypto` feature).
+        /// Compute a cryptographic hash digest (`crypto` feature).
         Hash,
+        /// Compress a buffer (`compression` feature).
+        Compress,
+        /// Decompress a buffer with bomb limits (`compression` feature).
+        Decompress,
+        /// Compute a non-cryptographic checksum over a buffer (`checksum` feature).
+        Checksum,
+        /// Compute a cryptographic MAC over a buffer (`crypto` feature).
+        Mac,
+        /// Derive key material with HKDF or BLAKE3 KDF (`crypto` feature).
+        Kdf,
+        /// Sign a message buffer with an asymmetric signing key (`crypto` feature).
+        Sign,
+        /// Verify an asymmetric signature over a message buffer (`crypto` feature).
+        Verify,
+        /// Perform Diffie-Hellman key agreement or KEM decapsulation (`crypto` feature).
+        KeyExchange,
+        /// Seal a buffer to an asymmetric recipient public key using HPKE (`crypto` feature).
+        AsymmetricSeal,
+        /// Open an HPKE-sealed buffer using an asymmetric private key (`crypto` feature).
+        AsymmetricOpen,
     }
 }
 
@@ -1768,8 +1788,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     AeadSeal {
         /// Owned symmetric AEAD key shared via `Arc`.
         key: alloc::sync::Arc<crate::crypto::AeadKey>,
-        /// Unique 96-bit nonce.
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Unique nonce (`12` bytes for AES-GCM/GCM-SIV/ChaCha20-Poly1305; `24`
+        /// bytes for `XChaCha20Poly1305`).
+        nonce: crate::crypto::AeadNonce,
         /// Associated authenticated data.
         aad: crate::crypto::AeadAad,
         /// Plaintext source buffer (must allow CPU reads).
@@ -1789,8 +1810,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     AeadOpen {
         /// Owned symmetric AEAD key shared via `Arc`.
         key: alloc::sync::Arc<crate::crypto::AeadKey>,
-        /// 96-bit nonce used to seal the ciphertext.
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Nonce used to seal the ciphertext (`12` or `24` bytes matching `key`).
+        nonce: crate::crypto::AeadNonce,
         /// Associated authenticated data.
         aad: crate::crypto::AeadAad,
         /// Ciphertext+tag source buffer (must allow CPU reads and hold at least
@@ -1800,14 +1821,135 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// `src.len() - AEAD_TAG_LEN` bytes).
         dst: IoBuf<S, Unsubmitted>,
     },
-    /// Compute a SHA-2 digest over `buf`, returning the buffer and
+    /// Compute a cryptographic digest over `buf`, returning the buffer and
     /// [`Digest`](crate::crypto::Digest) in [`Done::Hash`].
     #[cfg(feature = "crypto")]
     Hash {
-        /// SHA-2 variant (`Sha256`, `Sha384`, or `Sha512`).
+        /// Hash or bounded XOF variant (`1..=64` bytes for `Digest`).
         algorithm: crate::crypto::HashAlgorithm,
         /// Input buffer (must allow CPU reads).
         buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Compress `src` into `dst` according to `config`, returning both buffers
+    /// in [`Done::Transform`] (`compression` feature).
+    #[cfg(feature = "compression")]
+    Compress {
+        /// Compression algorithm and validated level.
+        config: crate::compression::CompressionConfig,
+        /// Uncompressed input buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Destination buffer (must allow CPU writes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Decompress `src` into `dst` with decompression-bomb limits enabled
+    /// (`compression` feature), returning both buffers in [`Done::Transform`].
+    #[cfg(feature = "compression")]
+    Decompress {
+        /// Decompression format and safety limits.
+        config: crate::compression::DecompressionConfig,
+        /// Compressed input buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Destination buffer (must allow CPU writes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Compute a non-cryptographic checksum over `buf`, returning the buffer
+    /// and [`Checksum`](crate::checksum::Checksum) in [`Done::Checksum`]
+    /// (`checksum` feature).
+    #[cfg(feature = "checksum")]
+    Checksum {
+        /// Non-cryptographic checksum variant.
+        algorithm: crate::checksum::ChecksumAlgorithm,
+        /// Input buffer (must allow CPU reads).
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Compute a cryptographic MAC tag over `buf` into `dst`, returning both
+    /// buffers in [`Done::CryptoPair`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    Mac {
+        /// Owned MAC key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::MacKey>,
+        /// Input message buffer (must allow CPU reads).
+        buf: IoBuf<S, Unsubmitted>,
+        /// Tag destination buffer (must allow CPU writes and hold
+        /// `key.algorithm().tag_len()` bytes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Derive `params.output_len()` key bytes into `dst`, returning the buffer
+    /// in [`Done::Kdf`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    Kdf {
+        /// Owned input keying material shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::KdfKey>,
+        /// Salt, info/context, and requested output byte length.
+        params: crate::crypto::KdfParams,
+        /// Output buffer (must allow CPU writes and hold `params.output_len()`).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Sign `src` with `key` into `dst`, offloaded above `Inline` and returning
+    /// both buffers in [`Done::CryptoPair`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    Sign {
+        /// Owned signing key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::SigningKey>,
+        /// Input message buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Signature destination buffer (must allow CPU writes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Verify `signature` over `message` using `key`, offloaded above `Inline`
+    /// and returning both buffers in [`Done::Verify`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    Verify {
+        /// Public verifying key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::VerifyingKey>,
+        /// Signed message buffer (must allow CPU reads).
+        message: IoBuf<S, Unsubmitted>,
+        /// Signature buffer (must allow CPU reads).
+        signature: IoBuf<S, Unsubmitted>,
+    },
+    /// Perform Diffie-Hellman key agreement or ML-KEM-768 decapsulation into
+    /// `dst`, offloaded above `Inline` and returning both buffers in
+    /// [`Done::CryptoPair`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    KeyExchange {
+        /// Owned local secret / decapsulation key shared via `Arc`.
+        secret: alloc::sync::Arc<crate::crypto::KeyExchangeSecret>,
+        /// Peer public key or KEM ciphertext buffer (must allow CPU reads).
+        peer: IoBuf<S, Unsubmitted>,
+        /// Shared secret output buffer (must allow CPU writes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Seal `src` to `recipient` via HPKE Base mode into `dst` (`enc || ct || tag`),
+    /// offloaded above `Inline` and returning both buffers in
+    /// [`Done::CryptoPair`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    AsymmetricSeal {
+        /// Recipient HPKE public key shared via `Arc`.
+        recipient: alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        /// Inline HPKE `info` binding.
+        info: crate::crypto::HpkeInfo,
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Plaintext source buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Output buffer (must allow CPU writes and hold `src.len() + wire_overhead()`).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Open an HPKE-sealed buffer `src` into `dst`, wiping `dst` on
+    /// authentication failure, offloaded above `Inline` and returning both
+    /// buffers in [`Done::CryptoPair`] (`crypto` feature).
+    #[cfg(feature = "crypto")]
+    AsymmetricOpen {
+        /// Owned recipient HPKE private key shared via `Arc`.
+        recipient: alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        /// Inline HPKE `info` binding.
+        info: crate::crypto::HpkeInfo,
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Wire ciphertext buffer (`enc || ct || tag`, must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Plaintext output buffer (must allow CPU writes).
+        dst: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. On Windows the completion port runs it at once on a
@@ -2894,6 +3036,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// The same operation under the brand `'b`, if it names nothing of
     /// its engine: no registered descriptor and no reservation's range.
     /// Otherwise hands it back unchanged.
+    #[cfg_attr(
+        feature = "crypto",
+        expect(
+            clippy::result_large_err,
+            reason = "returns rejected SyscallOp without heap allocation"
+        )
+    )]
     pub(crate) fn rebrand<'b>(self) -> Result<SyscallOp<'b, 'fd, S>, Self> {
         self.rebrand_with(|_| None)
     }
@@ -2901,6 +3050,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// Rebind registered operands. Any unmapped registration or reservation
     /// returns the original operation.
     #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
+    #[cfg_attr(
+        feature = "crypto",
+        expect(
+            clippy::result_large_err,
+            reason = "returns rejected SyscallOp without heap allocation"
+        )
+    )]
     pub(crate) fn rebrand_with<'b>(
         self,
         map: impl Fn(ResourceId<'e>) -> Option<ResourceId<'b>>,
@@ -3133,6 +3289,32 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             }
             #[cfg(feature = "crypto")]
             Self::Hash { algorithm, buf } => SyscallOp::Hash { algorithm, buf },
+            #[cfg(feature = "compression")]
+            Self::Compress { config, src, dst } => SyscallOp::Compress { config, src, dst },
+            #[cfg(feature = "compression")]
+            Self::Decompress { config, src, dst } => SyscallOp::Decompress { config, src, dst },
+            #[cfg(feature = "checksum")]
+            Self::Checksum { algorithm, buf } => SyscallOp::Checksum { algorithm, buf },
+            #[cfg(feature = "crypto")]
+            Self::Mac { key, buf, dst } => SyscallOp::Mac { key, buf, dst },
+            #[cfg(feature = "crypto")]
+            Self::Kdf { key, params, dst } => SyscallOp::Kdf { key, params, dst },
+            #[cfg(feature = "crypto")]
+            Self::Sign { key, src, dst } => SyscallOp::Sign { key, src, dst },
+            #[cfg(feature = "crypto")]
+            Self::Verify { key, message, signature } => {
+                SyscallOp::Verify { key, message, signature }
+            }
+            #[cfg(feature = "crypto")]
+            Self::KeyExchange { secret, peer, dst } => SyscallOp::KeyExchange { secret, peer, dst },
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricSeal { recipient, info, aad, src, dst } => {
+                SyscallOp::AsymmetricSeal { recipient, info, aad, src, dst }
+            }
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricOpen { recipient, info, aad, src, dst } => {
+                SyscallOp::AsymmetricOpen { recipient, info, aad, src, dst }
+            }
             Self::Shutdown { target, how } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Shutdown { target, how });
@@ -3359,7 +3541,20 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             #[cfg(any(unix, windows))]
             Self::SendHandles { .. } | Self::RecvHandles { .. } => None,
             #[cfg(feature = "crypto")]
-            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash { .. }
+            | Self::Mac { .. }
+            | Self::Kdf { .. }
+            | Self::Sign { .. }
+            | Self::Verify { .. }
+            | Self::KeyExchange { .. }
+            | Self::AsymmetricSeal { .. }
+            | Self::AsymmetricOpen { .. } => None,
+            #[cfg(feature = "compression")]
+            Self::Compress { .. } | Self::Decompress { .. } => None,
+            #[cfg(feature = "checksum")]
+            Self::Checksum { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -3437,6 +3632,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
 
     /// What the operation acts on, if anything: for a path operation, the
     /// directory its (first) path is resolved in.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     #[must_use]
     pub const fn target(&self) -> Option<TargetDescriptor<'e, 'fd>> {
         match self {
@@ -3515,7 +3714,20 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 },
             },
             #[cfg(feature = "crypto")]
-            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash { .. }
+            | Self::Mac { .. }
+            | Self::Kdf { .. }
+            | Self::Sign { .. }
+            | Self::Verify { .. }
+            | Self::KeyExchange { .. }
+            | Self::AsymmetricSeal { .. }
+            | Self::AsymmetricOpen { .. } => None,
+            #[cfg(feature = "compression")]
+            Self::Compress { .. } | Self::Decompress { .. } => None,
+            #[cfg(feature = "checksum")]
+            Self::Checksum { .. } => None,
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }
@@ -3571,6 +3783,26 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::AeadOpen { .. } => SyscallOpKind::AeadDecrypt,
             #[cfg(feature = "crypto")]
             Self::Hash { .. } => SyscallOpKind::Hash,
+            #[cfg(feature = "compression")]
+            Self::Compress { .. } => SyscallOpKind::Compress,
+            #[cfg(feature = "compression")]
+            Self::Decompress { .. } => SyscallOpKind::Decompress,
+            #[cfg(feature = "checksum")]
+            Self::Checksum { .. } => SyscallOpKind::Checksum,
+            #[cfg(feature = "crypto")]
+            Self::Mac { .. } => SyscallOpKind::Mac,
+            #[cfg(feature = "crypto")]
+            Self::Kdf { .. } => SyscallOpKind::Kdf,
+            #[cfg(feature = "crypto")]
+            Self::Sign { .. } => SyscallOpKind::Sign,
+            #[cfg(feature = "crypto")]
+            Self::Verify { .. } => SyscallOpKind::Verify,
+            #[cfg(feature = "crypto")]
+            Self::KeyExchange { .. } => SyscallOpKind::KeyExchange,
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricSeal { .. } => SyscallOpKind::AsymmetricSeal,
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricOpen { .. } => SyscallOpKind::AsymmetricOpen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::PipeConnect { .. } => SyscallOpKind::PipeConnect,
             Self::PipeDisconnect { .. } => SyscallOpKind::PipeDisconnect,
@@ -3880,6 +4112,57 @@ pub enum Done<S: KernelSource> {
         buf: IoBuf<S, Completed>,
         /// Computed digest on success, or `None` on failure / cancellation.
         digest: Option<crate::crypto::Digest>,
+    },
+    /// Computed digest from an [`OpBuilder::hash`](crate::graph::OpBuilder::hash)
+    /// graph handoff stage.
+    #[cfg(feature = "crypto")]
+    HandoffDigest(Option<crate::crypto::Digest>),
+    /// Computed checksum from an [`OpBuilder::checksum`](crate::graph::OpBuilder::checksum)
+    /// graph handoff stage.
+    #[cfg(feature = "checksum")]
+    HandoffChecksum(Option<crate::checksum::Checksum>),
+    /// Both buffers of a standalone [`SyscallOp::Compress`] or
+    /// [`SyscallOp::Decompress`]: `src` unchanged, `dst` filled on success.
+    #[cfg(feature = "compression")]
+    Transform {
+        /// Source buffer.
+        src: IoBuf<S, Completed>,
+        /// Destination buffer.
+        dst: IoBuf<S, Completed>,
+    },
+    /// Input buffer and computed non-cryptographic checksum from
+    /// [`SyscallOp::Checksum`].
+    #[cfg(feature = "checksum")]
+    Checksum {
+        /// Input buffer, unchanged.
+        buf: IoBuf<S, Completed>,
+        /// Computed checksum on success, or `None` on failure / cancellation.
+        checksum: Option<crate::checksum::Checksum>,
+    },
+    /// Both buffers of a standalone [`SyscallOp::Mac`], [`SyscallOp::Sign`],
+    /// [`SyscallOp::KeyExchange`], [`SyscallOp::AsymmetricSeal`], or
+    /// [`SyscallOp::AsymmetricOpen`]: `src` unchanged, `dst` filled on success
+    /// (and zeroized on failure/cancellation).
+    #[cfg(feature = "crypto")]
+    CryptoPair {
+        /// Source/peer/message buffer.
+        src: IoBuf<S, Completed>,
+        /// Destination buffer.
+        dst: IoBuf<S, Completed>,
+    },
+    /// Derived key output buffer from [`SyscallOp::Kdf`].
+    #[cfg(feature = "crypto")]
+    Kdf {
+        /// Derived key output buffer (`len` is derived byte count, or 0 on error).
+        dst: IoBuf<S, Completed>,
+    },
+    /// Input message and signature buffers from [`SyscallOp::Verify`].
+    #[cfg(feature = "crypto")]
+    Verify {
+        /// Verified message buffer, unchanged.
+        message: IoBuf<S, Completed>,
+        /// Signature buffer, unchanged.
+        signature: IoBuf<S, Completed>,
     },
     /// Decrypted TLS 1.3 record plaintext buffer and inner content type from
     /// a graph TLS receive / decrypt route (kTLS RX or software fallback).

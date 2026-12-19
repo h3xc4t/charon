@@ -205,6 +205,16 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::AeadEncrypt,
                 K::AeadDecrypt,
                 K::Hash,
+                K::Compress,
+                K::Decompress,
+                K::Checksum,
+                K::Mac,
+                K::Kdf,
+                K::Sign,
+                K::Verify,
+                K::KeyExchange,
+                K::AsymmetricSeal,
+                K::AsymmetricOpen,
                 K::Timeout,
             ]);
             // A socket, `bind` and `listen` on IP sockets (and on Unix a
@@ -383,14 +393,28 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::ResolveDns,
         ]),
         // Rayon's threads exist on every system (`rayon` feature).
-        (Backend::CpuBound, _) => {
-            KindSet::of(&[K::MemCopy, K::AeadEncrypt, K::AeadDecrypt, K::Hash])
-        }
+        (Backend::CpuBound, _) => KindSet::of(&[
+            K::MemCopy,
+            K::AeadEncrypt,
+            K::AeadDecrypt,
+            K::Hash,
+            K::Compress,
+            K::Decompress,
+            K::Checksum,
+            K::Mac,
+            K::Kdf,
+            K::Sign,
+            K::Verify,
+            K::KeyExchange,
+            K::AsymmetricSeal,
+            K::AsymmetricOpen,
+        ]),
         (Backend::BlockingPool, _) => lowered_pool(os),
         _ => KindSet::EMPTY,
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "exhaustive per-OS blocking pool coverage table")]
 const fn lowered_pool(os: Os) -> KindSet {
     use SyscallOpKind as K;
     let mut set = KindSet::of(&[
@@ -402,6 +426,16 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::AeadEncrypt,
         K::AeadDecrypt,
         K::Hash,
+        K::Compress,
+        K::Decompress,
+        K::Checksum,
+        K::Mac,
+        K::Kdf,
+        K::Sign,
+        K::Verify,
+        K::KeyExchange,
+        K::AsymmetricSeal,
+        K::AsymmetricOpen,
     ]);
     if !matches!(os, Os::Redox) {
         set = set.union(KindSet::of(&[K::ReadDirect, K::WriteDirect]));

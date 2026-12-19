@@ -59,12 +59,20 @@ use crate::buf::CpuView;
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, PinPolicy, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
+#[cfg(feature = "checksum")]
+use crate::cpu::ChecksumRequest;
+#[cfg(feature = "compression")]
+use crate::cpu::CompressionRequest;
 #[cfg(feature = "crypto")]
 use crate::cpu::CryptoRequest;
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+use crate::cpu::TransformRequest;
 use crate::cpu::{CpuPool, MemCopy};
 #[cfg(feature = "crypto")]
 use crate::crypto::{TLS_MAX_PLAINTEXT_LEN, TLS_RECORD_OVERHEAD, TlsTrafficKey};
 use crate::error::{Error, ErrorKind};
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+use crate::graph::HandoffTransform;
 #[cfg(feature = "crypto")]
 use crate::graph::TlsEncryptInput;
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
@@ -395,6 +403,64 @@ struct VectoredCarrier {
     links: VectoredLinks,
 }
 
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffDoneKind {
+    #[cfg(any(feature = "compression", feature = "crypto"))]
+    Buffer,
+    #[cfg(feature = "crypto")]
+    Digest,
+    #[cfg(feature = "checksum")]
+    Checksum,
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+impl HandoffDoneKind {
+    const fn of(op: &HandoffTransform) -> Self {
+        match op {
+            #[cfg(feature = "compression")]
+            HandoffTransform::Compress(_) | HandoffTransform::Decompress(_) => Self::Buffer,
+            #[cfg(feature = "checksum")]
+            HandoffTransform::Checksum(_) => Self::Checksum,
+            #[cfg(feature = "crypto")]
+            HandoffTransform::Hash(_) => Self::Digest,
+            #[cfg(feature = "crypto")]
+            HandoffTransform::Mac(_)
+            | HandoffTransform::Sign(_)
+            | HandoffTransform::AeadSeal { .. }
+            | HandoffTransform::AeadOpen { .. }
+            | HandoffTransform::AsymmetricSeal { .. }
+            | HandoffTransform::AsymmetricOpen { .. } => Self::Buffer,
+        }
+    }
+
+    const fn into_done<S: KernelSource>(self) -> Done<S> {
+        match self {
+            #[cfg(any(feature = "compression", feature = "crypto"))]
+            Self::Buffer => Done::Handoff,
+            #[cfg(feature = "crypto")]
+            Self::Digest => Done::HandoffDigest(None),
+            #[cfg(feature = "checksum")]
+            Self::Checksum => Done::HandoffChecksum(None),
+        }
+    }
+}
+
+#[cfg(feature = "crypto")]
+fn zeroize_dst_buf<S: KernelSource, P: Phase>(
+    dst: &mut IoBuf<S, InFlight<P>>,
+    outcome: TerminalOutcome,
+) {
+    if !matches!(outcome, TerminalOutcome::Completed(_))
+        && matches!(dst.cpu_view(), CpuView::ReadWrite)
+    {
+        let (ptr, cap, _) = dst.raw_parts();
+        // SAFETY: backend finished with `dst`, which allows exclusive CPU writes
+        // across `cap` bytes and has `initialized_len()` leading bytes initialised.
+        unsafe { zeroize_uninit_buf(ptr, cap, dst.initialized_len()) };
+    }
+}
+
 /// An operation parked in the slot table while a backend owns it.
 #[derive(Debug)]
 enum Held<S: KernelSource, P: Phase> {
@@ -549,6 +615,35 @@ enum Held<S: KernelSource, P: Phase> {
     },
     #[cfg(feature = "crypto")]
     Hash(IoBuf<S, InFlight<P>>),
+    #[cfg(feature = "compression")]
+    TransformPair {
+        kind: SyscallOpKind,
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "checksum")]
+    Checksum(IoBuf<S, InFlight<P>>),
+    #[cfg(feature = "crypto")]
+    CryptoPair {
+        kind: SyscallOpKind,
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    Kdf {
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    Verify {
+        message: IoBuf<S, InFlight<P>>,
+        signature: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    HandoffTransform {
+        kind: SyscallOpKind,
+        done: HandoffDoneKind,
+        partner: Option<CompletionCookie>,
+    },
     /// Unfused graph TLS 1.3 record encryption (owns caller buffer when input is `Buf`).
     #[cfg(feature = "crypto")]
     TlsEncrypt(Option<IoBuf<S, InFlight<P>>>),
@@ -715,6 +810,52 @@ impl<S: KernelSource> Held<S, Running> {
             }
             #[cfg(feature = "crypto")]
             SyscallOp::Hash { buf, .. } => Self::Hash(buf.submit()),
+            #[cfg(feature = "compression")]
+            SyscallOp::Compress { src, dst, .. } => Self::TransformPair {
+                kind: SyscallOpKind::Compress,
+                src: src.submit(),
+                dst: dst.submit(),
+            },
+            #[cfg(feature = "compression")]
+            SyscallOp::Decompress { src, dst, .. } => Self::TransformPair {
+                kind: SyscallOpKind::Decompress,
+                src: src.submit(),
+                dst: dst.submit(),
+            },
+            #[cfg(feature = "checksum")]
+            SyscallOp::Checksum { buf, .. } => Self::Checksum(buf.submit()),
+            #[cfg(feature = "crypto")]
+            SyscallOp::Mac { buf, dst, .. } => {
+                Self::CryptoPair { kind: SyscallOpKind::Mac, src: buf.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::Kdf { dst, .. } => Self::Kdf { dst: dst.submit() },
+            #[cfg(feature = "crypto")]
+            SyscallOp::Sign { src, dst, .. } => {
+                Self::CryptoPair { kind: SyscallOpKind::Sign, src: src.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::Verify { message, signature, .. } => {
+                Self::Verify { message: message.submit(), signature: signature.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::KeyExchange { peer, dst, .. } => Self::CryptoPair {
+                kind: SyscallOpKind::KeyExchange,
+                src: peer.submit(),
+                dst: dst.submit(),
+            },
+            #[cfg(feature = "crypto")]
+            SyscallOp::AsymmetricSeal { src, dst, .. } => Self::CryptoPair {
+                kind: SyscallOpKind::AsymmetricSeal,
+                src: src.submit(),
+                dst: dst.submit(),
+            },
+            #[cfg(feature = "crypto")]
+            SyscallOp::AsymmetricOpen { src, dst, .. } => Self::CryptoPair {
+                kind: SyscallOpKind::AsymmetricOpen,
+                src: src.submit(),
+                dst: dst.submit(),
+            },
         }
     }
 
@@ -736,6 +877,10 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     fn submit_vectored(op: SyscallOp<'_, '_, S>, carrier: Option<VectoredCarrier>) -> Self {
         match op {
             SyscallOp::Readv { bufs, .. } => Self::Readv {
@@ -763,7 +908,18 @@ impl<S: KernelSource> Held<S, Running> {
             #[cfg(feature = "crypto")]
             op @ (SyscallOp::AeadSeal { .. }
             | SyscallOp::AeadOpen { .. }
-            | SyscallOp::Hash { .. }) => Self::submit(op),
+            | SyscallOp::Hash { .. }
+            | SyscallOp::Mac { .. }
+            | SyscallOp::Kdf { .. }
+            | SyscallOp::Sign { .. }
+            | SyscallOp::Verify { .. }
+            | SyscallOp::KeyExchange { .. }
+            | SyscallOp::AsymmetricSeal { .. }
+            | SyscallOp::AsymmetricOpen { .. }) => Self::submit(op),
+            #[cfg(feature = "compression")]
+            op @ (SyscallOp::Compress { .. } | SyscallOp::Decompress { .. }) => Self::submit(op),
+            #[cfg(feature = "checksum")]
+            op @ SyscallOp::Checksum { .. } => Self::submit(op),
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -925,6 +1081,26 @@ impl<S: KernelSource> Held<S, Running> {
             Self::AeadOpen { src, dst } => Held::AeadOpen { src: src.cancel(), dst: dst.cancel() },
             #[cfg(feature = "crypto")]
             Self::Hash(buf) => Held::Hash(buf.cancel()),
+            #[cfg(feature = "compression")]
+            Self::TransformPair { kind, src, dst } => {
+                Held::TransformPair { kind, src: src.cancel(), dst: dst.cancel() }
+            }
+            #[cfg(feature = "checksum")]
+            Self::Checksum(buf) => Held::Checksum(buf.cancel()),
+            #[cfg(feature = "crypto")]
+            Self::CryptoPair { kind, src, dst } => {
+                Held::CryptoPair { kind, src: src.cancel(), dst: dst.cancel() }
+            }
+            #[cfg(feature = "crypto")]
+            Self::Kdf { dst } => Held::Kdf { dst: dst.cancel() },
+            #[cfg(feature = "crypto")]
+            Self::Verify { message, signature } => {
+                Held::Verify { message: message.cancel(), signature: signature.cancel() }
+            }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { kind, done, partner } => {
+                Held::HandoffTransform { kind, done, partner }
+            }
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt(buf) => Held::TlsEncrypt(buf.map(IoBuf::cancel)),
             #[cfg(feature = "crypto")]
@@ -969,10 +1145,19 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::AeadSeal { .. }
             | Self::AeadOpen { .. }
             | Self::Hash(_)
+            | Self::CryptoPair { .. }
+            | Self::Kdf { .. }
+            | Self::Verify { .. }
             | Self::TlsEncrypt(_)
             | Self::TlsDecrypt(_)
             | Self::FusedTlsSend { .. }
             | Self::FusedTlsRecv { .. } => None,
+            #[cfg(feature = "compression")]
+            Self::TransformPair { .. } => None,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => None,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { .. } => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
             Self::VmDecommit(range) => Some((range, Change::Decommit)),
             Self::MemMap(range) => Some((range, Change::Map)),
@@ -1118,6 +1303,18 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::AeadOpen { .. } | Self::TlsDecrypt(_) => SyscallOpKind::AeadDecrypt,
             #[cfg(feature = "crypto")]
             Self::Hash(_) => SyscallOpKind::Hash,
+            #[cfg(feature = "compression")]
+            Self::TransformPair { kind, .. } => *kind,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => SyscallOpKind::Checksum,
+            #[cfg(feature = "crypto")]
+            Self::CryptoPair { kind, .. } => *kind,
+            #[cfg(feature = "crypto")]
+            Self::Kdf { .. } => SyscallOpKind::Kdf,
+            #[cfg(feature = "crypto")]
+            Self::Verify { .. } => SyscallOpKind::Verify,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { kind, .. } => *kind,
             #[cfg(feature = "crypto")]
             Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
             #[cfg(feature = "crypto")]
@@ -1155,10 +1352,19 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::AeadSeal { .. }
             | Self::AeadOpen { .. }
             | Self::Hash(_)
+            | Self::CryptoPair { .. }
+            | Self::Kdf { .. }
+            | Self::Verify { .. }
             | Self::TlsEncrypt(_)
             | Self::TlsDecrypt(_)
             | Self::FusedTlsSend { .. }
             | Self::FusedTlsRecv { .. } => false,
+            #[cfg(feature = "compression")]
+            Self::TransformPair { .. } => false,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => false,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { .. } => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
@@ -1241,6 +1447,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// of an error); a failed `fsync` may have flushed part of the data,
     /// and POSIX leaves a socket's state unspecified after a failed
     /// `connect` (some systems refuse to retry on it).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per held operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             #[cfg(any(unix, windows))]
@@ -1251,10 +1461,19 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::AeadSeal { .. }
             | Self::AeadOpen { .. }
             | Self::Hash(_)
+            | Self::CryptoPair { .. }
+            | Self::Kdf { .. }
+            | Self::Verify { .. }
             | Self::TlsEncrypt(_)
             | Self::TlsDecrypt(_)
             | Self::FusedTlsSend { .. }
             | Self::FusedTlsRecv { .. } => FailureEffect::NoEffect,
+            #[cfg(feature = "compression")]
+            Self::TransformPair { .. } => FailureEffect::NoEffect,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => FailureEffect::NoEffect,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { .. } => FailureEffect::NoEffect,
             // As for the operation it lowered to.
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
@@ -1378,10 +1597,19 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::AeadSeal { .. }
             | Self::AeadOpen { .. }
             | Self::Hash(_)
+            | Self::CryptoPair { .. }
+            | Self::Kdf { .. }
+            | Self::Verify { .. }
             | Self::TlsEncrypt(_)
             | Self::TlsDecrypt(_)
             | Self::FusedTlsSend { .. }
             | Self::FusedTlsRecv { .. } => CancelEffect::NoEffect,
+            #[cfg(feature = "compression")]
+            Self::TransformPair { .. } => CancelEffect::NoEffect,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => CancelEffect::NoEffect,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { .. } => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
             Self::Connect(_) | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
@@ -1675,6 +1903,44 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 buf: unsafe { buf.complete() },
                 digest: None,
             },
+            #[cfg(feature = "compression")]
+            Self::TransformPair { src, dst, .. } => Done::Transform {
+                // SAFETY: forwarded from the caller.
+                src: unsafe { src.complete() },
+                // SAFETY: forwarded from the caller.
+                dst: unsafe { dst.complete_with_len(usize_from(transferred)) },
+            },
+            #[cfg(feature = "checksum")]
+            Self::Checksum(buf) => Done::Checksum {
+                // SAFETY: forwarded from the caller.
+                buf: unsafe { buf.complete() },
+                checksum: None,
+            },
+            #[cfg(feature = "crypto")]
+            Self::CryptoPair { src, mut dst, .. } => {
+                zeroize_dst_buf(&mut dst, outcome);
+                Done::CryptoPair {
+                    // SAFETY: forwarded from the caller.
+                    src: unsafe { src.complete() },
+                    // SAFETY: forwarded from the caller; wiped on non-Completed outcome.
+                    dst: unsafe { dst.complete_with_len(usize_from(transferred)) },
+                }
+            }
+            #[cfg(feature = "crypto")]
+            Self::Kdf { mut dst } => {
+                zeroize_dst_buf(&mut dst, outcome);
+                // SAFETY: forwarded from the caller; wiped on non-Completed outcome.
+                Done::Kdf { dst: unsafe { dst.complete_with_len(usize_from(transferred)) } }
+            }
+            #[cfg(feature = "crypto")]
+            Self::Verify { message, signature } => Done::Verify {
+                // SAFETY: forwarded from the caller.
+                message: unsafe { message.complete() },
+                // SAFETY: forwarded from the caller.
+                signature: unsafe { signature.complete() },
+            },
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { done, .. } => done.into_done(),
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt(Some(buf)) | Self::FusedTlsSend { buf: Some(buf), .. } => {
                 // SAFETY: forwarded from the caller.
@@ -1741,6 +2007,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
                 Some(partner)
             }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::HandoffTransform { partner, .. } => partner,
             _ => None,
         }
     }
@@ -1797,12 +2065,24 @@ const fn apply_event_payload<S: KernelSource>(
         *digest = event.digest;
     }
     #[cfg(feature = "crypto")]
+    if let Done::HandoffDigest(digest) = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *digest = event.digest;
+    }
+    #[cfg(feature = "checksum")]
+    if let Done::Checksum { checksum, .. } | Done::HandoffChecksum(checksum) = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *checksum = event.checksum;
+    }
+    #[cfg(feature = "crypto")]
     if let Done::TlsRecord { content_type, .. } = done
         && matches!(outcome, TerminalOutcome::Completed(_))
     {
         *content_type = event.tls_record_type;
     }
-    #[cfg(not(feature = "crypto"))]
+    #[cfg(not(any(feature = "crypto", feature = "checksum")))]
     let _ = outcome;
 }
 
@@ -2043,6 +2323,12 @@ impl Expect {
             Request::TlsRecv { .. } => Self::Success,
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => Self::Success,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => Self::Success,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => Self::Success,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => Self::Success,
             Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -2118,9 +2404,12 @@ enum Deadline {
 }
 
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+#[cfg_attr(
+    not(feature = "crypto"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+    )
 )]
 enum PlannedOp<'env, S: KernelSource> {
     Direct(GraphOp<'env, S>),
@@ -2158,6 +2447,13 @@ enum PlannedOp<'env, S: KernelSource> {
         max_len: u32,
         partner: CompletionCookie,
     },
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    FusedTransform {
+        source: u16,
+        first: HandoffTransform,
+        second: HandoffTransform,
+        partner: CompletionCookie,
+    },
 }
 
 impl<'env, S: KernelSource> PlannedOp<'env, S> {
@@ -2171,6 +2467,8 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
             #[cfg(feature = "crypto")]
             Self::FusedTlsRecv { .. } => SyscallOpKind::RecvMsg,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::FusedTransform { second, .. } => second.kind(),
         }
     }
 
@@ -2184,6 +2482,8 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::FusedTlsSend { stream, .. } | Self::FusedTlsRecv { stream, .. } => {
                 [Some(stream.id()), None]
             }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::FusedTransform { .. } => [None, None],
         }
     }
 
@@ -2197,6 +2497,8 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
                 Some(partner)
             }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::FusedTransform { partner, .. } => Some(partner),
         }
     }
 
@@ -2312,6 +2614,8 @@ struct PendingStreamOutput {
 }
 
 #[derive(Debug)]
+// `Held` size varies by target OS, so `expect(large_enum_variant)` fires on macOS and is unfulfilled on Linux/Windows.
+#[cfg_attr(feature = "crypto", allow(clippy::large_enum_variant))]
 enum FlightPhase<'env, S: KernelSource> {
     /// A graph node waiting on its predecessors; no backend has seen it.
     Pending(PlannedOp<'env, S>),
@@ -2500,6 +2804,10 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
         | PlannedOp::FusedTlsRecv { out, .. } => {
             Done::TlsRecord { buf: out.unread(), content_type: None }
         }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::Direct(GraphOp::Transform { op, .. }) => HandoffDoneKind::of(&op).into_done(),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::FusedTransform { second, .. } => HandoffDoneKind::of(&second).into_done(),
         PlannedOp::Direct(
             GraphOp::StreamItem { .. }
             | GraphOp::ReadSeekable { .. }
@@ -2631,6 +2939,26 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         }
         #[cfg(feature = "crypto")]
         SyscallOp::Hash { buf, .. } => Done::Hash { buf: buf.unsent(), digest: None },
+        #[cfg(feature = "compression")]
+        SyscallOp::Compress { src, dst, .. } | SyscallOp::Decompress { src, dst, .. } => {
+            Done::Transform { src: src.unsent(), dst: dst.unread() }
+        }
+        #[cfg(feature = "checksum")]
+        SyscallOp::Checksum { buf, .. } => Done::Checksum { buf: buf.unsent(), checksum: None },
+        #[cfg(feature = "crypto")]
+        SyscallOp::Mac { buf: src, dst, .. }
+        | SyscallOp::Sign { src, dst, .. }
+        | SyscallOp::KeyExchange { peer: src, dst, .. }
+        | SyscallOp::AsymmetricSeal { src, dst, .. }
+        | SyscallOp::AsymmetricOpen { src, dst, .. } => {
+            Done::CryptoPair { src: src.unsent(), dst: dst.unread() }
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Kdf { dst, .. } => Done::Kdf { dst: dst.unread() },
+        #[cfg(feature = "crypto")]
+        SyscallOp::Verify { message, signature, .. } => {
+            Done::Verify { message: message.unsent(), signature: signature.unsent() }
+        }
     }
 }
 
@@ -5577,6 +5905,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per graph node kind: exhaustive validation")]
     fn check_unfused_node(
         &self,
         graph: &OpGraph<'env, S>,
@@ -5677,6 +6006,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 stores.ok_or(Error::new(ErrorKind::InvalidInput))?;
                 raw(out, Flow::In)?;
             }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            GraphOp::Transform { op, .. } => {
+                self.ensure_routable(op.kind())?;
+                validate_handoff_transform(op)?;
+                if op.outputs_buffer() {
+                    let has_pool = self.handoff_pool.total() > 0;
+                    has_pool.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    *buffers_needed = buffers_needed.saturating_add(1);
+                }
+            }
         }
         Ok(())
     }
@@ -5759,6 +6098,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let rx_ok = target.registered.is_some_and(|r| r.tls.has_rx());
             rx_ok.ok_or(Error::new(ErrorKind::Unsupported))?;
             raw(out, Flow::In)?;
+            return Ok(());
+        }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        if matches!(planned_op, NodeOp::FusedCpuTransform { .. })
+            && let (GraphOp::Transform { op: first, .. }, GraphOp::Transform { op: second, .. }) =
+                (prod, cons)
+        {
+            self.ensure_routable(first.kind())?;
+            self.ensure_routable(second.kind())?;
+            validate_handoff_transform(first)?;
+            validate_handoff_transform(second)?;
+            if (first.outputs_buffer() || second.outputs_buffer()) && self.handoff_pool.total() == 0
+            {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
             return Ok(());
         }
         #[cfg(not(feature = "crypto"))]
@@ -6413,7 +6767,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 continue;
             };
             match buf.memory {
-                GraphMemory::Heap(heap) => self.handoff_pool.give_back(heap),
+                GraphMemory::Heap(heap) => {
+                    #[cfg(feature = "crypto")]
+                    // SAFETY: `Heap::try_new` zeroes all `capacity()` bytes at startup and `buf` is uniquely held here.
+                    unsafe {
+                        zeroize_uninit_buf(heap.as_ptr(), heap.capacity(), heap.capacity());
+                    }
+                    self.handoff_pool.give_back(heap);
+                }
                 GraphMemory::Stream { lease: Some(lease), .. } => {
                     lease.release(self.stream_pool.as_ref(), self.drivers.primary());
                 }
@@ -8285,6 +8646,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.ready.push_back(Event::new(partner, Ok(0)));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per Done variant: exhaustive match (AGENTS.md §3)"
+    )]
     fn resolve_vectored_members(
         &mut self,
         carrier: VectoredCarrier,
@@ -8300,10 +8665,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
             #[cfg(all(windows, charon_hazmat))]
             other @ Done::DeviceIoControl(_) => return (outcome, other),
+            #[cfg(feature = "compression")]
+            other @ Done::Transform { .. } => return (outcome, other),
+            #[cfg(feature = "checksum")]
+            other @ (Done::Checksum { .. } | Done::HandoffChecksum(_)) => return (outcome, other),
             #[cfg(feature = "crypto")]
             other @ (Done::Buffer(_)
             | Done::Aead { .. }
             | Done::Hash { .. }
+            | Done::HandoffDigest(_)
+            | Done::CryptoPair { .. }
+            | Done::Kdf { .. }
+            | Done::Verify { .. }
             | Done::TlsRecord { .. }) => return (outcome, other),
             other @ (Done::Read(_)
             | Done::Write(_)
@@ -9169,6 +9542,12 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => [target.registered, None],
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => [None, None],
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => [None, None],
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => [None, None],
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => [None, None],
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -9684,6 +10063,58 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Hash { algorithm, ref buf } => {
             Request::Crypto(CryptoRequest::hash(algorithm, buf)?)
         }
+        #[cfg(feature = "compression")]
+        SyscallOp::Compress { config, ref src, ref dst } => {
+            Request::Compression(CompressionRequest::compress(config, src, dst)?)
+        }
+        #[cfg(feature = "compression")]
+        SyscallOp::Decompress { config, ref src, ref dst } => {
+            Request::Compression(CompressionRequest::decompress(config, src, dst)?)
+        }
+        #[cfg(feature = "checksum")]
+        SyscallOp::Checksum { algorithm, ref buf } => {
+            Request::Checksum(ChecksumRequest::new(algorithm, buf)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Mac { ref key, ref buf, ref dst } => {
+            Request::Crypto(CryptoRequest::mac(key, buf, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Kdf { ref key, ref params, ref dst } => {
+            Request::Crypto(CryptoRequest::kdf(key, params, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Sign { ref key, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::sign(key, src, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Verify { ref key, ref message, ref signature } => {
+            Request::Crypto(CryptoRequest::verify(key, message, signature)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::KeyExchange { ref secret, ref peer, ref dst } => {
+            Request::Crypto(CryptoRequest::key_exchange(secret, peer, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AsymmetricSeal { ref recipient, ref info, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::asymmetric_seal(
+                recipient,
+                info.as_bytes(),
+                aad.as_bytes(),
+                src,
+                dst,
+            )?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AsymmetricOpen { ref recipient, ref info, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::asymmetric_open(
+                recipient,
+                info.as_bytes(),
+                aad.as_bytes(),
+                src,
+                dst,
+            )?)
+        }
     })
 }
 
@@ -9962,6 +10393,8 @@ fn vectored_member_meta<'e, S: KernelSource>(
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::ReadOpened { .. }
         | GraphOp::WriteOpened { .. }
@@ -10145,6 +10578,8 @@ fn node_splice_flags<S: KernelSource>(
         }
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => (false, false),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { .. } => (false, false),
         GraphOp::ReadOpened { .. }
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
@@ -10281,6 +10716,15 @@ fn lease_graph_buffers<S: KernelSource>(
             {
                 *mask |= steps::bit(node);
             }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Some(PlannedOp::FusedTransform { source, first, second, .. }) => {
+                if first.outputs_buffer() || second.outputs_buffer() {
+                    set_mask_and_need(&mut holders, &mut needs_buf, node);
+                }
+                if let Some(mask) = holders.get_mut(usize::from(*source)) {
+                    *mask |= steps::bit(node);
+                }
+            }
             _ => {}
         }
     }
@@ -10299,18 +10743,11 @@ fn lease_graph_buffers<S: KernelSource>(
         } else if need
             && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take())
         {
-            #[cfg(feature = "crypto")]
-            let exact_send = matches!(
-                planned_ops.get(node),
-                Some(Some(PlannedOp::Direct(GraphOp::TlsEncrypt { .. })))
-            );
-            #[cfg(not(feature = "crypto"))]
-            let exact_send = false;
             *slot = Some(GraphBuf {
                 memory: GraphMemory::Heap(memory),
                 len: 0,
                 holders: mask,
-                exact_send,
+                exact_send: is_exact_send_handoff(planned_ops.get(node)),
             });
         }
     }
@@ -10346,6 +10783,15 @@ fn record_buffer_holder<S: KernelSource>(
             if let Some(mask) = holders.get_mut(usize::from(*source)) =>
         {
             *mask |= steps::bit(node);
+        }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { source, op } => {
+            if op.outputs_buffer() {
+                set_mask_and_need(holders, needs_buf, node);
+            }
+            if let Some(mask) = holders.get_mut(usize::from(*source)) {
+                *mask |= steps::bit(node);
+            }
         }
         GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
             if let Some(mask) = holders.get_mut(usize::from(*source)) =>
@@ -10611,6 +11057,8 @@ const fn handoff_in_end<'e, S: KernelSource>(
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -10630,6 +11078,8 @@ const fn handoff_out_end<'e, S: KernelSource>(
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -10732,6 +11182,21 @@ fn extract_vectored_member<'e, S: KernelSource>(
         (_, SyscallOp::AeadSeal { .. } | SyscallOp::AeadOpen { .. } | SyscallOp::Hash { .. }) => {
             None
         }
+        #[cfg(feature = "compression")]
+        (_, SyscallOp::Compress { .. } | SyscallOp::Decompress { .. }) => None,
+        #[cfg(feature = "checksum")]
+        (_, SyscallOp::Checksum { .. }) => None,
+        #[cfg(feature = "crypto")]
+        (
+            _,
+            SyscallOp::Mac { .. }
+            | SyscallOp::Kdf { .. }
+            | SyscallOp::Sign { .. }
+            | SyscallOp::Verify { .. }
+            | SyscallOp::KeyExchange { .. }
+            | SyscallOp::AsymmetricSeal { .. }
+            | SyscallOp::AsymmetricOpen { .. },
+        ) => None,
         (
             _,
             SyscallOp::Read { .. }
@@ -10875,6 +11340,8 @@ const fn handoff_source_mut<'a, S: KernelSource>(
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(source), .. }
         | GraphOp::TlsDecrypt { source, .. } => Some(source),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        GraphOp::Transform { source, .. } => Some(source),
         #[cfg(feature = "crypto")]
         GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => None,
         GraphOp::Syscall(_)
@@ -10928,6 +11395,21 @@ fn build_fused_op<'env, S: KernelSource>(
     {
         return Some(PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, partner });
     }
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    if matches!(node_op, NodeOp::FusedCpuTransform { .. }) {
+        if let (
+            GraphOp::Transform { mut source, op: first },
+            GraphOp::Transform { op: second, .. },
+        ) = (prod, cons)
+        {
+            if let Some(OutcomeTarget::Direct(prod_p)) = planned.outcome_target(usize::from(source))
+            {
+                source = prod_p;
+            }
+            return Some(PlannedOp::FusedTransform { source, first, second, partner });
+        }
+        return None;
+    }
     #[cfg(feature = "crypto")]
     match (node_op, prod, cons) {
         (
@@ -10952,7 +11434,7 @@ fn build_fused_op<'env, S: KernelSource>(
         }
         _ => {}
     }
-    #[cfg(not(feature = "crypto"))]
+    #[cfg(not(any(feature = "compression", feature = "checksum", feature = "crypto")))]
     let _ = planned;
     None
 }
@@ -10967,6 +11449,10 @@ const fn set_fused_partner<S: KernelSource>(
         }
         #[cfg(feature = "crypto")]
         PlannedOp::FusedTlsSend { partner, .. } | PlannedOp::FusedTlsRecv { partner, .. } => {
+            *partner = new_partner;
+        }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::FusedTransform { partner, .. } => {
             *partner = new_partner;
         }
         PlannedOp::Direct(_) | PlannedOp::Vectored { .. } => {}
@@ -11031,6 +11517,8 @@ fn chain_candidate<'a, S: KernelSource>(
         ) => pending_reads.get(usize::from(*source)).copied().flatten(),
         #[cfg(feature = "crypto")]
         PlannedOp::FusedTlsSend { .. } | PlannedOp::FusedTlsRecv { .. } => return None,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::FusedTransform { .. } => return None,
         PlannedOp::Direct(_)
         | PlannedOp::Vectored { .. }
         | PlannedOp::FusedCopyFileRange { .. }
@@ -11262,6 +11750,53 @@ fn start_node_request<'a, S: KernelSource>(
             let dst = raw(out, Flow::In)?;
             Ok((
                 Request::Crypto(CryptoRequest::TlsOpenRecord { cipher, wire, dst }),
+                Expect::Success,
+            ))
+        }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::Direct(GraphOp::Transform { source, op }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let src = graph_source_raw(graphs, member, *source, override_len)?;
+            let dst = if op.outputs_buffer() {
+                let record = graphs
+                    .get(member.graph.0, member.graph.1)
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                let dst_entry = record
+                    .buffers
+                    .get(member.node)
+                    .and_then(Option::as_ref)
+                    .ok_or(Error::new(ErrorKind::Busy))?;
+                let GraphMemory::Heap(dst_heap) = &dst_entry.memory else {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                };
+                Some(RawBuf::new(dst_heap.as_ptr(), dst_heap.capacity()))
+            } else {
+                None
+            };
+            Ok((Request::Transform(TransformRequest::single(op, src, dst)), Expect::Success))
+        }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::FusedTransform { source, first, second, .. } => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let src = graph_source_raw(graphs, member, *source, override_len)?;
+            let dst = if first.outputs_buffer() || second.outputs_buffer() {
+                let record = graphs
+                    .get(member.graph.0, member.graph.1)
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                let dst_entry = record
+                    .buffers
+                    .get(member.node)
+                    .and_then(Option::as_ref)
+                    .ok_or(Error::new(ErrorKind::Busy))?;
+                let GraphMemory::Heap(dst_heap) = &dst_entry.memory else {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                };
+                Some(RawBuf::new(dst_heap.as_ptr(), dst_heap.capacity()))
+            } else {
+                None
+            };
+            Ok((
+                Request::Transform(TransformRequest::fused(first, second, src, dst)),
                 Expect::Success,
             ))
         }
@@ -11506,7 +12041,102 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::FusedTlsRecv { out, partner, .. } => {
             Held::FusedTlsRecv { out: out.submit(), partner }
         }
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::Direct(GraphOp::Transform { op, .. }) => Held::HandoffTransform {
+            kind: op.kind(),
+            done: HandoffDoneKind::of(&op),
+            partner: None,
+        },
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        PlannedOp::FusedTransform { second, partner, .. } => Held::HandoffTransform {
+            kind: second.kind(),
+            done: HandoffDoneKind::of(&second),
+            partner: Some(partner),
+        },
     }
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[cfg_attr(
+    not(feature = "crypto"),
+    expect(clippy::missing_const_for_fn, reason = "crypto variants call non-const trait checks")
+)]
+#[cfg_attr(not(any(feature = "compression", feature = "crypto")), allow(clippy::unnecessary_wraps))]
+fn validate_handoff_transform(op: &HandoffTransform) -> Result<(), Error> {
+    match op {
+        #[cfg(feature = "compression")]
+        HandoffTransform::Compress(cfg) => cfg.validate(),
+        #[cfg(feature = "compression")]
+        HandoffTransform::Decompress(cfg) => cfg.validate(),
+        #[cfg(feature = "checksum")]
+        HandoffTransform::Checksum(_) => Ok(()),
+        #[cfg(feature = "crypto")]
+        HandoffTransform::Hash(alg) => alg.validate_digest(),
+        #[cfg(feature = "crypto")]
+        HandoffTransform::AeadSeal { key, nonce, .. }
+        | HandoffTransform::AeadOpen { key, nonce, .. } => {
+            (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))
+        }
+        #[cfg(feature = "crypto")]
+        HandoffTransform::Mac(_)
+        | HandoffTransform::Sign(_)
+        | HandoffTransform::AsymmetricSeal { .. }
+        | HandoffTransform::AsymmetricOpen { .. } => Ok(()),
+    }
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[cfg_attr(
+    not(any(feature = "compression", feature = "crypto")),
+    allow(unused_variables, clippy::missing_const_for_fn)
+)]
+fn handoff_transform_out_len(op: &HandoffTransform, in_len: u32) -> u32 {
+    match op {
+        #[cfg(feature = "compression")]
+        HandoffTransform::Compress(_) => in_len.saturating_add(128),
+        #[cfg(feature = "compression")]
+        HandoffTransform::Decompress(cfg) => {
+            u32::try_from(cfg.max_output_len()).unwrap_or(u32::MAX)
+        }
+        #[cfg(feature = "checksum")]
+        HandoffTransform::Checksum(_) => 0,
+        #[cfg(feature = "crypto")]
+        HandoffTransform::Hash(_) => 0,
+        #[cfg(feature = "crypto")]
+        HandoffTransform::Mac(key) => u32::try_from(key.algorithm().tag_len()).unwrap_or(64),
+        #[cfg(feature = "crypto")]
+        HandoffTransform::Sign(key) => u32::try_from(key.max_signature_len()).unwrap_or(u32::MAX),
+        #[cfg(feature = "crypto")]
+        HandoffTransform::AeadSeal { .. } => {
+            in_len.saturating_add(u32::try_from(crate::crypto::AEAD_TAG_LEN).unwrap_or(16))
+        }
+        #[cfg(feature = "crypto")]
+        HandoffTransform::AeadOpen { .. } | HandoffTransform::AsymmetricOpen { .. } => in_len,
+        #[cfg(feature = "crypto")]
+        HandoffTransform::AsymmetricSeal { recipient, .. } => {
+            let overhead = u32::try_from(recipient.suite().wire_overhead()).unwrap_or(u32::MAX);
+            in_len.saturating_add(overhead)
+        }
+    }
+}
+
+const fn is_exact_send_handoff<S: KernelSource>(slot: Option<&Option<PlannedOp<'_, S>>>) -> bool {
+    let Some(Some(planned)) = slot else {
+        return false;
+    };
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    if matches!(
+        planned,
+        PlannedOp::Direct(GraphOp::Transform { .. }) | PlannedOp::FusedTransform { .. }
+    ) {
+        return true;
+    }
+    #[cfg(feature = "crypto")]
+    if matches!(planned, PlannedOp::Direct(GraphOp::TlsEncrypt { .. })) {
+        return true;
+    }
+    let _ = planned;
+    false
 }
 
 fn handoff_producer_len<S: KernelSource>(
@@ -11530,6 +12160,11 @@ fn handoff_producer_len<S: KernelSource>(
         }
         #[cfg(feature = "crypto")]
         Some(GraphOp::TlsDecrypt { .. }) => 0,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Some(GraphOp::Transform { source: inner, op }) => {
+            let in_len = handoff_producer_len(graph, *inner, stream_buffer_size);
+            handoff_transform_out_len(op, in_len)
+        }
         Some(
             GraphOp::Syscall(_)
             | GraphOp::ReadOpened { .. }

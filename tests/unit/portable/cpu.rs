@@ -113,7 +113,7 @@ fn crypto_requests_handle_uninitialized_destinations_under_miri() {
 
     let cookie = CompletionCookie::for_slot(SyscallOpKind::AeadEncrypt, u24::new(0), 0);
     let key = Arc::new(AeadKey::from_slice(AeadAlgorithm::Aes128Gcm, &[0x42; 16]).expect("key"));
-    let nonce = [0x11; 12];
+    let nonce = [0x11; 12].into();
     let pt = filled(b"uninitialized-aead");
 
     // Seal into an uninitialised destination buffer.

@@ -2062,6 +2062,12 @@ impl DriverTrait for Driver<'_> {
             }
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => Start::Declined,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => Start::Declined,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => Start::Declined,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
             // a Unix-domain connect has no route here.
             Request::Pipe { .. }

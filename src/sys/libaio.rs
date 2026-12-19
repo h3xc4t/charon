@@ -286,6 +286,12 @@ impl DriverTrait for Driver<'_> {
             Request::WriteDirect { target, buf, offset } => (target, buf, offset, IOCB_CMD_PWRITE),
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => return Start::Declined,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => return Start::Declined,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => return Start::Declined,
             Request::Read { .. }
             | Request::Write { .. }
             | Request::Readv { .. }

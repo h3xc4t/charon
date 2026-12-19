@@ -22,11 +22,21 @@ fn sockets_send_and_receive() {
             match done.done {
                 Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                 Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
+                #[cfg(feature = "compression")]
+                other @ Done::Transform { .. } => panic!("unexpected completion: {other:?}"),
+                #[cfg(feature = "checksum")]
+                other @ (Done::Checksum { .. } | Done::HandoffChecksum(_)) => {
+                    panic!("unexpected completion: {other:?}")
+                }
                 #[cfg(feature = "crypto")]
                 other @ (Done::Buffer(_)
                 | Done::Aead { .. }
                 | Done::Hash { .. }
-                | Done::TlsRecord { .. }) => panic!("unexpected completion: {other:?}"),
+                | Done::TlsRecord { .. }
+                | Done::CryptoPair { .. }
+                | Done::Kdf { .. }
+                | Done::Verify { .. }
+                | Done::HandoffDigest(_)) => panic!("unexpected completion: {other:?}"),
                 other @ (Done::Read(_)
                 | Done::ReadDirect(_)
                 | Done::WriteDirect(_)

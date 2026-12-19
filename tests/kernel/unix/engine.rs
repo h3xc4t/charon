@@ -1119,8 +1119,19 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
     assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no fd number as a count");
     let fd = match completion.done {
         Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
+        #[cfg(feature = "compression")]
+        Done::Transform { .. } => None,
+        #[cfg(feature = "checksum")]
+        Done::Checksum { .. } | Done::HandoffChecksum(_) => None,
         #[cfg(feature = "crypto")]
-        Done::Buffer(_) | Done::Aead { .. } | Done::Hash { .. } | Done::TlsRecord { .. } => None,
+        Done::Buffer(_)
+        | Done::Aead { .. }
+        | Done::Hash { .. }
+        | Done::TlsRecord { .. }
+        | Done::CryptoPair { .. }
+        | Done::Kdf { .. }
+        | Done::Verify { .. }
+        | Done::HandoffDigest(_) => None,
         Done::Read(_)
         | Done::ReadDirect(_)
         | Done::WriteDirect(_)
@@ -5071,6 +5082,10 @@ fn vectored_validation_returns_rejected_buffers() {
 #[cfg(feature = "crypto")]
 #[path = "engine/crypto_tls.rs"]
 mod crypto_tls;
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[path = "engine/transforms.rs"]
+mod transforms;
 
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 #[path = "engine/datagram_messages.rs"]

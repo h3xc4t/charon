@@ -22,7 +22,8 @@ fn any_transform() -> TransformKind {
         0 => TransformKind::Copy,
         1 => TransformKind::Compress,
         2 => TransformKind::Decompress,
-        _ => TransformKind::Hash,
+        3 => TransformKind::Hash,
+        _ => TransformKind::Checksum,
     }
 }
 

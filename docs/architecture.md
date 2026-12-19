@@ -623,31 +623,73 @@ records for its bounded in-flight lanes. Preserve item order at each shared
 sink. Keep gated sends out of kernel links that could start them early. Stop
 and drain active lanes before delivering the terminal event.
 
-## Crypto and direction-specific kTLS
+## Crypto, compression, checksums and direction-specific kTLS
 
-The additive `crypto` Cargo feature (off by default) provides standalone
-`SyscallOp::AeadSeal`, `SyscallOp::AeadOpen` and `SyscallOp::Hash` plus a
-graph-level TLS 1.3 record route (`OpBuilder::tls_encrypt_buf`,
-`OpBuilder::tls_encrypt_handoff`, `OpBuilder::tls_decrypt`) built on audited
-pure-Rust primitives (`aes-gcm`, `chacha20poly1305`, `sha2`, `zeroize`).
-Secret key material is owned in `AeadKey` and `TlsTrafficKey`, never `Copy` or
+Three additive Cargo features (all off by default) provide in-memory CPU and
+SIMD buffer transforms executed `Inline` up to per-kind byte thresholds and
+dispatched to `CpuBound` (`rayon` feature) or `BlockingPool` above them:
+
+- `compression` (`charon::compression`): pure-Rust lossless compression and
+  decompression (`Compress`, `Decompress`) across Zstandard (`ruzstd`), LZ4
+  block and frame (`lz4_flex`), Deflate/Gzip/Zlib (`flate2` / `miniz_oxide`),
+  and Brotli (`brotli`). `DecompressionConfig` enforces hard output limits
+  (`max_output_len`), expansion-ratio caps (`max_expansion_ratio`), window-log
+  bounds (`max_window_log`), and trailing-byte rejection against bombs
+  (`ErrorKind::LimitReached`).
+- `checksum` (`charon::checksum`): non-cryptographic buffer checksums
+  (`Checksum`) for IEEE CRC-32, Castagnoli CRC-32C, Adler-32, xxHash64, and
+  XXH3-64 (`ChecksumAlgorithm`).
+- `crypto` (`charon::crypto`): audited pure-Rust cryptographic operations:
+  - Fixed hashes and XOFs (`Hash`): SHA-2 (`Sha256`, `Sha384`, `Sha512`),
+    BLAKE3 (`Blake3`, `Blake3Xof`), BLAKE2 (`Blake2b512`, `Blake2b256`,
+    `Blake2s256`), and SHA-3/SHAKE (`Sha3_256`, `Sha3_384`, `Sha3_512`,
+    `Shake128`, `Shake256`).
+  - Authenticated encryption (`AeadSeal`, `AeadOpen`): `Aes128Gcm`, `Aes256Gcm`,
+    `ChaCha20Poly1305`, `XChaCha20Poly1305` (24-byte `AeadNonce`),
+    `Aes128GcmSiv`, and `Aes256GcmSiv`.
+  - Message authentication & KDFs (`Mac`, `Kdf`): HMAC-SHA2/SHA3, keyed BLAKE3,
+    keyed BLAKE2b/2s (`MacKey`/`MacTag` with `subtle` constant-time equality);
+    HKDF-SHA256/384/512 and BLAKE3 `derive_key` (`KdfKey`/`KdfParams`).
+  - Asymmetric signatures, key exchange & HPKE (`Sign`, `Verify`, `KeyExchange`,
+    `AsymmetricSeal`, `AsymmetricOpen`): Ed25519 strict verification, ECDSA
+    P-256/P-384 (including cross-digest verify), RSA-PSS and RSA-PKCS#1 v1.5
+    verification (>= 2048-bit modulus), X25519 (rejecting non-contributory
+    inputs), ECDH P-256/P-384, ML-KEM-768, and RFC 9180 HPKE Base mode.
+  - Graph-level TLS 1.3 record routes (`OpBuilder::tls_encrypt_buf`,
+    `OpBuilder::tls_encrypt_handoff`, `OpBuilder::tls_decrypt`).
+
+Secret key material is owned in `AeadKey`, `TlsTrafficKey`, `MacKey`, `KdfKey`,
+`SigningKey`, `KeyExchangeSecret`, and `HpkePrivateKey`, never `Copy` or
 `Clone`, shared across operations via `Arc`, redacted in `Debug`, and wiped on
-drop. Payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
-`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`; larger workloads dispatch to
-`CpuBound` (`rayon` feature) or `BlockingPool`.
+drop with `zeroize`. Inline thresholds: `INLINE_AEAD_MAX` (4 KiB),
+`INLINE_HASH_MAX` (1 KiB), `INLINE_COMPRESS_MAX` (2 KiB),
+`INLINE_DECOMPRESS_MAX` (4 KiB), `INLINE_CHECKSUM_MAX` (16 KiB),
+`INLINE_MAC_MAX` (1 KiB), `INLINE_KDF_MAX` (1 KiB); public-key/KEM/HPKE
+transforms run `Inline` only on empty inputs and offload otherwise.
 
-Authentication failures return `ErrorKind::InvalidData` with
-`FailureEffect::NoEffect`, wipe any touched output or private scratch buffer,
-leave the caller's plaintext buffer empty (`len == 0`) and preserve TLS
+`OpBuilder` exposes `compress`, `decompress`, `checksum`, `hash`, `mac_handoff`,
+`sign_handoff`, `aead_seal_handoff`, `aead_open_handoff`,
+`asymmetric_seal_handoff`, and `asymmetric_open_handoff` over `BufferPort`
+handoffs (`GraphOp::Transform`). When consecutive transform nodes satisfy the
+linear single-consumer handoff rules (`compress -> hash`, `compress -> checksum`,
+`compress -> mac_handoff`, etc.), the graph planner fuses them into
+`PlannedOp::FusedTransform` (`NodeOp::FusedCpuTransform`) to run back-to-back in
+one dispatch.
+
+Authentication and verification failures return `ErrorKind::InvalidData` with
+`FailureEffect::NoEffect`, wipe any touched output, handoff, or private scratch
+buffer, leave the caller's plaintext buffer empty (`len == 0`) and preserve TLS
 sequence state. Sequence exhaustion fails with `ErrorKind::LimitReached` before
 nonce reuse or network writes.
 
 On Linux and FreeBSD, descriptor registration probes TX and RX kTLS state
 independently (`RegisteredFile::tls: KernelTls`, exposed by
 `Engine::descriptor_tls`), and `Engine::enable_ktls` installs one direction at
-a time when no operation is in flight on the socket. During `submit_graph`,
-`AeadEncrypt -> SendSequential` lowers to `FusedTlsSend` (`sendmsg` with
-`TLS_SET_RECORD_TYPE`) only when the descriptor has TX kTLS, and
+a time when no operation is in flight on the socket (supporting the TLS 1.3
+ciphers `Aes128Gcm`, `Aes256Gcm`, and `ChaCha20Poly1305`, and rejecting
+`XChaCha20Poly1305`, `Aes128GcmSiv`, and `Aes256GcmSiv` with `InvalidInput`).
+During `submit_graph`, `AeadEncrypt -> SendSequential` lowers to `FusedTlsSend`
+(`sendmsg` with `TLS_SET_RECORD_TYPE`) only when the descriptor has TX kTLS, and
 `RecvSequential -> AeadDecrypt` lowers to `FusedTlsRecv` (`recvmsg` decoding
 `TLS_GET_RECORD_TYPE` on Linux or `struct tls_get_record` on FreeBSD) only
 when the descriptor has RX kTLS. Either direction falls back independently to

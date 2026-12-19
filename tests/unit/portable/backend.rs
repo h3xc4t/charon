@@ -98,6 +98,16 @@ fn io_uring_only() {
                 | K::AeadEncrypt
                 | K::AeadDecrypt
                 | K::Hash
+                | K::Compress
+                | K::Decompress
+                | K::Checksum
+                | K::Mac
+                | K::Kdf
+                | K::Sign
+                | K::Verify
+                | K::KeyExchange
+                | K::AsymmetricSeal
+                | K::AsymmetricOpen
                 | K::LockFile
                 | K::UnlockFile
                 | K::SerialControl
@@ -139,6 +149,16 @@ fn copies_prefer_cpu_bound_to_the_pool() {
                 | SyscallOpKind::AeadEncrypt
                 | SyscallOpKind::AeadDecrypt
                 | SyscallOpKind::Hash
+                | SyscallOpKind::Compress
+                | SyscallOpKind::Decompress
+                | SyscallOpKind::Checksum
+                | SyscallOpKind::Mac
+                | SyscallOpKind::Kdf
+                | SyscallOpKind::Sign
+                | SyscallOpKind::Verify
+                | SyscallOpKind::KeyExchange
+                | SyscallOpKind::AsymmetricSeal
+                | SyscallOpKind::AsymmetricOpen
         );
         assert_eq!(capable(kind).contains(B::CPU_BOUND), expected, "{kind:?}");
     }

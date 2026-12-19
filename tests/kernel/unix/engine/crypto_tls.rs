@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 
 use super::*;
 use crate::crypto::{
-    AEAD_TAG_LEN, AeadAad, AeadAlgorithm, AeadKey, HashAlgorithm, TLS_MAX_PLAINTEXT_LEN,
+    AEAD_TAG_LEN, AeadAad, AeadAlgorithm, AeadKey, AeadNonce, HashAlgorithm, TLS_MAX_PLAINTEXT_LEN,
     TLS_RECORD_OVERHEAD, TlsRecordCipher, TlsTrafficKey,
 };
 use crate::graph::KernelTls;
@@ -54,7 +54,7 @@ fn standalone_aead_and_hash_across_backends() {
         ] {
             let key_raw = [0x42_u8; 32];
             let key = Arc::new(AeadKey::from_slice(alg, &key_raw[..alg.key_len()]).expect("key"));
-            let nonce = [0x11_u8; 12];
+            let nonce = AeadNonce::from([0x11_u8; 12]);
             let aad = AeadAad::from_slice(b"charon-aad").expect("aad");
             let plain: Vec<u8> =
                 (0..payload_len).map(|i| u8::try_from(i % 251).expect("byte")).collect();
@@ -992,21 +992,21 @@ fn measure_crypto_dispatch_thresholds() {
             let make_op = || match kind {
                 0 => SyscallOp::AeadSeal {
                     key: Arc::clone(&key128),
-                    nonce,
+                    nonce: nonce.into(),
                     aad: aad.clone(),
                     src: filled(&payload),
                     dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),
                 },
                 1 => SyscallOp::AeadSeal {
                     key: Arc::clone(&key256),
-                    nonce,
+                    nonce: nonce.into(),
                     aad: aad.clone(),
                     src: filled(&payload),
                     dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),
                 },
                 2 => SyscallOp::AeadSeal {
                     key: Arc::clone(&keycha),
-                    nonce,
+                    nonce: nonce.into(),
                     aad: aad.clone(),
                     src: filled(&payload),
                     dst: IoBuf::try_heap(size + AEAD_TAG_LEN).expect("heap"),

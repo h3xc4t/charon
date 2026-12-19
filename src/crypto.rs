@@ -39,16 +39,36 @@ use std::sync::Mutex;
 use aes_gcm::aead::inout::InOutBuf;
 use aes_gcm::aead::{AeadInOut as _, KeyInit as _};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20poly1305::ChaCha20Poly1305;
+use aes_gcm_siv::{Aes128GcmSiv, Aes256GcmSiv};
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Blake2b512, Blake2s256};
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
+use sha3::digest::{ExtendableOutput as _, Update as _, XofReader as _};
+use sha3::{Sha3_256, Sha3_384, Sha3_512};
+use shake::{Shake128, Shake256};
 use zeroize::Zeroize as _;
 
 use crate::caps::HardwareCaps;
 use crate::error::{Error, ErrorKind};
 pub use crate::net::{TlsContentType, TlsDirection};
 
-/// Fixed 96-bit AEAD nonce length in bytes (AES-GCM and ChaCha20-Poly1305).
+#[path = "crypto/asymmetric.rs"]
+mod asymmetric;
+#[path = "crypto/mac_kdf.rs"]
+mod mac_kdf;
+
+pub use asymmetric::*;
+pub use mac_kdf::*;
+
+/// Fixed 96-bit AEAD nonce length in bytes (AES-GCM, AES-GCM-SIV, and ChaCha20-Poly1305).
 pub const AEAD_NONCE_LEN: usize = 12;
+
+/// Fixed 192-bit AEAD nonce length in bytes (`XChaCha20Poly1305`).
+pub const AEAD_XNONCE_LEN: usize = 24;
+
+/// Maximum standalone extendable-output hash squeeze length in bytes (`4 KiB`).
+pub const HASH_MAX_XOF_LEN: usize = 4096;
 
 /// Fixed 128-bit AEAD authentication tag length in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -101,7 +121,8 @@ const _: () = {
     assert!(TLS_AES_GCM_RECORD_LIMIT > 0 && TLS_AES_GCM_RECORD_LIMIT <= TLS_CHACHA20_RECORD_LIMIT);
 };
 
-/// Supported AEAD algorithms for standalone operations and TLS 1.3 records.
+/// Supported AEAD algorithms for standalone operations (and TLS 1.3 records
+/// for AES-GCM and ChaCha20-Poly1305).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AeadAlgorithm {
     /// AES-128-GCM (16-byte key, 12-byte nonce, 16-byte tag).
@@ -110,6 +131,12 @@ pub enum AeadAlgorithm {
     Aes256Gcm,
     /// ChaCha20-Poly1305 (32-byte key, 12-byte nonce, 16-byte tag).
     ChaCha20Poly1305,
+    /// XChaCha20-Poly1305 (32-byte key, 24-byte nonce, 16-byte tag).
+    XChaCha20Poly1305,
+    /// AES-128-GCM-SIV (16-byte key, 12-byte nonce, 16-byte tag; nonce-misuse resistant).
+    Aes128GcmSiv,
+    /// AES-256-GCM-SIV (32-byte key, 12-byte nonce, 16-byte tag; nonce-misuse resistant).
+    Aes256GcmSiv,
 }
 
 impl AeadAlgorithm {
@@ -117,17 +144,41 @@ impl AeadAlgorithm {
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm => 16,
-            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
+            Self::Aes128Gcm | Self::Aes128GcmSiv => 16,
+            Self::Aes256Gcm
+            | Self::ChaCha20Poly1305
+            | Self::XChaCha20Poly1305
+            | Self::Aes256GcmSiv => 32,
         }
+    }
+
+    /// Required nonce length in bytes (`12` or `24` for [`Self::XChaCha20Poly1305`]).
+    #[must_use]
+    pub const fn nonce_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm
+            | Self::Aes256Gcm
+            | Self::ChaCha20Poly1305
+            | Self::Aes128GcmSiv
+            | Self::Aes256GcmSiv => AEAD_NONCE_LEN,
+            Self::XChaCha20Poly1305 => AEAD_XNONCE_LEN,
+        }
+    }
+
+    /// Whether this AEAD suite is valid for TLS 1.3 record framing.
+    #[must_use]
+    pub const fn supports_tls13(self) -> bool {
+        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm | Self::ChaCha20Poly1305)
     }
 
     /// Default safe per-key record limit for TLS 1.3.
     #[must_use]
     pub const fn default_record_limit(self) -> u64 {
         match self {
-            Self::Aes128Gcm | Self::Aes256Gcm => TLS_AES_GCM_RECORD_LIMIT,
-            Self::ChaCha20Poly1305 => TLS_CHACHA20_RECORD_LIMIT,
+            Self::Aes128Gcm | Self::Aes256Gcm | Self::Aes128GcmSiv | Self::Aes256GcmSiv => {
+                TLS_AES_GCM_RECORD_LIMIT
+            }
+            Self::ChaCha20Poly1305 | Self::XChaCha20Poly1305 => TLS_CHACHA20_RECORD_LIMIT,
         }
     }
 
@@ -139,7 +190,83 @@ impl AeadAlgorithm {
     }
 }
 
-/// Supported SHA-2 hash algorithms.
+/// Inline AEAD nonce covering both 96-bit (`12`-byte) and 192-bit
+/// (`24`-byte, for `XChaCha20Poly1305`) nonces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AeadNonce {
+    bytes: [u8; AEAD_XNONCE_LEN],
+    len: u8,
+}
+
+impl AeadNonce {
+    /// Creates a 12-byte nonce (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`,
+    /// `Aes128GcmSiv`, `Aes256GcmSiv`).
+    #[must_use]
+    pub const fn from_12(nonce: [u8; AEAD_NONCE_LEN]) -> Self {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11] = nonce;
+        let bytes =
+            [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        Self { bytes, len: 12 }
+    }
+
+    /// Creates a 24-byte nonce (`XChaCha20Poly1305`).
+    #[must_use]
+    pub const fn from_24(nonce: [u8; AEAD_XNONCE_LEN]) -> Self {
+        Self { bytes: nonce, len: 24 }
+    }
+
+    /// Copies a 12-byte or 24-byte nonce slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `slice.len()` is neither `12` nor
+    /// `24`.
+    pub fn from_slice(slice: &[u8]) -> Result<Self, Error> {
+        if let Ok(n12) = <[u8; AEAD_NONCE_LEN]>::try_from(slice) {
+            return Ok(Self::from_12(n12));
+        }
+        if let Ok(n24) = <[u8; AEAD_XNONCE_LEN]>::try_from(slice) {
+            return Ok(Self::from_24(n24));
+        }
+        Err(Error::new(ErrorKind::InvalidInput))
+    }
+
+    /// Nonce length in bytes (`12` or `24`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        crate::num::usize_from(crate::num::u32_from_u8(self.len))
+    }
+
+    /// Always `false`: every nonce is 12 or 24 bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Active nonce bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len()).unwrap_or(&[])
+    }
+}
+
+impl From<[u8; AEAD_NONCE_LEN]> for AeadNonce {
+    fn from(nonce: [u8; AEAD_NONCE_LEN]) -> Self {
+        Self::from_12(nonce)
+    }
+}
+
+impl From<[u8; AEAD_XNONCE_LEN]> for AeadNonce {
+    fn from(nonce: [u8; AEAD_XNONCE_LEN]) -> Self {
+        Self::from_24(nonce)
+    }
+}
+
+/// Supported cryptographic hash and bounded extendable-output (XOF) algorithms.
+///
+/// Includes SHA-2 alongside audited pure-Rust algorithms absent from OS crypto
+/// libraries such as Apple CommonCrypto/CryptoKit and Windows CNG (`BLAKE3`,
+/// `BLAKE2b`, `BLAKE2s`, `SHA-3`, `SHAKE128`, `SHAKE256`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HashAlgorithm {
     /// SHA-256 (32-byte digest).
@@ -148,16 +275,120 @@ pub enum HashAlgorithm {
     Sha384,
     /// SHA-512 (64-byte digest).
     Sha512,
+    /// BLAKE3 standard 32-byte digest (pure Rust).
+    Blake3,
+    /// BLAKE3 extendable-output hash emitting `output_len` bytes (`1..=64` for
+    /// [`try_hash`]/[`SyscallOp::Hash`](crate::op::SyscallOp::Hash), or
+    /// `1..=HASH_MAX_XOF_LEN` for [`xof_squeeze`]).
+    Blake3Xof {
+        /// Requested output length in bytes.
+        output_len: u16,
+    },
+    /// BLAKE2b-512 (64-byte digest; RFC 7693).
+    Blake2b512,
+    /// BLAKE2b-256 (32-byte digest; RFC 7693).
+    Blake2b256,
+    /// BLAKE2s-256 (32-byte digest; RFC 7693).
+    Blake2s256,
+    /// SHA3-256 (32-byte digest; FIPS 202).
+    Sha3_256,
+    /// SHA3-384 (48-byte digest; FIPS 202).
+    Sha3_384,
+    /// SHA3-512 (64-byte digest; FIPS 202).
+    Sha3_512,
+    /// SHAKE128 extendable-output function (FIPS 202) emitting `output_len`
+    /// bytes (`1..=64` for [`try_hash`]/[`SyscallOp::Hash`](crate::op::SyscallOp::Hash),
+    /// or `1..=HASH_MAX_XOF_LEN` for [`xof_squeeze`]).
+    Shake128 {
+        /// Requested output length in bytes.
+        output_len: u16,
+    },
+    /// SHAKE256 extendable-output function (FIPS 202) emitting `output_len`
+    /// bytes (`1..=64` for [`try_hash`]/[`SyscallOp::Hash`](crate::op::SyscallOp::Hash),
+    /// or `1..=HASH_MAX_XOF_LEN` for [`xof_squeeze`]).
+    Shake256 {
+        /// Requested output length in bytes.
+        output_len: u16,
+    },
 }
 
 impl HashAlgorithm {
-    /// Digest output length in bytes.
+    /// Digest output length in bytes (`<= 64` for fixed digests; saturated to
+    /// `64` for [`Digest`] storage on valid [`try_hash`] calls).
     #[must_use]
     pub const fn digest_len(self) -> usize {
         match self {
-            Self::Sha256 => 32,
-            Self::Sha384 => 48,
-            Self::Sha512 => 64,
+            Self::Sha256 | Self::Blake3 | Self::Blake2b256 | Self::Blake2s256 | Self::Sha3_256 => {
+                32
+            }
+            Self::Sha384 | Self::Sha3_384 => 48,
+            Self::Sha512 | Self::Blake2b512 | Self::Sha3_512 => 64,
+            Self::Blake3Xof { output_len }
+            | Self::Shake128 { output_len }
+            | Self::Shake256 { output_len } => {
+                let len = crate::num::usize_from_u16(output_len);
+                if len > 64 { 64 } else { len }
+            }
+        }
+    }
+
+    /// Validates that the algorithm fits inside a fixed 64-byte [`Digest`]
+    /// (XOF output length in `1..=64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if an XOF `output_len` is `0` or
+    /// exceeds `64`.
+    pub const fn validate_digest(self) -> Result<(), Error> {
+        match self {
+            Self::Blake3Xof { output_len }
+            | Self::Shake128 { output_len }
+            | Self::Shake256 { output_len } => {
+                if output_len == 0 || output_len > 64 {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+                Ok(())
+            }
+            Self::Sha256
+            | Self::Sha384
+            | Self::Sha512
+            | Self::Blake3
+            | Self::Blake2b512
+            | Self::Blake2b256
+            | Self::Blake2s256
+            | Self::Sha3_256
+            | Self::Sha3_384
+            | Self::Sha3_512 => Ok(()),
+        }
+    }
+
+    /// Validates an XOF or fixed digest output length up to [`HASH_MAX_XOF_LEN`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if an XOF `output_len` is `0` or
+    /// exceeds [`HASH_MAX_XOF_LEN`].
+    pub const fn validate_xof(self) -> Result<usize, Error> {
+        match self {
+            Self::Blake3Xof { output_len }
+            | Self::Shake128 { output_len }
+            | Self::Shake256 { output_len } => {
+                let len = crate::num::usize_from_u16(output_len);
+                if len == 0 || len > HASH_MAX_XOF_LEN {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+                Ok(len)
+            }
+            Self::Sha256
+            | Self::Sha384
+            | Self::Sha512
+            | Self::Blake3
+            | Self::Blake2b512
+            | Self::Blake2b256
+            | Self::Blake2s256
+            | Self::Sha3_256
+            | Self::Sha3_384
+            | Self::Sha3_512 => Ok(self.digest_len()),
         }
     }
 }
@@ -314,10 +545,12 @@ impl TlsTrafficKey {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `initial_seq == u64::MAX` (no
-    /// usable non-wrapping sequence number remains).
+    /// Returns [`ErrorKind::InvalidInput`] if `key.algorithm()` does not
+    /// support TLS 1.3 (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`) or
+    /// `initial_seq == u64::MAX` (no usable non-wrapping sequence number remains).
     pub fn new(key: AeadKey, iv: [u8; AEAD_NONCE_LEN], initial_seq: u64) -> Result<Self, Error> {
-        (initial_seq < u64::MAX).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (key.algorithm().supports_tls13() && initial_seq < u64::MAX)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
         let record_limit = key.algorithm().default_record_limit();
         Ok(Self { key, iv, initial_seq, record_limit })
     }
@@ -795,20 +1028,23 @@ pub const fn tls13_next_sequence(
     Ok((next_seq, next, used))
 }
 
-/// Encrypts `plaintext` with `key`, `nonce` and `aad`, writing
-/// `ciphertext || tag` (`plaintext.len() + AEAD_TAG_LEN` bytes) to `out`.
+/// Encrypts `plaintext` with `key`, `nonce` (`12` bytes for AES-GCM,
+/// AES-GCM-SIV, and ChaCha20-Poly1305; `24` bytes for `XChaCha20Poly1305`) and
+/// `aad`, writing `ciphertext || tag` (`plaintext.len() + AEAD_TAG_LEN` bytes)
+/// to `out`.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorKind::InvalidInput`] if `plaintext.len() > AEAD_MAX_PLAINTEXT_LEN`
-/// or `out.len() < plaintext.len() + AEAD_TAG_LEN`.
+/// Returns [`ErrorKind::InvalidInput`] if `nonce.len() != key.algorithm().nonce_len()`,
+/// `plaintext.len() > AEAD_MAX_PLAINTEXT_LEN`, or `out.len() < plaintext.len() + AEAD_TAG_LEN`.
 pub fn aead_seal(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
     let buf = InOutBuf::new(plaintext, ct_dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let tag = seal_inout(key, nonce, aad, buf)?;
@@ -820,11 +1056,12 @@ pub fn aead_seal(
 /// destination slice without forming `&mut [u8]` over uninitialised bytes.
 pub(crate) fn aead_seal_uninit(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     plaintext: &[u8],
     out: &mut [MaybeUninit<u8>],
 ) -> Result<usize, Error> {
+    (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
     let ct_init = ct_dst.write_copy_of_slice(plaintext);
     let tag = aead_seal_in_place(key, nonce, aad, ct_init)?;
@@ -840,16 +1077,18 @@ pub(crate) fn aead_seal_uninit(
 ///
 /// # Errors
 ///
-/// * [`ErrorKind::InvalidInput`] if `ciphertext_and_tag.len() < AEAD_TAG_LEN`,
-///   the plaintext exceeds [`AEAD_MAX_PLAINTEXT_LEN`], or `out` is too short.
+/// * [`ErrorKind::InvalidInput`] if `nonce.len() != key.algorithm().nonce_len()`,
+///   `ciphertext_and_tag.len() < AEAD_TAG_LEN`, the plaintext exceeds
+///   [`AEAD_MAX_PLAINTEXT_LEN`], or `out` is too short.
 /// * [`ErrorKind::InvalidData`] if authentication fails.
 pub fn aead_open(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     ciphertext_and_tag: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
     let pt_len = ct.len();
     let buf = InOutBuf::new(ct, dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
@@ -867,11 +1106,12 @@ pub fn aead_open(
 /// `zeroize` before returning [`ErrorKind::InvalidData`].
 pub(crate) fn aead_open_uninit(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     ciphertext_and_tag: &[u8],
     out: &mut [MaybeUninit<u8>],
 ) -> Result<usize, Error> {
+    (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
     let pt_len = ct.len();
     let dst_init = dst.write_copy_of_slice(ct);
@@ -924,7 +1164,7 @@ fn open_parts<'c, 'o, T>(
 
 fn aead_seal_in_place(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     buf: &mut [u8],
 ) -> Result<[u8; AEAD_TAG_LEN], Error> {
@@ -933,7 +1173,7 @@ fn aead_seal_in_place(
 
 fn aead_open_in_place(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     buf: &mut [u8],
     tag: &[u8; AEAD_TAG_LEN],
@@ -947,93 +1187,157 @@ fn aead_open_in_place(
 
 fn seal_inout(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     buf: InOutBuf<'_, '_, u8>,
 ) -> Result<[u8; AEAD_TAG_LEN], Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
     match key.algorithm() {
         AeadAlgorithm::Aes128Gcm => {
-            let cipher = Aes128Gcm::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            let tag = cipher
-                .encrypt_inout_detached(nonce.into(), aad, buf)
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            Ok(tag.into())
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes128Gcm::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
         }
         AeadAlgorithm::Aes256Gcm => {
-            let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            let tag = cipher
-                .encrypt_inout_detached(nonce.into(), aad, buf)
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            Ok(tag.into())
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes256Gcm::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            let tag = cipher
-                .encrypt_inout_detached(nonce.into(), aad, buf)
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            Ok(tag.into())
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = ChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
+        }
+        AeadAlgorithm::XChaCha20Poly1305 => {
+            let n: &[u8; AEAD_XNONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher =
+                XChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
+        }
+        AeadAlgorithm::Aes128GcmSiv => {
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes128GcmSiv::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
+        }
+        AeadAlgorithm::Aes256GcmSiv => {
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes256GcmSiv::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            Ok(cipher.encrypt_inout_detached(n.into(), aad, buf).map_err(|_| invalid())?.into())
         }
     }
 }
 
 fn open_inout(
     key: &AeadKey,
-    nonce: &[u8; AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     buf: InOutBuf<'_, '_, u8>,
     tag: &[u8; AEAD_TAG_LEN],
 ) -> Result<(), Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let auth_err = |_| Error::new(ErrorKind::InvalidData);
     match key.algorithm() {
         AeadAlgorithm::Aes128Gcm => {
-            let cipher = Aes128Gcm::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            cipher
-                .decrypt_inout_detached(nonce.into(), aad, buf, tag.into())
-                .map_err(|_| Error::new(ErrorKind::InvalidData))
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes128Gcm::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
         }
         AeadAlgorithm::Aes256Gcm => {
-            let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            cipher
-                .decrypt_inout_detached(nonce.into(), aad, buf, tag.into())
-                .map_err(|_| Error::new(ErrorKind::InvalidData))
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes256Gcm::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new_from_slice(key.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            cipher
-                .decrypt_inout_detached(nonce.into(), aad, buf, tag.into())
-                .map_err(|_| Error::new(ErrorKind::InvalidData))
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = ChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
+        }
+        AeadAlgorithm::XChaCha20Poly1305 => {
+            let n: &[u8; AEAD_XNONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher =
+                XChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
+        }
+        AeadAlgorithm::Aes128GcmSiv => {
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes128GcmSiv::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
+        }
+        AeadAlgorithm::Aes256GcmSiv => {
+            let n: &[u8; AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| invalid())?;
+            let cipher = Aes256GcmSiv::new_from_slice(key.as_bytes()).map_err(|_| invalid())?;
+            cipher.decrypt_inout_detached(n.into(), aad, buf, tag.into()).map_err(auth_err)
         }
     }
 }
 
-/// Computes a SHA-2 digest over `data`.
+/// Computes a cryptographic digest over `data` into a fixed-capacity [`Digest`].
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] if an XOF `output_len` is `0` or
+/// exceeds `64` (use [`xof_squeeze`] for longer bounded outputs up to
+/// [`HASH_MAX_XOF_LEN`]).
+pub fn try_hash(algorithm: HashAlgorithm, data: &[u8]) -> Result<Digest, Error> {
+    algorithm.validate_digest()?;
+    let mut bytes = [0_u8; 64];
+    let len = algorithm.digest_len();
+    if let Some(dst) = bytes.get_mut(..len) {
+        let _ = xof_squeeze(algorithm, data, dst)?;
+    }
+    Ok(Digest { algorithm, bytes })
+}
+
+/// Computes a cryptographic hash digest over `data`.
+///
+/// For fixed digests this always returns the exact digest; for invalid XOF
+/// bounds (`output_len == 0` or `> 64`), prefer [`try_hash`] or [`xof_squeeze`].
 #[must_use]
 pub fn hash(algorithm: HashAlgorithm, data: &[u8]) -> Digest {
-    let mut bytes = [0_u8; 64];
+    try_hash(algorithm, data).unwrap_or(Digest { algorithm, bytes: [0_u8; 64] })
+}
+
+/// Computes a cryptographic hash or extendable output (`Blake3Xof`, `Shake128`,
+/// `Shake256`) over `data` into `dst`, returning the bytes written.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] if an XOF `output_len` is `0`, exceeds
+/// [`HASH_MAX_XOF_LEN`], or `dst.len()` is smaller than the requested output
+/// length.
+pub fn xof_squeeze(algorithm: HashAlgorithm, data: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    let out_len = algorithm.validate_xof()?;
+    let Some(target) = dst.get_mut(..out_len) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
     match algorithm {
-        HashAlgorithm::Sha256 => {
-            let digest = Sha256::digest(data);
-            if let Some(dst) = bytes.get_mut(..32) {
-                dst.copy_from_slice(&digest);
-            }
+        HashAlgorithm::Sha256 => target.copy_from_slice(&Sha256::digest(data)),
+        HashAlgorithm::Sha384 => target.copy_from_slice(&Sha384::digest(data)),
+        HashAlgorithm::Sha512 => target.copy_from_slice(&Sha512::digest(data)),
+        HashAlgorithm::Blake3 => target.copy_from_slice(blake3::hash(data).as_bytes()),
+        HashAlgorithm::Blake3Xof { .. } => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(data);
+            hasher.finalize_xof().fill(target);
         }
-        HashAlgorithm::Sha384 => {
-            let digest = Sha384::digest(data);
-            if let Some(dst) = bytes.get_mut(..48) {
-                dst.copy_from_slice(&digest);
-            }
+        HashAlgorithm::Blake2b512 => target.copy_from_slice(&Blake2b512::digest(data)),
+        HashAlgorithm::Blake2b256 => target.copy_from_slice(&Blake2b::<U32>::digest(data)),
+        HashAlgorithm::Blake2s256 => target.copy_from_slice(&Blake2s256::digest(data)),
+        HashAlgorithm::Sha3_256 => target.copy_from_slice(&Sha3_256::digest(data)),
+        HashAlgorithm::Sha3_384 => target.copy_from_slice(&Sha3_384::digest(data)),
+        HashAlgorithm::Sha3_512 => target.copy_from_slice(&Sha3_512::digest(data)),
+        HashAlgorithm::Shake128 { .. } => {
+            let mut hasher = Shake128::default();
+            hasher.update(data);
+            hasher.finalize_xof().read(target);
         }
-        HashAlgorithm::Sha512 => {
-            let digest = Sha512::digest(data);
-            bytes.copy_from_slice(&digest);
+        HashAlgorithm::Shake256 { .. } => {
+            let mut hasher = Shake256::default();
+            hasher.update(data);
+            hasher.finalize_xof().read(target);
         }
     }
-    Digest { algorithm, bytes }
+    Ok(out_len)
 }
 
 #[cfg(test)]

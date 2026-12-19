@@ -66,6 +66,12 @@ impl Inline {
             Request::MemCopy { copy } => copy.len() <= INLINE_COPY_MAX,
             #[cfg(feature = "crypto")]
             Request::Crypto(crypto) => crypto.fits_inline(),
+            #[cfg(feature = "compression")]
+            Request::Compression(comp) => comp.fits_inline(),
+            #[cfg(feature = "checksum")]
+            Request::Checksum(csum) => csum.fits_inline(),
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(job) => job.fits_inline(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::TlsSend { .. } | Request::TlsRecv { .. } => false,
             // The table's word: a command that cannot wait.
@@ -296,12 +302,7 @@ impl Driver for Inline {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        let crypto_ok = cfg!(feature = "crypto")
-            || !matches!(
-                kind,
-                SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
-            );
-        crypto_ok
+        crate::cpu::supports_feature(kind)
             && coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
             && (kind != SyscallOpKind::SetOption || options::TYPED_TCP_SETUP)
     }
@@ -322,12 +323,36 @@ impl Driver for Inline {
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             Request::MemCopy { copy } => return self.copy(cookie, copy),
+            #[cfg(feature = "compression")]
+            Request::Compression(comp) => {
+                if !comp.fits_inline() {
+                    return Start::Declined;
+                }
+                self.ready.push_back(comp.run(cookie));
+                return Start::Accepted;
+            }
+            #[cfg(feature = "checksum")]
+            Request::Checksum(csum) => {
+                if !csum.fits_inline() {
+                    return Start::Declined;
+                }
+                self.ready.push_back(csum.run(cookie));
+                return Start::Accepted;
+            }
             #[cfg(feature = "crypto")]
             Request::Crypto(crypto) => {
                 if !crypto.fits_inline() {
                     return Start::Declined;
                 }
                 self.ready.push_back(crypto.run(cookie));
+                return Start::Accepted;
+            }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(job) => {
+                if !job.fits_inline() {
+                    return Start::Declined;
+                }
+                self.ready.push_back(job.run(cookie));
                 return Start::Accepted;
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]

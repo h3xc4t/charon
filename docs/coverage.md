@@ -178,6 +178,16 @@ operation's admission and routing as shown in the matrix.
 | `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Compress` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Decompress` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Checksum` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Mac` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Kdf` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Sign` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Verify` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `KeyExchange` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `AsymmetricSeal` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `AsymmetricOpen` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -274,16 +284,23 @@ vectored, grouped and signal-based routes for older macOS.
 [option catalogue](options.md#after-creation) lists the admitted targets
 and option values.
 
-`AeadEncrypt`, `AeadDecrypt` and `Hash` require the additive `crypto` Cargo
-feature (off by default); without it, `Engine::supports` returns `false`. With
-`crypto` enabled, payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
-`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`, and larger payloads run on
-`CpuBound` (`rayon` feature) or `BlockingPool`. Graph-level
+`Compress` and `Decompress` require the additive `compression` Cargo feature;
+`Checksum` requires `checksum`; `AeadEncrypt`, `AeadDecrypt`, `Hash`, `Mac`,
+`Kdf`, `Sign`, `Verify`, `KeyExchange`, `AsymmetricSeal` and `AsymmetricOpen`
+require `crypto` (all off by default; without their feature, `Engine::supports`
+returns `false`). Small payloads within per-kind thresholds (`INLINE_AEAD_MAX` 4 KiB,
+`INLINE_DECOMPRESS_MAX` 4 KiB, `INLINE_COMPRESS_MAX` 2 KiB, `INLINE_CHECKSUM_MAX` 16 KiB,
+`INLINE_HASH_MAX`/`INLINE_MAC_MAX`/`INLINE_KDF_MAX` 1 KiB; empty only for public-key
+`Sign`/`Verify`/`KeyExchange`/`AsymmetricSeal`/`AsymmetricOpen`) run `Inline`, and
+larger payloads run on `CpuBound` (`rayon` feature) or `BlockingPool`. Graph-level
+transform stages (`OpBuilder::compress`, `decompress`, `checksum`, `hash`, `mac_handoff`,
+`sign_handoff`, `aead_seal_handoff`, `aead_open_handoff`, `asymmetric_seal_handoff`,
+`asymmetric_open_handoff`) fuse linear pairs into `NodeOp::FusedCpuTransform`, and
 TLS 1.3 record routes (`OpBuilder::tls_encrypt_buf`, `tls_encrypt_handoff`,
 `tls_decrypt`) fuse independently per descriptor and direction onto Linux and
 FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
 when installed via `Engine::enable_ktls` and fall back to the software AEAD
-route otherwise; see [crypto and direction-specific kTLS](architecture.md#crypto-and-direction-specific-ktls).
+route otherwise; see [crypto, compression, checksums and direction-specific kTLS](architecture.md#crypto-compression-checksums-and-direction-specific-ktls).
 
 The Solaris pool accepts stream-position vectored transfers on regular
 files. It declines positioned vectored transfers before submission to

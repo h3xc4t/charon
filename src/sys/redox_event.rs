@@ -283,6 +283,12 @@ impl DriverTrait for Driver<'_> {
             | Request::FutexWake { .. } => return Start::Declined,
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => return Start::Declined,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => return Start::Declined,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => return Start::Declined,
         };
         // TCP does not implement fstat; relibc's SO_TYPE identifies TCP
         // and Unix stream scheme handles by their path. Only ordinary pipe
