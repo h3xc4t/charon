@@ -45,10 +45,11 @@ its addressing, path handling and deployment are transport-specific.
   must never share a synthetic IP. Preserve TLS certificate identity,
   address validation and anti-amplification accounting. For reusable Unix
   pathname or abstract names where replacement cannot be detected, disable
-  reusable address-validation tokens and migration initially; require a
-  fresh validated path and never carry a validated state into a new peer
-  incarnation. Consider disabling Retry for such names unless the threat
-  model and native tests establish safe identity through the token window.
+  reusable address-validation tokens, Retry and migration initially. Require
+  a fresh authenticated path. If native addressing cannot keep an active
+  peer's reply target stable for the connection, use a kernel-connected
+  per-peer transport or refuse the addressable route. A path-only lookup or
+  credentials alone cannot prove continuity across name reuse.
 - Use the common `charon::crypto` AEAD, MAC, HKDF and provider work for
   every carrier. Keep packet key/nonces, header protection and TLS trust
   unchanged. Do not equate transport credentials with TLS authentication;
