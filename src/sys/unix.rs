@@ -4264,30 +4264,53 @@ fn socket_family(bytes: &[u8]) -> Option<libc::c_int> {
 
 #[cfg(target_os = "linux")]
 fn can_socket_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    use crate::net::CanProtocol;
+    use rustix::net::{SocketType, sockopt};
+
+    if let Some(protocol) = sockopt::socket_protocol(fd)? {
+        return Ok(protocol.as_raw().get());
+    }
+    // CAN_RAW and CAN_ISOTP on Linux 6.8 report SO_PROTOCOL == 0.
+    // RAW identifies CAN_RAW; other datagram protocols require a positive probe.
+    match sockopt::socket_type(fd)? {
+        SocketType::RAW => Ok(CanProtocol::Raw.as_raw()),
+        SocketType::DGRAM => can_isotp_protocol(fd),
+        _ => Err(Error::new(ErrorKind::Unsupported)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn can_isotp_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    use crate::net::CanProtocol;
     use std::os::fd::AsRawFd as _;
 
-    let mut protocol = 0_i32;
-    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>())
-        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    // SAFETY: the live descriptor is borrowed for this call and both output
-    // pointers name initialized, writable storage of the lengths passed.
-    let result = unsafe {
+    // Linux UAPI <linux/can/isotp.h>: SOL_CAN_ISOTP, CAN_ISOTP_OPTS,
+    // sizeof(struct can_isotp_options) == 12 (two u32 and four u8 fields).
+    const SOL_CAN_ISOTP: libc::c_int = 106;
+    const CAN_ISOTP_OPTS: libc::c_int = 1;
+    let mut options = [0_u32; 3];
+    let mut len = 12;
+    // SAFETY: fd is borrowed, options is initialized writable storage of
+    // the requested size, and len is a writable socklen_t.
+    let rc = unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PROTOCOL,
-            (&raw mut protocol).cast(),
+            SOL_CAN_ISOTP,
+            CAN_ISOTP_OPTS,
+            (&raw mut options).cast(),
             &raw mut len,
         )
     };
-    if result != 0 {
-        let code = std::io::Error::last_os_error().raw_os_error();
-        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    if rc != 0 {
+        let error = Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
+        );
+        return Err(error.into());
     }
-    if usize::try_from(len).ok() != Some(size_of::<libc::c_int>()) {
+    if len != 12 {
         return Err(Error::new(ErrorKind::Unsupported));
     }
-    u32::try_from(protocol).map_err(|_| Error::new(ErrorKind::Unsupported))
+    Ok(CanProtocol::IsoTp.as_raw())
 }
 
 fn decode_name_with_can_protocol(
