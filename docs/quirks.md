@@ -890,6 +890,12 @@ and refusals on pseudoterminals.
 
 ### Socket families and privileges
 
+The [remaining family contracts](sockets.md#remaining-system-socket-families)
+identify unsupported typed routes. Kernel module loading, device attachment
+and controller callbacks require a bounded route or an explicit opt-in.
+A successful raw socket probe establishes neither compatibility with generic
+socket operations nor safe privilege or cancellation behavior.
+
 Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)
 it supports (`docs/sockets.md`):
 

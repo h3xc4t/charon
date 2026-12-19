@@ -72,6 +72,10 @@ Windows currently creates RFCOMM streams only. IOCP probes `ConnectEx` and
 and Bluetooth datagram sockets are absent. Cross-target compilation does
 not verify radio availability or peer behavior; see the native checklist.
 
+Apple `AF_SYSTEM` and `AF_NDRV`, Linux `AF_TIPC`, `AF_IEEE802154` and
+`AF_ALG` have no typed routes. See the [family contracts](sockets.md#remaining-system-socket-families)
+for native availability, individual implementation boundaries and privilege constraints.
+
 ## Compatibility backends
 
 The compatibility candidates below have no active driver. Their names in
