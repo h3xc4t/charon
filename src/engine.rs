@@ -2966,8 +2966,10 @@ pub struct Engine<'env, S: KernelSource> {
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
     wake: Receiver<()>,
+    /// Scope used to spawn the optional task readiness waiter.
+    task_scope: &'env dyn crate::task::readiness::TaskScope<'env>,
     /// Owned here so scope teardown shuts it down even if the task forgot it.
-    task_waiter: Option<crate::task::readiness::Waiter>,
+    task_waiter: Option<crate::task::readiness::Waiter<'env>>,
     /// From [`Config::quirks`].
     quirks: Quirks,
     /// From [`Config::release_grace`].
@@ -3133,6 +3135,7 @@ impl<S: KernelSource> Engine<'_, S> {
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(Primary::notifier(allowed)?);
+        let task_waker = atomic_waker::AtomicWaker::new();
         let drivers = Drivers::open(config, usize_from(limit), shared.notifier(), pcb)?;
         let primary = drivers.primary();
         let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
@@ -3158,6 +3161,7 @@ impl<S: KernelSource> Engine<'_, S> {
             quirks: config.quirks,
             release_grace: config.release_grace,
             shared: &shared,
+            task_waker: &task_waker,
             pcb,
         };
         thread::scope(move |scope| parts.run(scope, drivers, f))
@@ -3190,6 +3194,7 @@ struct Parts<'env> {
     quirks: Quirks,
     release_grace: Duration,
     shared: &'env pool::Shared,
+    task_waker: &'env atomic_waker::AtomicWaker,
     pcb: &'env ProcessControlBlock,
 }
 
@@ -3237,6 +3242,8 @@ impl<'env> Parts<'env> {
         if cpu.is_some() {
             active |= BackendMask::CPU_BOUND;
         }
+        let spawner = crate::task::readiness::TaskSpawner { scope, waker: self.task_waker };
+        let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
         let mut engine = Engine {
             slots: Slots::new(self.capacity)?,
             files: Slots::new(self.files)?,
@@ -3264,6 +3271,7 @@ impl<'env> Parts<'env> {
             repeater_scratch: crate::fallible::vec(usize_from(self.repeaters))?,
             remote,
             wake,
+            task_scope,
             task_waiter: None,
             quirks: self.quirks,
             release_grace: self.release_grace,
@@ -6845,12 +6853,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.task_waiter.is_some()
     }
 
-    pub(crate) fn start_task_waiter(&mut self) -> Result<Arc<atomic_waker::AtomicWaker>, Error> {
+    pub(crate) fn start_task_waiter(&mut self) -> Result<&'env atomic_waker::AtomicWaker, Error> {
         if self.has_task_waiter() {
             return Err(Error::new(ErrorKind::Busy));
         }
         let source = self.drivers.primary().wait_source(&self.wake)?;
-        let waiter = crate::task::readiness::Waiter::new(source)?;
+        let waiter = crate::task::readiness::Waiter::new(self.task_scope, source)?;
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
         Ok(waker)

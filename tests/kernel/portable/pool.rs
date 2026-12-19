@@ -12,7 +12,7 @@ fn wait_returns_when_woken_from_another_thread() {
         // engine never starts a pool without workers.)
         let mut pool =
             Pool::start(scope, &process, (1, 0), 1, remote, Quirks::empty()).expect("pool");
-        scope.spawn(move || {
+        scope.spawn(|| {
             thread::sleep(Duration::from_millis(20));
             wake.send(()).expect("waiter alive");
         });

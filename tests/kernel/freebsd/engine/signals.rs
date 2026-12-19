@@ -35,14 +35,17 @@ fn a_signal_sent_to_the_engine_thread_ends_its_wait() {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let _ticket = engine.submit(wait_op(SignalSet::of(Signal::User1))).expect("submit");
         let target = Thread::current();
-        let sender = thread::Builder::new()
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                target.send(Signal::User1);
-            })
-            .expect("spawn");
-        let done = only(engine);
-        sender.join().expect("sender");
+        let done = thread::scope(|scope| {
+            let sender = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    thread::sleep(Duration::from_millis(20));
+                    target.send(Signal::User1);
+                })
+                .expect("spawn");
+            let done = only(engine);
+            sender.join().expect("sender");
+            done
+        });
         assert_eq!(done.outcome, record_len());
         let info = info_of(&done.done).expect("a signal");
         assert_eq!(info.signal, Signal::User1.into());
@@ -63,26 +66,30 @@ fn a_signal_sent_to_another_thread_is_left_to_it() {
         let wait = engine.submit(wait_op(SignalSet::of(Signal::User2))).expect("submit");
         let (sent, keep) = std::sync::mpsc::channel();
         let (checked, done) = std::sync::mpsc::channel();
-        let other = thread::Builder::new()
-            .spawn(move || {
-                PCB.block_signals(SignalSet::of(Signal::User2)).expect("block there");
-                Thread::current().send(Signal::User2);
-                sent.send(()).expect("sent");
-                done.recv().expect("engine checked");
-                let pending = testing::pending(Signal::User2);
-                testing::take(Signal::User2);
-                pending
-            })
-            .expect("spawn");
-        keep.recv().expect("sent");
-        let timeout = engine
-            .submit(SyscallOp::Timeout { duration: Duration::from_millis(50) })
-            .expect("timer");
-        let first = only(engine);
-        assert_eq!(first.cookie, timeout.cookie(), "the wait did not take it");
-        assert!(!testing::pending(Signal::User2), "not pending here");
-        checked.send(()).expect("other alive");
-        assert!(other.join().expect("other thread"), "still pending there");
+        let pending = thread::scope(|scope| {
+            let sent = &sent;
+            let other = thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    PCB.block_signals(SignalSet::of(Signal::User2)).expect("block there");
+                    Thread::current().send(Signal::User2);
+                    sent.send(()).expect("sent");
+                    done.recv().expect("engine checked");
+                    let pending = testing::pending(Signal::User2);
+                    testing::take(Signal::User2);
+                    pending
+                })
+                .expect("spawn");
+            keep.recv().expect("sent");
+            let timeout = engine
+                .submit(SyscallOp::Timeout { duration: Duration::from_millis(50) })
+                .expect("timer");
+            let first = only(engine);
+            assert_eq!(first.cookie, timeout.cookie(), "the wait did not take it");
+            assert!(!testing::pending(Signal::User2), "not pending here");
+            checked.send(()).expect("other alive");
+            other.join().expect("other thread")
+        });
+        assert!(pending, "still pending there");
         let _canceling = engine.cancel(wait);
         assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
     });

@@ -33,6 +33,10 @@ fn thread_directed_signal(use_readiness: bool) {
     let signals = SignalSet::of(Signal::User1);
     let (ready, started) = std::sync::mpsc::channel();
     let (finished, keep_alive) = std::sync::mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "JoinHandleExt::as_pthread_t requires an unscoped JoinHandle"
+    )]
     let receiver = std::thread::Builder::new()
         .spawn(move || {
             PCB.block_signals(signals).expect("block on this thread");

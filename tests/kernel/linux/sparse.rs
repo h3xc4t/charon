@@ -150,18 +150,20 @@ fn sparse_forgotten_staging_holds_span() {
 fn sparse_failed_native_flush_poison_is_local() {
     // Seccomp applies only to this short-lived thread. Deny msync with EIO
     // to exercise the exact production flush syscall and terminal path.
-    std::thread::Builder::new().spawn(|| {
-        let mut memory = CpuMemory::new(order(), 2).expect("reserve");
-        assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::Bind), TerminalOutcome::Completed(0));
-        let bytes = vec![2; 2 * order().bytes()];
-        assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::HostWriteAll(&bytes)), TerminalOutcome::Completed(u32::try_from(bytes.len()).expect("len")));
-        deny_native_call(libc::SYS_msync, libc::EIO);
-        let outcome = complete(&mut memory, 0, ONE, CpuOperation::Flush);
-        assert!(matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } if error.os_code() == libc::EIO));
-        assert_eq!(memory.table[0], Granule::Poisoned);
-        assert_eq!(memory.table[1], Granule::Stable(Stable::HostDirty));
-        assert_eq!(memory.submit(0, TWO, CpuOperation::Flush).expect_err("poisoned").kind(), ErrorKind::InvalidInput);
-    }).expect("start test thread").join().expect("flush test thread");
+    std::thread::scope(|scope| {
+        std::thread::Builder::new().spawn_scoped(scope, || {
+            let mut memory = CpuMemory::new(order(), 2).expect("reserve");
+            assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::Bind), TerminalOutcome::Completed(0));
+            let bytes = vec![2; 2 * order().bytes()];
+            assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::HostWriteAll(&bytes)), TerminalOutcome::Completed(u32::try_from(bytes.len()).expect("len")));
+            deny_native_call(libc::SYS_msync, libc::EIO);
+            let outcome = complete(&mut memory, 0, ONE, CpuOperation::Flush);
+            assert!(matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } if error.os_code() == libc::EIO));
+            assert_eq!(memory.table[0], Granule::Poisoned);
+            assert_eq!(memory.table[1], Granule::Stable(Stable::HostDirty));
+            assert_eq!(memory.submit(0, TWO, CpuOperation::Flush).expect_err("poisoned").kind(), ErrorKind::InvalidInput);
+        }).expect("start test thread").join().expect("flush test thread");
+    });
 }
 
 #[expect(clippy::expect_used, reason = "constant filter fields fit the Linux ABI")]
@@ -203,38 +205,40 @@ fn deny_native_call(syscall: libc::c_long, errno: libc::c_int) {
 
 #[test]
 fn sparse_failed_replacement_preserves_other_granules() {
-    std::thread::Builder::new().spawn(|| {
-        let mut memory = CpuMemory::new(order(), 3).expect("reserve");
-        // A fixed low address prevents other tests from reusing the
-        // released parts of this reservation before we probe them.
-        let base = NonNull::new(core::ptr::without_provenance_mut::<u8>((1 << 38) + (1 << 20))).expect("low address");
-        memory.reservation = Reservation::at(order(), 3, base).expect("reserve low");
-        let range = |index: usize| RawRange {
-            ptr: NonNull::new(base.as_ptr().wrapping_add(index * order().bytes())).expect("span address"),
-            len: order().bytes(),
-            tag: sys::Tag::of(base),
-        };
-        deny_native_call(libc::SYS_mremap, libc::EIO);
-        let outcome = complete(&mut memory, 1, ONE, CpuOperation::Bind);
-        assert!(matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } if error.os_code() == libc::EIO));
-        assert_eq!(&*memory.table, &[Granule::Stable(Stable::Unbound), Granule::Poisoned, Granule::Stable(Stable::Unbound)]);
-        assert_eq!(memory.reservation.core.state(1), Some(crate::vm::Granule::Poisoned));
-        assert_eq!(memory.submit(1, ONE, CpuOperation::Bind).expect_err("poisoned").kind(), ErrorKind::InvalidInput);
-        drop(memory);
-        // SAFETY: the injected restriction stopped mremap before replacement;
-        // this low span remains ours if teardown correctly retained it.
-        assert_eq!(unsafe { sys::os::reserve_again(range(1)) }, sys::os::Left::Unknown);
-        for index in [0, 2] {
-            // SAFETY: these low spans are exclusively used by this test;
-            // reserve_again replaces nothing.
-            assert_eq!(unsafe { sys::os::reserve_again(range(index)) }, sys::os::Left::Reserved);
-        }
-        for index in 0..3 {
-            // SAFETY: all three low spans are now owned by this test and
-            // have no references or native operations outstanding.
-            unsafe { sys::os::unmap(range(index).ptr, range(index).len) }.expect("release test granule");
-        }
-    }).expect("start test thread").join().expect("replacement test thread");
+    std::thread::scope(|scope| {
+        std::thread::Builder::new().spawn_scoped(scope, || {
+            let mut memory = CpuMemory::new(order(), 3).expect("reserve");
+            // A fixed low address prevents other tests from reusing the
+            // released parts of this reservation before we probe them.
+            let base = NonNull::new(core::ptr::without_provenance_mut::<u8>((1 << 38) + (1 << 20))).expect("low address");
+            memory.reservation = Reservation::at(order(), 3, base).expect("reserve low");
+            let range = |index: usize| RawRange {
+                ptr: NonNull::new(base.as_ptr().wrapping_add(index * order().bytes())).expect("span address"),
+                len: order().bytes(),
+                tag: sys::Tag::of(base),
+            };
+            deny_native_call(libc::SYS_mremap, libc::EIO);
+            let outcome = complete(&mut memory, 1, ONE, CpuOperation::Bind);
+            assert!(matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } if error.os_code() == libc::EIO));
+            assert_eq!(&*memory.table, &[Granule::Stable(Stable::Unbound), Granule::Poisoned, Granule::Stable(Stable::Unbound)]);
+            assert_eq!(memory.reservation.core.state(1), Some(crate::vm::Granule::Poisoned));
+            assert_eq!(memory.submit(1, ONE, CpuOperation::Bind).expect_err("poisoned").kind(), ErrorKind::InvalidInput);
+            drop(memory);
+            // SAFETY: the injected restriction stopped mremap before replacement;
+            // this low span remains ours if teardown correctly retained it.
+            assert_eq!(unsafe { sys::os::reserve_again(range(1)) }, sys::os::Left::Unknown);
+            for index in [0, 2] {
+                // SAFETY: these low spans are exclusively used by this test;
+                // reserve_again replaces nothing.
+                assert_eq!(unsafe { sys::os::reserve_again(range(index)) }, sys::os::Left::Reserved);
+            }
+            for index in 0..3 {
+                // SAFETY: all three low spans are now owned by this test and
+                // have no references or native operations outstanding.
+                unsafe { sys::os::unmap(range(index).ptr, range(index).len) }.expect("release test granule");
+            }
+        }).expect("start test thread").join().expect("replacement test thread");
+    });
 }
 
 #[test]

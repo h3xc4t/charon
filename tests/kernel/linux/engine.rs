@@ -5273,19 +5273,21 @@ fn linux_pipe_wait_child_and_futex_round_trip() {
         );
 
         // Matching value sleeps until woken from another thread.
-        let w = word.clone();
         let wait_t = engine
             .submit(SyscallOp::FutexWait { word: word.clone(), expected: 1 })
             .expect("submit FutexWait");
-        let waker = thread::Builder::new()
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(15));
-                w.store(2, Ordering::Release);
-                crate::sys::unix::futex_wake(&w, 1).ok();
-            })
-            .expect("spawn");
-        let done = only(engine);
-        waker.join().expect("waker join");
+        let done = thread::scope(|scope| {
+            let waker = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    thread::sleep(Duration::from_millis(15));
+                    word.store(2, Ordering::Release);
+                    crate::sys::unix::futex_wake(&word, 1).ok();
+                })
+                .expect("spawn");
+            let done = only(engine);
+            waker.join().expect("waker join");
+            done
+        });
         assert_eq!(done.cookie, wait_t.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         assert_eq!(word.load(Ordering::Acquire), 2);
@@ -5420,7 +5422,7 @@ fn epoll_secondary_wakes_io_uring_for_io_timers_and_remote() {
             .expect("submit cancelable timer");
         let remote = engine.remote();
         thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 thread::sleep(Duration::from_millis(15));
                 remote.wake();
             });

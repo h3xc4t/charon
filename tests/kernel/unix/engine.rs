@@ -4636,10 +4636,11 @@ fn waiting_pool_bounds_workers_and_drains_a_stalled_peer() {
     let (reader, mut writer) = std::io::pipe().expect("pipe");
     thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
+        let writer = &mut writer;
         scope.spawn(move || {
             // Release even if a test assertion unwinds through engine teardown.
             receive.recv_timeout(Duration::from_secs(10)).ok();
-            std::io::Write::write_all(&mut writer, b"x").expect("write");
+            std::io::Write::write_all(writer, b"x").expect("write");
         });
         Engine::<Heap>::scope(&PCB, &config, |engine| {
             let first = engine.submit(read_op(reader.as_fd().into(), 8)).expect("pipe read");

@@ -84,7 +84,7 @@ fn a_stolen_event_associates_again() {
         let mut stolen = [0_u8; 1];
         assert_eq!(thief.read(&mut stolen).expect("steal"), 1);
         thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 thread::sleep(Duration::from_millis(50));
                 writer.write_all(b"late").expect("late write");
             });
@@ -183,7 +183,7 @@ fn a_remote_wake_ends_a_port_wait() {
         let _ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("read");
         let remote = engine.remote();
         thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 thread::sleep(Duration::from_millis(50));
                 remote.wake();
             });

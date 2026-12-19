@@ -672,7 +672,8 @@ registration, use `Readiness::poll_turn` for reactor integration or
 kernel. `Driver::turn` and `Driver::block_on` return `Busy` while the
 registration owns the wait.
 
-Each registration uses one helper thread and one result slot. On Unix the
+Each registration uses one scoped helper thread (bounded by the engine
+scope and joined on drop) and one result slot. On Unix the
 helper observes readiness on a duplicated descriptor. On Windows it can
 dequeue one IOCP packet and stage its key, slot address and byte count for
 validation and processing by the owner. The engine interrupts and joins the

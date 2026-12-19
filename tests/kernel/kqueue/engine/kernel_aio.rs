@@ -554,45 +554,48 @@ fn kernel_aio_capacity_exhaustion_preserves_ownership_and_drains() {
 fn simultaneous_kernel_aio_engines_complete_independently() {
     #[cfg(target_os = "netbsd")]
     claim();
-    let handles: Vec<_> = (0..2_u8)
-        .map(|id| {
-            thread::Builder::new()
-                .spawn(move || {
-                    Engine::scope(&PCB, &config(AIO), |engine| {
-                        if engine.active_backends() != AIO {
-                            assert!(!binds_completions());
-                            return;
-                        }
-                        let file = engine.register(scratch_file()).expect("register");
-                        let payload = [b'A' + id; 32];
-                        for iter in 0..8_u64 {
-                            let ticket = engine
-                                .submit(SyscallOp::Write {
-                                    target: file.into(),
-                                    buf: filled(&payload),
-                                    offset: Some(iter * 32),
-                                })
-                                .expect("write");
-                            assert!(on_aio(engine, &ticket));
-                            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(32));
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..2_u8)
+            .map(|id| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        Engine::scope(&PCB, &config(AIO), |engine| {
+                            if engine.active_backends() != AIO {
+                                assert!(!binds_completions());
+                                return;
+                            }
+                            let file = engine.register(scratch_file()).expect("register");
+                            let payload = [b'A' + id; 32];
+                            for iter in 0..8_u64 {
+                                let ticket = engine
+                                    .submit(SyscallOp::Write {
+                                        target: file.into(),
+                                        buf: filled(&payload),
+                                        offset: Some(iter * 32),
+                                    })
+                                    .expect("write");
+                                assert!(on_aio(engine, &ticket));
+                                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(32));
 
-                            let ticket =
-                                engine.submit(read_at(file.into(), 32, iter * 32)).expect("read");
-                            assert!(on_aio(engine, &ticket));
-                            let done = only(engine);
-                            assert_eq!(done.outcome, TerminalOutcome::Completed(32));
-                            let Done::Read(buf) = done.done else { panic!("not a read") };
-                            assert_eq!(buf.as_slice(), &payload);
-                        }
+                                let ticket = engine
+                                    .submit(read_at(file.into(), 32, iter * 32))
+                                    .expect("read");
+                                assert!(on_aio(engine, &ticket));
+                                let done = only(engine);
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(32));
+                                let Done::Read(buf) = done.done else { panic!("not a read") };
+                                assert_eq!(buf.as_slice(), &payload);
+                            }
+                        })
+                        .expect("engine");
                     })
-                    .expect("engine");
-                })
-                .expect("spawn")
-        })
-        .collect();
-    for handle in handles {
-        handle.join().expect("thread");
-    }
+                    .expect("spawn")
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]

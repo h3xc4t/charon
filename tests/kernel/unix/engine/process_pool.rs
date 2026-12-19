@@ -40,13 +40,12 @@ fn engines_share_the_workers() {
         let pcb = shared(1, 4);
         let (ended, end) = crossbeam_channel::bounded::<()>(1);
         thread::scope(|scope| {
-            let pcb = &pcb;
-            scope.spawn(move || {
-                Engine::scope(pcb, &config(backends), |engine| round_trip(engine, b"first"))
+            scope.spawn(|| {
+                Engine::scope(&pcb, &config(backends), |engine| round_trip(engine, b"first"))
                     .expect("engine");
                 ended.send(()).expect("receiver alive");
             });
-            Engine::scope(pcb, &config(backends), |engine| {
+            Engine::scope(&pcb, &config(backends), |engine| {
                 assert_eq!(engine.active_backends(), backends);
                 round_trip(engine, b"twice");
                 end.recv().expect("first engine ended");

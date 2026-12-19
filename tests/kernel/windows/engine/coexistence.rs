@@ -273,7 +273,7 @@ fn teardown_drains_both_secondaries() {
 #[test]
 fn a_parked_task_wakes_for_both_secondaries() {
     with_all(|engine, slab| {
-        let (socket, peer) = rio_pair();
+        let (socket, mut peer) = rio_pair();
         let socket = engine.register_for_rio(socket).expect("register socket").id();
         let file = engine.register_for_ioring(scratch_file("task-ring", 0)).expect("ring");
         let file = file.id();
@@ -297,18 +297,19 @@ fn a_parked_task_wakes_for_both_secondaries() {
             })
             .expect("read");
         // The peer writes once the task is parked again after the read.
-        let writer = thread::Builder::new()
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                let mut peer = peer;
-                peer.write_all(b"obol").expect("peer write");
-                peer
-            })
-            .expect("spawn");
-        let (read, recv) =
-            crate::task::test_support::local(readiness.run(async { (read.await, recv.await) }))
-                .expect("run");
-        drop(writer.join().expect("writer"));
+        let (read, recv) = thread::scope(|scope| {
+            let writer = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    thread::sleep(Duration::from_millis(50));
+                    peer.write_all(b"obol").expect("peer write");
+                })
+                .expect("spawn");
+            let pair =
+                crate::task::test_support::local(readiness.run(async { (read.await, recv.await) }))
+                    .expect("run");
+            writer.join().expect("writer");
+            pair
+        });
         assert_eq!(read.outcome, TerminalOutcome::Completed(4));
         core::assert_matches!(read.done, Done::Read(ref buf) if buf.as_slice() == b"styx");
         assert_eq!(recv.outcome, TerminalOutcome::Completed(4));

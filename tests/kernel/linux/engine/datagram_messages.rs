@@ -252,19 +252,21 @@ fn transmit_time_is_paced_by_etf() {
     let peer = Ipv4Addr::new(192, 0, 2, 2);
 
     // A socket retains its network namespace after the creating thread exits.
-    let receiver = thread::Builder::new()
-        .spawn(move || {
-            // SAFETY: this new thread owns the live network namespace
-            // descriptor. Only the thread's network namespace changes.
-            let result = unsafe {
-                libc::setns(std::os::fd::AsRawFd::as_raw_fd(&namespace), libc::CLONE_NEWNET)
-            };
-            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-            UdpSocket::bind((peer, 0)).expect("peer socket")
-        })
-        .expect("peer thread")
-        .join()
-        .expect("peer socket");
+    let receiver = thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, || {
+                // SAFETY: this new thread owns the live network namespace
+                // descriptor. Only the thread's network namespace changes.
+                let result = unsafe {
+                    libc::setns(std::os::fd::AsRawFd::as_raw_fd(&namespace), libc::CLONE_NEWNET)
+                };
+                assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+                UdpSocket::bind((peer, 0)).expect("peer socket")
+            })
+            .expect("peer thread")
+            .join()
+            .expect("peer socket")
+    });
     receiver.set_read_timeout(Some(Duration::from_secs(3))).expect("receive timeout");
     let destination = receiver.local_addr().expect("peer address");
 

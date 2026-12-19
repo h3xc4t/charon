@@ -149,7 +149,7 @@ fn remote_interrupts_a_blocked_wait() {
         let remote = engine.remote();
         let started = Instant::now();
         thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 thread::sleep(Duration::from_millis(20));
                 remote.wake();
             });

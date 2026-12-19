@@ -51,7 +51,13 @@ fn wake_before_and_after_registration() {
         while let Poll::Ready(result) = readiness.poll_turn(&mut context) {
             assert_eq!(result.expect("drain wake"), 0);
         }
-        thread::Builder::new().spawn(move || remote.wake()).expect("spawn").join().expect("remote");
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .spawn_scoped(scope, || remote.wake())
+                .expect("spawn")
+                .join()
+                .expect("remote");
+        });
         assert_eq!(local(poll_fn(|cx| readiness.poll_turn(cx))).expect("registered wake"), 0);
         drop(readiness);
         assert_eq!(driver.turn(false).expect("direct turn restored"), 0);
@@ -119,13 +125,6 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
 
         let (wake_thread, signal) = crossbeam_channel::bounded::<Waker>(1);
         let (publish, result) = crossbeam_channel::bounded(1);
-        let foreign = thread::Builder::new()
-            .spawn(move || {
-                let waker = signal.recv().expect("waker");
-                publish.send(()).expect("result");
-                waker.wake();
-            })
-            .expect("spawn");
         let mut wake_thread = Some(wake_thread);
         let external = poll_fn(|context| {
             if let Some(sender) = wake_thread.take() {
@@ -133,12 +132,22 @@ fn pool_result_and_foreign_task_share_the_local_executor() {
             }
             if result.try_recv().is_ok() { Poll::Ready(()) } else { Poll::Pending }
         });
-        let completed = local(readiness.run(async {
-            external.await;
-            read.await
-        }))
-        .expect("run");
-        foreign.join().expect("foreign task");
+        let completed = thread::scope(|scope| {
+            let foreign = thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let waker = signal.recv().expect("waker");
+                    publish.send(()).expect("result");
+                    waker.wake();
+                })
+                .expect("spawn");
+            let completed = local(readiness.run(async {
+                external.await;
+                read.await
+            }))
+            .expect("run");
+            foreign.join().expect("foreign task");
+            completed
+        });
         assert_eq!(completed.outcome, TerminalOutcome::Completed(4));
     });
 }
