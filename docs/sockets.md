@@ -227,6 +227,37 @@ an ordinary `SendMsg`.
 | `Raw` (`SOCK_RAW`) | Uncooked network, link or bus frames | `AF_INET`/`AF_INET6`, `AF_PACKET` (raw L2), `AF_CAN` (`CAN_RAW`), `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`, `AF_XDP`, `AF_IEEE802154` | `Datagram` | Typically needs OS privilege (`CAP_NET_RAW`, root, `Administrator`), else `PermissionDenied` (`NoEffect`) |
 | `Rdm` (`SOCK_RDM`) | Reliably delivered connectionless messages | `AF_TIPC` (Linux) | `Datagram` | `Unsupported` where absent |
 
+## Remaining system socket families
+
+These families have distinct native contracts and no typed Charon route.
+Their `SocketDomain` variants are unavailable. Existing generic descriptor
+operations do not imply support for their family-specific behavior.
+
+| Family | Use and native contract | Implementation boundary |
+|---|---|---|
+| Apple `AF_SYSTEM`, `SYSPROTO_EVENT` | Kernel notifications; raw socket, `kev_request` filter and length-prefixed `kern_event_msg`. | Receive-only event interface with explicit filter, truncation detection and kqueue cancellation. The initial filter accepts no events. |
+| Apple `AF_SYSTEM`, `SYSPROTO_CONTROL` | Named kernel control, including virtual tunnel interfaces; datagram or stream depending on controller. | Resolve name with `CTLIOCGINFO`; typed `sockaddr_ctl` and controller-specific commands. Controller connection and callbacks need a boundedness and privilege contract before admission. |
+| Apple `AF_NDRV` | Raw link-layer access; interface name, protocol demultiplexing and privileged attachment. | Explicit attachment and release, bounded frames, typed `NDRV_SETDMXSPEC`; verify on an isolated interface. |
+| Linux `AF_TIPC` | Cluster services and topology subscriptions; stream, datagram, sequenced packet and reliable datagram (`SOCK_RDM`). | Distinct service, service range and socket identities; preserve scope, message boundaries and reliable-datagram semantics. |
+| Linux `AF_IEEE802154` | Low-rate wireless MAC; datagram/raw endpoint addressing and interface configuration through Netlink. | Validate PAN and short/extended addresses, separate raw privilege and configuration, test simulator and hardware. |
+| Linux `AF_ALG` | Explicit legacy kernel crypto compatibility; parent algorithm socket and accepted operation sockets. | Linux [documents deprecation and restrictions](https://docs.kernel.org/admin-guide/sysctl/crypto.html#af-alg-restrict). Prefer `charon::crypto` for portable crypto. Any named kernel route needs an explicit compatibility requirement, algorithm policy, key lifetime and operation-socket isolation. |
+
+On Darwin 27.3.0 arm64, unprivileged probes opened raw kernel-event sockets
+and stream/datagram control sockets. Event datagram creation returned
+`EPROTOTYPE`; the network-event filter round-tripped. A control lookup for
+`com.apple.net.utun_control` succeeded; an unknown name returned `ENOENT`.
+Raw `AF_NDRV` returned `EPERM`. No control was connected or interface bound.
+On Linux 6.8.0-155-generic arm64, TIPC and IEEE 802.15.4 socket creation
+returned `EAFNOSUPPORT`; AF_ALG SHA-256 over an accepted operation socket
+matched userspace SHA-256. These probes establish availability only.
+See [native verification](native-kernel-verification.md) for positive fixtures.
+
+Primary references: [Apple system socket API](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/NKEConceptual/control/control.html),
+[XNU NDRV header](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/ndrv.h),
+[Linux TIPC](https://docs.kernel.org/networking/tipc.html),
+[Linux IEEE 802.15.4](https://docs.kernel.org/networking/ieee802154.html),
+[Linux AF_ALG](https://docs.kernel.org/crypto/userspace-if.html).
+
 ## 4. Three-tier design and operations in charon
 
 - **Three-tier `cfg` gating:**
