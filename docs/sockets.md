@@ -6,19 +6,22 @@ configuration model, operations, resource kinds and quirks
 (`docs/architecture.md`).
 
 **Built today:** `Socket`, `Bind`, `Listen`, `Connect` and `Accept` cover
-IPv4, IPv6 and, on Unix, Unix-domain sockets (`SocketDomain::Ipv4`,
-`Ipv6`, `Unix`) with `SOCK_STREAM` and `SOCK_DGRAM`
-(`SocketType::Stream`, `Datagram`), plus `Send`, `Recv`, `Shutdown` and
+IPv4, IPv6, Unix-domain sockets (`SocketDomain::Ipv4`, `Ipv6`, `Unix`)
+with `SOCK_STREAM` and `SOCK_DGRAM` (`SocketType::Stream`, `Datagram`),
+and, on Linux and Apple, VM sockets (`SocketDomain::Vsock`) over stream
+transports (`AF_VSOCK`), plus `Send`, `Recv`, `Shutdown` and
 `SendZeroCopy` on connected or registered descriptors. `Bind` and
-`Connect` take a `net::SocketAddress`: an IP address, or a
-`net::UnixAddress` path or Linux abstract name. `Inline` binds and
-listens on IP and Unix-domain sockets, except a bind to a Unix-domain
-path, which creates a file and runs on the pool. The primary connects
-to an abstract name by default and to a path only with
+`Connect` take a `net::SocketAddress`: an IP address, a
+`net::UnixAddress` path or Linux abstract name, or (on Linux and Apple)
+a `net::VsockAddress`. `Inline` binds and listens on IP, Unix-domain, and
+Linux/Apple VM sockets, except a bind to a Unix-domain path, which creates
+a file and runs on the pool. The primary connects to an abstract name or
+a `VsockAddress` by default and to a Unix-domain path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
-kernel looks the path up during `submit`. Pairs are checked at run
-time; sealed family and type combinations are planned
-([typed socket families](roadmap/typed-socket-families.md)).
+kernel looks the path up during `submit`. On a macOS host outside a
+Virtualization.framework guest, `AF_VSOCK` socket creation fails with
+`ENODEV` (`NoEffect`). Pairs are checked at run time; sealed family and
+type combinations are planned ([typed socket families](roadmap/typed-socket-families.md)).
 On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
 on connected nonblocking stream sockets. It uses raw nonblocking kernel
 transfers to preserve buffer ownership. Listener acceptance needs atomic
@@ -37,8 +40,10 @@ names. All other families and socket types below are planned.
 
 `Engine::local_address` and `Engine::peer_address` read a socket's own
 and its peer's name (`getsockname`, `getpeername`) as a
-`net::SocketName`: an IP address and port, a `UnixAddress`, or
-`Unnamed` for a Unix-domain socket never bound. They take a borrowed or
+`net::SocketName`: an IP address and port, a `UnixAddress`,
+`Unnamed` for a Unix-domain socket never bound, or (on Linux and Apple) a
+`VsockAddress` (a connected Linux VSOCK client reports `CID_ANY` for its
+local CID). They take a borrowed or
 registered target, never wait and change nothing. An accepted socket's
 peer is read the same way after `Accept`; the completion carries only
 the socket. The kernel's bytes are decoded as integers: the family
@@ -159,7 +164,7 @@ an ordinary `SendMsg`.
 | **Linux** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_PACKET`, `AF_NETLINK`, `AF_CAN` (SocketCAN: raw/FD/XL, ISO-TP, J1939), `AF_BLUETOOTH`, `AF_XDP`, `AF_VSOCK`, `AF_IEEE802154`, `AF_TIPC`, `AF_ALG` | `AF_PACKET`, `AF_XDP` | `AF_CAN` | First-class kernel socket families for IPC, L2/packet, CAN, kernel netlink, wireless, VM, cluster and crypto |
 | **macOS** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_SYSTEM`, `AF_NDRV`, `AF_VSOCK` | `AF_NDRV` | None | Raw Layer-2 beyond `AF_NDRV` uses `/dev/bpf*` character devices, which are not sockets |
 | **Windows** | `AF_INET`, `AF_INET6`, `AF_UNIX` (`SOCK_STREAM` only), `AF_BTH`, `AF_HYPERV` | None | None | Winsock `SOCKET` descriptors close with `closesocket` (not `CloseHandle`); `AF_UNIX` lacks `SOCK_DGRAM` and `SOCK_SEQPACKET` |
-| **FreeBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_VSOCK` (guest) | None | None in mainline | Raw Layer-2 uses `/dev/bpf*` and `Netmap` character devices, which are not sockets |
+| **FreeBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_HYPERV` (Hyper-V guest) | None | None in mainline | No `AF_VSOCK` in FreeBSD 15.2; raw Layer-2 uses `/dev/bpf*` and `Netmap` character devices, which are not sockets |
 | **OpenBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE` | None | None | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
 | **NetBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_CAN` (limited / experimental) | None | `AF_CAN` (limited) | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
 | **DragonFlyBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH` | None | None | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
@@ -174,10 +179,10 @@ an ordinary `SendMsg`.
   (`AF_ALG`) as first-class families in the socket stack.
 - **BSDs and macOS:** keep IP, IPC (`AF_UNIX`) and routing (`AF_ROUTE`)
   in `socket(2)`, with per-system additions (`AF_BLUETOOTH` on
-  FreeBSD/NetBSD/DragonFlyBSD; `AF_VSOCK` on macOS and FreeBSD guest;
-  limited `AF_CAN` on NetBSD; `AF_SYSTEM` and `AF_NDRV` on macOS), while
-  raw Layer-2 otherwise sits on character devices (`/dev/bpf*`, FreeBSD
-  `Netmap`).
+  FreeBSD/NetBSD/DragonFlyBSD; `AF_VSOCK` on macOS; `AF_HYPERV` on
+  FreeBSD Hyper-V guests; limited `AF_CAN` on NetBSD; `AF_SYSTEM` and
+  `AF_NDRV` on macOS), while raw Layer-2 otherwise sits on character
+  devices (`/dev/bpf*`, FreeBSD `Netmap`).
 - **Windows and Solaris/illumos:** restrict `socket()` mostly to IP and
   local IPC (plus `AF_BTH`/`AF_HYPERV` on Windows and `AF_ROUTE` on
   Solaris/illumos; Windows `AF_UNIX` is stream-only), with no raw Layer-2
@@ -200,11 +205,14 @@ an ordinary `SendMsg`.
     (`SOCK_STREAM` only on Windows; `SOCK_DGRAM`/`SOCK_SEQPACKET` report
     `Unsupported` there).
   - **Tier 2 (`cfg(unix)` / `cfg(windows)`):** on Unix, `AF_ROUTE`,
-    `AF_CAN` (Linux + limited NetBSD), `AF_BLUETOOTH` (Linux, FreeBSD,
-    NetBSD, DragonFlyBSD) and `AF_VSOCK` (Linux, macOS, FreeBSD guest),
-    returning `Unsupported` at submit on Unix systems that lack the
-    family; on Windows, `AF_BTH` and `AF_HYPERV`. Whether Bluetooth and
-    VM sockets gain shared Tier-1 intent/address wrappers is an open
+    `AF_CAN` (Linux + limited NetBSD), and `AF_BLUETOOTH` (Linux,
+    FreeBSD, NetBSD, DragonFlyBSD), returning `Unsupported` at submit on
+    Unix systems that lack the family; on Windows, `AF_BTH` and
+    `AF_HYPERV`. `AF_VSOCK` uses `#[cfg(any(target_os = "linux", target_vendor = "apple"))]`
+    with `SocketDomain::Vsock` and `VsockAddress` (CID and port).
+    `AF_HYPERV` (Windows and FreeBSD guests, planned) uses a distinct
+    GUID-pair address rather than a shared portable VM wrapper. Whether
+    Bluetooth gains a shared Tier-1 intent/address wrapper is an open
     design question.
   - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
     Linux-only `AF_PACKET`, `AF_XDP`, `AF_NETLINK`, `AF_IEEE802154`,

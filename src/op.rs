@@ -306,6 +306,11 @@ pub enum SocketDomain {
     /// [`UnixAddress`](crate::net::UnixAddress). Windows creates only
     /// stream sockets in this domain.
     Unix,
+    /// VM socket (`AF_VSOCK`), addressed by a
+    /// [`VsockAddress`](crate::net::VsockAddress); stream only on the
+    /// virtio transports.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Vsock,
 }
 
 /// The address family [`SyscallOp::ResolveDns`] asks for.

@@ -606,6 +606,10 @@ Full socket-family coverage (`docs/sockets.md`) wires the
 existing "no kind yet" message and control entries in the inventories
 above:
 
+- **VM sockets (`AF_VSOCK` / `VsockAddress`):** shipped for streams on Linux
+  (io_uring, epoll, pool) and Apple (`cfg(target_vendor = "apple")`, kqueue, pool;
+  bare macOS hosts lack a transport and refuse creation with `ENODEV`); Windows
+  and FreeBSD `AF_HYPERV` remain planned with a distinct GUID-pair address.
 - **Linux:** `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and

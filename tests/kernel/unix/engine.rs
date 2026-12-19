@@ -4326,6 +4326,9 @@ mod unix_domain;
 #[cfg(kqueue)]
 #[path = "../kqueue/engine/vnode.rs"]
 mod vnode;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[path = "engine/vsock.rs"]
+mod vsock;
 
 /// Fills a pipe or file at its position.
 pub(super) fn put(fd: impl AsFd, bytes: &[u8]) {

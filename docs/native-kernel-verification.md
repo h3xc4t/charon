@@ -127,6 +127,13 @@ summary checklist in the PR body to record sign-off.
 - [x] #68: verify software ETF transmit-time pacing on Linux 6.8 ARM64
   through io_uring and epoll in both profiles. Hardware offload remains
   a separate fixture.
+- [x] #76: verify VM sockets (`AF_VSOCK`, `SocketDomain::Vsock`,
+  `VsockAddress`) on Linux 6.8 ARM64 with `vsock_loopback` across io_uring,
+  epoll, pool-only and `Inline` in debug and release: stream creation,
+  `Inline` bind/listen on `(CID_LOCAL, PORT_ANY)`, connect/accept round
+  trips, local/peer CID and port reporting (noting connected Linux clients
+  report `CID_ANY` locally), datagram `ENODEV` refusal, unbound-port and
+  mismatched-family refusals, and duplicate blocking-mode restoration.
 
 ### Software ETF fixture
 
@@ -213,6 +220,10 @@ separately on a NIC that supports launch time.
   SerCx2 controller with no communication port, so it cannot run them. At
   `72254dd` the suite passes in debug and release (338 library tests), with
   `SerialControl` declined.
+- [ ] #76 / #42: implement and verify Windows `AF_HYPERV` with a distinct
+  GUID-pair address on a Hyper-V host or guest with VMBus active (the local
+  Windows 11 ARM64 QEMU guest has no VMBus and fails socket creation with
+  `WSAENETDOWN`).
 
 ## XNU
 
@@ -250,6 +261,10 @@ separately on a NIC that supports launch time.
   `TIOCEXCL` and one-byte kqueue writes to a blocking controller. Done on
   macOS 27.3 arm64 at `72254dd` with every local gate in AGENTS.md (Kani:
   90 harnesses).
+- [ ] #76 / #42: run `AF_VSOCK` stream round trips
+  (`a_vsock_stream_binds_connects_and_names_each_end`) inside a macOS
+  Virtualization.framework guest (bare macOS hosts lack a virtio-vsock
+  transport and refuse socket creation with `ENODEV`).
 
 ## FreeBSD
 
@@ -291,6 +306,8 @@ separately on a NIC that supports launch time.
   clamp rollback and the refused hangup read (`ENXIO`). Done on FreeBSD
   15.2 arm64 at `72254dd` in debug and release (489 library tests; 502
   with `quic`).
+- [ ] #76 / #42: implement and verify FreeBSD `AF_HYPERV` (FreeBSD 15.2
+  provides `AF_HYPERV` rather than `AF_VSOCK`) on an amd64 Hyper-V guest.
 
 ## NetBSD
 

@@ -2234,6 +2234,8 @@ pub(crate) const fn socket_parts(
         SocketDomain::Ipv4 => AddressFamily::INET,
         SocketDomain::Ipv6 => AddressFamily::INET6,
         SocketDomain::Unix => AddressFamily::UNIX,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        SocketDomain::Vsock => AddressFamily::VSOCK,
     };
     let kind = match kind {
         SocketType::Stream => Type::STREAM,
@@ -2265,18 +2267,24 @@ pub(crate) fn new_socket(
     Ok(fd)
 }
 
-/// Whether `fd` is an IP or Unix-domain socket, on which `listen`, and
-/// `bind` to anything but a Unix-domain path, never wait: they take the
-/// socket's lock, which no holder keeps across a sleep, and touch no file
-/// system. Anything that is not a socket, or whose address cannot be
-/// read, is not.
+/// Whether `fd` is an IP, Unix-domain or VM socket (`AF_VSOCK` on Linux
+/// and Apple), on which `listen`, and `bind` to anything but a
+/// Unix-domain path, never wait: they take the socket's lock, which no
+/// holder keeps across a sleep, and touch no file system. Anything that is
+/// not a socket, or whose address cannot be read, is not.
 pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
     use rustix::net::AddressFamily;
     rustix::net::getsockname(fd).is_ok_and(|address| {
         let family = address.address_family();
-        family == AddressFamily::INET
+        let ip_or_unix = family == AddressFamily::INET
             || family == AddressFamily::INET6
-            || family == AddressFamily::UNIX
+            || family == AddressFamily::UNIX;
+        core::cfg_select! {
+            any(target_os = "linux", target_vendor = "apple") => {
+                ip_or_unix || family == AddressFamily::VSOCK
+            }
+            _ => ip_or_unix,
+        }
     })
 }
 
@@ -4121,6 +4129,17 @@ fn decode_name(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
             let path = bytes.get(offset_of!(libc::sockaddr_un, sun_path)..).unwrap_or_default();
             SocketName::from_sun_path(path)
         }
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        libc::AF_VSOCK if bytes.len() >= size_of::<libc::sockaddr_vm>() => {
+            // SAFETY: `bytes` holds a whole `sockaddr_vm`; read unaligned,
+            // as a slice promises no alignment.
+            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_vm>().read_unaligned() };
+            Ok(SocketName::Vsock(crate::net::VsockAddress::new(raw.svm_cid, raw.svm_port)))
+        }
         _ => Err(unsupported()),
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+#[path = "../../tests/unit/unix/sys/unix_name.rs"]
+mod name_tests;

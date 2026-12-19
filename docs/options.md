@@ -228,7 +228,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `SO_SETFIB` | Routing table | libc |
 | `SO_USER_COOKIE` | Tag for packet filters | libc |
 | `AF_BLUETOOTH` options | `SO_L2CAP_*`, `SO_RFCOMM_*` | *unverified* |
-| `AF_VSOCK` (guest) options | Guest socket options | *unverified* |
+| `AF_HYPERV` (guest) options | Hyper-V guest socket options (FreeBSD has no `AF_VSOCK`) | *unverified* |
 
 **DragonFly:** `SO_REUSEPORT` is the route of `SharedPort`;
 no option of its own catalogued yet.
