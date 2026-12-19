@@ -309,9 +309,13 @@ error channel, with the copies they hold (each function carries its own
 `#[expect]`), and the
 `String` messages that `rustls::Error` and quinn-proto's `ConnectError`
 and `TransportError` carry.
-`KernelSource`
-provides a kernel address and protection. `HandleSource` names an object range
-by descriptor. Outbound operations read only `0..len` (always within
+`KernelSource` provides a kernel address and protection. `HandleSource`
+names an object range by descriptor. Backings own kernel-visible resources
+until terminal completion, and shared mappings grant CPU access only under
+the applicable T2 obligation. Physical contiguity, requested NUMA placement
+and pin admission are properties of the backing. See [buffer allocation](buffer-allocation.md#backings)
+for the platform catalogue and memory registration contracts.
+Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to
 `capacity` and advance `initialized` on terminal completion (`complete_with_len`),
 while failed or cancelled unread completions reset `len` without advancing
@@ -323,7 +327,7 @@ slices (`capacity_mut`, `spare_capacity_mut`) alongside safe writers (`fill_from
 never form `&[u8]`/`&mut [u8]` over uninitialised bytes. Buffer sets use a closed
 enum-like type list that preserves `len` and `initialized` across `widen`/`narrow`.
 Fixed-buffer registration and fixed-file indices are internal lowerings.
-[Handoff buffer allocation](buffer-allocation.md) covers the engine's
+[Handoff buffer allocation](buffer-allocation.md#handoff-pool) covers the engine's
 intermediate buffers and their reuse.
 
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns

@@ -46,6 +46,10 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD.
 
+The [buffer backing catalogue](buffer-allocation.md#backings) records
+platform allocation, ownership and registration support independently of
+the active completion backend.
+
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received

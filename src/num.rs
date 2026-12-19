@@ -137,6 +137,40 @@ pub(crate) fn page_span(
     Some((start, len))
 }
 
+/// A nonempty addressable extent whose offset and length are whole pages.
+/// Returns its length in the IOMMUFD ABI representation without an overflowing end.
+#[cfg(any(target_os = "linux", kani))]
+pub(crate) fn aligned_extent(capacity: usize, offset: u64, page: usize) -> Option<u64> {
+    if !page.is_power_of_two()
+        || capacity == 0
+        || isize::try_from(capacity).is_err()
+        || !capacity.is_multiple_of(page)
+        || !offset.is_multiple_of(u64::try_from(page).ok()?)
+    {
+        return None;
+    }
+    let length = u64::try_from(capacity).ok()?;
+    offset.checked_add(length)?;
+    Some(length)
+}
+
+/// Offset of a FreeBSD netmap packet buffer wholly inside the shared mapping.
+/// Index zero and one are reserved by netmap.
+#[cfg(any(target_os = "freebsd", kani))]
+pub(crate) fn netmap_buffer_offset(
+    base: usize,
+    size: usize,
+    index: u32,
+    mapped: usize,
+) -> Option<usize> {
+    if index < 2 {
+        return None;
+    }
+    let index = usize::try_from(index).ok()?;
+    let offset = index.checked_mul(size)?.checked_add(base)?;
+    (offset.checked_add(size)? <= mapped).then_some(offset)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/portable/num.rs"]
 mod tests;

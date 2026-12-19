@@ -3,6 +3,30 @@ use core::time::Duration;
 use super::*;
 
 #[kani::proof]
+fn iova_extent_has_whole_pages_and_no_wrapping_end() {
+    let (capacity, offset, page): (usize, u64, usize) = (kani::any(), kani::any(), kani::any());
+    if let Some(length) = aligned_extent(capacity, offset, page) {
+        assert!(capacity != 0 && isize::try_from(capacity).is_ok());
+        assert!(page.is_power_of_two());
+        assert_eq!(length, u64::try_from(capacity).unwrap());
+        assert_eq!(capacity % page, 0);
+        assert_eq!(offset % u64::try_from(page).unwrap(), 0);
+        assert!(offset.checked_add(length).is_some());
+    }
+}
+
+#[kani::proof]
+fn netmap_buffer_offset_stays_in_the_mapping() {
+    let (base, size, index, mapped): (usize, usize, u32, usize) =
+        (kani::any(), kani::any(), kani::any(), kani::any());
+    if let Some(offset) = netmap_buffer_offset(base, size, index, mapped) {
+        assert!(index >= 2);
+        assert!(offset >= base);
+        assert!(offset.checked_add(size).is_some_and(|end| end <= mapped));
+    }
+}
+
+#[kani::proof]
 fn usize_from_is_lossless() {
     let value: u32 = kani::any();
     assert_eq!(u32::try_from(usize_from(value)), Ok(value));

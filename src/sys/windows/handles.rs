@@ -286,10 +286,7 @@ unsafe fn frame(
     let mut done = 0;
     while done < len {
         let rest = bytes.get_mut(done..len).ok_or((Error::new(ErrorKind::Other), done))?;
-        let raw = crate::sys::RawBuf {
-            ptr: ptr::NonNull::from(&mut *rest).cast(),
-            len: u32::try_from(rest.len()).unwrap_or(u32::MAX),
-        };
+        let raw = crate::sys::RawBuf::new(ptr::NonNull::from(&mut *rest).cast(), rest.len());
         let call = if receive { super::PeerCall::Recv(raw) } else { super::PeerCall::Send(raw) };
         // SAFETY: `rest` is live and borrowed for the call.
         match unsafe { super::wait_peer(transport, call) } {

@@ -1521,7 +1521,7 @@ impl Pool {
         cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && self.local.is_some()
     }
 
-    #[cfg(all(test, unix, not(miri)))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     pub(crate) fn running(&self, cookie: CompletionCookie) -> bool {
         self.route.state(cookie).is_some_and(|state| state.load(Ordering::Acquire) == RUNNING)
     }

@@ -156,11 +156,33 @@ pub(crate) struct RawBuf {
     pub(crate) ptr: NonNull<u8>,
     /// Never more than `u32::MAX`, the most one request can transfer.
     pub(crate) len: u32,
+    pin: crate::buf::PinPolicy,
 }
 
 impl RawBuf {
     pub(crate) fn new(ptr: NonNull<u8>, len: usize) -> Self {
-        Self { ptr, len: u32::try_from(len).unwrap_or(u32::MAX) }
+        Self {
+            ptr,
+            len: u32::try_from(len).unwrap_or(u32::MAX),
+            pin: crate::buf::PinPolicy::MayPin,
+        }
+    }
+
+    pub(crate) const fn with_pin_policy(mut self, pin: crate::buf::PinPolicy) -> Self {
+        self.pin = pin;
+        self
+    }
+
+    pub(crate) fn capped(self, limit: u32) -> Self {
+        Self { len: self.len.min(limit), ..self }
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", windows, test, kani)),
+        expect(dead_code, reason = "only these backends use registered buffers")
+    )]
+    pub(crate) const fn may_pin(self) -> bool {
+        matches!(self.pin, crate::buf::PinPolicy::MayPin)
     }
 
     /// Sub-slice starting `offset` bytes in for `len` bytes, or `None` if
@@ -174,14 +196,14 @@ impl RawBuf {
         // allocation `self.ptr` points into (or one byte past the end when
         // `len == 0` and `offset == self.len`).
         let ptr = unsafe { self.ptr.byte_add(crate::num::usize_from(offset)) };
-        Some(Self { ptr, len })
+        Some(Self { ptr, len, ..self })
     }
 
     /// At most `limit` bytes from the front: the whole buffer for `None`.
     #[cfg(unix)]
     pub(crate) fn prefix(self, limit: Option<usize>) -> Self {
         let len = limit.and_then(|limit| u32::try_from(limit).ok()).unwrap_or(u32::MAX);
-        Self { ptr: self.ptr, len: self.len.min(len) }
+        self.capped(len)
     }
 }
 

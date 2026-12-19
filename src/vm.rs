@@ -233,6 +233,9 @@ pub(crate) enum View {
     /// Readable and writable, for the kernel only: nothing is populated,
     /// since no load from user code can fault.
     Kernel,
+    /// Linux persistent-memory mapping with `MAP_SHARED_VALIDATE | MAP_SYNC`.
+    #[cfg(target_os = "linux")]
+    Dax,
     /// For user code, with this protection: on Linux every page is
     /// populated before the granules change (`MADV_POPULATE_READ`); on
     /// kqueue systems every page is wired until unmap (`mlock(2)`); on
@@ -249,6 +252,8 @@ impl View {
     pub(crate) const fn protection(self) -> Protection {
         match self {
             Self::Kernel => Protection::ReadWrite,
+            #[cfg(target_os = "linux")]
+            Self::Dax => Protection::ReadWrite,
             Self::Cpu(protection) => protection,
         }
     }
@@ -402,6 +407,8 @@ pub(crate) enum Commit {
 pub(crate) struct Granules {
     /// What may back it (its `Access`'s rule).
     backs: Backs,
+    #[cfg(target_os = "linux")]
+    dax: bool,
     base: NonNull<u8>,
     granule: GranuleOrder,
     count: u32,
@@ -431,6 +438,22 @@ impl Reservation {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Reservation<crate::state::KernelOnly> {
+    /// Reserves kernel-only granules whose file maps require Linux DAX
+    /// `MAP_SHARED_VALIDATE | MAP_SYNC`. The kernel must support that mapping
+    /// for each file; ordinary shared mappings are refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_access`]. DAX file support is checked at `MemMap`.
+    pub fn with_dax(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+        let mut reservation = Self::with_access(order, count)?;
+        reservation.core.dax = true;
+        Ok(reservation)
+    }
+}
+
 impl<A: Access> Reservation<A> {
     /// Reserves `count` granules of `2^order` bytes, with no memory behind
     /// them.
@@ -456,7 +479,15 @@ impl<A: Access> Reservation<A> {
         let slots = usize::try_from(count).map_err(|_| invalid())?;
         let table = RefCell::new(crate::fallible::boxed_slice(slots, |_| Granule::Reserved)?);
         let base = reserve(len)?;
-        let core = Granules { backs: A::BACKS, base, granule: order, count, table };
+        let core = Granules {
+            backs: A::BACKS,
+            #[cfg(target_os = "linux")]
+            dax: false,
+            base,
+            granule: order,
+            count,
+            table,
+        };
         Ok(Self { core, access: PhantomData })
     }
 
@@ -534,6 +565,11 @@ impl Granules {
     /// What may back the reservation.
     pub(crate) const fn backs(&self) -> Backs {
         self.backs
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn dax(&self) -> bool {
+        self.dax
     }
 
     /// Where granules `first..first + count` lie, if `change` can start on

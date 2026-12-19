@@ -1064,9 +1064,64 @@ See the [socket catalogue](sockets.md) for the current routes.
   also requires Q14.
   [Socket catalogue](sockets.md#5-cross-process-handle-descriptor-and-buffer-transfer-sendhandles-recvhandles)
 - **Shared buffer views (`HandleSource`):** zero-copy cross-process
-  buffers pass as `HandleSource` and are viewed via `MemMap` into
+  buffers pass as `HandleSource`. `MemfdRange` on Linux and FreeBSD
+  keeps its extent valid with a permanent shrink seal. Views via `MemMap` are
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe
   `CpuAccessible`/`CpuWritable` memory (P1).
+- **Linux DMA-BUF:** `DmaBuf::from_exported` requires a T2 vouch that the
+  supplied descriptor is a real DMA-BUF. `DmaMapping` brackets mapped access
+  with `DMA_BUF_IOCTL_SYNC` and grants `KernelSource` by default. Cache
+  synchronization does not exclude other accessors. `DmaMapping::vouch`
+  (T2) requires the caller to exclude all other access, wait for device
+  work and establish initialized, ordinary CPU-accessible memory (P1).
+  Use `finish` to check END before submitting device work. Drop attempts
+  END and unmaps, but cannot report errors.
+- **Non-pinnable Linux memory:** `SecretMemory` uses `memfd_secret` with
+  close-on-exec and fork exclusion. It permits ordinary copying calls but
+  refuses direct-file I/O and zero-copy send before submission. The kernel
+  refuses page pinning; the constructor is subject to the memlock limit.
+- **Large pages and NUMA:** slab requests for `Huge` or `Giant` use an
+  exact page size or fail. Transparent huge-page advice preserves `Base`.
+  Linux binds future allocation to a requested node; Windows sets a
+  preference that can fall back to another node. `numa_node()` reports
+  the requested node, not an observation of physical placement. A Linux
+  hugetlb mapping reserves pages from the global pool, not the bound
+  node, so a node without free huge pages would raise `SIGBUS` on first
+  touch. `Slab::new_on_node` therefore populates `Huge` and `Giant`
+  slabs with `MADV_POPULATE_WRITE` after `mbind` and reports the
+  shortage (`EFAULT`) as `OutOfMemory`; before Linux 5.14 it refuses
+  them as `Unsupported`. Tested: `numa_huge_pages_are_exact_or_out_of_memory`
+  (node 0); the shortage needs a multi-node host.
+- **FreeBSD large-page slabs:** `shm_create_largepage` objects are mapped
+  shared, so the slab marks the mapping `minherit(INHERIT_NONE)`: a
+  forked child gets no mapping and cannot reach the slices
+  (`freebsd_largepage_slab_is_not_inherited`).
+- **DAX:** Linux `Reservation<KernelOnly>::with_dax` admits only file maps
+  accepted with `MAP_SHARED_VALIDATE | MAP_SYNC`. It preserves the
+  kernel-only memory contract and fails without replacing the range when
+  the file does not support DAX. It grants no CPU persistence guarantee.
+- **Windows sections and external device handles:** `MemorySection` has
+  kernel-only shared mappings by default. `SectionMapping::vouch` requires
+  exclusive access (T2). `DeviceMemoryHandle::from_exported` requires an
+  owned NT handle and a stable, caller-verified memory extent (T2).
+  AWE, large pages and explicit nonpageable allocation require sufficient
+  physical memory and the lock-pages privilege. AWE exposes its CPU address
+  only in the mapped state, with no contiguity guarantee.
+- **macOS shared memory:** IOSurface locks bound synchronized access but
+  do not exclude other readers or writers. Mach memory entries and shared
+  Metal buffers can also have other accessors. Their CPU vouches require
+  initialized, exclusive ordinary memory and completion of device work (T2).
+  Mach and Objective-C object adoption requires a live owned right or
+  retained reference and a valid extent (T2). Intel macOS supports explicit
+  2 MiB superpages. Apple Silicon refuses the XNU superpage flag.
+- **System V and netmap:** `SystemVMemory::vouch` and `NetmapBuffer::vouch`
+  require exclusive ordinary CPU access and a valid initialized extent (T2).
+  The netmap owner holds extra buffers outside kernel rings and restores the
+  free list on teardown. Outstanding leaked buffers retain the allocation.
+- **External memory and IOMMUFD:** external owner/address adoption and direct
+  CPU access require the caller's ownership, initialization and synchronization
+  obligations (T2). IOVA mappings retain their IOAS. Stop device use before
+  release, and retain backing memory when unmapping cannot be established.
 
 ### Zero-byte receives on receive streams
 

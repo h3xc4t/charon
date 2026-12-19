@@ -83,6 +83,61 @@ use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
 
+mod external;
+pub use external::{DeviceMemory, ExternalHostMemory, ExternalReadMemory, ExternalWriteMemory};
+
+#[cfg(target_os = "linux")]
+mod dma;
+#[cfg(target_os = "linux")]
+pub use dma::{DmaBuf, DmaCpuMapping, DmaHeap, DmaMapping};
+#[cfg(target_os = "linux")]
+mod secret;
+#[cfg(target_os = "linux")]
+pub use secret::SecretMemory;
+#[cfg(target_os = "linux")]
+mod iommu;
+#[cfg(target_os = "linux")]
+pub use iommu::{IoAddressSpace, IovaAccess, IovaAddress, IovaCpuMemory, IovaFile, IovaMemory};
+#[cfg(target_os = "freebsd")]
+mod netmap;
+#[cfg(target_os = "freebsd")]
+pub use netmap::{NetmapBuffer, NetmapCpuBuffer, NetmapPool};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{
+    AweMapping, AwePages, DeviceMemoryHandle, MemorySection, SectionCpuMapping, SectionMapping,
+};
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(target_os = "macos")]
+pub use apple::{
+    AppleCpuMapping, IoSurface, IoSurfaceMapping, MachMemoryEntry, MachMemoryMapping,
+    MachSendRight, MetalBuffer, MetalMapping, MetalNoCopy,
+};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+mod sysv;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+pub use sysv::{SystemVCpuMemory, SystemVKind, SystemVMemory};
+
 /// Memory a value holds, which this process may have no address for: the
 /// least an [`IoBuf`] needs.
 ///
@@ -133,6 +188,18 @@ pub unsafe trait OpaqueSource {
     /// (device memory, file ranges, handles) returns
     /// [`capacity`](Self::capacity).
     fn initially_initialized(&self) -> usize;
+
+    /// True if the allocator guarantees physical contiguity of the entire range.
+    /// This property is advisory and does not imply a DMA address.
+    fn contiguous(&self) -> bool {
+        false
+    }
+
+    /// The requested NUMA node, if the backing has a placement policy.
+    /// Enforcement depends on the allocator and operating system.
+    fn numa_node(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Memory the kernel may transfer into or out of through an address: what
@@ -182,6 +249,11 @@ pub unsafe trait KernelSource: OpaqueSource {
         PageSize::Base
     }
 
+    /// Whether a route that pins user pages may use this backing.
+    fn pin_policy(&self) -> PinPolicy {
+        PinPolicy::MayPin
+    }
+
     /// Whether the kernel may write the memory. An operation that would
     /// (a [`Read`](crate::op::SyscallOp::Read) or
     /// [`Recv`](crate::op::SyscallOp::Recv) into it) is rejected with
@@ -203,6 +275,15 @@ pub unsafe trait KernelSource: OpaqueSource {
     fn cpu_view(&self) -> CpuView {
         CpuView::Kernel
     }
+}
+
+/// Admission for routes that pin user memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinPolicy {
+    /// The backing permits pinning attempts; the kernel can still refuse.
+    MayPin,
+    /// Only copying and other non-pinning routes may use the backing.
+    NoPin,
 }
 
 /// What the CPU may do with a [`KernelSource`]'s memory
@@ -340,6 +421,135 @@ pub unsafe trait HandleSource: OpaqueSource {
     /// Where the memory starts in that object, in bytes.
     fn offset(&self) -> u64;
 }
+
+/// A descriptor-owned range of a shrink-sealed anonymous memory file.
+/// The file can be shared or written through its descriptor; this backing
+/// does not promise sole CPU access or provide an address.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Debug)]
+pub struct MemfdRange {
+    file: crate::op::OwnedDescriptor,
+    offset: u64,
+    capacity: usize,
+    pages: Option<PageSize>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl MemfdRange {
+    /// Allocates a zero-filled anonymous file with a close-on-exec descriptor
+    /// and a permanent seal against shrinking. Additional seals can be added.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system error if creation, sizing or sealing fails.
+    pub fn try_new(capacity: usize) -> Result<Self, crate::error::Error> {
+        Self::try_with_pages(capacity, PageSize::Base)
+    }
+
+    /// Allocates a sealed anonymous file with the exact requested page size.
+    /// Explicit large-page extents must be nonempty and page-aligned in length.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid extents or returns the OS creation, allocation or seal error.
+    pub fn try_with_pages(capacity: usize, pages: PageSize) -> Result<Self, crate::error::Error> {
+        use crate::error::{Error, ErrorKind};
+        use rustix::fs::{MemfdFlags, SealFlags};
+        let flags = match pages {
+            PageSize::Base => MemfdFlags::empty(),
+            PageSize::Huge => MemfdFlags::HUGETLB | MemfdFlags::HUGE_2MB,
+            PageSize::Giant => MemfdFlags::HUGETLB | MemfdFlags::HUGE_1GB,
+        };
+        if pages != PageSize::Base && (capacity == 0 || !capacity.is_multiple_of(pages.bytes())) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let size = u64::try_from(capacity).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        let file = rustix::fs::memfd_create(
+            "charon-buffer",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | flags,
+        )?;
+        rustix::fs::ftruncate(&file, size)?;
+        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK)?;
+        Ok(Self { file, offset: 0, capacity, pages: Some(pages) })
+    }
+
+    /// Takes ownership of an existing shrink-sealed file and a byte range.
+    /// The caller can retain other descriptors or mappings of that file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error and original descriptor if the seal is missing,
+    /// the extent overflows or lies outside the file, or the system rejects
+    /// a metadata query. Does not change the file or its seals.
+    pub fn try_from_descriptor(
+        file: crate::op::OwnedDescriptor,
+        offset: u64,
+        capacity: usize,
+    ) -> Result<Self, (crate::error::Error, crate::op::OwnedDescriptor)> {
+        use crate::error::{Error, ErrorKind};
+        let validate = || -> Result<(), Error> {
+            let invalid = || Error::new(ErrorKind::InvalidInput);
+            let end = offset
+                .checked_add(u64::try_from(capacity).map_err(|_| invalid())?)
+                .ok_or_else(invalid)?;
+            // Read the permanent seal first, so the subsequent size cannot shrink.
+            let seals = rustix::fs::fcntl_get_seals(&file)?;
+            if !seals.contains(rustix::fs::SealFlags::SHRINK) {
+                return Err(invalid());
+            }
+            let stat = rustix::fs::fstat(&file)?;
+            if u64::try_from(stat.st_size).is_ok_and(|size| end <= size) {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        };
+        if let Err(error) = validate() {
+            return Err((error, file));
+        }
+        Ok(Self { file, offset, capacity, pages: None })
+    }
+
+    /// Page size selected at creation, or `None` for an adopted descriptor.
+    #[must_use]
+    pub const fn allocated_page_size(&self) -> Option<PageSize> {
+        self.pages
+    }
+}
+
+// SAFETY: the owned file keeps the object alive; the permanent shrink seal
+// keeps its checked extent present, even across moves and other descriptors.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+unsafe impl OpaqueSource for MemfdRange {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn initially_initialized(&self) -> usize {
+        self.capacity
+    }
+
+    fn contiguous(&self) -> bool {
+        self.pages.is_some_and(|pages| pages != PageSize::Base && self.capacity <= pages.bytes())
+    }
+}
+
+// SAFETY: the owned descriptor and fixed extent stay valid across moves and
+// threads; no address-based promise is made.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+unsafe impl HandleSource for MemfdRange {
+    fn descriptor(&self) -> BorrowedDescriptor<'_> {
+        std::os::fd::AsFd::as_fd(&self.file)
+    }
+
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+#[cfg(all(test, not(miri), any(target_os = "linux", target_os = "freebsd")))]
+#[path = "../tests/unit/unix/buf_memfd.rs"]
+mod memfd_tests;
 
 /// Heap-allocated memory for I/O buffers.
 ///
@@ -744,6 +954,13 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
         }
     }
 
+    fn pin_policy(&self) -> PinPolicy {
+        match self {
+            Self::Head(head) => head.pin_policy(),
+            Self::Tail(tail) => tail.pin_policy(),
+        }
+    }
+
     fn protection(&self) -> Protection {
         match self {
             Self::Head(head) => head.protection(),
@@ -774,6 +991,20 @@ unsafe impl<H: OpaqueSource, T: OpaqueSource> OpaqueSource for Cons<H, T> {
         match self {
             Self::Head(head) => head.initially_initialized(),
             Self::Tail(tail) => tail.initially_initialized(),
+        }
+    }
+
+    fn contiguous(&self) -> bool {
+        match self {
+            Self::Head(head) => head.contiguous(),
+            Self::Tail(tail) => tail.contiguous(),
+        }
+    }
+
+    fn numa_node(&self) -> Option<u32> {
+        match self {
+            Self::Head(head) => head.numa_node(),
+            Self::Tail(tail) => tail.numa_node(),
         }
     }
 }
@@ -886,9 +1117,15 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     }
 
     /// The pages mapping the memory ([`KernelSource::page_size`]).
-    #[cfg(any(target_os = "linux", kqueue, windows))]
-    pub(crate) fn page_size(&self) -> PageSize {
+    #[must_use]
+    pub fn page_size(&self) -> PageSize {
         self.source.page_size()
+    }
+
+    /// The backing's pinning admission policy.
+    #[must_use]
+    pub fn pin_policy(&self) -> PinPolicy {
+        self.source.pin_policy()
     }
 
     /// Whether the kernel may write the memory
@@ -917,6 +1154,18 @@ impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.source.capacity()
+    }
+
+    /// True when physical contiguity of the whole backing is guaranteed.
+    #[must_use]
+    pub fn contiguous(&self) -> bool {
+        self.source.contiguous()
+    }
+
+    /// The backing's requested NUMA node, if any.
+    #[must_use]
+    pub fn numa_node(&self) -> Option<u32> {
+        self.source.numa_node()
     }
 }
 
@@ -1343,3 +1592,12 @@ mod tests;
 #[cfg(kani)]
 #[path = "../tests/kani/portable/buf.rs"]
 mod proofs;
+
+/// Refuses an empty extent or one larger than `isize::MAX`, the range
+/// every OS-backed allocation in this module accepts.
+fn checked_size(capacity: usize) -> Result<(), crate::error::Error> {
+    if capacity == 0 || isize::try_from(capacity).is_err() {
+        return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+    }
+    Ok(())
+}

@@ -102,6 +102,51 @@ pub(crate) fn placeholders() -> bool {
     Api::get().is_some()
 }
 
+/// Commits a new nonpageable allocation with the exact requested page size.
+pub(crate) fn map_nonpaged(
+    len: usize,
+    pages: crate::slab::PageSize,
+    node: Option<u32>,
+) -> Result<NonNull<u8>, Error> {
+    use crate::slab::PageSize;
+    use windows_sys::Win32::System::Memory::{
+        MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_LARGE_PAGES,
+        MemExtendedParameterAttributeFlags, MemExtendedParameterNumaNode,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        MEM_EXTENDED_PARAMETER_NONPAGED, MEM_EXTENDED_PARAMETER_NONPAGED_HUGE,
+        MEM_EXTENDED_PARAMETER_NONPAGED_LARGE,
+    };
+    let api = Api::get().ok_or(Error::new(ErrorKind::Unsupported))?;
+    let (attribute, flags) = match pages {
+        PageSize::Base => (MEM_EXTENDED_PARAMETER_NONPAGED, MEM_RESERVE | MEM_COMMIT),
+        PageSize::Huge => {
+            (MEM_EXTENDED_PARAMETER_NONPAGED_LARGE, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES)
+        }
+        PageSize::Giant => {
+            (MEM_EXTENDED_PARAMETER_NONPAGED_HUGE, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES)
+        }
+    };
+    let param = |kind, value| -> Result<MEM_EXTENDED_PARAMETER, Error> {
+        Ok(MEM_EXTENDED_PARAMETER {
+            Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                _bitfield: u64::try_from(kind).map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+            },
+            Anonymous2: MEM_EXTENDED_PARAMETER_1 { ULong64: value },
+        })
+    };
+    let mut params = [
+        param(MemExtendedParameterAttributeFlags, u64::from(attribute))?,
+        param(MemExtendedParameterNumaNode, u64::from(node.unwrap_or_default()))?,
+    ];
+    let count = if node.is_some() { 2 } else { 1 };
+    // SAFETY: the initialized parameters describe a new OS-chosen mapping in this process.
+    let address = unsafe {
+        (api.alloc)(process(), ptr::null(), len, flags, PAGE_READWRITE, params.as_mut_ptr(), count)
+    };
+    NonNull::new(address.cast()).ok_or_else(win32)
+}
+
 fn process() -> HANDLE {
     // SAFETY: returns the current process's pseudo-handle.
     unsafe { GetCurrentProcess() }

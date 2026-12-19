@@ -48,14 +48,24 @@ const fn reserved_protection() -> rustix::mm::ProtFlags {
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
 pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
     use rustix::mm::{MapFlags, ProtFlags};
+    #[cfg(target_os = "freebsd")]
+    if pages != PageSize::Base {
+        return freebsd_largepage(len, pages);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if pages == PageSize::Huge {
+        return apple_superpage(len);
+    }
     let flags = match pages {
         PageSize::Base => MapFlags::PRIVATE,
         #[cfg(target_os = "linux")]
         PageSize::Huge => MapFlags::PRIVATE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
+        #[cfg(target_os = "linux")]
+        PageSize::Giant => MapFlags::PRIVATE | MapFlags::HUGETLB | MapFlags::HUGE_1GB,
         // Huge pages need an explicit request on these systems that this
         // crate does not make yet.
         #[cfg(not(target_os = "linux"))]
-        PageSize::Huge => return Err(Error::new(ErrorKind::Unsupported)),
+        PageSize::Huge | PageSize::Giant => return Err(Error::new(ErrorKind::Unsupported)),
     };
     // SAFETY: a new anonymous mapping at an address the kernel chooses
     // replaces nothing that exists.
@@ -68,6 +78,160 @@ pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, 
         )
     }?;
     NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+#[cfg(target_os = "freebsd")]
+fn freebsd_largepage(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    use std::os::fd::FromRawFd;
+    // SAFETY: null with zero entries requests the supported page-size count.
+    let count = unsafe { libc::getpagesizes(core::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let capacity = usize::try_from(count).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut sizes = crate::fallible::boxed_slice(capacity, |_| 0_usize)?;
+    // SAFETY: sizes has room for count usize entries.
+    let actual = unsafe { libc::getpagesizes(sizes.as_mut_ptr(), count) };
+    let actual = usize::try_from(actual).map_err(|_| Error::new(ErrorKind::Other))?;
+    let index = sizes
+        .iter()
+        .take(actual)
+        .position(|&size| size == pages.bytes())
+        .and_then(|index| i32::try_from(index).ok())
+        .ok_or(Error::new(ErrorKind::Unsupported))?;
+    // SAFETY: SHM_ANON requests a fresh, unnamed object with an atomic close-on-exec fd.
+    let raw = unsafe {
+        libc::shm_create_largepage(
+            libc::SHM_ANON,
+            libc::O_RDWR,
+            index,
+            libc::SHM_LARGEPAGE_ALLOC_NOWAIT,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the successful call transfers a new descriptor.
+    let file = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let size = u64::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    rustix::fs::ftruncate(&file, size)?;
+    // SAFETY: a fresh unnamed file is exclusively owned and the OS chooses a new mapping.
+    let address = unsafe {
+        rustix::mm::mmap(
+            core::ptr::null_mut(),
+            len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::SHARED,
+            &file,
+            0,
+        )
+    }?;
+    // The shared object must not reach a forked child: the slab promises
+    // that only its slices touch the memory.
+    // SAFETY: address and len name the fresh mapping made above.
+    if unsafe { libc::minherit(address, len, libc::INHERIT_NONE) } != 0 {
+        let error = std::io::Error::last_os_error().into();
+        // SAFETY: the unused mapping is still owned by this function.
+        unsafe { rustix::mm::munmap(address, len) }.ok();
+        return Err(error);
+    }
+    NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[expect(deprecated, reason = "libc's XNU superpage flag matches mach/vm_statistics.h")]
+fn apple_superpage(len: usize) -> Result<NonNull<u8>, Error> {
+    // SAFETY: XNU accepts the superpage flags in the fd argument of an
+    // anonymous mapping; the OS chooses a new exclusive address range.
+    let address = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            libc::VM_FLAGS_SUPERPAGE_SIZE_2MB,
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+/// Maps an anonymous slab and binds future allocation to a single NUMA node.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_anonymous_on_node(
+    len: usize,
+    pages: PageSize,
+    node: u32,
+) -> Result<NonNull<u8>, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let bit = usize::try_from(node).map_err(|_| invalid())?;
+    // The kernel's nodemask decoder subtracts one from maxnode.
+    let maxnode = bit.checked_add(2).ok_or_else(invalid)?;
+    // Linux limits the nodemask supplied to mbind to one page of bits.
+    if maxnode > page_size().checked_mul(8).ok_or_else(invalid)? {
+        return Err(invalid());
+    }
+    let bits = usize::try_from(libc::c_ulong::BITS).map_err(|_| invalid())?;
+    let mut mask: Box<[libc::c_ulong]> =
+        crate::fallible::boxed_slice(maxnode.div_ceil(bits), |_| 0)?;
+    let word = bit.checked_div(bits).ok_or_else(invalid)?;
+    let shift = u32::try_from(bit.checked_rem(bits).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let one: libc::c_ulong = 1;
+    *mask.get_mut(word).ok_or_else(invalid)? = one.checked_shl(shift).ok_or_else(invalid)?;
+    // A hugetlb mapping reserves from the global pool, not the node; only
+    // populating after binding turns a node shortage into an error here
+    // rather than SIGBUS on first touch.
+    let explicit = pages != PageSize::Base;
+    if explicit && !populates() {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let address = map_anonymous(len, pages)?;
+    // SAFETY: address and length name a fresh mapping; mask contains maxnode bits.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            address.as_ptr(),
+            len,
+            libc::MPOL_BIND,
+            mask.as_ptr(),
+            maxnode,
+            0_u32,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error().into();
+        // SAFETY: the unused mapping is still owned by this function.
+        unsafe { unmap(address, len) }.ok();
+        return Err(error);
+    }
+    if explicit {
+        // SAFETY: the fresh mapping is owned here; populating writes no byte.
+        let populated = unsafe {
+            rustix::mm::madvise(
+                address.as_ptr().cast(),
+                len,
+                rustix::mm::Advice::LinuxPopulateWrite,
+            )
+        };
+        if let Err(errno) = populated {
+            // `EFAULT` is the fault that would have been SIGBUS: no free
+            // huge page on the node.
+            let error = if errno == Errno::FAULT {
+                Error::with_os_code(ErrorKind::OutOfMemory, errno.raw_os_error())
+            } else {
+                errno.into()
+            };
+            // SAFETY: the unused mapping is still owned by this function.
+            unsafe { unmap(address, len) }.ok();
+            return Err(error);
+        }
+    }
+    Ok(address)
 }
 
 /// The system's page size.
@@ -406,11 +570,13 @@ pub(crate) unsafe fn map_file(
         crate::buf::Protection::ReadWrite => ProtFlags::READ | ProtFlags::WRITE,
         crate::buf::Protection::ReadOnly => ProtFlags::READ,
     };
+    let flags = match view {
+        crate::vm::View::Dax => MapFlags::SHARED_VALIDATE | MapFlags::SYNC,
+        crate::vm::View::Kernel | crate::vm::View::Cpu(_) => MapFlags::SHARED,
+    };
     // SAFETY: a new mapping at an address the kernel chooses replaces
     // nothing that exists.
-    let mapped = unsafe {
-        rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, fd, offset)
-    };
+    let mapped = unsafe { rustix::mm::mmap(core::ptr::null_mut(), len, access, flags, fd, offset) };
     // Nothing moved yet. `ENOMEM` here is the limit of mappings (or of
     // address space), not memory: a shared file mapping charges none.
     let temporary = mapped.map_err(|errno| (limited(errno), Left::Reserved))?;
