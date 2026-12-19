@@ -27,7 +27,9 @@ binds and listens on IP, Unix-domain, Linux/Apple VM and supported Unix
 Bluetooth sockets, except a bind to a Unix-domain path, which creates
 a file and runs on the pool, and a bind to `NetlinkAddress`, which declines
 `Inline` under P6 and runs on the pool. Packet and CAN binds likewise run
-on the pool. Windows `Inline` binds and listens on RFCOMM sockets; IOCP uses
+on the pool. Linux CAN name decoding uses protocol-specific returned
+lengths and checks the socket type or ISO-TP option when `SO_PROTOCOL`
+reports zero. Windows `Inline` binds and listens on RFCOMM sockets; IOCP uses
 `AcceptEx` and `ConnectEx` only when Winsock exposes each extension.
 The primary connects to an abstract name, a `VsockAddress`, a
 `NetlinkAddress` or a Bluetooth address by default and to a Unix-domain path only with
