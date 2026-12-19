@@ -853,6 +853,7 @@ impl DriverTrait for Driver<'_> {
         coverage::native(BACKEND, Os::CURRENT).contains(kind)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match arm per Request variant")]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, payload, offset, op) = match *request {
             Request::Read { target, buf, offset: Some(offset) }
@@ -878,6 +879,12 @@ impl DriverTrait for Driver<'_> {
             }
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => return Start::Declined,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => return Start::Declined,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => return Start::Declined,
             #[cfg(target_os = "freebsd")]
             Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             Request::Read { offset: None, .. }

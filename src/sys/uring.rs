@@ -1332,6 +1332,12 @@ impl<'env> Driver<'env> {
             // `fcntl(2)` has no opcode.
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Err(Start::Declined),
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => return Err(Start::Declined),
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => return Err(Start::Declined),
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => return Err(Start::Declined),
             Request::WaitChild { pidfd, mode, .. } => {
                 let Some(cell) = self.siginfos.get(usize_from(cookie.slot().value())) else {
                     return Err(Start::Rejected(Errno::BUSY.into()));
@@ -2347,6 +2353,12 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         Request::OpenAt { disposition, .. } => !disposition.modifies(),
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => false,
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => false,
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => false,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => false,
         Request::Shutdown { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
@@ -2448,11 +2460,21 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         // No opcode; `Inline` or the pool calls `fcntl(2)`.
         | K::RawFcntl
         | K::RawIoctl
-        // A CPU copy or software crypto: `Inline`, `CpuBound` or the pool.
+        // A CPU copy, compression, checksum or software crypto: `Inline`, `CpuBound` or the pool.
         | K::MemCopy
         | K::AeadEncrypt
         | K::AeadDecrypt
         | K::Hash
+        | K::Compress
+        | K::Decompress
+        | K::Checksum
+        | K::Mac
+        | K::Kdf
+        | K::Sign
+        | K::Verify
+        | K::KeyExchange
+        | K::AsymmetricSeal
+        | K::AsymmetricOpen
         // Lowered at submit to one of the kinds above.
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
@@ -2573,6 +2595,12 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         }
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return Err(Start::Declined),
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => return Err(Start::Declined),
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => return Err(Start::Declined),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => return Err(Start::Declined),
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
@@ -2644,6 +2672,7 @@ const fn set_path(sqe: &mut io_uring_sqe, path: RawPath) {
 
 /// Fills the entry for an operation that allocates or moves file data
 /// inside the kernel, and returns the descriptor it holds for it.
+#[expect(clippy::too_many_lines, reason = "exhaustive match over Request variants")]
 fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, Start> {
     let mut dirs: Dirs = [None, None];
     match *request {
@@ -2676,6 +2705,12 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         }
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return Err(Start::Declined),
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => return Err(Start::Declined),
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => return Err(Start::Declined),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => return Err(Start::Declined),
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }

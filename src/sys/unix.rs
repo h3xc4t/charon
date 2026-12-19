@@ -1274,6 +1274,12 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => return Err(Error::new(ErrorKind::InvalidInput)),
         Request::MemAdvise { .. }
         | Request::MemCopy { .. }
         | Request::Vm { .. }
@@ -3260,6 +3266,12 @@ pub(crate) fn perform_ready(
         Request::TlsSend { .. } | Request::TlsRecv { .. } => return Err(Errno::INVAL),
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return Err(Errno::INVAL),
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => return Err(Errno::INVAL),
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => return Err(Errno::INVAL),
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => return Err(Errno::INVAL),
         Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }

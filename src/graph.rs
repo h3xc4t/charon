@@ -239,8 +239,10 @@ pub enum TransformKind {
     Compress,
     /// Decompress bytes.
     Decompress,
-    /// Compute a digest over bytes.
+    /// Compute a cryptographic digest over bytes.
     Hash,
+    /// Compute a non-cryptographic checksum over bytes.
+    Checksum,
 }
 
 flat_enum! {
@@ -1211,6 +1213,127 @@ pub enum GraphOp<'e, S: KernelSource> {
         /// Caller-owned plaintext output buffer returned in `Done::TlsRecord`.
         out: IoBuf<S, Unsubmitted>,
     },
+    /// Runs a CPU-bound compression, decompression, checksum, or crypto
+    /// transform over an upstream intermediate buffer `source` (`BufferPort`).
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    Transform {
+        /// Index of the upstream `BufferPort` producer node.
+        source: u16,
+        /// Transform parameters / key material.
+        op: HandoffTransform,
+    },
+}
+
+/// CPU/SIMD or cryptographic operation performed by [`GraphOp::Transform`].
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[derive(Debug, Clone)]
+// Keeping `HandoffTransform` uniformly non-`Copy` avoids feature-dependent `clone_on_copy` churn in callers.
+#[cfg_attr(not(feature = "crypto"), allow(missing_copy_implementations))]
+pub enum HandoffTransform {
+    /// Compression into the node's own intermediate buffer.
+    #[cfg(feature = "compression")]
+    Compress(crate::compression::CompressionConfig),
+    /// Decompression into the node's own intermediate buffer.
+    #[cfg(feature = "compression")]
+    Decompress(crate::compression::DecompressionConfig),
+    /// Non-cryptographic checksum emitted in [`crate::op::Done::HandoffChecksum`].
+    #[cfg(feature = "checksum")]
+    Checksum(crate::checksum::ChecksumAlgorithm),
+    /// Cryptographic digest emitted in [`crate::op::Done::HandoffDigest`].
+    #[cfg(feature = "crypto")]
+    Hash(crate::crypto::HashAlgorithm),
+    /// Keyed MAC tag written into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    Mac(alloc::sync::Arc<crate::crypto::MacKey>),
+    /// Asymmetric signature written into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    Sign(alloc::sync::Arc<crate::crypto::SigningKey>),
+    /// Symmetric AEAD seal into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    AeadSeal {
+        /// Bound AEAD key.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// AEAD nonce.
+        nonce: crate::crypto::AeadNonce,
+        /// Additional authenticated data.
+        aad: crate::crypto::AeadAad,
+    },
+    /// Symmetric AEAD open into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    AeadOpen {
+        /// Bound AEAD key.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// AEAD nonce.
+        nonce: crate::crypto::AeadNonce,
+        /// Additional authenticated data.
+        aad: crate::crypto::AeadAad,
+    },
+    /// HPKE RFC 9180 Base-mode seal into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    AsymmetricSeal {
+        /// Recipient public key.
+        recipient: alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        /// Application info string.
+        info: crate::crypto::HpkeInfo,
+        /// Additional authenticated data.
+        aad: crate::crypto::AeadAad,
+    },
+    /// HPKE RFC 9180 Base-mode open into the node's intermediate buffer.
+    #[cfg(feature = "crypto")]
+    AsymmetricOpen {
+        /// Recipient private key.
+        recipient: alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        /// Application info string.
+        info: crate::crypto::HpkeInfo,
+        /// Additional authenticated data.
+        aad: crate::crypto::AeadAad,
+    },
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+impl HandoffTransform {
+    pub(crate) const fn kind(&self) -> SyscallOpKind {
+        match self {
+            #[cfg(feature = "compression")]
+            Self::Compress(_) => SyscallOpKind::Compress,
+            #[cfg(feature = "compression")]
+            Self::Decompress(_) => SyscallOpKind::Decompress,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => SyscallOpKind::Checksum,
+            #[cfg(feature = "crypto")]
+            Self::Hash(_) => SyscallOpKind::Hash,
+            #[cfg(feature = "crypto")]
+            Self::Mac(_) => SyscallOpKind::Mac,
+            #[cfg(feature = "crypto")]
+            Self::Sign(_) => SyscallOpKind::Sign,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { .. } => SyscallOpKind::AeadDecrypt,
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricSeal { .. } => SyscallOpKind::AsymmetricSeal,
+            #[cfg(feature = "crypto")]
+            Self::AsymmetricOpen { .. } => SyscallOpKind::AsymmetricOpen,
+        }
+    }
+
+    pub(crate) const fn outputs_buffer(&self) -> bool {
+        match self {
+            #[cfg(feature = "compression")]
+            Self::Compress(_) | Self::Decompress(_) => true,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => false,
+            #[cfg(feature = "crypto")]
+            Self::Hash(_) => false,
+            #[cfg(feature = "crypto")]
+            Self::Mac(_)
+            | Self::Sign(_)
+            | Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::AsymmetricSeal { .. }
+            | Self::AsymmetricOpen { .. } => true,
+        }
+    }
 }
 
 /// Plaintext input to a graph TLS 1.3 encryption stage.
@@ -1239,6 +1362,8 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
             Self::TlsEncrypt { .. } => SyscallOpKind::AeadEncrypt,
             #[cfg(feature = "crypto")]
             Self::TlsDecrypt { .. } => SyscallOpKind::AeadDecrypt,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform { op, .. } => op.kind(),
         }
     }
 
@@ -1252,6 +1377,8 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
             | Self::SendAccepted { .. } => [None, None],
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt { .. } | Self::TlsDecrypt { .. } => [None, None],
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform { .. } => [None, None],
             Self::Syscall(op) => op.registrations(),
             Self::ReadSeekable { file, .. } | Self::WriteSeekable { file, .. } => {
                 [Some(file.id()), None]
@@ -1833,6 +1960,256 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             &edges,
             after,
         ))
+    }
+
+    /// Compresses bytes from an upstream intermediate buffer `data`
+    /// (`BufferPort`) into an intermediate buffer for downstream stages
+    /// (`compression` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `config` has an invalid level or
+    /// [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "compression")]
+    pub fn compress(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        config: crate::compression::CompressionConfig,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        config.validate()?;
+        self.push_handoff(
+            NodeOp::CpuTransform {
+                kind: TransformKind::Compress,
+                ownership: Ownership::Intermediate,
+            },
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Compress(config) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Decompresses bytes from an upstream intermediate buffer `data`
+    /// (`BufferPort`) with bomb limits into an intermediate buffer for
+    /// downstream stages (`compression` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `config` fails validation or
+    /// [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "compression")]
+    pub fn decompress(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        config: crate::compression::DecompressionConfig,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        config.validate()?;
+        self.push_handoff(
+            NodeOp::CpuTransform {
+                kind: TransformKind::Decompress,
+                ownership: Ownership::Intermediate,
+            },
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Decompress(config) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Computes a non-cryptographic checksum over an upstream intermediate
+    /// buffer `data`, emitting [`Done::HandoffChecksum`](crate::op::Done::HandoffChecksum)
+    /// (`checksum` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "checksum")]
+    pub fn checksum(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        algorithm: crate::checksum::ChecksumAlgorithm,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_handoff(
+            NodeOp::CpuTransform { kind: TransformKind::Checksum, ownership: Ownership::Observed },
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Checksum(algorithm) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Computes a cryptographic hash digest over an upstream intermediate buffer
+    /// `data`, emitting [`Done::HandoffDigest`](crate::op::Done::HandoffDigest)
+    /// (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if XOF output length exceeds `64`
+    /// or `0`, or [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn hash(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        algorithm: crate::crypto::HashAlgorithm,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        algorithm.validate_digest()?;
+        self.push_handoff(
+            NodeOp::CpuTransform { kind: TransformKind::Hash, ownership: Ownership::Observed },
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Hash(algorithm) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Computes a cryptographic MAC tag over `data` into a downstream
+    /// intermediate buffer (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn mac_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        key: alloc::sync::Arc<crate::crypto::MacKey>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::Mac),
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Mac(key) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Signs `data` with `key` into a downstream intermediate buffer
+    /// (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn sign_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        key: alloc::sync::Arc<crate::crypto::SigningKey>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::Sign),
+            GraphOp::Transform { source: data.index, op: HandoffTransform::Sign(key) },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Encrypts `data` with `key`, `nonce`, and `aad` into a downstream
+    /// intermediate buffer (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `nonce.len() != key.algorithm().nonce_len()`
+    /// or [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn aead_seal_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        nonce: crate::crypto::AeadNonce,
+        aad: crate::crypto::AeadAad,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::AeadEncrypt),
+            GraphOp::Transform {
+                source: data.index,
+                op: HandoffTransform::AeadSeal { key, nonce, aad },
+            },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Decrypts and authenticates `data` with `key`, `nonce`, and `aad` into a
+    /// downstream intermediate buffer (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `nonce.len() != key.algorithm().nonce_len()`
+    /// or [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn aead_open_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        nonce: crate::crypto::AeadNonce,
+        aad: crate::crypto::AeadAad,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        (nonce.len() == key.algorithm().nonce_len()).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::AeadDecrypt),
+            GraphOp::Transform {
+                source: data.index,
+                op: HandoffTransform::AeadOpen { key, nonce, aad },
+            },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Seals `data` under `recipient` via HPKE Base mode into a downstream
+    /// intermediate buffer (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn asymmetric_seal_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        recipient: alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        info: crate::crypto::HpkeInfo,
+        aad: crate::crypto::AeadAad,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::AsymmetricSeal),
+            GraphOp::Transform {
+                source: data.index,
+                op: HandoffTransform::AsymmetricSeal { recipient, info, aad },
+            },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Opens HPKE-sealed `data` using `recipient` into a downstream
+    /// intermediate buffer (`BufferPort`) (`crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if the graph is full.
+    #[cfg(feature = "crypto")]
+    pub fn asymmetric_open_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        recipient: alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        info: crate::crypto::HpkeInfo,
+        aad: crate::crypto::AeadAad,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::AsymmetricOpen),
+            GraphOp::Transform {
+                source: data.index,
+                op: HandoffTransform::AsymmetricOpen { recipient, info, aad },
+            },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
     }
 }
 

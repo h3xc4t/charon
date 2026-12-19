@@ -338,9 +338,18 @@ enum Work {
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
     MemCopy(cpu::MemCopy),
-    /// Audited software AEAD or SHA-2 work on engine-owned buffers.
+    /// Audited pure-Rust compression or decompression work on engine-owned buffers.
+    #[cfg(feature = "compression")]
+    Compression(cpu::CompressionRequest),
+    /// Non-cryptographic checksum work on an engine-owned buffer.
+    #[cfg(feature = "checksum")]
+    Checksum(cpu::ChecksumRequest),
+    /// Audited software crypto work on engine-owned buffers.
     #[cfg(feature = "crypto")]
     Crypto(cpu::CpuCrypto),
+    /// Graph handoff transform chain on engine-owned buffers.
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    Transform(cpu::CpuTransform),
     /// `mprotect(2)` and, by default, `MADV_POPULATE_WRITE` on Linux, or
     /// `VirtualAlloc`: they touch only the reservation's granules, which
     /// are changing, so nothing else refers to them; populating maps a
@@ -708,8 +717,14 @@ impl Work {
                 unsafe { sys::os::discard(buf) }
             }
             Self::MemCopy(copy) => Ok(copy.run()),
+            #[cfg(feature = "compression")]
+            Self::Compression(_) => Ok(0),
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => Ok(0),
             #[cfg(feature = "crypto")]
             Self::Crypto(_) => Ok(0),
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform(_) => Ok(0),
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
@@ -938,6 +953,12 @@ impl Work {
             Self::CopyFileRange { .. } => return Err(invalid()),
             #[cfg(feature = "crypto")]
             Self::Crypto(_) => return Err(invalid()),
+            #[cfg(feature = "compression")]
+            Self::Compression(_) => return Err(invalid()),
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => return Err(invalid()),
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform(_) => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             #[cfg(windows)]
@@ -1151,6 +1172,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::DeviceIoControl { .. } => return None,
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return None,
+        #[cfg(feature = "compression")]
+        Request::Compression(_) => return None,
+        #[cfg(feature = "checksum")]
+        Request::Checksum(_) => return None,
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        Request::Transform(_) => return None,
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         Request::TlsSend { .. } | Request::TlsRecv { .. } => return None,
         Request::Read { .. }
@@ -1888,8 +1915,38 @@ fn run_worker_job(cookie: CompletionCookie, work: &Work, local: &sys::os::Local)
         };
     }
 
+    #[cfg(feature = "compression")]
+    if let Work::Compression(job) = work {
+        return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
+    #[cfg(feature = "checksum")]
+    if let Work::Checksum(job) = work {
+        return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
     #[cfg(feature = "crypto")]
     if let Work::Crypto(job) = work {
+        return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    if let Work::Transform(job) = work {
         return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
             Ok(event) => event,
             Err(_) => Event {
@@ -1943,12 +2000,7 @@ impl Driver for Pool {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        let crypto_ok = cfg!(feature = "crypto")
-            || !matches!(
-                kind,
-                SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
-            );
-        if !crypto_ok {
+        if !cpu::supports_feature(kind) {
             return false;
         }
         (coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
@@ -2093,6 +2145,10 @@ impl Driver for Pool {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            #[cfg(feature = "compression")]
+            Request::Compression(comp) => return self.enqueue(cookie, Work::Compression(comp)),
+            #[cfg(feature = "checksum")]
+            Request::Checksum(csum) => return self.enqueue(cookie, Work::Checksum(csum)),
             #[cfg(feature = "crypto")]
             Request::Crypto(crypto) => {
                 let job = match crypto.into_owned() {
@@ -2100,6 +2156,10 @@ impl Driver for Pool {
                     Err(err) => return Start::Rejected(err),
                 };
                 return self.enqueue(cookie, Work::Crypto(job));
+            }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(job) => {
+                return self.enqueue(cookie, Work::Transform(job.into_owned()));
             }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
@@ -2272,6 +2332,12 @@ impl Driver for Pool {
             Request::Fallocate { .. } => return Start::Declined,
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Start::Declined,
+            #[cfg(feature = "compression")]
+            Request::Compression(_) => return Start::Declined,
+            #[cfg(feature = "checksum")]
+            Request::Checksum(_) => return Start::Declined,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Request::Transform(_) => return Start::Declined,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             Request::Splice { .. }

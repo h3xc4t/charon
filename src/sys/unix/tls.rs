@@ -516,6 +516,11 @@ pub(crate) fn enable_ktls(
             info.iv.zeroize();
             rc
         }
+        AeadAlgorithm::XChaCha20Poly1305
+        | AeadAlgorithm::Aes128GcmSiv
+        | AeadAlgorithm::Aes256GcmSiv => {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
     };
     if rc != 0 {
         let errno = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::INVAL);
@@ -539,6 +544,11 @@ pub(crate) fn enable_ktls(
     let cipher_algorithm = match key.algorithm() {
         AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => abi::CRYPTO_AES_NIST_GCM_16,
         AeadAlgorithm::ChaCha20Poly1305 => abi::CRYPTO_CHACHA20_POLY1305,
+        AeadAlgorithm::XChaCha20Poly1305
+        | AeadAlgorithm::Aes128GcmSiv
+        | AeadAlgorithm::Aes256GcmSiv => {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
     };
     let key_bytes = key.key_bytes();
     let iv = key.iv();

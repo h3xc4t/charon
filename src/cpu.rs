@@ -27,6 +27,21 @@ use crate::sys::RawBuf;
 /// (AGENTS §15).
 pub(crate) const INLINE_COPY_MAX: u32 = 4 * 1024;
 
+/// Largest compression payload (bytes) run `Inline` during `submit`; larger
+/// inputs offload to `CpuBound` (`rayon` feature) or `BlockingPool`.
+#[cfg(feature = "compression")]
+pub(crate) const INLINE_COMPRESS_MAX: u32 = 2 * 1024;
+
+/// Largest decompression input payload (bytes) run `Inline` during `submit`;
+/// larger inputs offload to `CpuBound` or `BlockingPool`.
+#[cfg(feature = "compression")]
+pub(crate) const INLINE_DECOMPRESS_MAX: u32 = 4 * 1024;
+
+/// Largest non-cryptographic checksum payload (bytes) run `Inline` during
+/// `submit`; larger inputs offload to `CpuBound` or `BlockingPool`.
+#[cfg(feature = "checksum")]
+pub(crate) const INLINE_CHECKSUM_MAX: u32 = 16 * 1024;
+
 /// Largest AEAD / TLS record payload (bytes) run `Inline` during `submit`;
 /// larger ones go to `CpuBound` (`rayon` feature) or `BlockingPool`. Measured
 /// on Linux `x86_64` release builds (`measure_crypto_dispatch_thresholds` in
@@ -35,11 +50,114 @@ pub(crate) const INLINE_COPY_MAX: u32 = 4 * 1024;
 #[cfg(feature = "crypto")]
 pub(crate) const INLINE_AEAD_MAX: u32 = 4 * 1024;
 
-/// Largest SHA-2 hash payload (bytes) run `Inline` during `submit`; larger
-/// ones go to `CpuBound` (`rayon` feature) or `BlockingPool`. Software SHA-256
-/// crosses over above 1 KiB (2.2x–5.0x speedup on `CpuBound` at 2–64 KiB).
+/// Largest cryptographic hash payload (bytes) run `Inline` during `submit`;
+/// larger ones go to `CpuBound` (`rayon` feature) or `BlockingPool`. Software
+/// SHA-256 crosses over above 1 KiB (2.2x–5.0x speedup on `CpuBound` at
+/// 2–64 KiB).
 #[cfg(feature = "crypto")]
 pub(crate) const INLINE_HASH_MAX: u32 = 1024;
+
+/// Largest MAC message payload (bytes) run `Inline` during `submit`; larger
+/// inputs offload to `CpuBound` or `BlockingPool`.
+#[cfg(feature = "crypto")]
+pub(crate) const INLINE_MAC_MAX: u32 = 1024;
+
+/// Largest KDF derived output length (bytes) run `Inline` during `submit`;
+/// larger outputs offload to `CpuBound` or `BlockingPool`.
+#[cfg(feature = "crypto")]
+pub(crate) const INLINE_KDF_MAX: u32 = 1024;
+
+/// Returns whether the crate was built with the Cargo feature required to
+/// execute `kind`.
+pub(crate) const fn supports_feature(kind: crate::op::SyscallOpKind) -> bool {
+    use crate::op::SyscallOpKind as K;
+    match kind {
+        K::Compress | K::Decompress => cfg!(feature = "compression"),
+        K::Checksum => cfg!(feature = "checksum"),
+        K::AeadEncrypt
+        | K::AeadDecrypt
+        | K::Hash
+        | K::Mac
+        | K::Kdf
+        | K::Sign
+        | K::Verify
+        | K::KeyExchange
+        | K::AsymmetricSeal
+        | K::AsymmetricOpen => cfg!(feature = "crypto"),
+        K::Read
+        | K::Write
+        | K::ReadDirect
+        | K::WriteDirect
+        | K::Readv
+        | K::Writev
+        | K::ReadvDirect
+        | K::WritevDirect
+        | K::Recv
+        | K::Send
+        | K::SendMsg
+        | K::RecvMsg
+        | K::SendZeroCopy
+        | K::SendMsgZeroCopy
+        | K::RecvZeroCopy
+        | K::SendHandles
+        | K::RecvHandles
+        | K::RecvMultishot
+        | K::ReadMultishot
+        | K::Socket
+        | K::Accept
+        | K::AcceptMultishot
+        | K::Connect
+        | K::Bind
+        | K::Listen
+        | K::Shutdown
+        | K::PipeConnect
+        | K::PipeDisconnect
+        | K::LockFile
+        | K::UnlockFile
+        | K::SerialControl
+        | K::I2cControl
+        | K::WatchVnode
+        | K::OpenAt
+        | K::Close
+        | K::Statx
+        | K::MkdirAt
+        | K::UnlinkAt
+        | K::RenameAt
+        | K::Truncate
+        | K::SymlinkAt
+        | K::LinkAt
+        | K::FileAdvise
+        | K::SyncFileRange
+        | K::GetXattr
+        | K::SetXattr
+        | K::FGetXattr
+        | K::FSetXattr
+        | K::FsSync
+        | K::Fallocate
+        | K::Splice
+        | K::Tee
+        | K::CopyFileRange
+        | K::Transfer
+        | K::MemCopy
+        | K::MemAdvise
+        | K::VmCommit
+        | K::VmDecommit
+        | K::MemMap
+        | K::MemUnmap
+        | K::Timeout
+        | K::LinkTimeout
+        | K::SignalWait
+        | K::Pipe
+        | K::WaitChild
+        | K::FutexWait
+        | K::FutexWake
+        | K::ResolveDns
+        | K::RawFcntl
+        | K::RawIoctl
+        | K::RawUringCmd
+        | K::SetOption => true,
+    }
+}
 
 /// A copy of `len` bytes from one buffer into another, checked: only
 /// [`MemCopy::new`] makes one, and `split` divides one into pieces, each a
@@ -134,6 +252,123 @@ const fn halves(len: u32) -> (u32, u32) {
     (low, len.abs_diff(low))
 }
 
+/// Validates CPU read access for `src` and exclusive CPU write access for `dst`.
+#[cfg(any(feature = "compression", feature = "crypto"))]
+fn check_src_dst<S: KernelSource>(
+    src: &IoBuf<S, Unsubmitted>,
+    dst: &IoBuf<S, Unsubmitted>,
+) -> Result<(RawBuf, RawBuf), Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let loads = matches!(src.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+    let stores = matches!(dst.cpu_view(), CpuView::ReadWrite);
+    (loads && stores).ok_or_else(invalid)?;
+    let (src_ptr, _, src_len) = src.raw_parts();
+    let (dst_ptr, dst_cap, _) = dst.raw_parts();
+    Ok((RawBuf::new(src_ptr, src_len), RawBuf::new(dst_ptr, dst_cap)))
+}
+
+/// Checked compression or decompression request on engine-owned buffers.
+#[cfg(feature = "compression")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CompressionRequest {
+    Compress { config: crate::compression::CompressionConfig, src: RawBuf, dst: RawBuf },
+    Decompress { config: crate::compression::DecompressionConfig, src: RawBuf, dst: RawBuf },
+}
+
+// SAFETY: `CompressionRequest` holds `RawBuf` slices of in-flight buffers owned
+// by the engine until its terminal event is taken (`KernelSource` permits cross-thread access).
+#[cfg(feature = "compression")]
+unsafe impl Send for CompressionRequest {}
+
+#[cfg(feature = "compression")]
+impl CompressionRequest {
+    pub(crate) fn compress<S: KernelSource>(
+        config: crate::compression::CompressionConfig,
+        src: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        let (src, dst) = check_src_dst(src, dst)?;
+        Ok(Self::Compress { config, src, dst })
+    }
+
+    pub(crate) fn decompress<S: KernelSource>(
+        config: crate::compression::DecompressionConfig,
+        src: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        let (src, dst) = check_src_dst(src, dst)?;
+        Ok(Self::Decompress { config, src, dst })
+    }
+
+    pub(crate) const fn fits_inline(self) -> bool {
+        match self {
+            Self::Compress { src, .. } => src.len <= INLINE_COMPRESS_MAX,
+            Self::Decompress { src, .. } => src.len <= INLINE_DECOMPRESS_MAX,
+        }
+    }
+
+    pub(crate) const fn kind(self) -> crate::op::SyscallOpKind {
+        match self {
+            Self::Compress { .. } => crate::op::SyscallOpKind::Compress,
+            Self::Decompress { .. } => crate::op::SyscallOpKind::Decompress,
+        }
+    }
+
+    pub(crate) fn run(self, cookie: crate::cookie::CompletionCookie) -> crate::sys::Event {
+        let res = match self {
+            // SAFETY: constructors validated CPU views and engine holds both buffers.
+            Self::Compress { config, src, dst } => unsafe { run_compress(config, src, dst) },
+            // SAFETY: constructors validated CPU views and engine holds both buffers.
+            Self::Decompress { config, src, dst } => unsafe { run_decompress(config, src, dst) },
+        };
+        crate::sys::Event::new(cookie, res)
+    }
+}
+
+/// Checked non-cryptographic checksum request on an engine-owned buffer.
+#[cfg(feature = "checksum")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChecksumRequest {
+    algorithm: crate::checksum::ChecksumAlgorithm,
+    buf: RawBuf,
+}
+
+// SAFETY: `ChecksumRequest` names a readable slice held by the engine until completion.
+#[cfg(feature = "checksum")]
+unsafe impl Send for ChecksumRequest {}
+
+#[cfg(feature = "checksum")]
+impl ChecksumRequest {
+    pub(crate) fn new<S: KernelSource>(
+        algorithm: crate::checksum::ChecksumAlgorithm,
+        buf: &IoBuf<S, Unsubmitted>,
+    ) -> Result<Self, Error> {
+        let loads = matches!(buf.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+        loads.ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let (ptr, _, len) = buf.raw_parts();
+        Ok(Self { algorithm, buf: RawBuf::new(ptr, len) })
+    }
+
+    pub(crate) const fn fits_inline(self) -> bool {
+        self.buf.len <= INLINE_CHECKSUM_MAX
+    }
+
+    pub(crate) const fn kind(self) -> crate::op::SyscallOpKind {
+        let _ = self;
+        crate::op::SyscallOpKind::Checksum
+    }
+
+    pub(crate) fn run(self, cookie: crate::cookie::CompletionCookie) -> crate::sys::Event {
+        // SAFETY: `new` validated CPU read access for `self.buf` held by the engine.
+        let checksum = unsafe { run_checksum(self.algorithm, self.buf) };
+        let mut event = crate::sys::Event::new(cookie, Ok(self.buf.len));
+        event.checksum = Some(checksum);
+        event
+    }
+}
+
 /// Checked crypto request borrowing the operation's `Arc` key/cipher and AAD
 /// for `submit`, convertible into a `'static` [`CpuCrypto`] job when offloaded
 /// to `CpuBound` or `BlockingPool`.
@@ -142,14 +377,14 @@ const fn halves(len: u32) -> (u32, u32) {
 pub(crate) enum CryptoRequest<'a> {
     AeadSeal {
         key: &'a alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: &'a [u8],
         src: RawBuf,
         dst: RawBuf,
     },
     AeadOpen {
         key: &'a alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: &'a [u8],
         src: RawBuf,
         dst: RawBuf,
@@ -157,6 +392,45 @@ pub(crate) enum CryptoRequest<'a> {
     Hash {
         algorithm: crate::crypto::HashAlgorithm,
         buf: RawBuf,
+    },
+    Mac {
+        key: &'a alloc::sync::Arc<crate::crypto::MacKey>,
+        buf: RawBuf,
+        dst: RawBuf,
+    },
+    Kdf {
+        key: &'a alloc::sync::Arc<crate::crypto::KdfKey>,
+        params: &'a crate::crypto::KdfParams,
+        dst: RawBuf,
+    },
+    Sign {
+        key: &'a alloc::sync::Arc<crate::crypto::SigningKey>,
+        src: RawBuf,
+        dst: RawBuf,
+    },
+    Verify {
+        key: &'a alloc::sync::Arc<crate::crypto::VerifyingKey>,
+        message: RawBuf,
+        signature: RawBuf,
+    },
+    KeyExchange {
+        secret: &'a alloc::sync::Arc<crate::crypto::KeyExchangeSecret>,
+        peer: RawBuf,
+        dst: RawBuf,
+    },
+    AsymmetricSeal {
+        recipient: &'a alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        info: &'a [u8],
+        aad: &'a [u8],
+        src: RawBuf,
+        dst: RawBuf,
+    },
+    AsymmetricOpen {
+        recipient: &'a alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        info: &'a [u8],
+        aad: &'a [u8],
+        src: RawBuf,
+        dst: RawBuf,
     },
     TlsSealRecord {
         cipher: &'a alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
@@ -177,14 +451,14 @@ pub(crate) enum CryptoRequest<'a> {
 pub(crate) enum CpuCrypto {
     AeadSeal {
         key: alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: crate::crypto::AeadAad,
         src: RawBuf,
         dst: RawBuf,
     },
     AeadOpen {
         key: alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: crate::crypto::AeadAad,
         src: RawBuf,
         dst: RawBuf,
@@ -192,6 +466,45 @@ pub(crate) enum CpuCrypto {
     Hash {
         algorithm: crate::crypto::HashAlgorithm,
         buf: RawBuf,
+    },
+    Mac {
+        key: alloc::sync::Arc<crate::crypto::MacKey>,
+        buf: RawBuf,
+        dst: RawBuf,
+    },
+    Kdf {
+        key: alloc::sync::Arc<crate::crypto::KdfKey>,
+        params: crate::crypto::KdfParams,
+        dst: RawBuf,
+    },
+    Sign {
+        key: alloc::sync::Arc<crate::crypto::SigningKey>,
+        src: RawBuf,
+        dst: RawBuf,
+    },
+    Verify {
+        key: alloc::sync::Arc<crate::crypto::VerifyingKey>,
+        message: RawBuf,
+        signature: RawBuf,
+    },
+    KeyExchange {
+        secret: alloc::sync::Arc<crate::crypto::KeyExchangeSecret>,
+        peer: RawBuf,
+        dst: RawBuf,
+    },
+    AsymmetricSeal {
+        recipient: alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        info: crate::crypto::HpkeInfo,
+        aad: crate::crypto::AeadAad,
+        src: RawBuf,
+        dst: RawBuf,
+    },
+    AsymmetricOpen {
+        recipient: alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        info: crate::crypto::HpkeInfo,
+        aad: crate::crypto::AeadAad,
+        src: RawBuf,
+        dst: RawBuf,
     },
     TlsSealRecord {
         cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
@@ -208,7 +521,7 @@ pub(crate) enum CpuCrypto {
 
 // SAFETY: `CpuCrypto` names raw slices of in-flight buffers owned by the engine
 // until its terminal event is taken (`KernelSource` permits cross-thread access),
-// alongside `Send + Sync` `Arc<AeadKey>` / `Arc<TlsRecordCipher>`.
+// alongside `Send + Sync` `Arc<...>` key handles.
 #[cfg(feature = "crypto")]
 unsafe impl Send for CpuCrypto {}
 
@@ -217,17 +530,16 @@ impl CryptoRequest<'_> {
     /// Validates `src` and `dst` CPU views and lengths for `AeadSeal`.
     pub(crate) fn aead_seal<'a, S: KernelSource>(
         key: &'a alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: &'a [u8],
         src: &IoBuf<S, Unsubmitted>,
         dst: &IoBuf<S, Unsubmitted>,
     ) -> Result<CryptoRequest<'a>, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        let loads = matches!(src.cpu_view(), CpuView::Read | CpuView::ReadWrite);
-        let stores = matches!(dst.cpu_view(), CpuView::ReadWrite);
-        (loads && stores).ok_or_else(invalid)?;
-        let (src_ptr, _, src_len) = src.raw_parts();
-        let (dst_ptr, dst_cap, _) = dst.raw_parts();
+        (nonce.len() == key.algorithm().nonce_len()).ok_or_else(invalid)?;
+        let (src_raw, dst_raw) = check_src_dst(src, dst)?;
+        let src_len = usize_from(src_raw.len);
+        let dst_cap = usize_from(dst_raw.len);
         (src_len <= crate::crypto::AEAD_MAX_PLAINTEXT_LEN).ok_or_else(invalid)?;
         let needed = src_len.checked_add(crate::crypto::AEAD_TAG_LEN).ok_or_else(invalid)?;
         (dst_cap >= needed).ok_or_else(invalid)?;
@@ -235,25 +547,26 @@ impl CryptoRequest<'_> {
             key,
             nonce,
             aad,
-            src: RawBuf::new(src_ptr, src_len),
-            dst: RawBuf::new(dst_ptr, needed),
+            src: src_raw,
+            dst: dst_raw
+                .subrange(0, u32::try_from(needed).map_err(|_| invalid())?)
+                .ok_or_else(invalid)?,
         })
     }
 
     /// Validates `src` and `dst` CPU views and lengths for `AeadOpen`.
     pub(crate) fn aead_open<'a, S: KernelSource>(
         key: &'a alloc::sync::Arc<crate::crypto::AeadKey>,
-        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        nonce: crate::crypto::AeadNonce,
         aad: &'a [u8],
         src: &IoBuf<S, Unsubmitted>,
         dst: &IoBuf<S, Unsubmitted>,
     ) -> Result<CryptoRequest<'a>, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        let loads = matches!(src.cpu_view(), CpuView::Read | CpuView::ReadWrite);
-        let stores = matches!(dst.cpu_view(), CpuView::ReadWrite);
-        (loads && stores).ok_or_else(invalid)?;
-        let (src_ptr, _, src_len) = src.raw_parts();
-        let (dst_ptr, dst_cap, _) = dst.raw_parts();
+        (nonce.len() == key.algorithm().nonce_len()).ok_or_else(invalid)?;
+        let (src_raw, dst_raw) = check_src_dst(src, dst)?;
+        let src_len = usize_from(src_raw.len);
+        let dst_cap = usize_from(dst_raw.len);
         let pt_len = src_len.checked_sub(crate::crypto::AEAD_TAG_LEN).ok_or_else(invalid)?;
         (pt_len <= crate::crypto::AEAD_MAX_PLAINTEXT_LEN && dst_cap >= pt_len)
             .ok_or_else(invalid)?;
@@ -261,48 +574,179 @@ impl CryptoRequest<'_> {
             key,
             nonce,
             aad,
-            src: RawBuf::new(src_ptr, src_len),
-            dst: RawBuf::new(dst_ptr, pt_len),
+            src: src_raw,
+            dst: dst_raw
+                .subrange(0, u32::try_from(pt_len).map_err(|_| invalid())?)
+                .ok_or_else(invalid)?,
         })
     }
 
-    /// Validates `buf` CPU read view for `Hash`.
+    /// Validates `buf` CPU read view and algorithm bounds for `Hash`.
     pub(crate) fn hash<S: KernelSource>(
         algorithm: crate::crypto::HashAlgorithm,
         buf: &IoBuf<S, Unsubmitted>,
     ) -> Result<Self, Error> {
+        algorithm.validate_digest()?;
         let loads = matches!(buf.cpu_view(), CpuView::Read | CpuView::ReadWrite);
         loads.ok_or(Error::new(ErrorKind::InvalidInput))?;
         let (ptr, _, len) = buf.raw_parts();
         Ok(Self::Hash { algorithm, buf: RawBuf::new(ptr, len) })
     }
 
-    /// Payload size in bytes used to decide `Inline` vs `CpuBound`/`BlockingPool`.
-    pub(crate) const fn workload_len(self) -> u32 {
-        match self {
-            Self::AeadSeal { src, .. }
-            | Self::AeadOpen { src, .. }
-            | Self::TlsSealRecord { src, .. } => src.len,
-            Self::Hash { buf, .. } => buf.len,
-            Self::TlsOpenRecord { wire, .. } => wire.len,
-        }
+    /// Validates `buf` and `dst` for `Mac`.
+    pub(crate) fn mac<'a, S: KernelSource>(
+        key: &'a alloc::sync::Arc<crate::crypto::MacKey>,
+        buf: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (buf_raw, dst_raw) = check_src_dst(buf, dst)?;
+        let tag_len = key.algorithm().tag_len();
+        (usize_from(dst_raw.len) >= tag_len).ok_or_else(invalid)?;
+        let tag_u32 = u32::try_from(tag_len).map_err(|_| invalid())?;
+        Ok(CryptoRequest::Mac {
+            key,
+            buf: buf_raw,
+            dst: dst_raw.subrange(0, tag_u32).ok_or_else(invalid)?,
+        })
     }
 
-    /// Maximum payload size run `Inline` for this crypto operation.
-    pub(crate) const fn inline_limit(self) -> u32 {
-        match self {
-            Self::Hash { .. } => INLINE_HASH_MAX,
-            Self::AeadSeal { .. }
-            | Self::AeadOpen { .. }
-            | Self::TlsSealRecord { .. }
-            | Self::TlsOpenRecord { .. } => INLINE_AEAD_MAX,
-        }
+    /// Validates `params` and `dst` for `Kdf`.
+    pub(crate) fn kdf<'a, S: KernelSource>(
+        key: &'a alloc::sync::Arc<crate::crypto::KdfKey>,
+        params: &'a crate::crypto::KdfParams,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        params.validate_for(key.algorithm())?;
+        let stores = matches!(dst.cpu_view(), CpuView::ReadWrite);
+        stores.ok_or_else(invalid)?;
+        let (dst_ptr, dst_cap, _) = dst.raw_parts();
+        let needed = params.output_len();
+        (dst_cap >= needed).ok_or_else(invalid)?;
+        Ok(CryptoRequest::Kdf { key, params, dst: RawBuf::new(dst_ptr, needed) })
+    }
+
+    /// Validates `src` and `dst` for `Sign`.
+    pub(crate) fn sign<'a, S: KernelSource>(
+        key: &'a alloc::sync::Arc<crate::crypto::SigningKey>,
+        src: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let (src_raw, dst_raw) = check_src_dst(src, dst)?;
+        (usize_from(dst_raw.len) >= key.max_signature_len())
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        Ok(CryptoRequest::Sign { key, src: src_raw, dst: dst_raw })
+    }
+
+    /// Validates `message` and `signature` for `Verify`.
+    pub(crate) fn verify<'a, S: KernelSource>(
+        key: &'a alloc::sync::Arc<crate::crypto::VerifyingKey>,
+        message: &IoBuf<S, Unsubmitted>,
+        signature: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let msg_ok = matches!(message.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+        let sig_ok = matches!(signature.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+        (msg_ok && sig_ok).ok_or_else(invalid)?;
+        let (msg_ptr, _, msg_len) = message.raw_parts();
+        let (sig_ptr, _, sig_len) = signature.raw_parts();
+        (sig_len <= crate::crypto::SIGNATURE_MAX_LEN).ok_or_else(invalid)?;
+        Ok(CryptoRequest::Verify {
+            key,
+            message: RawBuf::new(msg_ptr, msg_len),
+            signature: RawBuf::new(sig_ptr, sig_len),
+        })
+    }
+
+    /// Validates `peer` and `dst` for `KeyExchange`.
+    pub(crate) fn key_exchange<'a, S: KernelSource>(
+        secret: &'a alloc::sync::Arc<crate::crypto::KeyExchangeSecret>,
+        peer: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (peer_raw, dst_raw) = check_src_dst(peer, dst)?;
+        let peer_len = usize_from(peer_raw.len);
+        (peer_len == secret.algorithm().peer_input_len()
+            && peer_len <= crate::crypto::KEY_EXCHANGE_MAX_INPUT_LEN)
+            .ok_or_else(invalid)?;
+        let ss_len = secret.algorithm().shared_secret_len();
+        (usize_from(dst_raw.len) >= ss_len).ok_or_else(invalid)?;
+        let ss_u32 = u32::try_from(ss_len).map_err(|_| invalid())?;
+        Ok(CryptoRequest::KeyExchange {
+            secret,
+            peer: peer_raw,
+            dst: dst_raw.subrange(0, ss_u32).ok_or_else(invalid)?,
+        })
+    }
+
+    /// Validates `src` and `dst` for `AsymmetricSeal` (HPKE).
+    pub(crate) fn asymmetric_seal<'a, S: KernelSource>(
+        recipient: &'a alloc::sync::Arc<crate::crypto::HpkePublicKey>,
+        info: &'a [u8],
+        aad: &'a [u8],
+        src: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (src_raw, dst_raw) = check_src_dst(src, dst)?;
+        let src_len = usize_from(src_raw.len);
+        (src_len <= crate::crypto::AEAD_MAX_PLAINTEXT_LEN).ok_or_else(invalid)?;
+        let needed = src_len.checked_add(recipient.suite().wire_overhead()).ok_or_else(invalid)?;
+        (usize_from(dst_raw.len) >= needed).ok_or_else(invalid)?;
+        let needed_u32 = u32::try_from(needed).map_err(|_| invalid())?;
+        Ok(CryptoRequest::AsymmetricSeal {
+            recipient,
+            info,
+            aad,
+            src: src_raw,
+            dst: dst_raw.subrange(0, needed_u32).ok_or_else(invalid)?,
+        })
+    }
+
+    /// Validates `src` and `dst` for `AsymmetricOpen` (HPKE).
+    pub(crate) fn asymmetric_open<'a, S: KernelSource>(
+        recipient: &'a alloc::sync::Arc<crate::crypto::HpkePrivateKey>,
+        info: &'a [u8],
+        aad: &'a [u8],
+        src: &IoBuf<S, Unsubmitted>,
+        dst: &IoBuf<S, Unsubmitted>,
+    ) -> Result<CryptoRequest<'a>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (src_raw, dst_raw) = check_src_dst(src, dst)?;
+        let src_len = usize_from(src_raw.len);
+        let pt_len = src_len.checked_sub(recipient.suite().wire_overhead()).ok_or_else(invalid)?;
+        (pt_len <= crate::crypto::AEAD_MAX_PLAINTEXT_LEN && usize_from(dst_raw.len) >= pt_len)
+            .ok_or_else(invalid)?;
+        let pt_u32 = u32::try_from(pt_len).map_err(|_| invalid())?;
+        Ok(CryptoRequest::AsymmetricOpen {
+            recipient,
+            info,
+            aad,
+            src: src_raw,
+            dst: dst_raw.subrange(0, pt_u32).ok_or_else(invalid)?,
+        })
     }
 
     /// Whether this operation stays on `Inline` (`true`) or offloads to
-    /// `CpuBound` / `BlockingPool` (`false`).
+    /// `CpuBound` / `BlockingPool` (`false`). Heavy asymmetric operations always
+    /// offload.
     pub(crate) const fn fits_inline(self) -> bool {
-        self.workload_len() <= self.inline_limit()
+        match self {
+            Self::AeadSeal { src, .. }
+            | Self::AeadOpen { src, .. }
+            | Self::TlsSealRecord { src, .. } => src.len <= INLINE_AEAD_MAX,
+            Self::TlsOpenRecord { wire, .. } => wire.len <= INLINE_AEAD_MAX,
+            Self::Hash { buf, .. } => buf.len <= INLINE_HASH_MAX,
+            Self::Mac { buf, .. } => buf.len <= INLINE_MAC_MAX,
+            Self::Kdf { dst, .. } => dst.len <= INLINE_KDF_MAX,
+            Self::Sign { .. }
+            | Self::Verify { .. }
+            | Self::KeyExchange { .. }
+            | Self::AsymmetricSeal { .. }
+            | Self::AsymmetricOpen { .. } => false,
+        }
     }
 
     /// Operation kind for backend routing.
@@ -315,6 +759,13 @@ impl CryptoRequest<'_> {
                 crate::op::SyscallOpKind::AeadDecrypt
             }
             Self::Hash { .. } => crate::op::SyscallOpKind::Hash,
+            Self::Mac { .. } => crate::op::SyscallOpKind::Mac,
+            Self::Kdf { .. } => crate::op::SyscallOpKind::Kdf,
+            Self::Sign { .. } => crate::op::SyscallOpKind::Sign,
+            Self::Verify { .. } => crate::op::SyscallOpKind::Verify,
+            Self::KeyExchange { .. } => crate::op::SyscallOpKind::KeyExchange,
+            Self::AsymmetricSeal { .. } => crate::op::SyscallOpKind::AsymmetricSeal,
+            Self::AsymmetricOpen { .. } => crate::op::SyscallOpKind::AsymmetricOpen,
         }
     }
 
@@ -324,13 +775,13 @@ impl CryptoRequest<'_> {
             Self::AeadSeal { key, nonce, aad, src, dst } => {
                 // SAFETY: `aead_seal` validated CPU read access for `src`,
                 // exclusive CPU write access for `dst`, and distinct engine-owned buffers.
-                let res = unsafe { run_aead_seal(key, &nonce, aad, src, dst) };
+                let res = unsafe { run_aead_seal(key, nonce.as_bytes(), aad, src, dst) };
                 crate::sys::Event::new(cookie, res)
             }
             Self::AeadOpen { key, nonce, aad, src, dst } => {
                 // SAFETY: `aead_open` validated CPU read access for `src`,
                 // exclusive CPU write access for `dst`, and distinct engine-owned buffers.
-                let res = unsafe { run_aead_open(key, &nonce, aad, src, dst) };
+                let res = unsafe { run_aead_open(key, nonce.as_bytes(), aad, src, dst) };
                 crate::sys::Event::new(cookie, res)
             }
             Self::Hash { algorithm, buf } => {
@@ -339,6 +790,41 @@ impl CryptoRequest<'_> {
                 let mut event = crate::sys::Event::new(cookie, Ok(buf.len));
                 event.digest = Some(digest);
                 event
+            }
+            Self::Mac { key, buf, dst } => {
+                // SAFETY: `mac` validated readable `buf` and exclusive writable `dst`.
+                let res = unsafe { run_mac(key, buf, dst) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::Kdf { key, params, dst } => {
+                // SAFETY: `kdf` validated exclusive writable `dst`.
+                let res = unsafe { run_kdf(key, params, dst) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::Sign { key, src, dst } => {
+                // SAFETY: `sign` validated readable `src` and exclusive writable `dst`.
+                let res = unsafe { run_sign(key, src, dst) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::Verify { key, message, signature } => {
+                // SAFETY: `verify` validated readable `message` and `signature`.
+                let res = unsafe { run_verify(key, message, signature) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::KeyExchange { secret, peer, dst } => {
+                // SAFETY: `key_exchange` validated readable `peer` and exclusive writable `dst`.
+                let res = unsafe { run_key_exchange(secret, peer, dst) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::AsymmetricSeal { recipient, info, aad, src, dst } => {
+                // SAFETY: `asymmetric_seal` validated readable `src` and exclusive writable `dst`.
+                let res = unsafe { run_hpke_seal(recipient, info, aad, src, dst) };
+                crate::sys::Event::new(cookie, res)
+            }
+            Self::AsymmetricOpen { recipient, info, aad, src, dst } => {
+                // SAFETY: `asymmetric_open` validated readable `src` and exclusive writable `dst`.
+                let res = unsafe { run_hpke_open(recipient, info, aad, src, dst) };
+                crate::sys::Event::new(cookie, res)
             }
             Self::TlsSealRecord { cipher, content_type, src, dst } => {
                 // SAFETY: engine validated readable `src` and exclusive writable handoff `dst`.
@@ -359,7 +845,7 @@ impl CryptoRequest<'_> {
         }
     }
 
-    /// Clones `Arc` handles and copies inline AAD into a `'static` [`CpuCrypto`].
+    /// Clones `Arc` handles and copies inline AAD/info/params into a `'static` [`CpuCrypto`].
     pub(crate) fn into_owned(self) -> Result<CpuCrypto, Error> {
         Ok(match self {
             Self::AeadSeal { key, nonce, aad, src, dst } => CpuCrypto::AeadSeal {
@@ -377,6 +863,35 @@ impl CryptoRequest<'_> {
                 dst,
             },
             Self::Hash { algorithm, buf } => CpuCrypto::Hash { algorithm, buf },
+            Self::Mac { key, buf, dst } => {
+                CpuCrypto::Mac { key: alloc::sync::Arc::clone(key), buf, dst }
+            }
+            Self::Kdf { key, params, dst } => {
+                CpuCrypto::Kdf { key: alloc::sync::Arc::clone(key), params: params.clone(), dst }
+            }
+            Self::Sign { key, src, dst } => {
+                CpuCrypto::Sign { key: alloc::sync::Arc::clone(key), src, dst }
+            }
+            Self::Verify { key, message, signature } => {
+                CpuCrypto::Verify { key: alloc::sync::Arc::clone(key), message, signature }
+            }
+            Self::KeyExchange { secret, peer, dst } => {
+                CpuCrypto::KeyExchange { secret: alloc::sync::Arc::clone(secret), peer, dst }
+            }
+            Self::AsymmetricSeal { recipient, info, aad, src, dst } => CpuCrypto::AsymmetricSeal {
+                recipient: alloc::sync::Arc::clone(recipient),
+                info: crate::crypto::HpkeInfo::from_slice(info)?,
+                aad: crate::crypto::AeadAad::from_slice(aad)?,
+                src,
+                dst,
+            },
+            Self::AsymmetricOpen { recipient, info, aad, src, dst } => CpuCrypto::AsymmetricOpen {
+                recipient: alloc::sync::Arc::clone(recipient),
+                info: crate::crypto::HpkeInfo::from_slice(info)?,
+                aad: crate::crypto::AeadAad::from_slice(aad)?,
+                src,
+                dst,
+            },
             Self::TlsSealRecord { cipher, content_type, src, dst } => CpuCrypto::TlsSealRecord {
                 cipher: alloc::sync::Arc::clone(cipher),
                 content_type,
@@ -412,6 +927,33 @@ impl CpuCrypto {
             Self::Hash { algorithm, buf } => {
                 CryptoRequest::Hash { algorithm: *algorithm, buf: *buf }
             }
+            Self::Mac { key, buf, dst } => CryptoRequest::Mac { key, buf: *buf, dst: *dst },
+            Self::Kdf { key, params, dst } => CryptoRequest::Kdf { key, params, dst: *dst },
+            Self::Sign { key, src, dst } => CryptoRequest::Sign { key, src: *src, dst: *dst },
+            Self::Verify { key, message, signature } => {
+                CryptoRequest::Verify { key, message: *message, signature: *signature }
+            }
+            Self::KeyExchange { secret, peer, dst } => {
+                CryptoRequest::KeyExchange { secret, peer: *peer, dst: *dst }
+            }
+            Self::AsymmetricSeal { recipient, info, aad, src, dst } => {
+                CryptoRequest::AsymmetricSeal {
+                    recipient,
+                    info: info.as_bytes(),
+                    aad: aad.as_bytes(),
+                    src: *src,
+                    dst: *dst,
+                }
+            }
+            Self::AsymmetricOpen { recipient, info, aad, src, dst } => {
+                CryptoRequest::AsymmetricOpen {
+                    recipient,
+                    info: info.as_bytes(),
+                    aad: aad.as_bytes(),
+                    src: *src,
+                    dst: *dst,
+                }
+            }
             Self::TlsSealRecord { cipher, content_type, src, dst } => {
                 CryptoRequest::TlsSealRecord {
                     cipher,
@@ -429,13 +971,69 @@ impl CpuCrypto {
 }
 
 /// # Safety
+/// `src` is valid for CPU reads of `src.len` initialised bytes and `dst` is
+/// exclusively writable for `dst.len` bytes.
+#[cfg(feature = "compression")]
+unsafe fn run_compress(
+    config: crate::compression::CompressionConfig,
+    src: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `src` is readable and initialised for `src.len` bytes.
+    let input = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::compression::compress_uninit(config, input, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `src` is valid for CPU reads of `src.len` initialised bytes and `dst` is
+/// exclusively writable for `dst.len` bytes.
+#[cfg(feature = "compression")]
+unsafe fn run_decompress(
+    config: crate::compression::DecompressionConfig,
+    src: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `src` is readable and initialised for `src.len` bytes.
+    let input = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::compression::decompress_uninit(config, input, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `buf` is valid for CPU reads of `buf.len` initialised bytes.
+#[cfg(feature = "checksum")]
+unsafe fn run_checksum(
+    algorithm: crate::checksum::ChecksumAlgorithm,
+    buf: RawBuf,
+) -> crate::checksum::Checksum {
+    // SAFETY: caller guarantees `buf` is readable and initialised for `buf.len` bytes.
+    let data = unsafe { core::slice::from_raw_parts(buf.ptr.as_ptr(), usize_from(buf.len)) };
+    crate::checksum::checksum(algorithm, data)
+}
+
+/// # Safety
 /// `src` is valid for CPU reads of `src.len` initialised bytes, `dst` is
 /// exclusively writable for `dst.len` (possibly uninitialised) bytes, and the
 /// two ranges are disjoint.
 #[cfg(feature = "crypto")]
 unsafe fn run_aead_seal(
     key: &crate::crypto::AeadKey,
-    nonce: &[u8; crate::crypto::AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     src: RawBuf,
     dst: RawBuf,
@@ -461,7 +1059,7 @@ unsafe fn run_aead_seal(
 #[cfg(feature = "crypto")]
 unsafe fn run_aead_open(
     key: &crate::crypto::AeadKey,
-    nonce: &[u8; crate::crypto::AEAD_NONCE_LEN],
+    nonce: &[u8],
     aad: &[u8],
     src: RawBuf,
     dst: RawBuf,
@@ -477,6 +1075,150 @@ unsafe fn run_aead_open(
         )
     };
     let written = crate::crypto::aead_open_uninit(key, nonce, aad, ct, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `buf` is valid for CPU reads of `buf.len` initialised bytes, `dst` is
+/// exclusively writable for `dst.len` bytes.
+#[cfg(feature = "crypto")]
+unsafe fn run_mac(key: &crate::crypto::MacKey, buf: RawBuf, dst: RawBuf) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `buf` is readable and initialised.
+    let data = unsafe { core::slice::from_raw_parts(buf.ptr.as_ptr(), usize_from(buf.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::mac_uninit(key, data, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `dst` is exclusively writable for `dst.len` bytes.
+#[cfg(feature = "crypto")]
+unsafe fn run_kdf(
+    key: &crate::crypto::KdfKey,
+    params: &crate::crypto::KdfParams,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::kdf_derive_uninit(key, params, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `src` is valid for CPU reads of `src.len` bytes and `dst` is exclusively
+/// writable for `dst.len` bytes.
+#[cfg(feature = "crypto")]
+unsafe fn run_sign(
+    key: &crate::crypto::SigningKey,
+    src: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `src` is readable and initialised.
+    let msg = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::sign_uninit(key, msg, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `message` and `signature` are valid for CPU reads for their lengths.
+#[cfg(feature = "crypto")]
+unsafe fn run_verify(
+    key: &crate::crypto::VerifyingKey,
+    message: RawBuf,
+    signature: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `message` is readable and initialised.
+    let msg = unsafe { core::slice::from_raw_parts(message.ptr.as_ptr(), usize_from(message.len)) };
+    // SAFETY: caller guarantees `signature` is readable and initialised.
+    let sig =
+        unsafe { core::slice::from_raw_parts(signature.ptr.as_ptr(), usize_from(signature.len)) };
+    crate::crypto::verify(key, msg, sig)?;
+    Ok(0)
+}
+
+/// # Safety
+/// `peer` is valid for CPU reads and `dst` is exclusively writable.
+#[cfg(feature = "crypto")]
+unsafe fn run_key_exchange(
+    secret: &crate::crypto::KeyExchangeSecret,
+    peer: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `peer` is readable and initialised.
+    let peer_bytes =
+        unsafe { core::slice::from_raw_parts(peer.ptr.as_ptr(), usize_from(peer.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::key_exchange_uninit(secret, peer_bytes, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `src` is valid for CPU reads and `dst` is exclusively writable.
+#[cfg(feature = "crypto")]
+unsafe fn run_hpke_seal(
+    recipient: &crate::crypto::HpkePublicKey,
+    info: &[u8],
+    aad: &[u8],
+    src: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `src` is readable and initialised.
+    let pt = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::hpke_seal_uninit(recipient, info, aad, pt, out)?;
+    u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// # Safety
+/// `src` is valid for CPU reads and `dst` is exclusively writable.
+#[cfg(feature = "crypto")]
+unsafe fn run_hpke_open(
+    recipient: &crate::crypto::HpkePrivateKey,
+    info: &[u8],
+    aad: &[u8],
+    src: RawBuf,
+    dst: RawBuf,
+) -> Result<u32, Error> {
+    // SAFETY: caller guarantees `src` is readable and initialised.
+    let sealed = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    // SAFETY: caller guarantees `dst` is exclusively writable.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::hpke_open_uninit(recipient, info, aad, sealed, out)?;
     u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
@@ -568,6 +1310,277 @@ unsafe fn run_tls_open(
     let (written, content_type) = cipher.open_record_from_scratch_uninit(scratch, out)?;
     let len = u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     Ok((len, content_type))
+}
+
+/// Borrows one or two graph handoff transforms (`GraphOp::Transform` or
+/// `PlannedOp::FusedTransform`) across engine-owned handoff buffers,
+/// convertible into `'static` [`CpuTransform`] when offloaded.
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransformRequest<'a> {
+    first: &'a crate::graph::HandoffTransform,
+    second: Option<&'a crate::graph::HandoffTransform>,
+    src: RawBuf,
+    dst: Option<RawBuf>,
+}
+
+/// Owned `'static` graph handoff transform job for `CpuBound` and `BlockingPool`.
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[derive(Debug, Clone)]
+pub(crate) struct CpuTransform {
+    first: crate::graph::HandoffTransform,
+    second: Option<crate::graph::HandoffTransform>,
+    src: RawBuf,
+    dst: Option<RawBuf>,
+}
+
+// SAFETY: `src` and `dst` are disjoint `GraphMemory::Heap` handoff buffers held
+// by the engine until completion, alongside `Send + Sync` transform parameters.
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+unsafe impl Send for CpuTransform {}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+impl<'a> TransformRequest<'a> {
+    pub(crate) const fn single(
+        op: &'a crate::graph::HandoffTransform,
+        src: RawBuf,
+        dst: Option<RawBuf>,
+    ) -> Self {
+        Self { first: op, second: None, src, dst }
+    }
+
+    pub(crate) const fn fused(
+        first: &'a crate::graph::HandoffTransform,
+        second: &'a crate::graph::HandoffTransform,
+        src: RawBuf,
+        dst: Option<RawBuf>,
+    ) -> Self {
+        Self { first, second: Some(second), src, dst }
+    }
+
+    pub(crate) const fn kind(self) -> crate::op::SyscallOpKind {
+        match self.second {
+            Some(second) => second.kind(),
+            None => self.first.kind(),
+        }
+    }
+
+    pub(crate) const fn fits_inline(self) -> bool {
+        if self.second.is_some() {
+            return false;
+        }
+        transform_fits_inline(self.first, self.src.len)
+    }
+
+    pub(crate) fn run(self, cookie: crate::cookie::CompletionCookie) -> crate::sys::Event {
+        // SAFETY: `src` and `dst` are distinct engine-owned handoff buffers
+        // readable/writable for their lengths until this completion is reaped.
+        unsafe { run_transform_chain(self.first, self.second, self.src, self.dst, cookie) }
+    }
+
+    pub(crate) fn into_owned(self) -> CpuTransform {
+        CpuTransform {
+            first: self.first.clone(),
+            second: self.second.cloned(),
+            src: self.src,
+            dst: self.dst,
+        }
+    }
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+impl CpuTransform {
+    pub(crate) fn run(&self, cookie: crate::cookie::CompletionCookie) -> crate::sys::Event {
+        let req = TransformRequest {
+            first: &self.first,
+            second: self.second.as_ref(),
+            src: self.src,
+            dst: self.dst,
+        };
+        req.run(cookie)
+    }
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+const fn transform_fits_inline(op: &crate::graph::HandoffTransform, len: u32) -> bool {
+    use crate::graph::HandoffTransform as H;
+    match op {
+        #[cfg(feature = "compression")]
+        H::Compress(_) => len <= INLINE_COMPRESS_MAX,
+        #[cfg(feature = "compression")]
+        H::Decompress(_) => len <= INLINE_DECOMPRESS_MAX,
+        #[cfg(feature = "checksum")]
+        H::Checksum(_) => len <= INLINE_CHECKSUM_MAX,
+        #[cfg(feature = "crypto")]
+        H::Hash(_) => len <= INLINE_HASH_MAX,
+        #[cfg(feature = "crypto")]
+        H::Mac(_) => len <= INLINE_MAC_MAX,
+        #[cfg(feature = "crypto")]
+        H::AeadSeal { .. } | H::AeadOpen { .. } => len <= INLINE_AEAD_MAX,
+        #[cfg(feature = "crypto")]
+        H::Sign(_) | H::AsymmetricSeal { .. } | H::AsymmetricOpen { .. } => false,
+    }
+}
+
+/// # Safety
+/// `src` is valid for CPU reads of `src.len` initialised bytes, and `dst` (if
+/// `Some`) is exclusively writable for `dst.len` bytes and disjoint from `src`.
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+unsafe fn run_transform_chain(
+    first: &crate::graph::HandoffTransform,
+    second: Option<&crate::graph::HandoffTransform>,
+    src: RawBuf,
+    dst: Option<RawBuf>,
+    cookie: crate::cookie::CompletionCookie,
+) -> crate::sys::Event {
+    // SAFETY: caller guarantees `src` is readable and initialised for `src.len` bytes.
+    let src_bytes = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
+    match second {
+        None => {
+            // SAFETY: caller guarantees `dst` (if `Some`) is exclusively writable and disjoint from `src`.
+            unsafe { exec_single_transform(first, src_bytes, dst, cookie) }
+        }
+        Some(second_op) if !second_op.outputs_buffer() => {
+            // First produces into `dst`, second observes `dst[..written]`.
+            let Some(dst_raw) = dst else {
+                return crate::sys::Event::new(cookie, Err(Error::new(ErrorKind::InvalidInput)));
+            };
+            // SAFETY: caller guarantees `dst_raw` is exclusively writable and disjoint from `src`.
+            let dst_mut = unsafe {
+                core::slice::from_raw_parts_mut(dst_raw.ptr.as_ptr(), usize_from(dst_raw.len))
+            };
+            let written = match exec_transform_to_slice(first, src_bytes, dst_mut) {
+                Ok(n) => n,
+                Err(err) => return crate::sys::Event::new(cookie, Err(err)),
+            };
+            let Some(mid) = dst_mut.get(..written) else {
+                return crate::sys::Event::new(cookie, Err(Error::new(ErrorKind::InvalidInput)));
+            };
+            // SAFETY: `mid` is initialised by `exec_transform_to_slice`.
+            let mut event = unsafe { exec_single_transform(second_op, mid, None, cookie) };
+            if event.result.is_ok()
+                && let Ok(n_u32) = u32::try_from(written)
+            {
+                event.result = Ok(n_u32);
+            }
+            event
+        }
+        Some(second_op) => {
+            // Both produce buffers: run `first` into a fallibly allocated scratch Vec,
+            // then `second` into `dst`.
+            let cap = dst.map_or(64 * 1024, |d| usize_from(d.len).max(4096));
+            let mut scratch = match crate::fallible::vec::<u8>(cap) {
+                Ok(mut v) => {
+                    v.resize(cap, 0);
+                    v
+                }
+                Err(err) => return crate::sys::Event::new(cookie, Err(err)),
+            };
+            let mid_len = match exec_transform_to_slice(first, src_bytes, &mut scratch) {
+                Ok(n) => n,
+                Err(err) => return crate::sys::Event::new(cookie, Err(err)),
+            };
+            let Some(mid) = scratch.get(..mid_len) else {
+                return crate::sys::Event::new(cookie, Err(Error::new(ErrorKind::InvalidInput)));
+            };
+            // SAFETY: `dst` (if `Some`) is exclusively writable and disjoint from `scratch`.
+            unsafe { exec_single_transform(second_op, mid, dst, cookie) }
+        }
+    }
+}
+
+/// # Safety
+/// `dst` (when `Some`) is exclusively writable for `dst.len` bytes.
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+unsafe fn exec_single_transform(
+    op: &crate::graph::HandoffTransform,
+    src_bytes: &[u8],
+    #[cfg_attr(not(any(feature = "compression", feature = "crypto")), allow(unused_variables))]
+    dst: Option<RawBuf>,
+    cookie: crate::cookie::CompletionCookie,
+) -> crate::sys::Event {
+    match op {
+        #[cfg(feature = "checksum")]
+        crate::graph::HandoffTransform::Checksum(algorithm) => {
+            let csum = crate::checksum::checksum(*algorithm, src_bytes);
+            let mut event = crate::sys::Event::new(
+                cookie,
+                Ok(u32::try_from(src_bytes.len()).unwrap_or(u32::MAX)),
+            );
+            event.checksum = Some(csum);
+            event
+        }
+        #[cfg(feature = "crypto")]
+        crate::graph::HandoffTransform::Hash(algorithm) => {
+            match crate::crypto::try_hash(*algorithm, src_bytes) {
+                Ok(digest) => {
+                    let mut event = crate::sys::Event::new(
+                        cookie,
+                        Ok(u32::try_from(src_bytes.len()).unwrap_or(u32::MAX)),
+                    );
+                    event.digest = Some(digest);
+                    event
+                }
+                Err(err) => crate::sys::Event::new(cookie, Err(err)),
+            }
+        }
+        #[cfg(any(feature = "compression", feature = "crypto"))]
+        other => {
+            let Some(dst_raw) = dst else {
+                return crate::sys::Event::new(cookie, Err(Error::new(ErrorKind::InvalidInput)));
+            };
+            // SAFETY: caller guarantees `dst_raw` is exclusively writable for `dst_raw.len` bytes.
+            let dst_mut = unsafe {
+                core::slice::from_raw_parts_mut(dst_raw.ptr.as_ptr(), usize_from(dst_raw.len))
+            };
+            let res = exec_transform_to_slice(other, src_bytes, dst_mut)
+                .and_then(|n| u32::try_from(n).map_err(|_| Error::new(ErrorKind::InvalidInput)));
+            crate::sys::Event::new(cookie, res)
+        }
+    }
+}
+
+#[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+#[cfg_attr(
+    not(any(feature = "compression", feature = "crypto")),
+    allow(unused_variables, clippy::missing_const_for_fn)
+)]
+fn exec_transform_to_slice(
+    op: &crate::graph::HandoffTransform,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<usize, Error> {
+    use crate::graph::HandoffTransform as H;
+    match op {
+        #[cfg(feature = "compression")]
+        H::Compress(config) => crate::compression::compress(*config, src, dst),
+        #[cfg(feature = "compression")]
+        H::Decompress(config) => crate::compression::decompress(*config, src, dst),
+        #[cfg(feature = "checksum")]
+        H::Checksum(_) => Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "crypto")]
+        H::Hash(_) => Err(Error::new(ErrorKind::InvalidInput)),
+        #[cfg(feature = "crypto")]
+        H::Mac(key) => crate::crypto::mac_into(key, src, dst),
+        #[cfg(feature = "crypto")]
+        H::Sign(key) => crate::crypto::sign(key, src, dst),
+        #[cfg(feature = "crypto")]
+        H::AeadSeal { key, nonce, aad } => {
+            crate::crypto::aead_seal(key, nonce.as_bytes(), aad.as_bytes(), src, dst)
+        }
+        #[cfg(feature = "crypto")]
+        H::AeadOpen { key, nonce, aad } => {
+            crate::crypto::aead_open(key, nonce.as_bytes(), aad.as_bytes(), src, dst)
+        }
+        #[cfg(feature = "crypto")]
+        H::AsymmetricSeal { recipient, info, aad } => {
+            crate::crypto::hpke_seal(recipient, info.as_bytes(), aad.as_bytes(), src, dst)
+        }
+        #[cfg(feature = "crypto")]
+        H::AsymmetricOpen { recipient, info, aad } => {
+            crate::crypto::hpke_open(recipient, info.as_bytes(), aad.as_bytes(), src, dst)
+        }
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -754,8 +1767,14 @@ mod parallel {
 
     pub(crate) trait CpuScope: core::fmt::Debug {
         fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie);
+        #[cfg(feature = "compression")]
+        fn spawn_compression(&self, job: super::CompressionRequest, cookie: CompletionCookie);
+        #[cfg(feature = "checksum")]
+        fn spawn_checksum(&self, job: super::ChecksumRequest, cookie: CompletionCookie);
         #[cfg(feature = "crypto")]
         fn spawn_crypto(&self, job: super::CpuCrypto, cookie: CompletionCookie);
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        fn spawn_transform(&self, job: super::CpuTransform, cookie: CompletionCookie);
     }
 
     impl CpuScope for CpuSpawner<'_, '_> {
@@ -764,10 +1783,28 @@ mod parallel {
             self.scope.spawn(move |_| copy_and_post(copy, cookie, done, remote));
         }
 
+        #[cfg(feature = "compression")]
+        fn spawn_compression(&self, job: super::CompressionRequest, cookie: CompletionCookie) {
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| compression_and_post(job, cookie, done, remote));
+        }
+
+        #[cfg(feature = "checksum")]
+        fn spawn_checksum(&self, job: super::ChecksumRequest, cookie: CompletionCookie) {
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| checksum_and_post(job, cookie, done, remote));
+        }
+
         #[cfg(feature = "crypto")]
         fn spawn_crypto(&self, job: super::CpuCrypto, cookie: CompletionCookie) {
             let (done, remote) = (self.done, self.remote);
             self.scope.spawn(move |_| crypto_and_post(&job, cookie, done, remote));
+        }
+
+        #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+        fn spawn_transform(&self, job: super::CpuTransform, cookie: CompletionCookie) {
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| transform_and_post(&job, cookie, done, remote));
         }
     }
 
@@ -811,12 +1848,8 @@ mod parallel {
         }
 
         fn supports(&self, kind: SyscallOpKind) -> bool {
-            let crypto_ok = cfg!(feature = "crypto")
-                || !matches!(
-                    kind,
-                    SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
-                );
-            crypto_ok && coverage::native(Backend::CpuBound, Os::CURRENT).contains(kind)
+            super::supports_feature(kind)
+                && coverage::native(Backend::CpuBound, Os::CURRENT).contains(kind)
         }
 
         fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -825,6 +1858,22 @@ mod parallel {
             {
                 self.outstanding = self.outstanding.saturating_add(1);
                 self.spawner.spawn_copy(copy, cookie);
+                return Start::Accepted;
+            }
+            #[cfg(feature = "compression")]
+            if let Request::Compression(comp) = *request
+                && !comp.fits_inline()
+            {
+                self.outstanding = self.outstanding.saturating_add(1);
+                self.spawner.spawn_compression(comp, cookie);
+                return Start::Accepted;
+            }
+            #[cfg(feature = "checksum")]
+            if let Request::Checksum(csum) = *request
+                && !csum.fits_inline()
+            {
+                self.outstanding = self.outstanding.saturating_add(1);
+                self.spawner.spawn_checksum(csum, cookie);
                 return Start::Accepted;
             }
             #[cfg(feature = "crypto")]
@@ -837,6 +1886,14 @@ mod parallel {
                 };
                 self.outstanding = self.outstanding.saturating_add(1);
                 self.spawner.spawn_crypto(job, cookie);
+                return Start::Accepted;
+            }
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            if let Request::Transform(job) = *request
+                && !job.fits_inline()
+            {
+                self.outstanding = self.outstanding.saturating_add(1);
+                self.spawner.spawn_transform(job.into_owned(), cookie);
                 return Start::Accepted;
             }
             Start::Declined
@@ -853,9 +1910,66 @@ mod parallel {
         }
     }
 
+    #[cfg(feature = "compression")]
+    fn compression_and_post(
+        job: super::CompressionRequest,
+        cookie: CompletionCookie,
+        done: &Sender<Event>,
+        remote: &RemoteShared,
+    ) {
+        let event = match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+        if done.send(event).is_ok() {
+            remote.notify();
+        }
+    }
+
+    #[cfg(feature = "checksum")]
+    fn checksum_and_post(
+        job: super::ChecksumRequest,
+        cookie: CompletionCookie,
+        done: &Sender<Event>,
+        remote: &RemoteShared,
+    ) {
+        let event = match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+        if done.send(event).is_ok() {
+            remote.notify();
+        }
+    }
+
     #[cfg(feature = "crypto")]
     fn crypto_and_post(
         job: &super::CpuCrypto,
+        cookie: CompletionCookie,
+        done: &Sender<Event>,
+        remote: &RemoteShared,
+    ) {
+        let event = match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+        if done.send(event).is_ok() {
+            remote.notify();
+        }
+    }
+
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    fn transform_and_post(
+        job: &super::CpuTransform,
         cookie: CompletionCookie,
         done: &Sender<Event>,
         remote: &RemoteShared,

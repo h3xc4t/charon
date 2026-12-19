@@ -342,12 +342,23 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // io_uring has no opcode for it, and it only takes regular files,
         // so it never waits on a peer.
         K::CopyFileRange => B::BLOCKING_POOL,
-        // A CPU copy between two buffers: small ones during `submit`,
-        // larger ones on rayon's threads, or the pool's without `rayon`,
-        // so the engine's own never stalls.
-        K::MemCopy | K::AeadEncrypt | K::AeadDecrypt | K::Hash => {
-            B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL)
-        }
+        // A CPU copy, compression, checksum or software crypto between buffers:
+        // small ones during `submit`, larger (or asymmetric) ones on rayon's
+        // threads, or the pool's without `rayon`, so the engine's own never stalls.
+        K::MemCopy
+        | K::AeadEncrypt
+        | K::AeadDecrypt
+        | K::Hash
+        | K::Compress
+        | K::Decompress
+        | K::Checksum
+        | K::Mac
+        | K::Kdf
+        | K::Sign
+        | K::Verify
+        | K::KeyExchange
+        | K::AsymmetricSeal
+        | K::AsymmetricOpen => B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL),
         // Lowered to one of these at submit, and routed as that one.
         K::Transfer => {
             let mut mask = B::empty();

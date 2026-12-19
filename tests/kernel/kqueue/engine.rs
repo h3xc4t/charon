@@ -22,6 +22,7 @@ fn unsupported_advice_returns_the_buffer_intact() {
 
 #[cfg(kqueue)]
 #[test]
+#[expect(clippy::too_many_lines, reason = "the table enumerates every kqueue-supported operation")]
 fn supported_kinds_follow_the_kqueue_configuration() {
     use SyscallOpKind as K;
 
@@ -70,6 +71,26 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::AeadDecrypt,
         #[cfg(feature = "crypto")]
         K::Hash,
+        #[cfg(feature = "compression")]
+        K::Compress,
+        #[cfg(feature = "compression")]
+        K::Decompress,
+        #[cfg(feature = "checksum")]
+        K::Checksum,
+        #[cfg(feature = "crypto")]
+        K::Mac,
+        #[cfg(feature = "crypto")]
+        K::Kdf,
+        #[cfg(feature = "crypto")]
+        K::Sign,
+        #[cfg(feature = "crypto")]
+        K::Verify,
+        #[cfg(feature = "crypto")]
+        K::KeyExchange,
+        #[cfg(feature = "crypto")]
+        K::AsymmetricSeal,
+        #[cfg(feature = "crypto")]
+        K::AsymmetricOpen,
     ];
     let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout, K::WaitChild];
     let quirks = Quirks::DNS_MAY_BLOCK | Quirks::LAZY_COMMIT | Quirks::SIGNAL_WAIT_MAY_BLOCK;

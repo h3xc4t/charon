@@ -836,6 +836,12 @@ pub(crate) enum Request<'a> {
     },
     #[cfg(feature = "crypto")]
     Crypto(crate::cpu::CryptoRequest<'a>),
+    #[cfg(feature = "compression")]
+    Compression(crate::cpu::CompressionRequest),
+    #[cfg(feature = "checksum")]
+    Checksum(crate::cpu::ChecksumRequest),
+    #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+    Transform(crate::cpu::TransformRequest<'a>),
     #[cfg(any(unix, windows))]
     SendHandles {
         target: Target<'a>,
@@ -1428,6 +1434,12 @@ impl<'a> Request<'a> {
             Self::TlsRecv { target, buf } => (target, Attempt::TlsRecv { buf }),
             #[cfg(feature = "crypto")]
             Self::Crypto(_) => return None,
+            #[cfg(feature = "compression")]
+            Self::Compression(_) => return None,
+            #[cfg(feature = "checksum")]
+            Self::Checksum(_) => return None,
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform(_) => return None,
             #[cfg(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
@@ -1551,6 +1563,12 @@ impl<'a> Request<'a> {
             Self::TlsRecv { .. } => SyscallOpKind::RecvMsg,
             #[cfg(feature = "crypto")]
             Self::Crypto(crypto) => crypto.kind(),
+            #[cfg(feature = "compression")]
+            Self::Compression(comp) => comp.kind(),
+            #[cfg(feature = "checksum")]
+            Self::Checksum(csum) => csum.kind(),
+            #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+            Self::Transform(tr) => tr.kind(),
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1678,6 +1696,9 @@ pub(crate) struct Event {
     /// Computed digest for a completed `Hash` operation.
     #[cfg(feature = "crypto")]
     pub(crate) digest: Option<crate::crypto::Digest>,
+    /// Computed checksum for a completed `Checksum` operation.
+    #[cfg(feature = "checksum")]
+    pub(crate) checksum: Option<crate::checksum::Checksum>,
 }
 
 impl Event {
@@ -1693,6 +1714,8 @@ impl Event {
             tls_record_type: None,
             #[cfg(feature = "crypto")]
             digest: None,
+            #[cfg(feature = "checksum")]
+            checksum: None,
         }
     }
 
@@ -1722,6 +1745,8 @@ impl Event {
             tls_record_type: None,
             #[cfg(feature = "crypto")]
             digest: None,
+            #[cfg(feature = "checksum")]
+            checksum: None,
         }
     }
 

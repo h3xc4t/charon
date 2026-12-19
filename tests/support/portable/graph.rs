@@ -52,6 +52,13 @@ impl<S: KernelSource> OpGraph<'_, S> {
                 GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => mark(node, node),
                 #[cfg(feature = "crypto")]
                 GraphOp::TlsDecrypt { source, .. } => mark(usize::from(*source), node),
+                #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+                GraphOp::Transform { source, op } if op.outputs_buffer() => {
+                    mark(usize::from(*source), node);
+                    mark(node, node);
+                }
+                #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+                GraphOp::Transform { source, .. } => mark(usize::from(*source), node),
                 GraphOp::Syscall(_)
                 | GraphOp::ReadOpened { .. }
                 | GraphOp::WriteOpened { .. }

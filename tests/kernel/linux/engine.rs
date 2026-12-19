@@ -235,6 +235,26 @@ fn supported_kinds_follow_the_active_backends() {
                 K::AeadDecrypt,
                 #[cfg(feature = "crypto")]
                 K::Hash,
+                #[cfg(feature = "compression")]
+                K::Compress,
+                #[cfg(feature = "compression")]
+                K::Decompress,
+                #[cfg(feature = "checksum")]
+                K::Checksum,
+                #[cfg(feature = "crypto")]
+                K::Mac,
+                #[cfg(feature = "crypto")]
+                K::Kdf,
+                #[cfg(feature = "crypto")]
+                K::Sign,
+                #[cfg(feature = "crypto")]
+                K::Verify,
+                #[cfg(feature = "crypto")]
+                K::KeyExchange,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricSeal,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricOpen,
             ],
         ),
         // fsync and fallocate are not readiness operations; the pool
@@ -301,6 +321,26 @@ fn supported_kinds_follow_the_active_backends() {
                 K::AeadDecrypt,
                 #[cfg(feature = "crypto")]
                 K::Hash,
+                #[cfg(feature = "compression")]
+                K::Compress,
+                #[cfg(feature = "compression")]
+                K::Decompress,
+                #[cfg(feature = "checksum")]
+                K::Checksum,
+                #[cfg(feature = "crypto")]
+                K::Mac,
+                #[cfg(feature = "crypto")]
+                K::Kdf,
+                #[cfg(feature = "crypto")]
+                K::Sign,
+                #[cfg(feature = "crypto")]
+                K::Verify,
+                #[cfg(feature = "crypto")]
+                K::KeyExchange,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricSeal,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricOpen,
             ],
         ),
         (
@@ -351,6 +391,26 @@ fn supported_kinds_follow_the_active_backends() {
                 K::AeadDecrypt,
                 #[cfg(feature = "crypto")]
                 K::Hash,
+                #[cfg(feature = "compression")]
+                K::Compress,
+                #[cfg(feature = "compression")]
+                K::Decompress,
+                #[cfg(feature = "checksum")]
+                K::Checksum,
+                #[cfg(feature = "crypto")]
+                K::Mac,
+                #[cfg(feature = "crypto")]
+                K::Kdf,
+                #[cfg(feature = "crypto")]
+                K::Sign,
+                #[cfg(feature = "crypto")]
+                K::Verify,
+                #[cfg(feature = "crypto")]
+                K::KeyExchange,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricSeal,
+                #[cfg(feature = "crypto")]
+                K::AsymmetricOpen,
             ],
         ),
     ];
