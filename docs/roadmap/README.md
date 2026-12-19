@@ -15,14 +15,14 @@ by their documented acceptance criteria.
 | Order | Work | Pull requests |
 |---|---|---|
 | 1 | Linux SocketCAN name fix | [#121](https://github.com/h3xc4t/charon/pull/121) |
-| 2 | Compatibility backend inventory | [#83](https://github.com/h3xc4t/charon/pull/83) |
+| 2 | Compatibility backend inventory | [#122](https://github.com/h3xc4t/charon/pull/122) |
 | 3 | Remaining system socket families | [#118](https://github.com/h3xc4t/charon/pull/118) |
 | 4 | Portable QUIC TLS provider and protocol routing | [#119](https://github.com/h3xc4t/charon/pull/119) |
 | 5 | Typed QUIC datagram transports | [#120](https://github.com/h3xc4t/charon/pull/120) |
-| 6 | Cross-platform child process spawning | [#107](https://github.com/h3xc4t/charon/pull/107) |
+| 6 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
 | 7 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
 | 8 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
-| 9 | RDMA and InfiniBand verbs | [#37](https://github.com/h3xc4t/charon/pull/37) |
+| 9 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
 | 10 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
 | 11 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
 | 12 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |

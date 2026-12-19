@@ -97,7 +97,7 @@ admission. Shipped AIO routes and their target limits appear below the matrix.
 A compatibility secondary registers its wakeup with the primary when the
 platform supports it. The engine drains the secondary's completion queue
 under the [secondary wakeup protocol](architecture.md#engine-and-routing).
-The [compatibility backend draft](https://github.com/h3xc4t/charon/pull/83)
+The [compatibility backend draft](https://github.com/h3xc4t/charon/pull/122)
 owns driver admission and native verification.
 
 ## Executor readiness
