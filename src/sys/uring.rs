@@ -1188,6 +1188,14 @@ impl<'env> Driver<'env> {
                         // SAFETY: as above.
                         unsafe { nl.write_sockaddr(cell.get().cast()) }
                     }
+                    SocketAddress::Packet(packet) => {
+                        // SAFETY: as above.
+                        unsafe { packet.write_sockaddr(cell.get().cast()) }
+                    }
+                    SocketAddress::Can(can) => {
+                        // SAFETY: as above.
+                        unsafe { can.write_sockaddr(cell.get().cast()) }
+                    }
                 };
                 sqe.opcode = IoringOp::Connect;
                 set_target(&mut sqe, target);

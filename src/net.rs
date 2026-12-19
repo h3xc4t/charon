@@ -9,6 +9,8 @@
 
 #[cfg(any(unix, windows))]
 mod handles;
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+mod packet_can;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
 #[cfg(any(unix, windows))]
@@ -17,6 +19,8 @@ pub(crate) use handles::RawHandleBuf;
 pub use handles::WinHandleReceive;
 #[cfg(any(unix, windows))]
 pub use handles::{HandleBuf, HandleReceipt};
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+pub use packet_can::*;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;
 
@@ -329,6 +333,12 @@ pub enum SocketAddress<'a> {
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),
+    /// A Linux packet socket address (`AF_PACKET`).
+    #[cfg(target_os = "linux")]
+    Packet(PacketAddress),
+    /// A Linux or NetBSD CAN socket address (`AF_CAN`).
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    Can(CanAddress),
 }
 
 impl From<core::net::SocketAddr> for SocketAddress<'_> {
@@ -357,6 +367,20 @@ impl From<NetlinkAddress> for SocketAddress<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl From<PacketAddress> for SocketAddress<'_> {
+    fn from(address: PacketAddress) -> Self {
+        Self::Packet(address)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+impl From<CanAddress> for SocketAddress<'_> {
+    fn from(address: CanAddress) -> Self {
+        Self::Can(address)
+    }
+}
+
 impl SocketAddress<'_> {
     /// Whether this names a filesystem path: binding creates an entry,
     /// which no backend that runs during `submit` may do, and connecting
@@ -370,6 +394,10 @@ impl SocketAddress<'_> {
             Self::Vsock(_) => false,
             #[cfg(target_os = "linux")]
             Self::Netlink(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Packet(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            Self::Can(_) => false,
         }
     }
 
@@ -383,6 +411,10 @@ impl SocketAddress<'_> {
             Self::Vsock(ref vsock) => rustix::net::connect(fd, vsock),
             #[cfg(target_os = "linux")]
             Self::Netlink(ref nl) => rustix::net::connect(fd, nl),
+            #[cfg(target_os = "linux")]
+            Self::Packet(ref packet) => rustix::net::connect(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            Self::Can(ref can) => rustix::net::connect(fd, can),
         }
     }
 
@@ -396,6 +428,10 @@ impl SocketAddress<'_> {
             Self::Vsock(ref vsock) => rustix::net::bind(fd, vsock),
             #[cfg(target_os = "linux")]
             Self::Netlink(ref nl) => rustix::net::bind(fd, nl),
+            #[cfg(target_os = "linux")]
+            Self::Packet(ref packet) => rustix::net::bind(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            Self::Can(ref can) => rustix::net::bind(fd, can),
         }
     }
 }
@@ -419,6 +455,12 @@ pub enum SocketName {
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),
+    /// A Linux packet socket address (`AF_PACKET`).
+    #[cfg(target_os = "linux")]
+    Packet(PacketAddress),
+    /// A Linux or NetBSD CAN socket address (`AF_CAN`).
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    Can(CanAddress),
 }
 
 impl SocketName {

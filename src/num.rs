@@ -52,6 +52,13 @@ pub(crate) const fn u32_from_u8(value: u8) -> u32 {
     value as u32
 }
 
+/// Widens a `u16` to `u32` in a `const fn`.
+#[cfg(target_os = "linux")]
+#[expect(clippy::as_conversions, reason = "lossless: u32 holds every u16")]
+pub(crate) const fn u32_from_u16(value: u16) -> u32 {
+    value as u32
+}
+
 /// Returns `AF_VSOCK` as Apple's `sa_family_t` (`u8`).
 #[cfg(target_vendor = "apple")]
 #[expect(
@@ -74,6 +81,48 @@ pub(crate) const fn apple_vsock_family() -> libc::sa_family_t {
 pub(crate) const fn netlink_family() -> libc::sa_family_t {
     const _: () = assert!(libc::AF_NETLINK >= 0 && libc::AF_NETLINK <= 0xffff);
     libc::AF_NETLINK as libc::sa_family_t
+}
+
+/// Returns the `AF_CAN` value used in a `sockaddr_can`.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: Linux AF_CAN fits the asserted sa_family_t field"
+)]
+pub(crate) const fn can_family() -> libc::sa_family_t {
+    const _: () = assert!(libc::AF_CAN >= 0 && libc::AF_CAN <= 0xffff);
+    libc::AF_CAN as libc::sa_family_t
+}
+
+/// Returns NetBSD's `AF_CAN` value from `<sys/socket.h>`.
+#[cfg(target_os = "netbsd")]
+pub(crate) const fn can_family() -> libc::sa_family_t {
+    35
+}
+
+/// Returns the `AF_CAN` number used to decode a socket name.
+#[cfg(target_os = "linux")]
+pub(crate) const fn can_family_number() -> libc::c_int {
+    libc::AF_CAN
+}
+
+/// Returns NetBSD's `AF_CAN` number from `<sys/socket.h>`.
+#[cfg(target_os = "netbsd")]
+pub(crate) const fn can_family_number() -> libc::c_int {
+    35
+}
+
+/// Returns the target's `AF_CAN` as a rustix address family.
+#[cfg(target_os = "linux")]
+pub(crate) const fn can_address_family() -> rustix::net::AddressFamily {
+    rustix::net::AddressFamily::CAN
+}
+
+/// Returns NetBSD's `AF_CAN` as a rustix address family.
+#[cfg(target_os = "netbsd")]
+pub(crate) const fn can_address_family() -> rustix::net::AddressFamily {
+    rustix::net::AddressFamily::from_raw(35)
 }
 
 /// Returns `AF_ROUTE` as `rustix::net::AddressFamily`.

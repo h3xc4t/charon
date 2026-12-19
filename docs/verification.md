@@ -63,13 +63,13 @@ different check:
 Formal verification can only reach the third kind: it reasons about
 charon's source, not about the kernel. Within it, what pays off is a
 property that has to hold for *every* input (every 64-bit cookie, every slot
-order, every granule index), where tests can only sample. Planned non-IP
-`sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
+order, every granule index), where tests can only sample. Packet and CAN
+`sockaddr_*` conversions and CAN frame decoding now have bounded unit tests.
+Remaining non-IP `sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
 length/alignment via `CMSG_SPACE`/`CMSG_LEN` and fd-count decoding into
-`HandleBuf`) and frame decoders as well as zero-copy socket
-ring bookkeeping (`AF_XDP` UMEM and ring indices) fall in
-this category too, while per-family kernel behaviour stays with
-real-kernel tests.
+`HandleBuf`) and zero-copy socket ring bookkeeping (`AF_XDP` UMEM and ring
+indices) remain planned; per-family kernel behaviour stays with real-kernel
+tests.
 
 What charon asks of a tool, in order:
 
