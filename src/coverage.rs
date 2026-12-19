@@ -89,7 +89,7 @@ pub enum Os {
     Windows,
     /// illumos and Oracle Solaris (64-bit, the event-port builds).
     Solaris,
-    /// Redox OS, with the blocking pool.
+    /// Redox OS.
     Redox,
     /// Anything else: no primary driver, only `Inline` and the pool.
     Other,
@@ -315,6 +315,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Connect,
             K::Timeout,
         ]),
+        (Backend::RedoxEvent, Os::Redox) => {
+            KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout])
+        }
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
         // signal): positioned transfers, vectored direct transfers where
@@ -519,6 +522,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::BSD_KQUEUE)
     .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::SOLARIS_EVENT_PORTS)
+    .union(BackendMask::REDOX_EVENT)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 

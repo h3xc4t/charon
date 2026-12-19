@@ -450,8 +450,8 @@ separately on a NIC that supports launch time.
 - [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
   The serial runs passed on TCG; one parallel debug run missed an already
   due timer. Investigate monotonic-clock behavior if it recurs.
-- [ ] Redox readiness: complete the [driver plan](roadmap/redox.md), including
-  wakeup integration, then run its native suite.
+- [ ] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
+  task adapters, cancellation, stale events, exhaustion and stream EOF.
 
 ## CI and sign-off
 

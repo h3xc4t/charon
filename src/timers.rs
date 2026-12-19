@@ -13,7 +13,7 @@ use crate::sys::Event;
 
 #[derive(Debug)]
 #[cfg_attr(
-    not(any(target_os = "linux", windows, event_ports, test)),
+    not(any(target_os = "linux", windows, event_ports, target_os = "redox", test)),
     expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
 )]
 pub(crate) struct Timers {
@@ -24,7 +24,7 @@ pub(crate) struct Timers {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", windows, event_ports, test)),
+    not(any(target_os = "linux", windows, event_ports, target_os = "redox", test)),
     expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
 )]
 impl Timers {

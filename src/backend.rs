@@ -56,6 +56,8 @@ flat_enum! {
         SolarisEventPorts,
         /// Solaris `/dev/poll`.
         SolarisDevPoll,
+        /// Redox OS event-scheme readiness.
+        RedoxEvent,
         /// POSIX AIO as provided by libc (a thread pool on glibc).
         PosixAio,
         /// `poll` / `ppoll`.
@@ -128,6 +130,8 @@ bitflags! {
         const SOLARIS_EVENT_PORTS = Backend::SolarisEventPorts.mask().bits();
         /// See [`Backend::SolarisDevPoll`].
         const SOLARIS_DEVPOLL = Backend::SolarisDevPoll.mask().bits();
+        /// See [`Backend::RedoxEvent`].
+        const REDOX_EVENT = Backend::RedoxEvent.mask().bits();
         /// See [`Backend::PosixAio`].
         const POSIX_AIO = Backend::PosixAio.mask().bits();
         /// See [`Backend::PosixPoll`].
@@ -147,6 +151,7 @@ bitflags! {
             | Self::BSD_KQUEUE.bits()
             | Self::SOLARIS_EVENT_PORTS.bits()
             | Self::SOLARIS_DEVPOLL.bits()
+            | Self::REDOX_EVENT.bits()
             | Self::POSIX_POLL.bits()
             | Self::POSIX_SELECT.bits()
             | Self::POSIX_SIGIO.bits();
@@ -185,6 +190,8 @@ impl BackendMask {
             Self::BSD_KQUEUE
         } else if cfg!(event_ports) {
             Self::SOLARIS_EVENT_PORTS
+        } else if cfg!(target_os = "redox") {
+            Self::REDOX_EVENT
         } else if cfg!(windows) {
             Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO)
         } else {
@@ -359,6 +366,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
             .union(B::SOLARIS_EVENT_PORTS) // timer queue bounding port_getn
+            .union(B::REDOX_EVENT) // event-scheme wait timeout
             .union(B::BLOCKING_POOL),
         K::LinkTimeout => B::LINUX_IO_URING,
         // Memory: IORING_OP_MADVISE, or madvise(2) on a worker.

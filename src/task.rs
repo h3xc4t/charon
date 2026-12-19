@@ -356,6 +356,10 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
 #[path = "../tests/kernel/unix/task.rs"]
 mod tests;
 
-#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox"),
+    not(miri)
+))]
 #[path = "../tests/support/portable/task.rs"]
 pub(crate) mod test_support;

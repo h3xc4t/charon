@@ -432,6 +432,7 @@ const DRIVER_CAPACITY: usize = {
         Backend::DarwinPosixAio.index() - Backend::DarwinKqueue.index() + 1 + UNIX,
         Backend::BsdKernelAio.index() - Backend::BsdKqueue.index() + 1 + UNIX,
         Backend::SolarisDevPoll.index() - Backend::SolarisEventPorts.index() + 1 + UNIX,
+        1 + UNIX, // Redox event scheme
     ];
     let mut largest = 0;
     let mut counts = counts.as_slice();

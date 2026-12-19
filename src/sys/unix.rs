@@ -10,7 +10,7 @@ pub(crate) mod apple_crypto;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 pub(crate) mod message;
 #[cfg(target_os = "redox")]
-mod redox;
+pub(super) mod redox;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) mod tls;
 
@@ -2426,7 +2426,7 @@ fn hold_nonblocking<'m>(
 /// Whether `fd` is in non-blocking mode, which readiness drivers need for
 /// `accept` and `connect`: those take no per-call "do not wait" flag.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports)),
+    not(any(target_os = "linux", kqueue, event_ports, target_os = "redox")),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {

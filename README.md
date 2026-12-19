@@ -40,11 +40,13 @@ Missing backends are skipped without an error.
 | Linux | io_uring, or epoll when io_uring is refused | `LinuxLibaio` (`O_DIRECT` files), blocking pool, `CpuBound` (`rayon`), `Inline` for proven never-blocking work |
 | macOS, FreeBSD, NetBSD, OpenBSD, DragonFly | kqueue | Kernel AIO for registered files on FreeBSD, macOS 26 and NetBSD (with a claimed signal), blocking pool, `CpuBound` (`rayon`), `Inline` |
 | illumos, Solaris | Event ports (non-blocking pipes and terminals, sockets) | Blocking pool, `CpuBound` (`rayon`), `Inline` |
+| Redox | Event scheme (nonblocking pipes and connected stream sockets) | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 | Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 
 The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
 macOS, FreeBSD, NetBSD, OpenBSD and DragonFly (kqueue and pool-only), Windows
-(IOCP and pool-only), and illumos (event ports and pool-only). OpenBSD and
+(IOCP and pool-only), illumos (event ports and pool-only), and Redox (event
+scheme and pool-only). OpenBSD and
 DragonFly ran on packaged Rust below the MSRV ([native runs](docs/native-runs.md)).
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
 whether it runs natively, needs an opt-in, is planned, or has no mechanism

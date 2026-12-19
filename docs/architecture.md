@@ -441,11 +441,16 @@ which also drops an event the port already queued. Wakeups are `port_send` user
 events, and timers bound `port_getn`. `/dev/poll` has no driver; see
 [coverage](coverage.md#event-ports).
 
-Redox has a pool-only build. Scalar reads and writes pass the address and
-length directly to the kernel, including explicit offsets, because relibc
-forms Rust byte references that cannot represent all `KernelSource` memory.
-Relibc supplies the handle-relative namespace operations. Direct I/O,
-vectored transfers and locks are unavailable. The [Redox readiness plan](roadmap/redox.md) tracks the event-scheme primary.
+Redox uses `/scheme/event` as a readiness primary for nonblocking pipes
+and connected stream sockets, with the blocking pool for regular files and
+namespace operations. Each operation registers its own descriptor duplicate
+and a generation-tagged cookie. The driver unregisters at terminal completion;
+queued events cannot complete a reused slot. A nonblocking pipe carries remote
+and pool wakeups, and the event queue's relative millisecond timeout bounds
+the wait to the next timer. The queue fd also drives task readiness.
+Scalar reads and writes pass raw addresses directly to the kernel and the
+readiness path forces per-call nonblocking mode. Relibc supplies directory-relative
+namespace operations. Direct I/O, vectored transfers and locks are unavailable.
 
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace

@@ -161,3 +161,171 @@ fn event_scheme_reports_pipe_and_socket_readiness() {
         );
     }
 }
+
+#[test]
+fn readiness_cancels_queued_events_and_reuses_slots() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::io::Write as _;
+    let (reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let mut writer = std::fs::File::from(writer);
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let read = || SyscallOp::Read {
+            target: reader.as_fd().into(),
+            buf: IoBuf::try_heap(8).expect("buffer"),
+            offset: None,
+        };
+        let first = engine.submit(read()).expect("first");
+        let second = engine.submit(read()).expect("second");
+        assert_eq!(engine.backend_of(first.cookie()), Some(Backend::RedoxEvent));
+        let rejected = engine.submit(read()).expect_err("capacity");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        writer.write_all(b"x").expect("queue readiness");
+        let first_cookie = first.cookie();
+        let _cancel = engine.cancel(first);
+        let done = engine.wait().expect("wait").expect("cancel");
+        assert_eq!(done.cookie, first_cookie);
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+        let replacement = engine.submit(rejected.op).expect("slot reused");
+        let done = engine.wait().expect("wait").expect("read");
+        let other = if done.cookie == second.cookie() { replacement } else { second };
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"x");
+        writer.write_all(b"y").expect("second read");
+        let done = engine.wait().expect("wait").expect("read");
+        assert_eq!(done.cookie, other.cookie());
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"y");
+        assert!(engine.wait().expect("wait").is_none());
+        let _pending = engine.submit(read()).expect("teardown cancels pending read");
+    })
+    .expect("engine");
+}
+
+#[test]
+fn readiness_pipe_write_and_access_error() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::io::Read as _;
+    let (reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let mut reader = std::fs::File::from(reader);
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let mut buf = IoBuf::try_heap(4).expect("buffer");
+        buf.fill_from(b"data");
+        let ticket = engine.submit(SyscallOp::Write { target: writer.as_fd().into(), buf, offset: None }).expect("write");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::RedoxEvent));
+        let done = engine.wait().expect("wait").expect("write");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).expect("read");
+        assert_eq!(&bytes, b"data");
+        let ticket = engine.submit(SyscallOp::Read { target: writer.as_fd().into(), buf: IoBuf::try_heap(4).expect("buffer"), offset: None }).expect("bad read");
+        let done = engine.wait().expect("wait").expect("descriptor error");
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect } if error.kind() == ErrorKind::BadDescriptor);
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+    }).expect("engine");
+}
+
+#[test]
+fn readiness_stream_send_receive_and_peer_close() {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    let (socket, mut peer) = UnixStream::pair().expect("socket pair");
+    socket.set_nonblocking(true).expect("nonblocking");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let target = socket.as_fd().into();
+        let mut buf = IoBuf::try_heap(4).expect("buffer");
+        buf.fill_from(b"data");
+        let ticket = engine.submit(SyscallOp::Send { target, buf }).expect("send");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::RedoxEvent));
+        assert_eq!(
+            engine.wait().expect("wait").expect("send").outcome,
+            TerminalOutcome::Completed(4)
+        );
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).expect("read");
+        assert_eq!(&bytes, b"data");
+        let ticket = engine
+            .submit(SyscallOp::Recv {
+                target: socket.as_fd().into(),
+                buf: IoBuf::try_heap(4).expect("buffer"),
+            })
+            .expect("receive");
+        drop(peer);
+        let done = engine.wait().expect("wait").expect("EOF");
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::Recv(buf) if buf.as_slice().is_empty());
+    })
+    .expect("engine");
+}
+
+#[test]
+fn pool_cancel_exhaustion_and_teardown_keep_buffers_owned() {
+    let path = std::env::temp_dir().join(format!("charon-redox-pool-{}", std::process::id()));
+    std::fs::write(&path, b"x").expect("scratch");
+    let file = std::fs::File::open(&path).expect("open");
+    std::fs::remove_file(path).expect("unlink");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let read = || SyscallOp::Read {
+            target: file.as_fd().into(),
+            buf: IoBuf::try_heap(8).expect("buffer"),
+            offset: Some(0),
+        };
+        let first = engine.submit(read()).expect("first");
+        let second = engine.submit(read()).expect("second");
+        let rejected = engine.submit(read()).expect_err("capacity");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        let cookies = [first.cookie(), second.cookie()];
+        let _first = engine.cancel(first);
+        let _second = engine.cancel(second);
+        let mut seen = [false; 2];
+        while let Some(done) = engine.wait().expect("wait") {
+            let index = cookies.iter().position(|&cookie| cookie == done.cookie).expect("cookie");
+            assert!(!core::mem::replace(&mut seen[index], true));
+            match done.outcome {
+                TerminalOutcome::Completed(1) => {
+                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"x");
+                }
+                TerminalOutcome::Canceled(CancelEffect::NoEffect) => {
+                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+                }
+                other @ (TerminalOutcome::Completed(_)
+                | TerminalOutcome::Canceled(_)
+                | TerminalOutcome::Failed { .. }) => panic!("unexpected outcome {other:?}"),
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+        let _pending = engine.submit(rejected.op).expect("slot reused");
+    })
+    .expect("engine drains the accepted read on teardown");
+}
+
+#[test]
+fn pool_symlink_failure_preserves_uncertain_effect() {
+    let path = std::env::temp_dir().join(format!("charon-redox-symlink-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("scratch");
+    let dir = std::fs::File::open(&path).expect("directory");
+    let config = Config::default().with_capacity(1).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let ticket = engine
+            .submit(SyscallOp::SymlinkAt {
+                target: c"target".to_owned().into(),
+                dir: Some(dir.as_fd().into()),
+                link: c"missing/link".to_owned().into(),
+            })
+            .expect("symlink");
+        let done = engine.wait().expect("wait").expect("failure");
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
+        );
+    })
+    .expect("engine");
+    drop(dir);
+    std::fs::remove_dir(path).expect("cleanup");
+}

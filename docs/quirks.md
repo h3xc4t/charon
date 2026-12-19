@@ -816,7 +816,13 @@ I/O also reads destination memory before transferring. Charon declines
 that route to preserve P1 and P10 for uninitialized and kernel-only
 buffers. Scalar transfers bypass relibc's Rust byte references. A Redox
 `SymlinkAt` failure reports uncertain effects because relibc creates the
-inode before writing its target.
+inode before writing its target. Redox's pipe `F_GETFL` does not identify the access
+end. The readiness driver first performs a nonblocking raw transfer so an
+invalid end fails with `EBADF` even if it would never provide readiness.
+Relibc's IPv4 `connect` replaces the descriptor through `dup2`, so connecting
+an engine duplicate would leave the original unconnected. The readiness
+primary declines connect until descriptor identity and cancellation can be
+preserved. Accept additionally needs atomic close-on-exec admission.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never

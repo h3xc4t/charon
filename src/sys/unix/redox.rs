@@ -109,3 +109,25 @@ pub(super) fn transfer(
     };
     result.map_err(|error| Errno::from_raw_os_error(error.errno))
 }
+
+/// One nonblocking transfer without changing the open file's mode or position.
+pub(in crate::sys) fn transfer_nowait(
+    fd: BorrowedFd<'_>,
+    buf: RawBuf,
+    direction: Direction,
+) -> Result<usize, Errno> {
+    use syscall::{RwFlags, SYS_READ2, SYS_WRITE2, syscall5};
+    let fd = usize::try_from(fd.as_raw_fd()).map_err(|_| Errno::BADF)?;
+    let address = buf.ptr.as_ptr().expose_provenance();
+    let len = crate::num::usize_from(buf.len);
+    let op = match direction {
+        Direction::Read => SYS_READ2,
+        Direction::Write => SYS_WRITE2,
+    };
+    // SAFETY: fd is borrowed, the engine retains the buffer, and the kernel
+    // checks the range. The sentinel offset leaves sequential positioning to the scheme.
+    let result = unsafe {
+        syscall5(op, fd, address, len, usize::MAX, crate::num::usize_from(RwFlags::NONBLOCK.bits()))
+    };
+    result.map_err(|error| Errno::from_raw_os_error(error.errno))
+}
