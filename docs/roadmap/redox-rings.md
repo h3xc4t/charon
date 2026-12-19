@@ -6,7 +6,9 @@ completion queue and data pool. RamFS and NVMed have demonstrated the
 interface. The filesystem containing a descriptor can differ from the
 underlying block-device scheme, so eligibility is per scheme and descriptor.
 Use the [Redox ring project summary](https://www.redox-os.org/news/nlnet-rb-summary/)
-and the matching SDK and scheme source to establish the actual ABI.
+and the matching SDK and scheme source to establish the actual ABI. The
+December 19 Redox SDK exports `redox_ring_queue_init_with_path` from
+`libc.a`; runtime scheme availability still needs verification.
 
 ## Implementation
 
