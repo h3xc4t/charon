@@ -1,9 +1,9 @@
 # Backend and engine roadmap
 
-The [GitHub stack](https://github.com/h3xc4t/charon/pull/112) shows the
-current merge order and status. Start at the lowest unmerged PR. Rebase
-dependent branches together after changes to an earlier layer, then check
-the next PR's base and diff.
+The active [GitHub pull request stack](https://github.com/h3xc4t/charon/pulls)
+shows the current merge order and status. Start at the lowest unmerged PR.
+Use the [stack workflow](../github-workflow.md#pull-request-stacks) to inspect
+and synchronize the stack after each merge.
 
 | Work | Pull requests |
 |---|---|
