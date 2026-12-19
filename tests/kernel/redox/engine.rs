@@ -1,0 +1,355 @@
+//! Pool and event-scheme readiness contracts on the Redox kernel.
+
+use super::*;
+use crate::buf::Heap;
+use crate::op::{Disposition, FileAccess, Symlinks, UnlinkKind};
+use crate::options::OpenSetup;
+use std::io::{Seek as _, SeekFrom};
+use std::os::fd::AsFd;
+
+static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
+#[test]
+fn scalar_io_preserves_positions_and_initializes_only_the_read_prefix() {
+    let path = std::env::temp_dir().join(format!("charon-redox-{}", std::process::id()));
+    let mut file = std::fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("scratch");
+    std::fs::remove_file(path).expect("unlink scratch");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let target = file.as_fd().into();
+        let mut buf = IoBuf::try_heap(4).expect("heap");
+        buf.fill_from(b"abcd");
+        let ticket =
+            engine.submit(SyscallOp::Write { target, buf, offset: Some(0) }).expect("write");
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        assert_eq!(file.stream_position().expect("cursor"), 0);
+        let target = file.as_fd().into();
+        let buf = IoBuf::try_heap(16).expect("heap");
+        let ticket = engine.submit(SyscallOp::Read { target, buf, offset: Some(2) }).expect("read");
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"cd");
+        assert_eq!(file.stream_position().expect("cursor"), 0);
+        file.seek(SeekFrom::Start(1)).expect("seek");
+        let target = file.as_fd().into();
+        let buf = IoBuf::try_heap(16).expect("heap");
+        let _ticket = engine.submit(SyscallOp::Read { target, buf, offset: None }).expect("read");
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"bcd");
+        assert_eq!(file.stream_position().expect("cursor"), 4);
+        assert!(engine.wait().expect("wait").is_none());
+    })
+    .expect("engine");
+}
+
+#[test]
+fn path_calls_preserve_the_directory_anchor_and_refuse_direct_io() {
+    use crate::sys::unix;
+    let path = std::env::temp_dir().join(format!("charon-redox-path-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("scratch");
+    let dir = std::fs::File::open(&path).expect("directory");
+    let fd = Some(dir.as_fd());
+    let setup = OpenSetup::new();
+    unix::mkdir_at(fd, c"sub").expect("mkdirat");
+    let raw = unix::open_at(fd, c"sub/data", FileAccess::ReadWrite, Disposition::CreateNew, setup)
+        .expect("openat");
+    // SAFETY: the successful raw open returned a new descriptor owned here.
+    let file = unsafe { unix::adopt(raw) }.expect("adopt");
+    drop(file);
+    unix::link_at(fd, c"sub/data", fd, c"hard", Symlinks::DoNotFollow).expect("linkat");
+    unix::symlink_at(c"sub/data", fd, c"sym").expect("symlinkat");
+    assert!(path.join("hard").is_file());
+    assert!(path.join("sym").is_symlink());
+    let rejected = unix::open_at(
+        fd,
+        c"missing",
+        FileAccess::ReadWrite,
+        Disposition::CreateNew,
+        OpenSetup { cache: crate::options::CacheMode::Direct, ..setup },
+    );
+    assert_eq!(rejected.expect_err("direct unsupported").kind(), ErrorKind::Unsupported);
+    assert!(!path.join("missing").exists());
+    for name in [c"hard", c"sym", c"sub/data"] {
+        unix::unlink_at(fd, name, UnlinkKind::File).expect("unlinkat");
+    }
+    unix::unlink_at(fd, c"sub", UnlinkKind::Directory).expect("rmdir");
+    drop(dir);
+    std::fs::remove_dir(path).expect("cleanup");
+}
+
+/// The scheme accepts an event record with an fd, flags and a user cookie.
+/// Exercise its registration, delivery and removal before building a driver.
+#[test]
+fn event_scheme_reports_pipe_and_socket_readiness() {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+
+    const RECORD: usize = 3 * size_of::<usize>();
+    const _: () = assert!(RECORD == size_of::<syscall::Event>());
+    fn record(fd: usize, flags: usize, cookie: usize) -> [u8; RECORD] {
+        let mut bytes = [0; RECORD];
+        for (chunk, word) in
+            bytes.as_chunks_mut::<{ size_of::<usize>() }>().0.iter_mut().zip([fd, flags, cookie])
+        {
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes
+    }
+
+    let queue = rustix::fs::open(
+        c"/scheme/event",
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("open event scheme");
+    let mut queue = std::fs::File::from(queue);
+    let (mut reader, mut writer) = std::io::pipe().expect("pipe");
+    let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let read = syscall::EventFlags::EVENT_READ.bits();
+    let pipe = usize::try_from(reader.as_raw_fd()).expect("pipe fd");
+    let stream = usize::try_from(socket.as_raw_fd()).expect("socket fd");
+    let mut bytes = [0; RECORD];
+    for (fd, cookie) in [(pipe, 0x1234), (stream, 0x5678)] {
+        queue.write_all(&record(fd, read, cookie)).expect("register");
+        assert_eq!(
+            queue.read(&mut bytes).expect_err("empty").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        if fd == pipe {
+            writer.write_all(b"p").expect("wakeup");
+        } else {
+            peer.write_all(b"s").expect("socket data");
+        }
+        let deadline = Instant::now().checked_add(Duration::from_secs(2)).expect("deadline");
+        loop {
+            match queue.read(&mut bytes) {
+                Ok(RECORD) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                other => assert_eq!(other.expect("event"), RECORD),
+            }
+        }
+        assert_eq!(bytes, record(fd, read, cookie));
+        queue.write_all(&record(fd, 0, 0)).expect("remove registration");
+        let mut value = [0_u8];
+        if fd == pipe {
+            reader.read_exact(&mut value).expect("pipe data");
+            assert_eq!(value, *b"p");
+            writer.write_all(b"x").expect("unregistered pipe data");
+        } else {
+            socket.read_exact(&mut value).expect("socket data");
+            assert_eq!(value, *b"s");
+            peer.write_all(b"x").expect("unregistered socket data");
+        }
+        assert_eq!(
+            queue.read(&mut bytes).expect_err("removed").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn readiness_cancels_queued_events_and_reuses_slots() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::io::Write as _;
+    let (reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let mut writer = std::fs::File::from(writer);
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let read = || SyscallOp::Read {
+            target: reader.as_fd().into(),
+            buf: IoBuf::try_heap(8).expect("buffer"),
+            offset: None,
+        };
+        let first = engine.submit(read()).expect("first");
+        let second = engine.submit(read()).expect("second");
+        assert_eq!(engine.backend_of(first.cookie()), Some(Backend::RedoxEvent));
+        let rejected = engine.submit(read()).expect_err("capacity");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        writer.write_all(b"x").expect("queue readiness");
+        let first_cookie = first.cookie();
+        let _cancel = engine.cancel(first);
+        let done = engine.wait().expect("wait").expect("cancel");
+        assert_eq!(done.cookie, first_cookie);
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+        let replacement = engine.submit(rejected.op).expect("slot reused");
+        let done = engine.wait().expect("wait").expect("read");
+        let other = if done.cookie == second.cookie() { replacement } else { second };
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"x");
+        writer.write_all(b"y").expect("second read");
+        let done = engine.wait().expect("wait").expect("read");
+        assert_eq!(done.cookie, other.cookie());
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"y");
+        assert!(engine.wait().expect("wait").is_none());
+        let _pending = engine.submit(read()).expect("teardown cancels pending read");
+    })
+    .expect("engine");
+}
+
+#[test]
+fn readiness_pipe_write_and_access_error() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::io::Read as _;
+    let (reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let mut reader = std::fs::File::from(reader);
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let mut buf = IoBuf::try_heap(4).expect("buffer");
+        buf.fill_from(b"data");
+        let ticket = engine.submit(SyscallOp::Write { target: writer.as_fd().into(), buf, offset: None }).expect("write");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::RedoxEvent));
+        let done = engine.wait().expect("wait").expect("write");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).expect("read");
+        assert_eq!(&bytes, b"data");
+        let ticket = engine.submit(SyscallOp::Read { target: writer.as_fd().into(), buf: IoBuf::try_heap(4).expect("buffer"), offset: None }).expect("bad read");
+        let done = engine.wait().expect("wait").expect("descriptor error");
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect } if error.kind() == ErrorKind::BadDescriptor);
+        core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+    }).expect("engine");
+}
+
+#[test]
+fn readiness_unix_stream_send_receive_and_peer_close() {
+    use std::os::unix::net::UnixStream;
+    let (socket, peer) = UnixStream::pair().expect("socket pair");
+    socket.set_nonblocking(true).expect("nonblocking");
+    exercise_stream(socket, peer, drop);
+}
+
+#[test]
+fn readiness_tcp_stream_send_receive_and_peer_close() {
+    use core::net::Ipv4Addr;
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+    let socket = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (peer, _) = listener.accept().expect("accept");
+    socket.set_nonblocking(true).expect("nonblocking");
+    // Redox's smolnetd delivers TCP EOF readiness on shutdown(Write) rather than bare close.
+    exercise_stream(socket, peer, |peer| {
+        peer.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        drop(peer);
+    });
+}
+
+#[expect(clippy::expect_used, reason = "test helper fails by panicking")]
+fn exercise_stream<P: std::io::Read>(socket: impl AsFd, mut peer: P, close_peer: impl FnOnce(P)) {
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let target = socket.as_fd().into();
+        let mut buf = IoBuf::try_heap(4).expect("buffer");
+        buf.fill_from(b"data");
+        let ticket = engine.submit(SyscallOp::Send { target, buf }).expect("send");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::RedoxEvent));
+        assert_eq!(
+            engine.wait().expect("wait").expect("send").outcome,
+            TerminalOutcome::Completed(4)
+        );
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).expect("read");
+        assert_eq!(&bytes, b"data");
+        let ticket = engine
+            .submit(SyscallOp::Recv {
+                target: socket.as_fd().into(),
+                buf: IoBuf::try_heap(4).expect("buffer"),
+            })
+            .expect("receive");
+        close_peer(peer);
+        let timer = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
+            .expect("deadline");
+        let done = engine.wait().expect("wait").expect("EOF");
+        assert_eq!(done.cookie, ticket.cookie(), "EOF must arrive before the deadline");
+        let _cancel = engine.cancel(timer);
+        let _done = engine.wait().expect("drain timer");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::Recv(buf) if buf.as_slice().is_empty());
+    })
+    .expect("engine");
+}
+
+#[test]
+fn pool_cancel_exhaustion_and_teardown_keep_buffers_owned() {
+    let path = std::env::temp_dir().join(format!("charon-redox-pool-{}", std::process::id()));
+    std::fs::write(&path, b"x").expect("scratch");
+    let file = std::fs::File::open(&path).expect("open");
+    std::fs::remove_file(path).expect("unlink");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let read = || SyscallOp::Read {
+            target: file.as_fd().into(),
+            buf: IoBuf::try_heap(8).expect("buffer"),
+            offset: Some(0),
+        };
+        let first = engine.submit(read()).expect("first");
+        let second = engine.submit(read()).expect("second");
+        let rejected = engine.submit(read()).expect_err("capacity");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        let cookies = [first.cookie(), second.cookie()];
+        let _first = engine.cancel(first);
+        let _second = engine.cancel(second);
+        let mut seen = [false; 2];
+        while let Some(done) = engine.wait().expect("wait") {
+            let index = cookies.iter().position(|&cookie| cookie == done.cookie).expect("cookie");
+            assert!(!core::mem::replace(&mut seen[index], true));
+            match done.outcome {
+                TerminalOutcome::Completed(1) => {
+                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"x");
+                }
+                TerminalOutcome::Canceled(CancelEffect::NoEffect) => {
+                    core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice().is_empty());
+                }
+                other @ (TerminalOutcome::Completed(_)
+                | TerminalOutcome::Canceled(_)
+                | TerminalOutcome::Failed { .. }) => panic!("unexpected outcome {other:?}"),
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+        let _pending = engine.submit(rejected.op).expect("slot reused");
+    })
+    .expect("engine drains the accepted read on teardown");
+}
+
+#[test]
+fn pool_symlink_failure_preserves_uncertain_effect() {
+    let path = std::env::temp_dir().join(format!("charon-redox-symlink-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("scratch");
+    let dir = std::fs::File::open(&path).expect("directory");
+    let config = Config::default().with_capacity(1).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let ticket = engine
+            .submit(SyscallOp::SymlinkAt {
+                target: c"target".to_owned().into(),
+                dir: Some(dir.as_fd().into()),
+                link: c"missing/link".to_owned().into(),
+            })
+            .expect("symlink");
+        let done = engine.wait().expect("wait").expect("failure");
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
+        );
+    })
+    .expect("engine");
+    drop(dir);
+    std::fs::remove_dir(path).expect("cleanup");
+}

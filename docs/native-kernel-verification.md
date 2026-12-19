@@ -18,6 +18,7 @@ integration commit.
 | OpenBSD | OpenBSD 8.0 arm64 QEMU guest. The packaged Rust is below the MSRV. | None. |
 | DragonFly BSD | DragonFly BSD 6.4.2 amd64 QEMU guest. The packaged Rust is below the MSRV. | None. |
 | illumos | OmniOS r151060 amd64 QEMU guest ([native runs](native-runs.md#illumos-vm)). | None. |
+| Redox | Redox server x86-64 QEMU guest. Cross-link against a matching relibc SDK. | None. |
 | Oracle Solaris | Deferred. The installer requires an Oracle account. | None. |
 
 On the MacBook, QEMU accelerates ARM64 guests with HVF and emulates amd64
@@ -435,6 +436,22 @@ separately on a NIC that supports launch time.
 - [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
   [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
+
+## Redox
+
+- [x] #54: Cross-link test binaries using the SDK built with the guest image.
+- [x] #54: Run the library tests in debug and release on the guest. Verify
+  explicit and current file offsets, descriptor-relative path operations
+  and direct-I/O refusal.
+- [x] #54: Expand native coverage for cancellation, exhaustion, descriptor
+  errors, symlink failure effects and scoped teardown.
+- [x] #54: Probe `/scheme/event` for pipe and socket readability and
+  registration removal. A dedicated readiness primary is feasible.
+- [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
+  The serial runs passed on TCG; one parallel debug run missed an already
+  due timer. Investigate monotonic-clock behavior if it recurs.
+- [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
+  task adapters, cancellation, stale events, exhaustion and stream EOF.
 
 ## CI and sign-off
 

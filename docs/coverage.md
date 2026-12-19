@@ -101,83 +101,83 @@ operation's admission and routing as shown in the matrix.
 ## Matrix
 
 <!-- matrix:begin -->
-| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | event ports | pool (illumos/Solaris) | IOCP | pool (Windows) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
-| `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
-| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N T1 |
-| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N T1 |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | N |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | N |
-| `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | N |
-| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
-| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
-| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
-| `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | N |
-| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | N | – |
-| `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | – | – |
-| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | – | P |
-| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | – | P |
-| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | N T1 | R T1 |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | – | N |
-| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | N | R T1 |
-| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | N | – |
-| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | R T1 | R T1 |
-| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | R T1 | R T1 |
-| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | N T1 | R T1 |
-| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | N T2 | R T2 |
-| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | N | P |
-| `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | N | – |
-| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – |
-| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – |
-| `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
-| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | N |
-| `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | R T1 |
-| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
-| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | N T1 | – |
-| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | – | N |
-| `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | N | – |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | – | P |
-| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | N | R T1 |
-| `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | – | – |
-| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | R T3 | – |
-| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | – | – |
-| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
-| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
-| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | – | N |
+| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | event ports | pool (illumos/Solaris) | Inline (Redox) | event (Redox) | pool (Redox) | IOCP | pool (Windows) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
+| `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
+| `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | N |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
+| `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
+| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
+| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
+| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
+| `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
+| `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
+| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
+| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
+| `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
+| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
+| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
+| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
+| `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | P | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | P T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | – | P T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
+| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
+| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
+| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
+| `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
+| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
+| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | P | – | – | – | – |
+| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -584,6 +584,21 @@ withdrawal after `POLLREMOVE`. A one-shot round trip over non-blocking pipes
 0.96 with 8, under QEMU TCG emulation. Because TCG distorts system-call cost,
 the result is inconclusive; the route stays without a driver until a
 measurement on hardware or KVM (deferred to #42) shows a benefit.
+
+### Redox
+
+Redox uses `/scheme/event` (`RedoxEvent`) for sequential `Read`/`Write`
+on nonblocking pipes and connected stream sockets, `Send`/`Recv` on those
+sockets, and `Timeout`. It routes regular files and namespace work through
+the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
+for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
+changing the descriptor's mode. Task adapters monitor the event queue fd.
+Direct I/O has no mechanism. Vectored transfers await a kernel-safe route:
+relibc gathers and scatters buffers through userspace, including read
+destinations. File locks are unavailable because relibc's `flock` reports
+success without locking. Datagram, terminal, listener acceptance and connect
+routes remain planned, subject to scheme-specific nonblocking and descriptor
+ownership checks. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
 

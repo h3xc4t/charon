@@ -12036,7 +12036,11 @@ const fn advised<S: KernelSource>(
     Err(Error::new(ErrorKind::Unsupported))
 }
 
-#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox"),
+    not(miri)
+))]
 #[path = "../tests/support/portable/engine.rs"]
 mod portable_test_support;
 
@@ -12063,14 +12067,26 @@ mod outcome_tests;
 #[path = "../tests/kernel/linux/engine.rs"]
 mod tests;
 
+#[cfg(all(test, target_os = "redox", not(miri)))]
+#[path = "../tests/kernel/redox/engine.rs"]
+mod redox_tests;
+
 #[cfg(all(test, event_ports, not(miri)))]
 #[expect(clippy::expect_used, reason = "test helpers fail by panicking")]
 #[path = "../tests/kernel/illumos/engine.rs"]
 mod illumos_tests;
-#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox"),
+    not(miri)
+))]
 #[path = "../tests/kernel/portable/engine.rs"]
 mod shared_tests;
-#[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox"),
+    not(miri)
+))]
 #[path = "../tests/kernel/portable/task_readiness.rs"]
 mod task_readiness_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]

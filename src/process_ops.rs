@@ -100,8 +100,8 @@ impl ExitStatus {
     /// between driver and engine.
     #[must_use]
     #[cfg_attr(
-        any(target_os = "illumos", target_os = "solaris"),
-        expect(dead_code, reason = "illumos and Solaris have no wait route yet")
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(dead_code, reason = "this target has no child wait route")
     )]
     pub(crate) const fn encode(self) -> u32 {
         match self {

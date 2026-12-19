@@ -106,7 +106,7 @@ on the pool; the primary connects to a path only with Q12, since the lookup
 runs on the engine thread (Windows IOCP runs a blocking `connect`, since
 `ConnectEx` needs a bound socket; see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
-Solaris, IOCP on Windows). The engine
+Solaris, the event scheme on Redox, IOCP on Windows). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
 the primary wait target. A compatible backend binds its wakeup to that target
@@ -440,6 +440,17 @@ an ended operation finds no slot with its generation; cancellation dissociates,
 which also drops an event the port already queued. Wakeups are `port_send` user
 events, and timers bound `port_getn`. `/dev/poll` has no driver; see
 [coverage](coverage.md#event-ports).
+
+Redox uses `/scheme/event` as a readiness primary for nonblocking pipes
+and connected stream sockets, with the blocking pool for regular files and
+namespace operations. Each operation registers its own descriptor duplicate
+and a generation-tagged cookie. The driver unregisters at terminal completion;
+queued events cannot complete a reused slot. A nonblocking pipe carries remote
+and pool wakeups, and the event queue's relative millisecond timeout bounds
+the wait to the next timer. The queue fd also drives task readiness.
+Scalar reads and writes pass raw addresses directly to the kernel and the
+readiness path forces per-call nonblocking mode. Relibc supplies directory-relative
+namespace operations. Direct I/O, vectored transfers and locks are unavailable.
 
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace

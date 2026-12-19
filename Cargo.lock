@@ -197,6 +197,7 @@ dependencies = [
  "portable-atomic",
  "quinn-proto",
  "rayon",
+ "redox_syscall",
  "rustix",
  "rustls",
  "rustls-openssl",
@@ -872,6 +873,15 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd973c57f78f119dcdcc597c41488cf409f26341a478d2fb580bbef1f731819"
+dependencies = [
+ "bitflags",
 ]
 
 [[package]]

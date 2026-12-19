@@ -89,6 +89,8 @@ pub enum Os {
     Windows,
     /// illumos and Oracle Solaris (64-bit, the event-port builds).
     Solaris,
+    /// Redox OS.
+    Redox,
     /// Anything else: no primary driver, only `Inline` and the pool.
     Other,
 }
@@ -105,6 +107,8 @@ impl Os {
         Self::Windows
     } else if cfg!(event_ports) {
         Self::Solaris
+    } else if cfg!(target_os = "redox") {
+        Self::Redox
     } else {
         Self::Other
     };
@@ -113,7 +117,7 @@ impl Os {
     /// the pool's path operations are.
     const fn is_unix(self) -> bool {
         match self {
-            Self::Linux | Self::Apple | Self::Bsd | Self::Solaris => true,
+            Self::Linux | Self::Apple | Self::Bsd | Self::Solaris | Self::Redox => true,
             Self::Windows => false,
             Self::Other => cfg!(unix),
         }
@@ -222,7 +226,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
                 Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
-                Os::Solaris | Os::Other => set,
+                Os::Solaris | Os::Redox | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.
             if os.is_unix() {
@@ -311,6 +315,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Connect,
             K::Timeout,
         ]),
+        (Backend::RedoxEvent, Os::Redox) => {
+            KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout])
+        }
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
         // signal): positioned transfers, vectored direct transfers where
@@ -389,8 +396,6 @@ const fn lowered_pool(os: Os) -> KindSet {
     let mut set = KindSet::of(&[
         K::Read,
         K::Write,
-        K::ReadDirect,
-        K::WriteDirect,
         K::FsSync,
         K::Pipe,
         K::MemCopy,
@@ -398,7 +403,12 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::AeadDecrypt,
         K::Hash,
     ]);
-    if !cfg!(target_os = "solaris") || !matches!(os, Os::Solaris | Os::Other) {
+    if !matches!(os, Os::Redox) {
+        set = set.union(KindSet::of(&[K::ReadDirect, K::WriteDirect]));
+    }
+    if !matches!(os, Os::Redox)
+        && (!cfg!(target_os = "solaris") || !matches!(os, Os::Solaris | Os::Other))
+    {
         set = set.union(KindSet::of(&[K::ReadvDirect, K::WritevDirect]));
     }
     if matches!(os, Os::Windows) {
@@ -460,9 +470,10 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::CopyFileRange, K::FileAdvise]));
     }
     if os.is_unix() {
+        if !matches!(os, Os::Redox) {
+            set = set.union(KindSet::of(&[K::Readv, K::Writev]));
+        }
         set = set.union(KindSet::of(&[
-            K::Readv,
-            K::Writev,
             K::Socket,
             K::Bind,
             K::Shutdown,
@@ -511,6 +522,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::BSD_KQUEUE)
     .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::SOLARIS_EVENT_PORTS)
+    .union(BackendMask::REDOX_EVENT)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 
@@ -530,6 +542,9 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
     ) && !matches!(os, Os::Linux))
         || (matches!((kind, backend), (SyscallOpKind::CopyFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple | Os::Windows))
+        || (matches!(os, Os::Redox)
+            && matches!(kind, SyscallOpKind::LockFile | SyscallOpKind::UnlockFile)
+            && matches!(backend, Backend::Inline | Backend::BlockingPool))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -679,7 +694,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendZeroCopy
             | K::SendMsgZeroCopy,
             B::BlockingPool,
-        ) if !matches!(os, Os::Solaris | Os::Other) => Some(built(OptInTier::T1)),
+        ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
         // A bounded positional user-space copy after Linux EXDEV (P10).
         (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
             Some(built(OptInTier::T1))
@@ -721,7 +736,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool)
-            if !matches!(os, Os::Solaris | Os::Other) =>
+            if !matches!(os, Os::Solaris | Os::Redox | Os::Other) =>
         {
             Some(built(OptInTier::T2))
         }
@@ -814,12 +829,14 @@ const _: () = {
     check_refusals(Os::Windows);
     check_refusals(Os::Solaris);
     check_refusals(Os::Other);
+    check_refusals(Os::Redox);
     check_native(Os::Linux);
     check_native(Os::Apple);
     check_native(Os::Bsd);
     check_native(Os::Windows);
     check_native(Os::Solaris);
     check_native(Os::Other);
+    check_native(Os::Redox);
 };
 
 #[cfg(test)]

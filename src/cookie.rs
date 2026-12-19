@@ -41,7 +41,7 @@ impl CompletionCookie {
 
     /// A driver-internal cookie with the given tag.
     #[cfg_attr(
-        not(any(target_os = "linux", windows, event_ports, test)),
+        not(any(target_os = "linux", windows, event_ports, target_os = "redox", test)),
         expect(
             dead_code,
             reason = "only io_uring, epoll, event ports and IoRing issue internal operations"

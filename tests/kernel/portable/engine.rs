@@ -49,6 +49,13 @@ pub(super) const POLLERS: [BackendMask; 1] = [EVENT_PORTS];
 #[cfg(event_ports)]
 pub(super) const ALL: [BackendMask; 2] = [EVENT_PORTS, POOL];
 
+#[cfg(target_os = "redox")]
+pub(super) const REDOX_EVENT: BackendMask = BackendMask::REDOX_EVENT.union(POOL);
+#[cfg(target_os = "redox")]
+pub(super) const POLLERS: [BackendMask; 1] = [REDOX_EVENT];
+#[cfg(target_os = "redox")]
+pub(super) const ALL: [BackendMask; 2] = [REDOX_EVENT, POOL];
+
 #[cfg(windows)]
 pub(super) const IOCP: BackendMask = BackendMask::WIN_IOCP.union(POOL);
 #[cfg(windows)]
@@ -88,6 +95,7 @@ pub(super) fn only<S: KernelSource>(engine: &mut Engine<'_, S>) -> Completion<S>
     engine.wait().expect("wait").expect("an operation is in flight")
 }
 
+#[cfg(not(target_os = "redox"))]
 pub(super) fn read_op<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
     len: usize,
@@ -97,17 +105,21 @@ pub(super) fn read_op<'e, 'fd>(
 
 /// The bytes of a transfer's buffer end.
 #[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+#[cfg(not(target_os = "redox"))]
+#[cfg(not(target_os = "redox"))]
 pub(super) fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
     let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
     buf.as_slice().to_vec()
 }
 
+#[cfg(not(target_os = "redox"))]
 pub(super) fn vectored_vec<S: KernelSource>(
     items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
 ) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
     items.into_iter().collect()
 }
 
+#[cfg(not(target_os = "redox"))]
 pub(super) fn transfer<'e>(
     engine: &mut Engine<'e, Heap>,
     from: Endpoint<'e, Heap>,

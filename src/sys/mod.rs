@@ -6,7 +6,8 @@
 //! [`Event`].
 //!
 //! The primary owns the engine thread's wait (io_uring or epoll on Linux,
-//! kqueue on macOS and FreeBSD, an I/O completion port on Windows). Other
+//! kqueue on macOS and FreeBSD, event ports on illumos, the event scheme on
+//! Redox, an I/O completion port on Windows). Other
 //! drivers attach a kernel wakeup to it or use a scoped wait bridge. Pool
 //! workers wake the primary through its [`Notifier`].
 #![allow(unsafe_code, reason = "raw views of in-flight memory for drivers")]
@@ -73,6 +74,8 @@ pub(crate) mod modes;
 pub(crate) mod pbuf;
 #[cfg(posix_aio)]
 pub(crate) mod posix_aio;
+#[cfg(target_os = "redox")]
+pub(crate) mod redox_event;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(windows)]
@@ -1339,23 +1342,17 @@ pub(crate) enum Request<'a> {
     },
     /// Wait for a child process to exit (observing or reaping).
     WaitChild {
-        #[cfg_attr(
-            any(target_os = "linux", windows, target_os = "illumos", target_os = "solaris"),
-            expect(
-                dead_code,
-                reason = "Linux uses pidfd; Windows uses handle; illumos and Solaris have no wait route yet"
-            )
-        )]
+        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue waits by PID"))]
         pid: u32,
         #[cfg(target_os = "linux")]
         pidfd: std::os::fd::BorrowedFd<'a>,
         #[cfg(windows)]
         handle: std::os::windows::io::BorrowedHandle<'a>,
         #[cfg_attr(
-            any(windows, target_os = "illumos", target_os = "solaris"),
+            not(any(target_os = "linux", kqueue)),
             expect(
                 dead_code,
-                reason = "Windows handles WaitMode in the engine; illumos and Solaris have no wait route yet"
+                reason = "Windows handles WaitMode in the engine; other targets lack a wait route"
             )
         )]
         mode: crate::process::WaitMode,
@@ -1769,7 +1766,7 @@ pub(crate) enum Wait {
 pub(crate) trait Driver {
     /// The backend this driver implements.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
         expect(dead_code, reason = "no driver is built for this target")
     )]
     fn backend(&self) -> Backend;
@@ -1803,13 +1800,15 @@ pub(crate) enum Notifier {
     /// The event port itself, woken with `port_send`.
     #[cfg(event_ports)]
     EventPort(OwnedDescriptor),
+    #[cfg(target_os = "redox")]
+    Redox(redox_event::Wake),
     /// The completion port itself.
     #[cfg(windows)]
     Port(std::os::windows::io::OwnedHandle),
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1834,6 +1833,8 @@ impl Notifier {
             Self::Kqueue(kq) => Self::Kqueue(kq.try_clone()?),
             #[cfg(event_ports)]
             Self::EventPort(port) => Self::EventPort(port.try_clone()?),
+            #[cfg(target_os = "redox")]
+            Self::Redox(wake) => Self::Redox(wake.try_clone()?),
             #[cfg(windows)]
             Self::Port(port) => Self::Port(port.try_clone()?),
         })
@@ -1853,6 +1854,8 @@ impl Notifier {
             Self::Kqueue(kq) => kqueue::notify(kq),
             #[cfg(event_ports)]
             Self::EventPort(port) => event_ports::notify(port),
+            #[cfg(target_os = "redox")]
+            Self::Redox(wake) => wake.notify(),
             #[cfg(windows)]
             Self::Port(port) => iocp::notify(port),
         }
@@ -1879,6 +1882,8 @@ pub(crate) enum Primary<'env> {
     Kqueue(kqueue::Driver<'env>),
     #[cfg(event_ports)]
     EventPorts(event_ports::Driver<'env>),
+    #[cfg(target_os = "redox")]
+    Redox(redox_event::Driver<'env>),
     #[cfg(windows)]
     Iocp(iocp::Driver<'env>),
     #[doc(hidden)]
@@ -1886,7 +1891,7 @@ pub(crate) enum Primary<'env> {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1908,6 +1913,8 @@ impl Primary<'_> {
             Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(event_ports)]
             Self::EventPorts(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            #[cfg(target_os = "redox")]
+            Self::Redox(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(windows)]
             Self::Iocp(driver) => WaitSource::Port(driver.readiness_port()?),
             _ => WaitSource::Pool(wake.clone()),
@@ -1922,6 +1929,8 @@ impl Primary<'_> {
             Self::Kqueue(driver) => driver.readiness_timeout(),
             #[cfg(event_ports)]
             Self::EventPorts(driver) => driver.readiness_timeout(),
+            #[cfg(target_os = "redox")]
+            Self::Redox(driver) => driver.readiness_timeout(),
             #[cfg(windows)]
             Self::Iocp(driver) => driver.readiness_timeout(),
             _ => None,
@@ -1958,6 +1967,8 @@ macro_rules! with_primary {
             Primary::Kqueue($driver) => $body,
             #[cfg(event_ports)]
             Primary::EventPorts($driver) => $body,
+            #[cfg(target_os = "redox")]
+            Primary::Redox($driver) => $body,
             #[cfg(windows)]
             Primary::Iocp($driver) => $body,
             Primary::_Phantom(_, never) => match *never {},
@@ -1966,7 +1977,7 @@ macro_rules! with_primary {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
     expect(
         clippy::missing_const_for_fn,
         clippy::unnecessary_wraps,
@@ -1995,9 +2006,11 @@ impl<'env> Primary<'env> {
         return kqueue::notifier().map(Notifier::Kqueue);
         #[cfg(event_ports)]
         return event_ports::notifier().map(Notifier::EventPort);
+        #[cfg(target_os = "redox")]
+        return redox_event::Wake::new().map(Notifier::Redox);
         #[cfg(windows)]
         return iocp::notifier().map(Notifier::Port);
-        #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
+        #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")))]
         Ok(Notifier::None)
     }
 
@@ -2008,7 +2021,7 @@ impl<'env> Primary<'env> {
     /// Drivers keep per-operation state for `capacity` slots, the most the
     /// engine can use.
     #[cfg_attr(
-        not(any(kqueue, event_ports, windows)),
+        not(any(kqueue, event_ports, windows, target_os = "redox")),
         expect(
             clippy::unnecessary_wraps,
             reason = "only the kqueue, event-port and IOCP drivers allocate here"
@@ -2021,7 +2034,7 @@ impl<'env> Primary<'env> {
         )]
         config: &crate::engine::Config,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
             expect(unused_variables, reason = "only the native drivers size per-slot state")
         )]
         capacity: usize,
@@ -2059,6 +2072,19 @@ impl<'env> Primary<'env> {
                 use std::os::fd::AsFd as _;
                 Self::EventPorts(event_ports::Driver::new(port.as_fd(), capacity, pcb.modes())?)
             }
+            #[cfg(target_os = "redox")]
+            Notifier::Redox(wake) => match redox_event::Driver::new(wake, capacity) {
+                Ok(driver) => Self::Redox(driver),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    Self::None
+                }
+                Err(error) => return Err(error),
+            },
             // An IoRing or RIO secondary alone also creates the port; both
             // need the IOCP primary.
             #[cfg(windows)]
@@ -2210,7 +2236,7 @@ impl<'env> Primary<'env> {
     pub(crate) fn supports(
         &self,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
             expect(unused_variables, reason = "no primary is built for this target")
         )]
         kind: SyscallOpKind,
@@ -2219,7 +2245,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -2227,7 +2253,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn cancel(&mut self, cookie: CompletionCookie) {
@@ -2311,7 +2337,7 @@ impl<'env> Primary<'env> {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
         expect(unused_variables, reason = "no primary is built for this target")
     )]
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
