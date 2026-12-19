@@ -50,6 +50,11 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [ ] [#121](https://github.com/h3xc4t/charon/pull/121): Linux 6.8 ARM64
+  exposed the existing SocketCAN name failure on main. Verify protocol-specific
+  address lengths and raw/ISO-TP protocol probing in both profiles; repeat
+  on x86_64 and a CAN interface for bound ISO-TP and J1939.
+
 - [ ] [#118](https://github.com/h3xc4t/charon/pull/118): run typed TIPC
   and IEEE 802.15.4 on a supporting kernel, then verify the AF_ALG compatibility
   policy and accepted operation socket lifetime if admitted. Initial Linux
@@ -254,6 +259,15 @@ separately on a NIC that supports launch time.
   `WSAENETDOWN`).
 
 ## XNU
+
+- [ ] [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
+  shared TLS provider, header protection and protocol routing with native
+  cross-provider interoperability on Apple, Linux, FreeBSD and NT; record
+  per-direction kTLS capability separately where present.
+- [ ] [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
+  connected and addressed Unix datagrams on applicable primaries, including
+  native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
+  cancellation and teardown. Preserve UDP interoperability.
 
 - [ ] [#118](https://github.com/h3xc4t/charon/pull/118): verify kernel-event
   filters, message boundaries and cancellation; an isolated kernel control

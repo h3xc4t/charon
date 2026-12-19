@@ -11,6 +11,12 @@ The optional `quic` feature drives a `quinn-proto` endpoint over Charon
 UDP operations and timers. It is off by default. The application
 registers a UDP socket and drives the endpoint on the engine thread.
 
+The [portable provider draft](https://github.com/h3xc4t/charon/pull/119)
+tracks the remaining TLS and packet-key migration. The
+[datagram transport draft](https://github.com/h3xc4t/charon/pull/120)
+tracks typed non-IP carriers, starting with connected and addressed
+Unix-domain datagrams. Current endpoints require IP UDP sockets.
+
 ### Crypto and trust
 
 TLS 1.3 runs in `rustls`, with no default features. The TLS provider

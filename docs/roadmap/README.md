@@ -9,6 +9,8 @@ the next PR's base and diff.
 |---|---|
 | Protocol routing, zero-copy and compatibility backends | [#55](https://github.com/h3xc4t/charon/pull/55), [#82](https://github.com/h3xc4t/charon/pull/82), [#36](https://github.com/h3xc4t/charon/pull/36), [#37](https://github.com/h3xc4t/charon/pull/37), [#83](https://github.com/h3xc4t/charon/pull/83) |
 | Process spawning | [#107](https://github.com/h3xc4t/charon/pull/107) |
+| Deferred QUIC provider and typed datagram transports | [#119](https://github.com/h3xc4t/charon/pull/119), [#120](https://github.com/h3xc4t/charon/pull/120) |
+| Native SocketCAN name fix | [#121](https://github.com/h3xc4t/charon/pull/121) |
 | Native sign-off and language bindings | [#42](https://github.com/h3xc4t/charon/pull/42), [#43](https://github.com/h3xc4t/charon/pull/43) |
 
 ## Hardware stack
