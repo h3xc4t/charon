@@ -49,6 +49,14 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [ ] Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
+  multi-node NUMA placement, and `dax_reservation_maps_and_unmaps_persistent_memory`
+  on a `MAP_SYNC` filesystem (`CHARON_DAX_DIR`). Verify
+  `iova_file_mapping_or_precise_unsupported` with `CHARON_IOMMU_MAP_FILE=1`
+  on a supporting kernel, device DMA and quiescent release, and actual
+  DRM PRIME/V4L2/Vulkan exported objects. Run backing tests on x86_64 and
+  arm64, including permission, exhaustion, descriptor cleanup and no-pin
+  refusal. [#111](https://github.com/h3xc4t/charon/pull/111)
 - [x] Verify `vm::sparse::CpuMemory` on Linux ARM64 in debug and release:
   sparse file blocks, overlap, visibility, partial reads, failed flush or
   replacement, cancellation and retention of uncertain addresses at teardown.
@@ -151,6 +159,12 @@ separately on a NIC that supports launch time.
 
 ## NT
 
+- [ ] Buffer backings: verify section handle transfer, AWE remapping,
+  nonpaged/large/giant page allocation, and multi-node NUMA preference on
+  native x64 and arm64. Run ignored `buf::windows::tests` with the
+  lock-pages privilege enabled. Set `CHARON_WINDOWS_GIANT=1` on a positive
+  giant-page fixture. Verify actual D3D12 and Vulkan imported device objects
+  on graphics hardware. [#111](https://github.com/h3xc4t/charon/pull/111)
 - [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
   signal delivery, cancellation and teardown. Record the native Rust host.
@@ -199,6 +213,11 @@ separately on a NIC that supports launch time.
 
 ## XNU
 
+- [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
+  Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and
+  Metal shared and no-copy storage on both architectures, including
+  synchronized GPU access and ownership through teardown.
+  [#111](https://github.com/h3xc4t/charon/pull/111)
 - [ ] Run kqueue and pool-only on the MacBook and a hosted Intel image.
   Close the existing `RawFcntl` support assertion, run the raw-control,
   signal and limit tests and verify fallback, wakeup and teardown.
@@ -231,6 +250,11 @@ separately on a NIC that supports launch time.
 
 ## FreeBSD
 
+- [ ] Buffer backings: verify shrink-sealed memfd ranges, large-page slabs
+  and netmap VALE extra-buffer exhaustion and recovery on native arm64 and
+  amd64. Run `buf::netmap::tests -- --ignored` with `/dev/netmap` access.
+  Set `CHARON_FREEBSD_GIANT=1` on an available 1 GiB page fixture.
+  [#111](https://github.com/h3xc4t/charon/pull/111)
 - [x] Boot the native guest, record the setup and recreate UFS and ZFS
   fixtures. Run kqueue and pool-only, including raw-control, signal and
   limit tests. Verify the file reservation behavior on both filesystems.
@@ -366,6 +390,10 @@ separately on a NIC that supports launch time.
 
 ## illumos
 
+- [x] Verify `SystemVMemory` normal, ISM and DISM modes in both profiles
+  (`buf::sysv::tests`, including ignored fixtures), with lock-memory
+  allowance where required ([native runs](native-runs.md#recorded-runs)).
+  [#111](https://github.com/h3xc4t/charon/pull/111)
 - [x] Provision native access and establish a build: the pool-only engine
   builds and is Clippy-clean on OmniOS r151060 at the MSRV, and the
   library tests pass ([native runs](native-runs.md#recorded-runs)).

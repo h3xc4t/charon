@@ -77,3 +77,7 @@ mod linux;
 #[cfg(all(target_os = "freebsd", not(miri)))]
 #[path = "../../kernel/freebsd/slab.rs"]
 mod freebsd;
+
+#[cfg(all(target_os = "macos", not(miri)))]
+#[path = "../../kernel/macos/slab.rs"]
+mod macos;

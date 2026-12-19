@@ -45,3 +45,23 @@ fn external_read_only_owner_refuses_write_vouch() {
     assert_eq!(buf.pin_policy(), PinPolicy::NoPin);
     assert_eq!(buf.into_source().into_mapping().into_owner(), [1; 4]);
 }
+
+#[test]
+fn invalid_external_prefix_returns_the_owner() {
+    let mut bytes = vec![3_u8; 4];
+    let address = NonNull::new(bytes.as_mut_ptr()).unwrap();
+    // SAFETY: the owner retains the given range; the deliberately invalid prefix is refused.
+    let (error, owner) = unsafe {
+        ExternalHostMemory::from_owner(
+            bytes,
+            address,
+            4,
+            5,
+            Protection::ReadWrite,
+            PinPolicy::MayPin,
+        )
+    }
+    .expect_err("oversized prefix");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(owner, [3; 4]);
+}

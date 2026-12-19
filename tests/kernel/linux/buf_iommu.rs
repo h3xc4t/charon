@@ -40,6 +40,7 @@ fn iova_maps_rejects_overlap_and_releases() {
 
 #[test]
 #[ignore = "requires IOMMU_IOAS_MAP_FILE on a supporting kernel"]
+#[expect(clippy::print_stderr, reason = "record the native kernel's precise feature refusal")]
 fn iova_file_mapping_or_precise_unsupported() {
     let space = IoAddressSpace::try_new().expect("IOAS");
     let page = crate::sys::os::page_size();

@@ -127,6 +127,7 @@ fn nonpaged_large_slab_is_writable() {
 
 #[test]
 #[ignore = "requires SeLockMemoryPrivilege and a giant-page allocation fixture"]
+#[expect(clippy::print_stderr, reason = "record the native giant-page refusal")]
 fn giant_page_slab_is_exact_or_refused() {
     enable_lock_pages();
     let result = Slab::new(GranuleOrder::new(30).unwrap(), 1, PageSize::Giant);

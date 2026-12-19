@@ -132,6 +132,7 @@ fn freebsd_largepage(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> 
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[expect(deprecated, reason = "libc's XNU superpage flag matches mach/vm_statistics.h")]
 fn apple_superpage(len: usize) -> Result<NonNull<u8>, Error> {
     // SAFETY: XNU accepts the superpage flags in the fd argument of an
     // anonymous mapping; the OS chooses a new exclusive address range.

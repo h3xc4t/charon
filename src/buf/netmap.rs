@@ -39,7 +39,10 @@ struct Register {
     extra: u32,
     flags: u64,
 }
-const _: () = assert!(size_of::<Header>() == 88 && size_of::<Register>() == 56);
+const _: () = assert!(
+    size_of::<Header>() == 88
+        && size_of::<Register>() == if align_of::<u64>() == 8 { 56 } else { 52 }
+);
 const NIOCCTRL: Opcode = opcode::read_write::<Header>(b'i', 151);
 const NETMAP_API: u16 = 14;
 const REQ_REGISTER: u16 = 1;

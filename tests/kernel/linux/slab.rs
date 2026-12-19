@@ -40,6 +40,20 @@ fn giant_pages_fail_rather_than_fall_back() {
 }
 
 #[test]
+#[ignore = "requires one free 2 MiB and one free 1 GiB hugetlb page and allocation permission"]
+fn hugetlb_positive_exact_sizes() {
+    for (order, size) in [(21, PageSize::Huge), (30, PageSize::Giant)] {
+        let slab =
+            Slab::new(GranuleOrder::new(order).unwrap(), 1, size).expect("reserved huge page");
+        let mut buffer = IoBuf::new(slab.take().expect("slice"));
+        assert_eq!(buffer.page_size(), size);
+        assert!(buffer.contiguous());
+        assert_eq!(buffer.fill_from(b"hugetlb"), 7);
+        assert_eq!(buffer.as_slice(), b"hugetlb");
+    }
+}
+
+#[test]
 fn transparent_huge_pages_keep_base_page_contract() {
     let slab = Slab::new_transparent_huge(GranuleOrder::new(21).unwrap(), 1).expect("THP advice");
     let slice = slab.take().unwrap();
