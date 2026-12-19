@@ -140,11 +140,9 @@ fn a_dropped_cpu_side_waits_for_its_copies() {
     use crate::sys::Driver as _;
     PCB.cpu_pool().expect("rayon");
     let (wake, _woken) = crossbeam_channel::bounded(1);
-    let remote = Arc::new(RemoteShared {
-        requested: AtomicBool::new(false),
-        notifier: Notifier::None,
-        pool: wake,
-    });
+    let remote =
+        RemoteShared { requested: AtomicBool::new(false), notifier: Notifier::None, pool: wake };
+    let (done, results) = crossbeam_channel::bounded(1);
     let len = 8 << 20;
     let (pattern, op) = copy_op(len);
     let SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. } = op
@@ -152,10 +150,13 @@ fn a_dropped_cpu_side_waits_for_its_copies() {
         panic!("a copy")
     };
     let copy = MemCopy::new(&from, &to, u32::try_from(len).expect("small")).expect("valid");
-    let mut cpu = CpuPool::new(1, remote);
-    let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
-    assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
-    drop(cpu);
+    rayon::in_place_scope(|scope| {
+        let spawner = crate::cpu::CpuSpawner::new(scope, &done, &remote);
+        let mut cpu = CpuPool::new(&spawner, results);
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
+        assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
+        drop(cpu);
+    });
     let mut to = to;
     // SAFETY: `drop(cpu)` joined the Rayon copy that wrote all `len` bytes.
     unsafe { to.assume_init_to(len) };

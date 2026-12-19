@@ -37,6 +37,7 @@ disallowed-methods = [
     { path = "alloc::boxed::Box::new", reason = "aborts on allocation failure: use crate::fallible::{boxed, uninit_box, boxed_array}" },
     { path = "std::thread::spawn", reason = "unscoped and panics if the thread cannot start: use thread::Builder::spawn_scoped inside std::thread::scope" },
     { path = "std::thread::Builder::spawn", reason = "unscoped thread: use thread::Builder::spawn_scoped inside std::thread::scope; only process-lifetime pools or tests needing JoinHandle may expect this" },
+    { path = "rayon::spawn", reason = "unscoped rayon task: use rayon::in_place_scope and Scope::spawn (or rayon::join)" },
     { path = "std::process::exit", reason = "skips destructors; return an error from main" },
     { path = "alloc::boxed::Box::leak", reason = "leaks; reserve statics instead" },
     { path = "charon::buf::Heap::new", reason = "aborts on allocation failure: use Heap::try_new or IoBuf::try_heap" },

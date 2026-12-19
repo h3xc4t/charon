@@ -571,18 +571,18 @@ unsafe fn run_tls_open(
 }
 
 #[cfg(feature = "rayon")]
-pub(crate) use parallel::{CpuPool, start_pool};
+pub(crate) use parallel::{CpuPool, CpuSpawner, start_pool};
 
 /// Without `rayon` there is no `CpuBound` side: the engine's is always
 /// `None`, and its uses compile unchanged.
 #[cfg(not(feature = "rayon"))]
 #[derive(Debug)]
-pub(crate) enum CpuPool {}
+pub(crate) struct CpuPool<'env>(core::convert::Infallible, core::marker::PhantomData<&'env ()>);
 
 #[cfg(not(feature = "rayon"))]
-impl CpuPool {
+impl CpuPool<'_> {
     pub(crate) const fn results(&self) -> &crossbeam_channel::Receiver<crate::sys::Event> {
-        match *self {}
+        match self.0 {}
     }
 
     pub(crate) const fn received(
@@ -590,18 +590,18 @@ impl CpuPool {
         _event: crate::sys::Event,
         _out: &mut alloc::collections::VecDeque<crate::sys::Event>,
     ) {
-        match *self {}
+        match self.0 {}
     }
 }
 
 #[cfg(not(feature = "rayon"))]
-impl crate::sys::Driver for CpuPool {
+impl crate::sys::Driver for CpuPool<'_> {
     fn backend(&self) -> crate::backend::Backend {
-        match *self {}
+        match self.0 {}
     }
 
     fn supports(&self, _kind: crate::op::SyscallOpKind) -> bool {
-        match *self {}
+        match self.0 {}
     }
 
     fn start(
@@ -609,11 +609,11 @@ impl crate::sys::Driver for CpuPool {
         _cookie: crate::cookie::CompletionCookie,
         _request: &crate::sys::Request<'_>,
     ) -> crate::sys::Start {
-        match *self {}
+        match self.0 {}
     }
 
     fn cancel(&mut self, _cookie: crate::cookie::CompletionCookie) {
-        match *self {}
+        match self.0 {}
     }
 
     fn poll(
@@ -621,7 +621,7 @@ impl crate::sys::Driver for CpuPool {
         _out: &mut alloc::collections::VecDeque<crate::sys::Event>,
         _wait: crate::sys::Wait,
     ) -> Result<(), Error> {
-        match *self {}
+        match self.0 {}
     }
 }
 
@@ -635,7 +635,6 @@ impl crate::sys::Driver for CpuPool {
 #[path = "."]
 mod parallel {
     use alloc::collections::VecDeque;
-    use alloc::sync::Arc;
     use core::panic::AssertUnwindSafe;
     use portable_atomic::{AtomicBool, Ordering};
     use std::panic::catch_unwind;
@@ -728,27 +727,69 @@ mod parallel {
         }
     }
 
+    /// Scoped task spawner for [`CpuPool`], borrowing the result channel
+    /// sender and engine wakeup state from outside `rayon::in_place_scope`.
+    pub(crate) struct CpuSpawner<'a, 'scope> {
+        scope: &'a rayon::Scope<'scope>,
+        done: &'scope Sender<Event>,
+        remote: &'scope RemoteShared,
+    }
+
+    impl core::fmt::Debug for CpuSpawner<'_, '_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("CpuSpawner").finish_non_exhaustive()
+        }
+    }
+
+    impl<'a, 'scope> CpuSpawner<'a, 'scope> {
+        /// Creates a spawner bound to `scope`, borrowing `done` and `remote`.
+        pub(crate) const fn new(
+            scope: &'a rayon::Scope<'scope>,
+            done: &'scope Sender<Event>,
+            remote: &'scope RemoteShared,
+        ) -> Self {
+            Self { scope, done, remote }
+        }
+    }
+
+    pub(crate) trait CpuScope: core::fmt::Debug {
+        fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie);
+        #[cfg(feature = "crypto")]
+        fn spawn_crypto(&self, job: super::CpuCrypto, cookie: CompletionCookie);
+    }
+
+    impl CpuScope for CpuSpawner<'_, '_> {
+        fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie) {
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| copy_and_post(copy, cookie, done, remote));
+        }
+
+        #[cfg(feature = "crypto")]
+        fn spawn_crypto(&self, job: super::CpuCrypto, cookie: CompletionCookie) {
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| crypto_and_post(&job, cookie, done, remote));
+        }
+    }
+
     /// The engine's side of `CpuBound`.
     ///
-    /// A task is `'static` and nothing joins it, so it owns what it uses
-    /// after the copy: a sender for its event and the engine's
-    /// [`RemoteShared`], whose notifier duplicate outlives the scope.
-    /// What protects the buffers is the barrier in `Drop`.
+    /// Tasks run inside `rayon::in_place_scope`, borrowing the result
+    /// channel sender and [`RemoteShared`] instead of cloning handles per
+    /// submit. `Drop` still waits for outstanding results before the
+    /// engine's buffers leave scope, and `in_place_scope` joins every task
+    /// before returning.
     #[derive(Debug)]
-    pub(crate) struct CpuPool {
-        done: Sender<Event>,
+    pub(crate) struct CpuPool<'env> {
+        spawner: &'env dyn CpuScope,
         results: Receiver<Event>,
-        remote: Arc<RemoteShared>,
         /// Copies started whose event this side has not received.
         outstanding: usize,
     }
 
-    impl CpuPool {
-        /// A side for an engine of `capacity` slots: one event each, so
-        /// the channel is never full.
-        pub(crate) fn new(capacity: usize, remote: Arc<RemoteShared>) -> Self {
-            let (done, results) = crossbeam_channel::bounded(capacity);
-            Self { done, results, remote, outstanding: 0 }
+    impl<'env> CpuPool<'env> {
+        /// A side dispatching into `spawner` and receiving events on `results`.
+        pub(crate) const fn new(spawner: &'env dyn CpuScope, results: Receiver<Event>) -> Self {
+            Self { spawner, results, outstanding: 0 }
         }
 
         /// The channel the copies' events arrive on, for an engine with no
@@ -764,7 +805,7 @@ mod parallel {
         }
     }
 
-    impl Driver for CpuPool {
+    impl Driver for CpuPool<'_> {
         fn backend(&self) -> Backend {
             Backend::CpuBound
         }
@@ -782,9 +823,8 @@ mod parallel {
             if let Request::MemCopy { copy } = *request
                 && copy.len() > INLINE_COPY_MAX
             {
-                let (done, remote) = (self.done.clone(), Arc::clone(&self.remote));
                 self.outstanding = self.outstanding.saturating_add(1);
-                rayon::spawn(move || copy_and_post(copy, cookie, &done, &remote));
+                self.spawner.spawn_copy(copy, cookie);
                 return Start::Accepted;
             }
             #[cfg(feature = "crypto")]
@@ -795,9 +835,8 @@ mod parallel {
                     Ok(job) => job,
                     Err(err) => return Start::Rejected(err),
                 };
-                let (done, remote) = (self.done.clone(), Arc::clone(&self.remote));
                 self.outstanding = self.outstanding.saturating_add(1);
-                rayon::spawn(move || crypto_and_post(&job, cookie, &done, &remote));
+                self.spawner.spawn_crypto(job, cookie);
                 return Start::Accepted;
             }
             Start::Declined
@@ -833,7 +872,7 @@ mod parallel {
         }
     }
 
-    impl Drop for CpuPool {
+    impl Drop for CpuPool<'_> {
         /// Waits for every copy whose event the engine has not taken: only
         /// when its drain failed and it leaks the buffers, which may be
         /// borrowed from memory the scope frees once it returns. A copy

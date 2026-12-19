@@ -56,7 +56,7 @@ Use enum-indexed tables for decisions that differ only in data. Match exhaustive
 
 ## 10. Concurrency
 
-Prefer a single owner, scoped threads and bounded channels. Spawn threads fallibly with `thread::Builder::spawn_scoped` inside `std::thread::scope`; unscoped `thread::spawn` is banned, and `Builder::spawn` is reserved (with an explicit `#[expect]`) for process-lifetime pools joined on `Drop`. Borrow shared or mutable state (`&T`, `&mut T`) from the spawning thread whenever lifetimes allow, avoiding `Arc` clones and unnecessary ownership transfers. Document which atomic operation publishes data and which observes it. Use explicit ordering. Keep related state and decisions together under one lock when necessary. Avoid calling foreign code while holding a borrow or lock. Model synchronization with loom and check unsafe paths under Miri.
+Prefer a single owner, scoped threads and bounded channels. Spawn threads fallibly with `thread::Builder::spawn_scoped` inside `std::thread::scope`; unscoped `thread::spawn` is banned, and `Builder::spawn` is reserved (with an explicit `#[expect]`) for process-lifetime pools joined on `Drop`. Borrow shared or mutable state (`&T`, `&mut T`) from the spawning thread whenever lifetimes allow, avoiding `Arc` clones and unnecessary ownership transfers. Prefer scoped fork/join parallelism (`rayon::in_place_scope` / `rayon::join`) over unscoped `rayon::spawn`. Document which atomic operation publishes data and which observes it. Use explicit ordering. Keep related state and decisions together under one lock when necessary. Avoid calling foreign code while holding a borrow or lock. Model synchronization with loom and check unsafe paths under Miri.
 
 ## 11. Wire formats
 
