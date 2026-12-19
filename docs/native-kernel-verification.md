@@ -50,10 +50,11 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
-- [ ] [#121](https://github.com/h3xc4t/charon/pull/121): Linux 6.8 ARM64
-  exposed the existing SocketCAN name failure on main. Verify protocol-specific
-  address lengths and raw/ISO-TP protocol probing in both profiles; repeat
-  on x86_64 and a CAN interface for bound ISO-TP and J1939.
+- [x] [#121](https://github.com/h3xc4t/charon/pull/121): Linux 6.8 ARM64
+  exposed the existing SocketCAN name failure on main. The fix branch passed
+  native Clippy and 770 QUIC-feature library tests in each profile, including
+  protocol-specific name length and raw/ISO-TP protocol probes.
+- [ ] Repeat #121 on x86_64 and a CAN interface for bound ISO-TP and J1939.
 
 - [ ] [#118](https://github.com/h3xc4t/charon/pull/118): run typed TIPC
   and IEEE 802.15.4 on a supporting kernel, then verify the AF_ALG compatibility
