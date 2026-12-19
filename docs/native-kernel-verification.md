@@ -50,7 +50,9 @@ summary checklist in the PR body to record sign-off.
 ## Linux
 
 - [ ] Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
-  multi-node NUMA placement, and `dax_reservation_maps_and_unmaps_persistent_memory`
+  multi-node NUMA placement (including
+  `numa_huge_pages_are_exact_or_out_of_memory` with huge pages free on
+  another node only, which must fail with `OutOfMemory`), and `dax_reservation_maps_and_unmaps_persistent_memory`
   on a `MAP_SYNC` filesystem (`CHARON_DAX_DIR`). Verify
   `iova_file_mapping_or_precise_unsupported` with `CHARON_IOMMU_MAP_FILE=1`
   on a supporting kernel, device DMA and quiescent release, and actual

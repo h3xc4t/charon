@@ -81,3 +81,30 @@ fn numa_node_zero_is_reported_by_the_backing() {
     assert_eq!(buffer.fill_from(b"node"), 4);
     assert_eq!(buffer.as_slice(), b"node");
 }
+
+/// A huge-page slab bound to a node is populated at creation, so a node
+/// without free huge pages fails here instead of with SIGBUS on first
+/// touch.
+#[test]
+#[ignore = "requires Linux NUMA policy support and node 0 in the allowed cpuset"]
+fn numa_huge_pages_are_exact_or_out_of_memory() {
+    let free = std::fs::read_to_string(
+        "/sys/devices/system/node/node0/hugepages/hugepages-2048kB/free_hugepages",
+    )
+    .ok()
+    .and_then(|value| value.trim().parse::<u64>().ok())
+    .unwrap_or(0);
+    match Slab::new_on_node(GranuleOrder::new(21).unwrap(), 1, PageSize::Huge, 0) {
+        Ok(slab) => {
+            assert!(free > 0, "node 0 had no free huge page");
+            let mut buffer = IoBuf::new(slab.take().unwrap());
+            assert_eq!(buffer.numa_node(), Some(0));
+            assert_eq!(buffer.fill_from(b"node"), 4);
+            assert_eq!(buffer.as_slice(), b"node");
+        }
+        Err(error) => {
+            assert_eq!(free, 0, "refused with free huge pages: {error:?}");
+            assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+        }
+    }
+}

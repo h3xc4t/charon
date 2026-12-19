@@ -1084,7 +1084,18 @@ See the [socket catalogue](sockets.md) for the current routes.
   exact page size or fail. Transparent huge-page advice preserves `Base`.
   Linux binds future allocation to a requested node; Windows sets a
   preference that can fall back to another node. `numa_node()` reports
-  the requested node, not an observation of physical placement.
+  the requested node, not an observation of physical placement. A Linux
+  hugetlb mapping reserves pages from the global pool, not the bound
+  node, so a node without free huge pages would raise `SIGBUS` on first
+  touch. `Slab::new_on_node` therefore populates `Huge` and `Giant`
+  slabs with `MADV_POPULATE_WRITE` after `mbind` and reports the
+  shortage (`EFAULT`) as `OutOfMemory`; before Linux 5.14 it refuses
+  them as `Unsupported`. Tested: `numa_huge_pages_are_exact_or_out_of_memory`
+  (node 0); the shortage needs a multi-node host.
+- **FreeBSD large-page slabs:** `shm_create_largepage` objects are mapped
+  shared, so the slab marks the mapping `minherit(INHERIT_NONE)`: a
+  forked child gets no mapping and cannot reach the slices
+  (`freebsd_largepage_slab_is_not_inherited`).
 - **DAX:** Linux `Reservation<KernelOnly>::with_dax` admits only file maps
   accepted with `MAP_SHARED_VALIDATE | MAP_SYNC`. It preserves the
   kernel-only memory contract and fails without replacing the range when

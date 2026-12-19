@@ -31,8 +31,10 @@ the platform supports that size. Linux uses hugetlb, FreeBSD uses large-page
 shared objects, Intel macOS uses the XNU 2 MiB superpage flag, and Windows
 uses large-page or `VirtualAlloc2` nonpaged options. A request fails when
 its page size is unavailable. `Slab::new_transparent_huge` requests Linux
-THP but retains `Base` page size. NUMA slabs bind future allocation on Linux
-and prefer a node on Windows. The backing's `numa_node()` reports the
+THP but retains `Base` page size. FreeBSD large-page slabs are not
+inherited by a forked child. NUMA slabs bind future allocation on Linux
+and prefer a node on Windows; Linux populates node-bound `Huge` and
+`Giant` slabs at creation, so a node shortage fails there. The backing's `numa_node()` reports the
 requested node. `contiguous()` reports a guaranteed physically contiguous
 extent, which can be a single large page or a CMA allocation.
 

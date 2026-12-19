@@ -128,6 +128,15 @@ fn freebsd_largepage(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> 
             0,
         )
     }?;
+    // The shared object must not reach a forked child: the slab promises
+    // that only its slices touch the memory.
+    // SAFETY: address and len name the fresh mapping made above.
+    if unsafe { libc::minherit(address, len, libc::INHERIT_NONE) } != 0 {
+        let error = std::io::Error::last_os_error().into();
+        // SAFETY: the unused mapping is still owned by this function.
+        unsafe { rustix::mm::munmap(address, len) }.ok();
+        return Err(error);
+    }
     NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
 }
 
@@ -174,6 +183,13 @@ pub(crate) fn map_anonymous_on_node(
     let shift = u32::try_from(bit.checked_rem(bits).ok_or_else(invalid)?).map_err(|_| invalid())?;
     let one: libc::c_ulong = 1;
     *mask.get_mut(word).ok_or_else(invalid)? = one.checked_shl(shift).ok_or_else(invalid)?;
+    // A hugetlb mapping reserves from the global pool, not the node; only
+    // populating after binding turns a node shortage into an error here
+    // rather than SIGBUS on first touch.
+    let explicit = pages != PageSize::Base;
+    if explicit && !populates() {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     let address = map_anonymous(len, pages)?;
     // SAFETY: address and length name a fresh mapping; mask contains maxnode bits.
     let result = unsafe {
@@ -192,6 +208,28 @@ pub(crate) fn map_anonymous_on_node(
         // SAFETY: the unused mapping is still owned by this function.
         unsafe { unmap(address, len) }.ok();
         return Err(error);
+    }
+    if explicit {
+        // SAFETY: the fresh mapping is owned here; populating writes no byte.
+        let populated = unsafe {
+            rustix::mm::madvise(
+                address.as_ptr().cast(),
+                len,
+                rustix::mm::Advice::LinuxPopulateWrite,
+            )
+        };
+        if let Err(errno) = populated {
+            // `EFAULT` is the fault that would have been SIGBUS: no free
+            // huge page on the node.
+            let error = if errno == Errno::FAULT {
+                Error::with_os_code(ErrorKind::OutOfMemory, errno.raw_os_error())
+            } else {
+                errno.into()
+            };
+            // SAFETY: the unused mapping is still owned by this function.
+            unsafe { unmap(address, len) }.ok();
+            return Err(error);
+        }
     }
     Ok(address)
 }

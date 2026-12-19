@@ -161,11 +161,17 @@ impl Slab {
     }
 
     /// Requests NUMA placement at startup. Linux binds to the node; Windows
-    /// prefers it and may allocate on other nodes if necessary.
+    /// prefers it and may allocate on other nodes if necessary. On Linux,
+    /// [`PageSize::Huge`] and [`PageSize::Giant`] are populated here
+    /// (`MADV_POPULATE_WRITE`), because the hugetlb reservation is global
+    /// and the node may still lack free pages.
     ///
     /// # Errors
     ///
-    /// Refuses invalid nodes and sizes or returns the OS allocation/policy error.
+    /// Refuses invalid nodes and sizes or returns the OS allocation/policy
+    /// error. On Linux, [`ErrorKind::OutOfMemory`] (raw `EFAULT`) when the
+    /// node has too few free huge pages, and [`ErrorKind::Unsupported`] for
+    /// huge or giant pages before Linux 5.14.
     #[cfg(any(target_os = "linux", windows))]
     pub fn new_on_node(
         order: GranuleOrder,
