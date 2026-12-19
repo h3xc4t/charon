@@ -19,3 +19,51 @@ fn huge_pages_fail_rather_than_fall_back() {
         assert_eq!(slab.range().1 % (2 << 20), 0);
     }
 }
+
+#[test]
+fn giant_pages_fail_rather_than_fall_back() {
+    let order = GranuleOrder::new(30).unwrap();
+    let free =
+        std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+    let slab = Slab::new(order, 1, PageSize::Giant);
+    if free == 0 {
+        assert!(slab.is_err(), "no 1 GiB page is free");
+    } else if let Ok(slab) = slab {
+        let slice = slab.take().unwrap();
+        assert_eq!(slice.page_size(), PageSize::Giant);
+        assert!(slice.contiguous());
+        assert_eq!(slice.as_ptr().as_ptr().addr() % (1 << 30), 0);
+    }
+}
+
+#[test]
+fn transparent_huge_pages_keep_base_page_contract() {
+    let slab = Slab::new_transparent_huge(GranuleOrder::new(21).unwrap(), 1).expect("THP advice");
+    let slice = slab.take().unwrap();
+    assert_eq!(slice.page_size(), PageSize::Base);
+    assert!(!slice.contiguous());
+    assert_eq!(slice.numa_node(), None);
+    let mut buffer = IoBuf::new(slice);
+    assert_eq!(buffer.fill_from(b"THP"), 3);
+    assert_eq!(buffer.as_slice(), b"THP");
+}
+
+#[test]
+fn numa_rejects_an_out_of_range_node() {
+    let result = Slab::new_on_node(GranuleOrder::new(12).unwrap(), 1, PageSize::Base, u32::MAX);
+    assert_eq!(result.expect_err("invalid node").kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+#[ignore = "requires Linux NUMA policy support and node 0 in the allowed cpuset"]
+fn numa_node_zero_is_reported_by_the_backing() {
+    let slab =
+        Slab::new_on_node(GranuleOrder::new(12).unwrap(), 1, PageSize::Base, 0).expect("node 0");
+    let mut buffer = IoBuf::new(slab.take().unwrap());
+    assert_eq!(buffer.numa_node(), Some(0));
+    assert_eq!(buffer.fill_from(b"node"), 4);
+    assert_eq!(buffer.as_slice(), b"node");
+}

@@ -52,10 +52,12 @@ pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, 
         PageSize::Base => MapFlags::PRIVATE,
         #[cfg(target_os = "linux")]
         PageSize::Huge => MapFlags::PRIVATE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
+        #[cfg(target_os = "linux")]
+        PageSize::Giant => MapFlags::PRIVATE | MapFlags::HUGETLB | MapFlags::HUGE_1GB,
         // Huge pages need an explicit request on these systems that this
         // crate does not make yet.
         #[cfg(not(target_os = "linux"))]
-        PageSize::Huge => return Err(Error::new(ErrorKind::Unsupported)),
+        PageSize::Huge | PageSize::Giant => return Err(Error::new(ErrorKind::Unsupported)),
     };
     // SAFETY: a new anonymous mapping at an address the kernel chooses
     // replaces nothing that exists.
@@ -68,6 +70,50 @@ pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, 
         )
     }?;
     NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+/// Maps an anonymous slab and binds future allocation to a single NUMA node.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_anonymous_on_node(
+    len: usize,
+    pages: PageSize,
+    node: u32,
+) -> Result<NonNull<u8>, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let bit = usize::try_from(node).map_err(|_| invalid())?;
+    // The kernel's nodemask decoder subtracts one from maxnode.
+    let maxnode = bit.checked_add(2).ok_or_else(invalid)?;
+    // Linux limits the nodemask supplied to mbind to one page of bits.
+    if maxnode > page_size().checked_mul(8).ok_or_else(invalid)? {
+        return Err(invalid());
+    }
+    let bits = usize::try_from(libc::c_ulong::BITS).map_err(|_| invalid())?;
+    let mut mask: Box<[libc::c_ulong]> =
+        crate::fallible::boxed_slice(maxnode.div_ceil(bits), |_| 0)?;
+    let word = bit.checked_div(bits).ok_or_else(invalid)?;
+    let shift = u32::try_from(bit.checked_rem(bits).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let one: libc::c_ulong = 1;
+    *mask.get_mut(word).ok_or_else(invalid)? = one.checked_shl(shift).ok_or_else(invalid)?;
+    let address = map_anonymous(len, pages)?;
+    // SAFETY: address and length name a fresh mapping; mask contains maxnode bits.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            address.as_ptr(),
+            len,
+            libc::MPOL_BIND,
+            mask.as_ptr(),
+            maxnode,
+            0_u32,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error().into();
+        // SAFETY: the unused mapping is still owned by this function.
+        unsafe { unmap(address, len) }.ok();
+        return Err(error);
+    }
+    Ok(address)
 }
 
 /// The system's page size.

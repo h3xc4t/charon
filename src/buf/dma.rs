@@ -201,6 +201,10 @@ unsafe impl OpaqueSource for DmaBuf {
     fn initially_initialized(&self) -> usize {
         self.capacity
     }
+
+    fn contiguous(&self) -> bool {
+        self.contiguous
+    }
 }
 // SAFETY: the owned descriptor refers to the same fixed extent across moves.
 unsafe impl HandleSource for DmaBuf {
@@ -268,6 +272,10 @@ unsafe impl OpaqueSource for DmaMapping<'_> {
     fn initially_initialized(&self) -> usize {
         self.capacity()
     }
+
+    fn contiguous(&self) -> bool {
+        self.backing.contiguous()
+    }
 }
 // SAFETY: the mapping owns its reserved address until drop; it exposes no CPU
 // references and permits kernel transfer on any thread.
@@ -296,6 +304,10 @@ unsafe impl OpaqueSource for DmaCpuMapping<'_> {
     }
     fn initially_initialized(&self) -> usize {
         self.capacity()
+    }
+
+    fn contiguous(&self) -> bool {
+        self.0.contiguous()
     }
 }
 // SAFETY: the mapping retains its address; the vouch establishes exclusive CPU access.

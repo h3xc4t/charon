@@ -18,6 +18,9 @@ pushed (docs/releasing.md).
 - Linux `buf::DmaBuf` allocates system and CMA heap buffers or exports memfd
   ranges through udmabuf. DMA-BUF mapping uses a synchronization bracket and
   requires a T2 vouch for direct CPU access.
+- Buffer placement and pin-policy queries, Linux `SecretMemory`, 1 GiB
+  hugetlb slabs, transparent huge-page advice, Windows large-page allocations
+  and Linux/Windows NUMA slab placement.
 
 - `MemAdvise` opt-ins: `Quirks::MEM_ADVISE_ROUNDS_OUT` rounds a buffer that
   is not whole pages out to the pages it touches for advice that keeps the

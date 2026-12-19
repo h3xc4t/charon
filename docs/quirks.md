@@ -1076,6 +1076,15 @@ See the [socket catalogue](sockets.md) for the current routes.
   work and establish initialized, ordinary CPU-accessible memory (P1).
   Use `finish` to check END before submitting device work. Drop attempts
   END and unmaps, but cannot report errors.
+- **Non-pinnable Linux memory:** `SecretMemory` uses `memfd_secret` with
+  close-on-exec and fork exclusion. It permits ordinary copying calls but
+  refuses direct-file I/O and zero-copy send before submission. The kernel
+  refuses page pinning; the constructor is subject to the memlock limit.
+- **Large pages and NUMA:** slab requests for `Huge` or `Giant` use an
+  exact page size or fail. Transparent huge-page advice preserves `Base`.
+  Linux binds future allocation to a requested node; Windows sets a
+  preference that can fall back to another node. `numa_node()` reports
+  the requested node, not an observation of physical placement.
 
 ### Zero-byte receives on receive streams
 

@@ -7,7 +7,13 @@ fn any_order() -> GranuleOrder {
 }
 
 fn any_pages() -> PageSize {
-    if kani::any() { PageSize::Base } else { PageSize::Huge }
+    if kani::any() {
+        PageSize::Base
+    } else if kani::any() {
+        PageSize::Huge
+    } else {
+        PageSize::Giant
+    }
 }
 
 /// Granules are whole powers of two, never zero.

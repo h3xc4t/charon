@@ -33,18 +33,47 @@ use crate::slab::PageSize;
 
 /// Commits `len` zeroed, readable and writable bytes for a slab.
 pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-    };
-    match pages {
-        PageSize::Base => {}
-        // Large pages need `SeLockMemoryPrivilege`; not requested yet.
-        PageSize::Huge => return Err(Error::new(ErrorKind::Unsupported)),
-    }
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc};
+    let flags = slab_allocation_flags(pages)?;
     // SAFETY: a new allocation at an address the system chooses replaces
     // nothing that exists.
+    let address = unsafe { VirtualAlloc(ptr::null(), len, flags, PAGE_READWRITE) };
+    NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
+}
+
+fn slab_allocation_flags(pages: PageSize) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::{
+        GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE,
+    };
+    Ok(match pages {
+        PageSize::Base => MEM_RESERVE | MEM_COMMIT,
+        PageSize::Huge | PageSize::Giant => {
+            // SAFETY: this query has no pointer or process-state side effects.
+            let minimum = unsafe { GetLargePageMinimum() };
+            if minimum != pages.bytes() {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES
+        }
+    })
+}
+
+/// Maps a slab with Windows' NUMA-node preference.
+pub(crate) fn map_anonymous_on_node(
+    len: usize,
+    pages: PageSize,
+    node: u32,
+) -> Result<NonNull<u8>, Error> {
+    use windows_sys::Win32::System::{
+        Memory::{PAGE_READWRITE, VirtualAllocExNuma},
+        Threading::GetCurrentProcess,
+    };
+    let flags = slab_allocation_flags(pages)?;
+    // SAFETY: GetCurrentProcess returns a process pseudohandle requiring no close.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the OS chooses the address of a new mapping in our process.
     let address =
-        unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        unsafe { VirtualAllocExNuma(process, ptr::null(), len, flags, PAGE_READWRITE, node) };
     NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
 }
 

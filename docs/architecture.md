@@ -317,7 +317,13 @@ size, so other descriptors cannot invalidate the extent. It has no CPU
 access promise. Linux `DmaBuf` owns a heap allocation or exported DMA-BUF,
 and `DmaMapping` brackets its kernel-address mapping with DMA-BUF START
 and END synchronization. CPU access requires a T2 vouch for initialized
-memory and exclusion of every other accessor. Outbound operations read only `0..len` (always within
+memory and exclusion of every other accessor. `SecretMemory` owns a Linux
+secret mapping, usable by copying calls and CPU access. Its `NoPin` policy
+refuses direct I/O and zero-copy send. Physical contiguity and requested
+NUMA placement are backing queries outside the memory safety contract.
+Slabs support explicit 2 MiB and 1 GiB pages without fallback on Linux,
+and the matching Windows large-page allocation size. Transparent huge page
+advice retains the base-page contract. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to
 `capacity` and advance `initialized` on terminal completion (`complete_with_len`),
 while failed or cancelled unread completions reset `len` without advancing

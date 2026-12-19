@@ -53,6 +53,11 @@ Linux `buf::DmaBuf` allocates system and default CMA heap buffers, exports
 shrink-sealed memfd ranges through udmabuf, and adopts external DMA-BUF
 descriptors under a T2 obligation. `DmaMapping` exposes kernel-address I/O,
 with CPU access available through its T2 synchronization vouch.
+Linux `SecretMemory` permits copying transfers and refuses pinning operations.
+Linux slabs support transparent huge-page advice, 2 MiB and 1 GiB hugetlb
+pages, and single-node binding. Windows slabs request a matching large-page
+size and can set a NUMA preference. Explicit large-page requests never fall
+back to base pages.
 
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.

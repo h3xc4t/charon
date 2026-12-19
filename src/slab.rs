@@ -41,6 +41,8 @@ pub enum PageSize {
     /// Linux). Creating the slab fails if the pool cannot supply them; it
     /// never falls back to base pages.
     Huge,
+    /// 1 GiB huge pages from a reserved pool. Never falls back to smaller pages.
+    Giant,
 }
 
 impl PageSize {
@@ -49,6 +51,7 @@ impl PageSize {
         match self {
             Self::Base => 4096,
             Self::Huge => 2 << 20,
+            Self::Giant => 1 << 30,
         }
     }
 }
@@ -117,6 +120,8 @@ pub struct Slab {
     granule: GranuleOrder,
     /// Pages mapping it.
     pages: PageSize,
+    /// Requested NUMA placement policy, if any.
+    node: Option<u32>,
     /// Granules in the slab.
     count: u32,
     /// One entry per granule, occupied while a slice holds it.
@@ -132,18 +137,68 @@ impl Slab {
     /// overflows; the system's error if it cannot map the memory, including
     /// when [`PageSize::Huge`] pages are not available.
     pub fn new(order: GranuleOrder, count: u32, pages: PageSize) -> Result<Self, Error> {
+        Self::allocate(order, count, pages, None, |mapped| sys::os::map_anonymous(mapped, pages))
+    }
+
+    /// Maps base pages and requests transparent huge pages on Linux. The
+    /// kernel may retain base pages, so the declared page size stays `Base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation or advice errors without falling back silently.
+    #[cfg(target_os = "linux")]
+    pub fn new_transparent_huge(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+        let slab = Self::new(order, count, PageSize::Base)?;
+        // SAFETY: the freshly allocated mapping has no slices and the kernel
+        // rounds the advice to exactly the pages in this mapping.
+        unsafe {
+            rustix::mm::madvise(
+                slab.base.as_ptr().cast(),
+                slab.mapped,
+                rustix::mm::Advice::LinuxHugepage,
+            )
+        }?;
+        Ok(slab)
+    }
+
+    /// Requests NUMA placement at startup. Linux binds to the node; Windows
+    /// prefers it and may allocate on other nodes if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid nodes and sizes or returns the OS allocation/policy error.
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn new_on_node(
+        order: GranuleOrder,
+        count: u32,
+        pages: PageSize,
+        node: u32,
+    ) -> Result<Self, Error> {
+        Self::allocate(order, count, pages, Some(node), |mapped| {
+            sys::os::map_anonymous_on_node(mapped, pages, node)
+        })
+    }
+
+    fn allocate(
+        order: GranuleOrder,
+        count: u32,
+        pages: PageSize,
+        node: Option<u32>,
+        map: impl FnOnce(usize) -> Result<NonNull<u8>, Error>,
+    ) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         (count != 0).ok_or(invalid())?;
         let mapped = mapped_len(order, count, pages).ok_or_else(invalid)?;
-        let base = sys::os::map_anonymous(mapped, pages)?;
-        Ok(Self {
-            base,
-            mapped,
-            granule: order,
-            pages,
-            count,
-            regions: RefCell::new(Slots::new(count)?),
-        })
+        let base = map(mapped)?;
+        let regions = match Slots::new(count) {
+            Ok(regions) => RefCell::new(regions),
+            Err(error) => {
+                // SAFETY: this mapping has no slices or other users yet.
+                unsafe { sys::os::unmap(base, mapped) }.ok();
+                return Err(error);
+            }
+        };
+        Ok(Self { base, mapped, granule: order, pages, node, count, regions })
     }
 
     /// Takes a free granule, or `None` if every granule is in use.
@@ -179,6 +234,12 @@ impl Slab {
     #[must_use]
     pub const fn page_size(&self) -> PageSize {
         self.pages
+    }
+
+    /// The requested NUMA placement policy, if any.
+    #[must_use]
+    pub const fn numa_node(&self) -> Option<u32> {
+        self.node
     }
 
     /// Granules in the slab.
@@ -301,6 +362,14 @@ unsafe impl OpaqueSource for SlabSlice<'_> {
 
     fn initially_initialized(&self) -> usize {
         self.slab.granule()
+    }
+
+    fn contiguous(&self) -> bool {
+        self.slab.pages != PageSize::Base && self.slab.granule() <= self.slab.pages.bytes()
+    }
+
+    fn numa_node(&self) -> Option<u32> {
+        self.slab.numa_node()
     }
 }
 

@@ -56,7 +56,7 @@ use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 #[cfg(feature = "crypto")]
 use crate::buf::CpuView;
-use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
+use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, PinPolicy, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
 #[cfg(feature = "crypto")]
@@ -9254,12 +9254,14 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Read { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            reject_pin_target(target, buf.pin_policy() == PinPolicy::NoPin)?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Read { target, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            reject_pin_target(target, buf.pin_policy() == PinPolicy::NoPin)?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Write { target, buf: raw(buf, Flow::Out)?, offset }
         }
@@ -9272,12 +9274,14 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Readv { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            reject_pin_target(target, bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin))?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
         }
         SyscallOp::Writev { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            reject_pin_target(target, bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin))?;
             let offset = offset.map(file_offset).transpose()?;
             Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
         }
@@ -9321,6 +9325,11 @@ fn describe<'a, S: KernelSource>(
             segmentation,
             transmit_time,
         } => {
+            if matches!(op, SyscallOp::SendMsgZeroCopy { .. })
+                && bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin)
+            {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;
             let message = crate::sys::SendMsg {
@@ -9359,6 +9368,9 @@ fn describe<'a, S: KernelSource>(
             accept_sockets: receive.accept_sockets,
         },
         SyscallOp::SendZeroCopy { target, ref buf } => {
+            if buf.pin_policy() == PinPolicy::NoPin {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
         // Zero-copy receive never degrades silently to a copying receive;
@@ -9686,6 +9698,7 @@ fn transfer_route<'a, S: KernelSource>(
         (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => {
             let target = resolve(files, (*file).into())?;
             reject_direct(target)?;
+            reject_pin_target(target, buf.pin_policy() == PinPolicy::NoPin)?;
             Ok(TransferRoute::Direct(Request::Write {
                 target,
                 buf: capped(buf, Flow::Out)?,
@@ -9700,6 +9713,7 @@ fn transfer_route<'a, S: KernelSource>(
         (Endpoint::Seekable { file, offset }, Endpoint::Buffer(buf)) => {
             let target = resolve(files, (*file).into())?;
             reject_direct(target)?;
+            reject_pin_target(target, buf.pin_policy() == PinPolicy::NoPin)?;
             Ok(TransferRoute::Direct(Request::Read {
                 target,
                 buf: capped(buf, Flow::In)?,
@@ -11713,6 +11727,15 @@ const fn reject_direct(target: Target<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+fn reject_pin_target(target: Target<'_>, no_pin: bool) -> Result<(), Error> {
+    // Check the live descriptor for NoPin, including borrowed file targets
+    // and registrations whose open-file flags another descriptor may change.
+    if no_pin && crate::sys::os::probe_direct(target.descriptor)?.is_some() {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
 fn direct_align<'a>(
     files: &'a Slots<RegisteredFile>,
     target: TargetDescriptor<'_, 'a>,
@@ -11733,6 +11756,9 @@ fn direct_request<'a, S: KernelSource>(
     offset: u64,
     flow: Flow,
 ) -> Result<Request<'a>, Error> {
+    if buf.pin_policy() == PinPolicy::NoPin {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
     let (target, align) = direct_align(files, target)?;
     let offset = file_offset(offset)?;
     let raw_buf = raw(buf, flow)?;
@@ -11760,6 +11786,9 @@ fn direct_vectored_request<'a, S: KernelSource>(
     offset: u64,
     flow: Flow,
 ) -> Result<Request<'a>, Error> {
+    if bufs.iter().any(|buf| buf.pin_policy() == PinPolicy::NoPin) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
     let (target, align) = direct_align(files, target)?;
     let offset = file_offset(offset)?;
     align.check_offset(offset).map_err(Error::new)?;
@@ -11900,7 +11929,7 @@ fn advised<S: KernelSource>(
     let (address, capacity, _) = buf.raw_parts();
     let page = match buf.page_size() {
         crate::slab::PageSize::Base => crate::sys::os::page_size(),
-        huge @ crate::slab::PageSize::Huge => huge.bytes(),
+        huge @ (crate::slab::PageSize::Huge | crate::slab::PageSize::Giant) => huge.bytes(),
     };
     let round_out = match advice {
         Advice::DontNeed => assurance == Assurance::Vouched,

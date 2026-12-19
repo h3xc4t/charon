@@ -17,7 +17,7 @@ linked, not repeated.
 | Backing | Highest promise | Notes |
 |---|---|---|
 | `Heap` | `CpuWritable` | Fallible, optionally aligned and zeroed allocation |
-| `SlabSlice` | `CpuWritable` | Base pages or 2 MiB hugetlb (`PageSize::Huge`); never falls back |
+| `SlabSlice` | `CpuWritable` | Base pages, 2 MiB and 1 GiB Linux hugetlb, exact Windows large-page size; no page-size fallback; Linux THP advice and Linux/Windows NUMA policy |
 | `VmSlice<ReadWrite>` | `CpuWritable` | Committed reservation granules |
 | `VmSlice<ReadOnly>` | `CpuAccessible` | Sealed `memfd` view (`Protection::ReadOnly`) |
 | Wired file view (kqueue) and Windows placeholder view | `KernelSource` and up, by vouch | Mapped into reservations by `MemMap` |
@@ -25,6 +25,7 @@ linked, not repeated.
 | `MemfdRange` | `HandleSource` | Linux and FreeBSD; shrink-sealed anonymous file or checked owned range |
 | `DmaBuf` | `HandleSource` | Linux system and CMA heaps, udmabuf exports, external descriptor adoption (T2) |
 | `DmaMapping` | `KernelSource` | Linux DMA-BUF with START/END synchronization; `DmaCpuMapping` reaches `CpuWritable` under a T2 vouch |
+| `SecretMemory` | `CpuWritable` | Linux secret memory with `NoPin`, copying calls only for address I/O |
 | io_uring registered and provided buffers, RIO registered slabs | Internal | Engine-owned; not a caller backing |
 
 Descriptor messages carry `HandleSource` ranges. Callers can also implement
@@ -45,11 +46,9 @@ Three checks place each candidate:
    such as a mapped dma-buf, caps at `KernelSource`. It rises higher only
    through an `unsafe` vouch (T2) that names the synchronisation the
    caller performs.
-3. **Expressible property.** The promises cannot express physical
-   contiguity, IOVA placement or NUMA placement. Each is planned as a
-   query method beside `KernelSource::page_size`, outside the safety
-   contract. No such property becomes a new trait unless an operation
-   needs it at the type level.
+3. **Expressible property.** `contiguous()`, `numa_node()` and
+   `pin_policy()` report allocation properties beside `page_size()`.
+   An IOVA is a device registration property, outside these source promises.
 
 ## Planned backings
 
@@ -59,12 +58,8 @@ modules run on the existing guests. Each row cites its primary source.
 
 | Backing | OS | Highest promise | New surface | Fixture |
 |---|---|---|---|---|
-| 1 GiB hugetlb (`MAP_HUGE_1GB`, [mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)) | Linux | `CpuWritable` | `PageSize::Giant`; `GranuleOrder::MAX` already 1 GiB | Guest with reserved 1 GiB pool |
-| Transparent huge pages (`MADV_HUGEPAGE`) | Linux | `CpuWritable` | Advice only: huge pages [not guaranteed](https://docs.kernel.org/admin-guide/mm/transhuge.html), so `page_size()` stays `Base` | Guest |
-| `memfd_secret` ([5.14](https://man7.org/linux/man-pages/man2/memfd_secret.2.html)) | Linux | `CpuWritable`, `NoPin` | Pin-refusal query; removed from the kernel direct map | Guest booted with `secretmem.enable=1` where needed |
 | DAX `MAP_SYNC` file view | Linux | `KernelSource` | `MAP_SHARED_VALIDATE` view in a reservation | Guest with an emulated pmem device |
-| NUMA-bound slab (`mbind`, `MemExtendedParameterNumaNode`) | Linux, Windows | `CpuWritable` | Slab option and `numa_node()` query | Multi-node guest |
-| [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) (`MEM_LARGE_PAGES`, `SEC_LARGE_PAGES`) | Windows | `CpuWritable` | `PageSize::Huge` on Windows; needs `SeLockMemoryPrivilege`, non-pageable | Windows guest with the privilege |
+| [Large-page shared section](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) (`SEC_LARGE_PAGES`) | Windows | `HandleSource`, mapped view by vouch | Shareable large-page section; needs `SeLockMemoryPrivilege` | Windows guest with the privilege |
 | `VirtualAlloc2` `NONPAGED_LARGE` / `NONPAGED_HUGE` ([attribute flags](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-mem_extended_parameter)) | Windows | `CpuWritable` | Reservation option | Windows guest with the privilege |
 | [AWE](https://learn.microsoft.com/en-us/windows/win32/memory/address-windowing-extensions) physical pages | Windows | `CpuWritable` while mapped | Remap is a `MemMap` transition; contiguity not promised | Windows guest with the privilege |
 | IoRing registered buffers ([build 22000](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-buildioringregisterbuffers)) | Windows | Internal | Engine-owned, like io_uring fixed buffers | Windows 11 guest |
@@ -106,11 +101,9 @@ backing feeds the zero-copy receive area and RDMA memory registration.
 
 ## Order
 
-1. Query methods: `contiguous()`, `numa_node()`, pin refusal.
-2. Page sizes: 1 GiB hugetlb, Windows large pages, FreeBSD large-page
-   objects.
-3. `memfd_secret`, DAX, AWE, ISM/DISM.
-4. Additional backings and registrations.
+1. FreeBSD large-page objects, Windows sections and nonpaged allocations.
+2. DAX, AWE, ISM/DISM.
+3. Additional backings and registrations.
 
 Update architecture, coverage, quirks and the `buf` module docs with each
 backing. Record native execution separately from cross-target checks.

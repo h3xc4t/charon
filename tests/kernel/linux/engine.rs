@@ -3219,6 +3219,25 @@ fn send_zero_copy<'e>(
         .expect("submit")
 }
 
+#[test]
+#[ignore = "requires enabled Linux memfd_secret and io_uring"]
+fn secret_buffer_refuses_pinning_operations_before_submission() {
+    use crate::buf::SecretMemory;
+    Engine::<SecretMemory>::scope(&PCB, &config(URING), |engine| {
+        let (client, _server) = stalled_pair();
+        let mut buffer = IoBuf::new(SecretMemory::try_new(4096).expect("secret memory"));
+        buffer.fill_from(b"secret");
+        let rejected = engine
+            .submit(SyscallOp::SendZeroCopy { target: client.as_fd().into(), buf: buffer })
+            .expect_err("pinning refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::SendZeroCopy { buf, .. } = rejected.op else { panic!("lost operation") };
+        assert_eq!(buf.as_slice(), b"secret");
+        assert_eq!(engine.in_flight(), 0);
+    })
+    .expect("engine");
+}
+
 /// Waits until the send's result is in and only the release is owed.
 fn until_held(engine: &mut Engine<'_, Heap>) {
     let start = Instant::now();

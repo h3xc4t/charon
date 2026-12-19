@@ -87,6 +87,10 @@ use crate::state::{
 mod dma;
 #[cfg(target_os = "linux")]
 pub use dma::{DmaBuf, DmaCpuMapping, DmaHeap, DmaMapping};
+#[cfg(target_os = "linux")]
+mod secret;
+#[cfg(target_os = "linux")]
+pub use secret::SecretMemory;
 
 /// Memory a value holds, which this process may have no address for: the
 /// least an [`IoBuf`] needs.
@@ -138,6 +142,18 @@ pub unsafe trait OpaqueSource {
     /// (device memory, file ranges, handles) returns
     /// [`capacity`](Self::capacity).
     fn initially_initialized(&self) -> usize;
+
+    /// True if the allocator guarantees physical contiguity of the entire range.
+    /// This property is advisory and does not imply a DMA address.
+    fn contiguous(&self) -> bool {
+        false
+    }
+
+    /// The requested NUMA node, if the backing has a placement policy.
+    /// Enforcement depends on the allocator and operating system.
+    fn numa_node(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Memory the kernel may transfer into or out of through an address: what
@@ -187,6 +203,11 @@ pub unsafe trait KernelSource: OpaqueSource {
         PageSize::Base
     }
 
+    /// Whether a route that pins user pages may use this backing.
+    fn pin_policy(&self) -> PinPolicy {
+        PinPolicy::MayPin
+    }
+
     /// Whether the kernel may write the memory. An operation that would
     /// (a [`Read`](crate::op::SyscallOp::Read) or
     /// [`Recv`](crate::op::SyscallOp::Recv) into it) is rejected with
@@ -208,6 +229,15 @@ pub unsafe trait KernelSource: OpaqueSource {
     fn cpu_view(&self) -> CpuView {
         CpuView::Kernel
     }
+}
+
+/// Admission for routes that pin user memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinPolicy {
+    /// The backing permits pinning attempts; the kernel can still refuse.
+    MayPin,
+    /// Only copying and other non-pinning routes may use the backing.
+    NoPin,
 }
 
 /// What the CPU may do with a [`KernelSource`]'s memory
@@ -849,6 +879,13 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
         }
     }
 
+    fn pin_policy(&self) -> PinPolicy {
+        match self {
+            Self::Head(head) => head.pin_policy(),
+            Self::Tail(tail) => tail.pin_policy(),
+        }
+    }
+
     fn protection(&self) -> Protection {
         match self {
             Self::Head(head) => head.protection(),
@@ -879,6 +916,20 @@ unsafe impl<H: OpaqueSource, T: OpaqueSource> OpaqueSource for Cons<H, T> {
         match self {
             Self::Head(head) => head.initially_initialized(),
             Self::Tail(tail) => tail.initially_initialized(),
+        }
+    }
+
+    fn contiguous(&self) -> bool {
+        match self {
+            Self::Head(head) => head.contiguous(),
+            Self::Tail(tail) => tail.contiguous(),
+        }
+    }
+
+    fn numa_node(&self) -> Option<u32> {
+        match self {
+            Self::Head(head) => head.numa_node(),
+            Self::Tail(tail) => tail.numa_node(),
         }
     }
 }
@@ -991,9 +1042,15 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     }
 
     /// The pages mapping the memory ([`KernelSource::page_size`]).
-    #[cfg(any(target_os = "linux", kqueue, windows))]
-    pub(crate) fn page_size(&self) -> PageSize {
+    #[must_use]
+    pub fn page_size(&self) -> PageSize {
         self.source.page_size()
+    }
+
+    /// The backing's pinning admission policy.
+    #[must_use]
+    pub fn pin_policy(&self) -> PinPolicy {
+        self.source.pin_policy()
     }
 
     /// Whether the kernel may write the memory
@@ -1022,6 +1079,18 @@ impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.source.capacity()
+    }
+
+    /// True when physical contiguity of the whole backing is guaranteed.
+    #[must_use]
+    pub fn contiguous(&self) -> bool {
+        self.source.contiguous()
+    }
+
+    /// The backing's requested NUMA node, if any.
+    #[must_use]
+    pub fn numa_node(&self) -> Option<u32> {
+        self.source.numa_node()
     }
 }
 
