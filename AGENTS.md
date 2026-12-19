@@ -97,7 +97,7 @@ crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
 threads never exit, which `-Zmiri-ignore-leaks` allows. Miri with
 `crypto` passes the `SOFT_CRYPTO` `--config` from the CI `miri` job:
-RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on Apple
+RustCrypto picks SHA-2, SHA-3, AES and POLYVAL instructions at runtime on Apple
 silicon, which Miri cannot run.
 
 With `quic`, which builds only on Linux and FreeBSD and needs the
