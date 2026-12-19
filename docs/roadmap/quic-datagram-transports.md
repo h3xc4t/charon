@@ -40,8 +40,10 @@ its addressing, path handling and deployment are transport-specific.
   Discard an unknown source when capacity is exhausted. Validate native
   source-address bytes once, including exact Unix abstract-name bytes.
 - Retry and NEW_TOKEN bind to canonical native peer/path identity via the
-  one-to-one projection, with separate endpoint namespaces. Quinn validates
-  Retry by the full address but NEW_TOKEN by IP, so distinct native peers
+  one-to-one projection, with separate endpoint namespaces and token keys.
+  Derive an endpoint-specific key through the shared HKDF or generate one
+  at startup; a shared `ServerConfig` must not share non-IP token authority.
+  Quinn validates Retry by the full address but NEW_TOKEN by IP, so distinct native peers
   must never share a synthetic IP. Preserve TLS certificate identity,
   address validation and anti-amplification accounting. For reusable Unix
   pathname or abstract names where replacement cannot be detected, disable
@@ -82,9 +84,11 @@ its addressing, path handling and deployment are transport-specific.
 - [ ] Evaluate other bidirectional record carriers individually: TIPC,
   packet/link-layer datagrams, VM datagrams where actually provided,
   Bluetooth L2CAP/other message sockets, and application/datagram tunnels.
-  Raw CAN, IEEE 802.15.4 and any carrier below 1200 bytes require an
-  explicit reviewed framing layer before QUIC; kernel-control/event and
-  AF_ALG sockets are not arbitrary peer transports. Require real native
+  Classical CAN, CAN FD, IEEE 802.15.4 and any carrier below 1200 bytes
+  require an explicit reviewed framing layer before QUIC. A CAN XL or
+  another larger record mechanism still needs verified bidirectional peer
+  addressing and message semantics. Kernel-control/event and AF_ALG
+  sockets lack an arbitrary peer transport contract. Require real native
   fixtures and typed capability probes before advertising a route.
 - [ ] Test malformed/truncated and oversized datagrams, unknown/unnamed
   peers, cross-peer token and address collisions, namespace restart,
