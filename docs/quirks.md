@@ -1064,7 +1064,8 @@ See the [socket catalogue](sockets.md) for the current routes.
   also requires Q14.
   [Socket catalogue](sockets.md#5-cross-process-handle-descriptor-and-buffer-transfer-sendhandles-recvhandles)
 - **Shared buffer views (`HandleSource`):** zero-copy cross-process
-  buffers pass as `HandleSource` and are viewed via `MemMap` into
+  buffers pass as `HandleSource`. `MemfdRange` on Linux and FreeBSD
+  keeps its extent valid with a permanent shrink seal. Views via `MemMap` are
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe
   `CpuAccessible`/`CpuWritable` memory (P1).
 

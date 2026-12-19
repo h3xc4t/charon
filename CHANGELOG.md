@@ -13,6 +13,9 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `buf::MemfdRange` owns a shrink-sealed anonymous file on Linux and
+  FreeBSD, or adopts a checked descriptor range without granting CPU access.
+
 - `MemAdvise` opt-ins: `Quirks::MEM_ADVISE_ROUNDS_OUT` rounds a buffer that
   is not whole pages out to the pages it touches for advice that keeps the
   bytes; `op::AdviseVouch` (an `unsafe` word, a new `vouch` field on

@@ -311,7 +311,10 @@ error channel, with the copies they hold (each function carries its own
 and `TransportError` carry.
 `KernelSource`
 provides a kernel address and protection. `HandleSource` names an object range
-by descriptor. Outbound operations read only `0..len` (always within
+by descriptor. On Linux and FreeBSD, `MemfdRange` owns a shrink-sealed
+anonymous file or a checked subrange. The seal is checked before the file
+size, so other descriptors cannot invalidate the extent. It has no CPU
+access promise. Outbound operations read only `0..len` (always within
 `0..initialized`); inbound operations may write into uninitialised bytes up to
 `capacity` and advance `initialized` on terminal completion (`complete_with_len`),
 while failed or cancelled unread completions reset `len` without advancing

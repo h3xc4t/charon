@@ -341,6 +341,106 @@ pub unsafe trait HandleSource: OpaqueSource {
     fn offset(&self) -> u64;
 }
 
+/// A descriptor-owned range of a shrink-sealed anonymous memory file.
+/// The file can be shared or written through its descriptor; this backing
+/// does not promise sole CPU access or provide an address.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Debug)]
+pub struct MemfdRange {
+    file: crate::op::OwnedDescriptor,
+    offset: u64,
+    capacity: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl MemfdRange {
+    /// Allocates a zero-filled anonymous file with a close-on-exec descriptor
+    /// and a permanent seal against shrinking. Additional seals can be added.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system error if creation, sizing or sealing fails.
+    pub fn try_new(capacity: usize) -> Result<Self, crate::error::Error> {
+        use rustix::fs::{MemfdFlags, SealFlags};
+        let size = u64::try_from(capacity)
+            .map_err(|_| crate::error::Error::new(crate::error::ErrorKind::InvalidInput))?;
+        let file = rustix::fs::memfd_create(
+            "charon-buffer",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        rustix::fs::ftruncate(&file, size)?;
+        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK)?;
+        Ok(Self { file, offset: 0, capacity })
+    }
+
+    /// Takes ownership of an existing shrink-sealed file and a byte range.
+    /// The caller can retain other descriptors or mappings of that file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error and original descriptor if the seal is missing,
+    /// the extent overflows or lies outside the file, or the system rejects
+    /// a metadata query. Does not change the file or its seals.
+    pub fn try_from_descriptor(
+        file: crate::op::OwnedDescriptor,
+        offset: u64,
+        capacity: usize,
+    ) -> Result<Self, (crate::error::Error, crate::op::OwnedDescriptor)> {
+        use crate::error::{Error, ErrorKind};
+        let validate = || -> Result<(), Error> {
+            let invalid = || Error::new(ErrorKind::InvalidInput);
+            let end = offset
+                .checked_add(u64::try_from(capacity).map_err(|_| invalid())?)
+                .ok_or_else(invalid)?;
+            // Read the permanent seal first, so the subsequent size cannot shrink.
+            let seals = rustix::fs::fcntl_get_seals(&file)?;
+            if !seals.contains(rustix::fs::SealFlags::SHRINK) {
+                return Err(invalid());
+            }
+            let stat = rustix::fs::fstat(&file)?;
+            if u64::try_from(stat.st_size).is_ok_and(|size| end <= size) {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        };
+        if let Err(error) = validate() {
+            return Err((error, file));
+        }
+        Ok(Self { file, offset, capacity })
+    }
+}
+
+// SAFETY: the owned file keeps the object alive; the permanent shrink seal
+// keeps its checked extent present, even across moves and other descriptors.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+unsafe impl OpaqueSource for MemfdRange {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn initially_initialized(&self) -> usize {
+        self.capacity
+    }
+}
+
+// SAFETY: the owned descriptor and fixed extent stay valid across moves and
+// threads; no address-based promise is made.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+unsafe impl HandleSource for MemfdRange {
+    fn descriptor(&self) -> BorrowedDescriptor<'_> {
+        std::os::fd::AsFd::as_fd(&self.file)
+    }
+
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+#[cfg(all(test, not(miri), any(target_os = "linux", target_os = "freebsd")))]
+#[path = "../tests/unit/unix/buf_memfd.rs"]
+mod memfd_tests;
+
 /// Heap-allocated memory for I/O buffers.
 ///
 /// By default ([`Heap::try_new`], [`Heap::new`], [`Heap::try_aligned`],

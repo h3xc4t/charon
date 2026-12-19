@@ -22,11 +22,11 @@ linked, not repeated.
 | `VmSlice<ReadOnly>` | `CpuAccessible` | Sealed `memfd` view (`Protection::ReadOnly`) |
 | Wired file view (kqueue) and Windows placeholder view | `KernelSource` and up, by vouch | Mapped into reservations by `MemMap` |
 | `Cons` buffer sets | Weakest member | Vectored operations |
+| `MemfdRange` | `HandleSource` | Linux and FreeBSD; shrink-sealed anonymous file or checked owned range |
 | io_uring registered and provided buffers, RIO registered slabs | Internal | Engine-owned; not a caller backing |
 
-`HandleSource` and `OpaqueSource` have no concrete implementor in the
-crate. Callers implement them; descriptor messages carry a `HandleSource`
-range.
+Descriptor messages carry `HandleSource` ranges. Callers can also implement
+the source traits for memory they own.
 
 ## Classification rules
 
@@ -57,7 +57,6 @@ modules run on the existing guests. Each row cites its primary source.
 
 | Backing | OS | Highest promise | New surface | Fixture |
 |---|---|---|---|---|
-| Owned `memfd` range | Linux, FreeBSD 13.0+ | `HandleSource` | Implementor; seals via existing sealing code | Guest |
 | [dma-heap](https://docs.kernel.org/userspace-api/dma-buf-heaps.html) buffer (`system`, CMA `default_cma_region`) | Linux | `HandleSource`; `KernelSource` when mapped | Implementor; CMA reports `contiguous()` | Guest with `/dev/dma_heap` |
 | [udmabuf](https://github.com/torvalds/linux/blob/master/include/uapi/linux/udmabuf.h) export of a `memfd` | Linux | `HandleSource`; source view stays `MemorySource` until exported | Implementor; requires `F_SEAL_SHRINK`, refuses `F_SEAL_WRITE` ([udmabuf.c](https://github.com/torvalds/linux/blob/master/drivers/dma-buf/udmabuf.c)) | Guest with `udmabuf` module |
 | Mapped dma-buf | Linux | `KernelSource`; `CpuAccessible` only by vouch | `DMA_BUF_IOCTL_SYNC` bracket around CPU access ([dma-buf](https://docs.kernel.org/driver-api/dma-buf.html)) | Guest (udmabuf or heap) |
@@ -73,11 +72,11 @@ modules run on the existing guests. Each row cites its primary source.
 | [`shm_create_largepage`](https://man.freebsd.org/cgi/man.cgi?query=shm_create_largepage&sektion=3) | FreeBSD | `HandleSource`; `CpuWritable` when mapped | Implementor; physically contiguous chunks | FreeBSD guest |
 | ISM / DISM (`SHM_SHARE_MMU`, `SHM_PAGEABLE`, [shmat(2)](https://illumos.org/man/2/shmat)) | illumos | `CpuWritable` | Implementor with the illumos readiness backend | illumos guest |
 
-## Evaluate
+## Additional backings and registrations
 
-These have a user-space mechanism but need an external fixture or API
-before they can be placed. Each records a decision (planned, refused or
-absent) with its reason.
+These are also implementation targets, subject to the mechanisms the
+platform exposes. External hardware and OS fixture requirements belong
+in the native verification checklist.
 
 | Candidate | OS | Question |
 |---|---|---|
@@ -108,8 +107,7 @@ backing feeds the zero-copy receive area and RDMA memory registration.
 
 ## Order
 
-1. Owned `memfd` range, then dma-heap and udmabuf: the first concrete
-   `HandleSource` implementors, testable on the Linux guest.
+1. dma-heap and udmabuf: descriptor-backed allocations and exports.
 2. Mapped dma-buf with its sync bracket and T2 vouch.
 3. Query methods: `contiguous()`, `numa_node()`, pin refusal.
 4. Page sizes: 1 GiB hugetlb, Windows large pages, FreeBSD large-page
