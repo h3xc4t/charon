@@ -36,11 +36,13 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     server.alpn_protocols = vec![b"fixture".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA_DER)).expect("root");
-    let mut client = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     client.alpn_protocols = vec![b"fixture".to_vec()];
     (Arc::new(server), Arc::new(client))
 }
@@ -492,4 +494,41 @@ fn initial_protection_matches_rfc_9001() {
                  2158407dd074ee")
         );
     }
+}
+
+/// RFC 9001 Appendix A.5. Independent payload and header-protection keys.
+#[test]
+fn chacha_packet_and_repeated_masks_match_rfc_9001() {
+    use rustls::crypto::cipher::{AeadKey as TlsKey, Iv};
+    let suite = Suites::find(
+        &rustls::crypto::aws_lc_rs::default_provider(),
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    )
+    .expect("ChaCha20");
+    let algorithm = suite.quic.expect("QUIC keys");
+    let key = |s| TlsKey::from(<[u8; 32]>::try_from(hex(s)).expect("key"));
+    let packet = PacketKey(algorithm.packet_key(
+        key("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"),
+        Iv::from(<[u8; 12]>::try_from(hex("e0459b3474bdd0e44a41c144")).expect("iv")),
+    ));
+    let hp = algorithm.header_protection_key(key(
+        "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4",
+    ));
+    let header = hex("4200bff4");
+    let mut payload = [1];
+    let tag = packet.0.encrypt_in_place(654_360_564, &header, &mut payload).expect("seal");
+    let mut sealed = BytesMut::from(payload.as_slice());
+    sealed.extend_from_slice(tag.as_ref());
+    assert_eq!(sealed.as_ref(), hex("655e5cd55c41f69080575d7999c25a5bfb"));
+    for _ in 0..2 {
+        let mut protected = header.clone();
+        let (first, pn) = protected.split_first_mut().expect("header");
+        hp.encrypt_in_place(sealed.get(1..).expect("sample"), first, pn).expect("mask");
+        assert_eq!(protected, hex("4cfe4189"));
+    }
+    let mut bad = sealed.clone();
+    assert!(crypto::PacketKey::decrypt(&packet, 654_360_565, &header, &mut bad).is_err());
+    assert!(bad.iter().all(|byte| *byte == 0));
+    crypto::PacketKey::decrypt(&packet, 654_360_564, &header, &mut sealed).expect("open");
+    assert_eq!(sealed.as_ref(), &[1]);
 }

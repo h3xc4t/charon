@@ -202,7 +202,10 @@ impl crypto::PacketKey for PacketKey {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain = self.0.decrypt_in_place(packet, header, payload).map_err(|_| CryptoError)?;
+        let Ok(plain) = self.0.decrypt_in_place(packet, header, payload) else {
+            zeroize::Zeroize::zeroize(&mut payload[..]);
+            return Err(CryptoError);
+        };
         let len = plain.len();
         payload.truncate(len);
         Ok(())

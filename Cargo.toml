@@ -302,7 +302,7 @@ strip = "none"
 quinn-proto = { version = "0.11.19", default-features = false, optional = true }
 # TLS 1.3 handshake for QUIC; no default features: every primitive comes
 # from the OS provider below.
-rustls = { version = "0.23.48", default-features = false, features = ["std"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 # `BytesMut` in quinn-proto's crypto trait signatures; already a dependency
 # of quinn-proto.
 bytes = { version = "1", default-features = false, optional = true }
