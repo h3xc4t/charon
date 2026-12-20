@@ -54,6 +54,15 @@ summary checklist in the PR body to record sign-off.
   exposed the existing SocketCAN name failure on main. The fix branch passed
   native Clippy and 770 QUIC-feature library tests in each profile, including
   protocol-specific name length and raw/ISO-TP protocol probes.
+- [x] Linux 7.3.9 x86_64 at `e440e64` passed 15 consecutive Rayon release
+  runs during a combined-feature build. The earlier failure did not recur.
+- [x] Two Linux 6.18.65 ARM64 peers exchanged Ethernet payloads from 46
+  through 1500 bytes. A temporary AF_PACKET relay on each peer carried
+  Retry, TLS and a QUIC DATAGRAM round trip at `5ddc709`. The built-in
+  carrier remains in [#135](https://github.com/h3xc4t/charon/pull/135).
+- [ ] Verify physical serial, SPI, I²C, CAN and radio peers under
+  [#145](https://github.com/h3xc4t/charon/issues/145). Confirm the Pi 5
+  SPI controller routing before any transfer.
 - [x] #121 raw CAN and ISO-TP probes passed on Linux 7.3.9 x86_64 in
   debug and release. A missing protocol can produce a supported refusal.
 - [x] Linux 6.8 ARM64 passed `bound_can_transport_names` on an isolated
@@ -115,7 +124,9 @@ summary checklist in the PR body to record sign-off.
   Linux 6.8 ARM64 passed the three-primary default suites in both profiles.
   The system file-table test passed on io_uring and epoll in both profiles,
   with and without `SO_PASSPIDFD`. The guest file-table limit was restored.
-  The workstation and hosted reruns remain open.
+  Linux 7.3.9 x86_64 passed the default library suites in both profiles.
+  The system-wide descriptor-limit fixture still needs an isolated x86_64
+  kernel. Hosted runs remain open.
   Give a 4 GiB Linux guest temporary swap for
   `mem_advise_rejects_more_than_u32_bytes`.
 - [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
@@ -616,9 +627,10 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   errors, symlink failure effects and scoped teardown.
 - [x] #54: Probe `/scheme/event` for pipe and socket readability and
   registration removal. A dedicated readiness primary is feasible.
-- [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
-  The serial runs passed on TCG; one parallel debug run missed an already
-  due timer. Investigate monotonic-clock behavior if it recurs.
+- [x] #54: Redox 0.5.12 build 620 on x86_64 KVM with two vCPUs passed
+  ten focused timer-order runs and three parallel 246/246 library runs
+  per profile. Use a virtual NIC even for loopback. A guest without a NIC
+  failed the TCP readiness test. The e1000 fixture used restricted networking.
 - [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
   task adapters, cancellation, stale events, exhaustion and stream EOF.
 - [x] QUIC on Redox: run the `quic` tests in debug and release on the guest.
