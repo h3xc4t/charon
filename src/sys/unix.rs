@@ -4395,14 +4395,20 @@ fn decode_name_with_can_protocol(
             Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.nl_pid, raw.nl_groups)))
         }
         #[cfg(target_os = "linux")]
-        libc::AF_PACKET if bytes.len() >= size_of::<libc::sockaddr_ll>() => {
-            // SAFETY: `bytes` holds a whole `sockaddr_ll`; read unaligned,
-            // as a slice promises no alignment.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_ll>().read_unaligned() };
+        libc::AF_PACKET => {
+            // Linux returns only the prefix and sll_halen bytes, including
+            // just the prefix for an all-interface packet socket.
+            const _: () = assert!(offset_of!(libc::sockaddr_ll, sll_addr) == 12);
+            let [_, _, p0, p1, a, b, c, d, _, _, _, len, tail @ ..] = bytes else {
+                return Err(unsupported());
+            };
+            if usize::from(*len) > tail.len() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
             crate::net::PacketAddress::from_sockaddr(
-                raw.sll_ifindex,
-                raw.sll_protocol,
-                raw.sll_halen,
+                i32::from_ne_bytes([*a, *b, *c, *d]),
+                u16::from_ne_bytes([*p0, *p1]),
+                *len,
             )
             .map(SocketName::Packet)
         }

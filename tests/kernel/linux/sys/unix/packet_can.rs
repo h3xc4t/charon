@@ -120,6 +120,7 @@ fn tipc_service_and_radio_layouts() -> Result<(), Error> {
     use crate::net::{SystemAddress, TipcScope};
     use core::num::NonZeroU32;
     use rustix::net::addr::SocketAddrArg as _;
+    use rustix::net::{RecvFlags, SendFlags, recv, sendto};
     let scope = TipcScope::Node;
     assert!(SystemAddress::service(scope, 63, 1).is_err());
     assert!(SystemAddress::service_range(scope, 64, 3, 2).is_err());
@@ -151,7 +152,6 @@ fn tipc_service_and_radio_layouts() -> Result<(), Error> {
     let service = SystemAddress::service(scope, 0x4348_4152, std::process::id())?;
     rustix::net::bind(&socket, &service)?;
     let sender = new_socket(SocketDomain::Tipc, SocketType::Rdm)?;
-    use rustix::net::{RecvFlags, SendFlags, recv, sendto};
     for packet in [b"one".as_slice(), b"second"] {
         assert_eq!(sendto(&sender, packet, SendFlags::DONTWAIT, &service)?, packet.len());
         let mut bytes = [0; 8];

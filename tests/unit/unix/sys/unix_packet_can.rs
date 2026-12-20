@@ -60,6 +60,11 @@ fn packet_name_decoder_checks_protocol_interface_and_hardware_length() {
         ))
     );
 
+    assert_eq!(decode_name(&bytes[..18]), Ok(name));
+    assert!(decode_name(&bytes[..17]).is_err());
+    bytes[11] = 0;
+    assert_eq!(decode_name(&bytes[..12]), Ok(name));
+    assert!(decode_name(&bytes[..11]).is_err());
     bytes[11] = 9;
     assert_eq!(
         decode_name(&bytes).expect_err("oversized hardware address"),

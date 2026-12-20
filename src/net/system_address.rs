@@ -13,12 +13,11 @@ pub struct SystemAddress {
 /// Visibility of a published TIPC service.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum TipcScope {
     /// Visible throughout the cluster.
-    Cluster = 2,
+    Cluster,
     /// Visible only on this node.
-    Node = 3,
+    Node,
 }
 
 #[cfg(target_os = "linux")]
