@@ -84,13 +84,13 @@ fn can_name_decoder_selects_raw_isotp_and_j1939_layouts() {
     bytes[4..8].copy_from_slice(&4_i32.to_ne_bytes());
 
     assert_eq!(
-        decode_name_with_can_protocol(&bytes, Some(CanProtocol::Raw.as_raw())),
+        decode_name_with_can_protocol(&bytes[..8], Some(CanProtocol::Raw.as_raw())),
         Ok(SocketName::Can(CanAddress::raw(interface)))
     );
 
     bytes[4..8].copy_from_slice(&(-1_i32).to_ne_bytes());
     assert_eq!(
-        decode_name_with_can_protocol(&bytes, Some(CanProtocol::Raw.as_raw()))
+        decode_name_with_can_protocol(&bytes[..8], Some(CanProtocol::Raw.as_raw()))
             .expect_err("negative interface index")
             .kind(),
         ErrorKind::InvalidInput
@@ -102,10 +102,16 @@ fn can_name_decoder_selects_raw_isotp_and_j1939_layouts() {
     bytes[8..12].copy_from_slice(&rx_id.as_raw().to_ne_bytes());
     bytes[12..16].copy_from_slice(&tx_id.as_raw().to_ne_bytes());
     assert_eq!(
-        decode_name_with_can_protocol(&bytes, Some(CanProtocol::IsoTp.as_raw())),
+        decode_name_with_can_protocol(&bytes[..16], Some(CanProtocol::IsoTp.as_raw())),
         Ok(SocketName::Can(CanAddress::iso_tp(interface, rx_id, tx_id)))
     );
 
+    assert_eq!(
+        decode_name_with_can_protocol(&bytes[..15], Some(CanProtocol::IsoTp.as_raw()))
+            .expect_err("truncated ISO-TP address")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
     bytes[8..16].copy_from_slice(&0x0102_0304_0506_0708_u64.to_ne_bytes());
     bytes[16..20].copy_from_slice(&0x12345_u32.to_ne_bytes());
     bytes[20] = 7;

@@ -339,7 +339,7 @@ impl CanAddress {
     #[cfg(target_os = "linux")]
     pub(crate) fn from_sockaddr(
         interface: i32,
-        address: &[u8; 16],
+        address: &[u8],
         protocol: CanProtocol,
     ) -> Result<Self, Error> {
         let interface = InterfaceIndex::from_raw(interface)?;
@@ -384,8 +384,14 @@ impl CanAddress {
             .and_then(|bytes| bytes.try_into().ok())
             .map(i32::from_ne_bytes)
             .ok_or_else(invalid)?;
-        let address: &[u8; 16] =
-            bytes.get(8..24).and_then(|bytes| bytes.try_into().ok()).ok_or_else(invalid)?;
+        // Linux reports the protocol-specific sockaddr_can length: 8 for
+        // raw, 16 for ISO-TP and 24 for J1939.
+        let end = match protocol {
+            CanProtocol::Raw => 8,
+            CanProtocol::IsoTp => 16,
+            CanProtocol::J1939 => 24,
+        };
+        let address = bytes.get(8..end).ok_or_else(invalid)?;
         Self::from_sockaddr(interface, address, protocol)
     }
 
