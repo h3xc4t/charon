@@ -310,6 +310,37 @@ fn reordered_packets_preserve_datagram_boundaries() {
 }
 
 #[test]
+fn key_update_accepts_reordering_then_retires_the_old_phase() {
+    let mut fixture = Fixture::new(false, false);
+    fixture.connect();
+    fixture.client_to_server();
+    fixture.server_to_client();
+
+    let late = fixture.client_datagram(b"late");
+    let expired = fixture.client_datagram(b"expired");
+    fixture.client_connection.force_key_update();
+    let current = fixture.client_datagram(b"current");
+    fixture.deliver_to_server(current);
+    fixture.deliver_to_server(late);
+    let (_, server) = fixture.server_connection.as_mut().expect("server");
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"current".as_slice()));
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"late".as_slice()));
+    server.datagrams().send(b"reply".as_slice().into(), false).expect("reply");
+    fixture.server_to_client();
+    assert_eq!(fixture.client_connection.datagrams().recv().as_deref(), Some(b"reply".as_slice()));
+
+    // Beyond three probe timeouts on this in-memory path, within the idle timeout.
+    fixture.now += Duration::from_secs(5);
+    fixture.server_connection.as_mut().expect("server").1.handle_timeout(fixture.now);
+    fixture.deliver_to_server(expired);
+    let fresh = fixture.client_datagram(b"fresh");
+    fixture.deliver_to_server(fresh);
+    let (_, server) = fixture.server_connection.as_mut().expect("server");
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"fresh".as_slice()));
+    assert_eq!(server.datagrams().recv(), None);
+}
+
+#[test]
 fn an_idle_connection_closes_on_its_timer() {
     let mut fixture = Fixture::new(false, false);
     fixture.connect();

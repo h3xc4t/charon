@@ -116,9 +116,11 @@ primitives and packet/header protection uses the selected TLS suite:
 Deterministic fixtures in `tests/unit/portable/quic/crypto.rs` run two
 endpoints in memory with a synthetic `Instant`. They cover the handshake,
 a lost first flight resent after the PTO, Retry with address validation,
-the RFC 9001 Retry tag vector, the RFC 9001 A.3 AES Initial and A.5 ChaCha20 packet with repeated masks, reordered datagrams, idle timeout, reset after an endpoint restart,
-reset HMACs, token sealing and refused configurations. They
-load a fixed P-256 certificate chain from DER fixtures and call AWS-LC through FFI, so Miri skips them. The kernel loopback
+the RFC 9001 Retry tag vector, the RFC 9001 A.3 AES Initial and A.5 ChaCha20 packet
+with repeated masks, reordered datagrams, idle timeout, reset after an endpoint restart,
+reset HMACs, token sealing and refused configurations. A forced 1-RTT key
+update checks bidirectional delivery, reordered old-phase packets and
+rejection after key retirement. The tests load a fixed P-256 certificate chain from DER fixtures and call AWS-LC through FFI, so Miri skips them. The kernel loopback
 fixture in `tests/kernel/portable/quic.rs` exercises Retry, application
 datagrams and cancellation through each applicable engine primary.
 
