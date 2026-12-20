@@ -34,3 +34,29 @@ fn kernel_control_lookup_without_attachment() -> Result<(), crate::error::Error>
     }
     Ok(())
 }
+
+#[test]
+fn system_attachment_validation_and_release() -> Result<(), crate::error::Error> {
+    use crate::net::{SystemAddress, system::open_ndrv};
+    use core::num::NonZeroU32;
+    assert!(SystemAddress::control(0, 0).is_err());
+    for name in [&[][..], b"bad\0name", &[1; libc::IFNAMSIZ]] {
+        assert!(SystemAddress::ndrv(name).is_err());
+    }
+    assert!(open_ndrv(b"en0", NonZeroU32::MIN, 1500).is_err());
+    let fd = new_socket(SocketDomain::KernelControl, SocketType::Datagram)?;
+    let id = control_id(fd.as_fd(), b"com.apple.net.utun_control")?;
+    let endpoint = SystemAddress::control(id, 0)?;
+    match rustix::net::connect(&fd, &endpoint) {
+        Ok(()) => {
+            assert_eq!(
+                rustix::net::getsockname(&fd)?.address_family(),
+                rustix::net::AddressFamily::SYSTEM
+            );
+        }
+        Err(rustix::io::Errno::PERM | rustix::io::Errno::ACCESS) => {}
+        Err(error) => return Err(error.into()),
+    }
+    drop(fd);
+    Ok(())
+}

@@ -9296,6 +9296,12 @@ const fn primary_refused(quirks: Quirks, request: &Request<'_>) -> bool {
     if matches!(request, Request::RecvHandles { .. }) && late_cloexec_refused(quirks) {
         return true;
     }
+    // A Darwin controller may run its own callback during connect.
+    // The Unix pathname opt-in cannot bound that work.
+    #[cfg(target_os = "macos")]
+    if matches!(request, Request::Connect { address: crate::net::SocketAddress::System(_), .. }) {
+        return true;
+    }
     path_connect_refused(quirks, request)
 }
 

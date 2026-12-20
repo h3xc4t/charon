@@ -23,6 +23,7 @@ fn complete(
     memory.submit(first, count, op).expect("submit").complete()
 }
 
+#[expect(clippy::expect_used, reason = "a supported kernel must admit the test reservation")]
 fn fixture(count: u32) -> Option<CpuMemory> {
     if !sys::os::names() || !sys::os::populates() {
         assert!(matches!(

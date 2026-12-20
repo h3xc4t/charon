@@ -1192,6 +1192,10 @@ impl<'env> Driver<'env> {
                         // SAFETY: as above.
                         unsafe { packet.write_sockaddr(cell.get().cast()) }
                     }
+                    SocketAddress::System(address) => {
+                        // SAFETY: as above.
+                        unsafe { address.write_sockaddr(cell.get().cast()) }
+                    }
                     SocketAddress::Can(can) => {
                         // SAFETY: as above.
                         unsafe { can.write_sockaddr(cell.get().cast()) }

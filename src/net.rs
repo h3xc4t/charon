@@ -8,6 +8,10 @@
 //! `Uncertain`, like any failed connect.
 
 pub(crate) mod bluetooth;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system_address;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use system_address::*;
 #[cfg(any(unix, windows))]
 mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
@@ -344,12 +348,22 @@ pub enum SocketAddress<'a> {
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),
+    /// A typed system socket endpoint.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    System(SystemAddress),
     /// A Linux packet socket address (`AF_PACKET`).
     #[cfg(target_os = "linux")]
     Packet(PacketAddress),
     /// A Linux or NetBSD CAN socket address (`AF_CAN`).
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     Can(CanAddress),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<SystemAddress> for SocketAddress<'_> {
+    fn from(address: SystemAddress) -> Self {
+        Self::System(address)
+    }
 }
 
 impl From<core::net::SocketAddr> for SocketAddress<'_> {
@@ -428,6 +442,8 @@ impl SocketAddress<'_> {
             Self::Netlink(_) => false,
             #[cfg(target_os = "linux")]
             Self::Packet(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(_) => false,
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(_) => false,
         }
@@ -457,6 +473,8 @@ impl SocketAddress<'_> {
             Self::Netlink(ref nl) => rustix::net::connect(fd, nl),
             #[cfg(target_os = "linux")]
             Self::Packet(ref packet) => rustix::net::connect(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(ref system) => rustix::net::connect(fd, system),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(ref can) => rustix::net::connect(fd, can),
         }
@@ -481,6 +499,8 @@ impl SocketAddress<'_> {
             Self::Netlink(ref nl) => rustix::net::bind(fd, nl),
             #[cfg(target_os = "linux")]
             Self::Packet(ref packet) => rustix::net::bind(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(ref system) => rustix::net::bind(fd, system),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(ref can) => rustix::net::bind(fd, can),
         }
@@ -944,5 +964,22 @@ pub mod system {
             *out = i8::from_ne_bytes([*byte]);
         }
         crate::sys::unix::control_id(socket, &mut info)
+    }
+
+    /// Bind an independent NDRV socket and install one Ethernet II filter.
+    /// Call during setup outside the engine loop. Last close detaches it.
+    ///
+    /// # Errors
+    /// Invalid interface, length field instead of `EtherType`, lack of
+    /// privilege or native attachment failure. Errors close the new fd.
+    pub fn open_ndrv(
+        name: &[u8],
+        family: core::num::NonZeroU32,
+        ether_type: u16,
+    ) -> Result<std::os::fd::OwnedFd, Error> {
+        if ether_type < 0x0600 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        crate::sys::unix::attach_ndrv(super::SystemAddress::ndrv(name)?, family, ether_type)
     }
 }

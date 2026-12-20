@@ -114,3 +114,49 @@ fn system_socket_protocols_probe_availability() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn tipc_service_and_radio_layouts() -> Result<(), Error> {
+    use crate::net::{SystemAddress, TipcScope};
+    use core::num::NonZeroU32;
+    use rustix::net::addr::SocketAddrArg as _;
+    let scope = TipcScope::Node;
+    assert!(SystemAddress::service(scope, 63, 1).is_err());
+    assert!(SystemAddress::service_range(scope, 64, 3, 2).is_err());
+    for (address, len) in [
+        (SystemAddress::service(scope, 64, 1)?, 16),
+        (SystemAddress::service_range(scope, 64, 1, 2)?, 16),
+        (SystemAddress::tipc_socket(NonZeroU32::MIN, 1), 16),
+        (SystemAddress::radio_short(1, 42), 20),
+        (SystemAddress::radio_extended(2, [3; 8]), 20),
+    ] {
+        assert_eq!(address.as_any().addr_len(), len);
+    }
+    let socket = match new_socket(SocketDomain::Tipc, SocketType::Rdm) {
+        Ok(socket) => socket,
+        Err(error)
+            if matches!(
+                error.os_code(),
+                libc::EAFNOSUPPORT
+                    | libc::EPROTONOSUPPORT
+                    | libc::ESOCKTNOSUPPORT
+                    | libc::EPERM
+                    | libc::EACCES
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let service = SystemAddress::service(scope, 0x4348_4152, std::process::id())?;
+    rustix::net::bind(&socket, &service)?;
+    let sender = new_socket(SocketDomain::Tipc, SocketType::Rdm)?;
+    use rustix::net::{RecvFlags, SendFlags, recv, sendto};
+    for packet in [b"one".as_slice(), b"second"] {
+        assert_eq!(sendto(&sender, packet, SendFlags::DONTWAIT, &service)?, packet.len());
+        let mut bytes = [0; 8];
+        let (len, _) = recv(&socket, &mut bytes, RecvFlags::DONTWAIT)?;
+        assert_eq!(bytes.get(..len), Some(packet));
+    }
+    Ok(())
+}

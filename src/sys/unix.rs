@@ -4475,3 +4475,53 @@ pub(crate) fn control_id(socket: BorrowedFd<'_>, info: &mut libc::ctl_info) -> R
 #[cfg(all(test, target_os = "macos", not(miri)))]
 #[path = "../../tests/kernel/macos/sys/unix/system.rs"]
 mod system_tests;
+
+/// Darwin net/ndrv.h uses a pointer to a synchronous array of demux descriptors.
+#[cfg(target_os = "macos")]
+pub(crate) fn attach_ndrv(
+    address: crate::net::SystemAddress,
+    family: core::num::NonZeroU32,
+    ether_type: u16,
+) -> Result<std::os::fd::OwnedFd, Error> {
+    use std::os::fd::AsRawFd as _;
+    #[repr(C)]
+    struct Demux {
+        kind: u16,
+        length: u16,
+        data: [u8; 28],
+    }
+    #[repr(C)]
+    struct Protocol {
+        version: u32,
+        family: u32,
+        count: u32,
+        #[cfg(target_pointer_width = "64")]
+        padding: u32,
+        list: *const Demux,
+    }
+    const _: () = assert!(size_of::<Demux>() == 32);
+    const _: () =
+        assert!(size_of::<Protocol>() == 3 * size_of::<usize>() || size_of::<Protocol>() == 16);
+    let fd = new_socket(SocketDomain::Ndrv, SocketType::Raw)?;
+    rustix::net::bind(&fd, &address)?;
+    let mut demux = Demux { kind: 4, length: 2, data: [0; 28] };
+    demux.data[..2].copy_from_slice(&ether_type.to_be_bytes());
+    let protocol = Protocol {
+        version: 1,
+        family: family.get(),
+        count: 1,
+        #[cfg(target_pointer_width = "64")]
+        padding: 0,
+        list: &raw const demux,
+    };
+    let len = libc::socklen_t::try_from(size_of::<Protocol>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: NDRV_SETDMXSPEC copies the protocol and its one initialized
+    // descriptor during this call. The private fd remains bound throughout.
+    let result =
+        unsafe { libc::setsockopt(fd.as_raw_fd(), 0, 4, (&raw const protocol).cast(), len) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(fd)
+}
