@@ -48,8 +48,14 @@ pub enum SendMode {
 /// Identifies a connection within its endpoint. The endpoint never reuses IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId<'e> {
-    socket: ResourceId<'e>,
+    origin: Origin<'e>,
     sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Origin<'e> {
+    Udp(ResourceId<'e>),
+    Carrier(SocketAddr),
 }
 
 struct Entry<'e> {
@@ -102,7 +108,8 @@ struct PendingSend {
 /// [`Self::complete`] and call [`Self::drive`] after application work or a
 /// completion. Use a single clock and a single engine for an endpoint.
 pub struct Endpoint<'e> {
-    socket: Registered<'e, Datagram>,
+    socket: Option<Registered<'e, Datagram>>,
+    origin: Origin<'e>,
     protocol: quinn_proto::Endpoint,
     connections: Vec<Entry<'e>>,
     limit: usize,
@@ -148,8 +155,27 @@ impl<'e> Endpoint<'e> {
         address_validation: AddressValidation,
         send_mode: SendMode,
     ) -> Result<Self, Error> {
+        Self::build(
+            Some(socket),
+            Origin::Udp(socket.id()),
+            server,
+            limit,
+            address_validation,
+            send_mode,
+        )
+    }
+
+    fn build(
+        socket: Option<Registered<'e, Datagram>>,
+        origin: Origin<'e>,
+        server: Option<ServerConfig>,
+        limit: NonZeroUsize,
+        address_validation: AddressValidation,
+        send_mode: SendMode,
+    ) -> Result<Self, Error> {
         let connections = crate::fallible::vec(limit.get())?;
-        let scratch = crate::fallible::vec(UDP_CAPACITY)?;
+        let scratch =
+            crate::fallible::vec(if socket.is_some() { UDP_CAPACITY } else { PACKET_LIMIT })?;
         let provider = tls_provider();
         let mut secret = zeroize::Zeroizing::new([0; 32]);
         provider
@@ -159,12 +185,19 @@ impl<'e> Endpoint<'e> {
         let key = HmacKey::new(&provider, &secret)?;
         let mut configuration = EndpointConfig::new(Arc::new(key));
         configuration.supported_versions(crate::fallible::to_vec(&[1])?);
-        let rx = IoBuf::try_heap(UDP_CAPACITY)?;
-        let tx = IoBuf::try_heap(UDP_CAPACITY)?;
+        let (rx, tx) = if socket.is_some() {
+            (Some(IoBuf::try_heap(UDP_CAPACITY)?), Some(IoBuf::try_heap(UDP_CAPACITY)?))
+        } else {
+            configuration
+                .max_udp_payload_size(1200)
+                .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            (None, None)
+        };
         let protocol =
             quinn_proto::Endpoint::new(Arc::new(configuration), server.map(Arc::new), false, None);
         Ok(Self {
             socket,
+            origin,
             protocol,
             connections,
             limit: limit.get(),
@@ -172,8 +205,8 @@ impl<'e> Endpoint<'e> {
             address_validation,
             send_mode,
             cursor: 0,
-            rx: Some(rx),
-            tx: Some(tx),
+            rx,
+            tx,
             rx_ticket: None,
             tx_ticket: None,
             timer: None,
@@ -333,7 +366,7 @@ impl<'e> Endpoint<'e> {
         if self.closing || self.stopped || self.connections.len() >= self.limit {
             return None;
         }
-        let id = ConnectionId { socket: self.socket.id(), sequence: self.next_id };
+        let id = ConnectionId { origin: self.origin, sequence: self.next_id };
         self.next_id = self.next_id.checked_add(1)?;
         Some(id)
     }
@@ -382,26 +415,29 @@ impl<'e> Endpoint<'e> {
             };
             let Some(payload) = batch.buf.as_slice().get(start..end) else { continue };
             let datagram = BytesMut::from(payload);
-            self.scratch.clear();
-            let event = self.protocol.handle(
-                now,
-                batch.peer,
-                batch.local_ip,
-                None,
-                datagram,
-                &mut self.scratch,
-            );
+            let (peer, local_ip) = (batch.peer, batch.local_ip);
+            self.handle_packet(now, peer, local_ip, datagram);
             processed = true;
-            match event {
-                Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                    self.connection_event(handle, event);
-                }
-                Some(DatagramEvent::NewConnection(incoming)) => self.incoming(now, incoming),
-                Some(DatagramEvent::Response(transmit)) => self.queue_transmit(transmit),
-                None => {}
-            }
         }
         processed
+    }
+
+    fn handle_packet(
+        &mut self,
+        now: Instant,
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        datagram: BytesMut,
+    ) {
+        self.scratch.clear();
+        match self.protocol.handle(now, peer, local_ip, None, datagram, &mut self.scratch) {
+            Some(DatagramEvent::ConnectionEvent(handle, event)) => {
+                self.connection_event(handle, event);
+            }
+            Some(DatagramEvent::NewConnection(incoming)) => self.incoming(now, incoming),
+            Some(DatagramEvent::Response(transmit)) => self.queue_transmit(transmit),
+            None => {}
+        }
     }
 
     fn connection_event(&mut self, handle: ConnectionHandle, event: quinn_proto::ConnectionEvent) {
@@ -503,7 +539,7 @@ impl<'e> Endpoint<'e> {
         }
         let _bytes = buf.fill_from(bytes);
         let op = NetOp::SendDatagram {
-            socket: self.socket,
+            socket: self.socket.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
             bufs: [buf].into_iter().collect(),
             peer: Some(pending.transmit.destination),
             packet_info: pending
@@ -542,7 +578,7 @@ impl<'e> Endpoint<'e> {
         let Some(mut buf) = self.rx.take() else { return Ok(()) };
         buf.set_len(0);
         let op = NetOp::ReceiveDatagram {
-            socket: self.socket,
+            socket: self.socket.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
             bufs: [buf].into_iter().collect(),
             control: ReceiveControl::PacketInfo,
         };
@@ -604,3 +640,159 @@ impl PendingSend {
 #[cfg(test)]
 #[path = "../../tests/unit/portable/quic/endpoint.rs"]
 mod tests;
+
+/// Maximum QUIC packet size on a fixed peer carrier, excluding framing.
+pub const PACKET_LIMIT: usize = 1200;
+
+/// One bidirectional path to a fixed peer, with application-owned I/O.
+///
+/// Bind a fresh endpoint to each peer incarnation. The caller demultiplexes
+/// before calling [`Self::receive`] and sends only to [`Self::peer`].
+/// Never rebind a live path. Use [`Self::deadline`] to wake on packet loss.
+/// The protocol's remote address is an opaque random token, never a route.
+#[derive(Debug)]
+pub struct Carrier<P> {
+    inner: Endpoint<'static>,
+    peer: P,
+    token: SocketAddr,
+}
+
+impl<P> Carrier<P> {
+    /// Bind one stable peer. Pass `None` for client-only operation.
+    /// Disables migration, preferred addresses and MTU discovery.
+    ///
+    /// # Errors
+    /// Returns allocation or entropy failures, or `InvalidInput` if the server transport settings are shared.
+    pub fn new(
+        peer: P,
+        mut server: Option<ServerConfig>,
+        limit: NonZeroUsize,
+        validation: AddressValidation,
+    ) -> Result<Self, Error> {
+        let mut bytes = [0; 16];
+        tls_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| Error::new(ErrorKind::Unsupported))?;
+        bytes[0] = 0xfd;
+        let token = SocketAddr::new(IpAddr::V6(bytes.into()), 1);
+        if let Some(config) = &mut server {
+            config.migration(false).preferred_address_v4(None).preferred_address_v6(None);
+            fix_mtu(
+                Arc::get_mut(&mut config.transport)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
+            );
+        }
+        let inner = Endpoint::build(
+            None,
+            Origin::Carrier(token),
+            server,
+            limit,
+            validation,
+            SendMode::Single,
+        )?;
+        Ok(Self { inner, peer, token })
+    }
+
+    /// The caller's actual route, including any peer incarnation.
+    pub const fn peer(&self) -> &P {
+        &self.peer
+    }
+
+    /// Start a TLS handshake using the supplied transport settings.
+    /// The path overrides MTU and segmentation settings.
+    ///
+    /// # Errors
+    /// Returns the protocol's configuration or admission error.
+    pub fn connect(
+        &mut self,
+        now: Instant,
+        mut config: ClientConfig,
+        mut transport: super::TransportConfig,
+        name: &str,
+    ) -> Result<ConnectionId<'static>, quinn_proto::ConnectError> {
+        fix_mtu(&mut transport);
+        config.transport_config(Arc::new(transport));
+        self.inner.connect(now, config, self.token, name)
+    }
+
+    /// Accept exactly one complete packet from the bound peer.
+    /// Receive into at least 1201 bytes or check truncation metadata first.
+    ///
+    /// # Errors
+    /// Rejects empty or oversized packets. On Busy, keep the packet,
+    /// drain output, then retry. Neither error consumes the input.
+    pub fn receive(&mut self, now: Instant, packet: &[u8]) -> Result<(), Error> {
+        if packet.is_empty() || packet.len() > PACKET_LIMIT {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        if self.inner.transmit.is_some() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        self.inner.handle_packet(now, self.token, None, BytesMut::from(packet));
+        Ok(())
+    }
+
+    /// Drive timers and retrieve one packet. Repeat until empty.
+    /// Backpressure preserves the packet until [`Self::advance`].
+    ///
+    /// # Errors
+    /// Refuses a protocol transmit outside the bound path or packet limit.
+    pub fn poll(&mut self, now: Instant) -> Result<Option<&[u8]>, Error> {
+        self.inner.service_connections(now);
+        if self.inner.transmit.is_none() {
+            self.inner.poll_transmit(now);
+        }
+        let Some(pending) = &self.inner.transmit else { return Ok(None) };
+        let tx = &pending.transmit;
+        if tx.destination != self.token
+            || tx.segment_size.is_some()
+            || !(1..=PACKET_LIMIT).contains(&tx.size)
+        {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        self.inner
+            .scratch
+            .get(..tx.size)
+            .map(Some)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput))
+    }
+
+    /// Release the queued packet after sending, copying or deliberate loss.
+    pub const fn advance(&mut self) {
+        self.inner.transmit = None;
+    }
+
+    /// Next timer wakeup. Poll again after any input or application action.
+    pub fn deadline(&mut self) -> Option<Instant> {
+        self.inner.connections.iter_mut().filter_map(|entry| entry.connection.poll_timeout()).min()
+    }
+
+    /// All live and drained connection IDs.
+    pub fn connections(&self) -> impl Iterator<Item = ConnectionId<'static>> + '_ {
+        self.inner.connections()
+    }
+
+    /// Access application events, streams and QUIC datagrams.
+    pub fn connection(&mut self, id: ConnectionId<'static>) -> Option<&mut Connection> {
+        self.inner.connection(id)
+    }
+
+    /// Release a drained connection's slot.
+    pub fn take_drained(&mut self, id: ConnectionId<'static>) -> Option<Connection> {
+        self.inner.take_drained(id)
+    }
+
+    /// Stop new admission and close all connections. Keep polling to drain.
+    pub fn close_all(&mut self, now: Instant, code: super::VarInt, reason: &bytes::Bytes) {
+        self.inner.close_all(now, code, reason);
+    }
+}
+
+fn fix_mtu(config: &mut super::TransportConfig) {
+    config
+        .min_mtu(1200)
+        .initial_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+}

@@ -11,9 +11,42 @@ The optional `quic` feature drives a `quinn-proto` endpoint over Charon
 UDP operations and timers. It is off by default. The application
 registers a UDP socket and drives the endpoint on the engine thread.
 
-The [datagram transport draft](https://github.com/h3xc4t/charon/pull/120)
-tracks typed non-IP carriers, starting with connected and addressed
-Unix-domain datagrams. Current endpoints require IP UDP sockets.
+### Other carriers
+
+`quic::Carrier<P>` runs the same protocol and TLS state over one fixed
+bidirectional peer. It leaves I/O and scheduling to the caller. Use
+`Endpoint` for standard UDP interoperation. Both ends of a non-IP path
+must agree on encapsulation. [RFC 9000 §14](https://www.rfc-editor.org/rfc/rfc9000.html#section-14)
+requires a path supporting at least 1200 bytes. This profile fixes the
+packet limit at 1200 and disables migration, segmentation and MTU discovery.
+
+1. Bind a new carrier to a connected channel or a validated peer and
+   incarnation. Limit the number of carriers before allocating them.
+   Never reuse a carrier for a replacement path. Use fresh server settings
+   with unique ownership of the transport configuration. Use the certificate
+   identity for `connect`. The protocol's random IPv6 address is an internal
+   token. Only `peer()` identifies the actual route.
+2. Call `poll(now)` until empty. Send each returned packet to that peer,
+   then call `advance()`. On backpressure retain the packet. For async I/O,
+   copy into owned storage before advancing and retain it until completion.
+   Schedule the next poll at `deadline()` and after each application action.
+3. Feed one intact packet at a time into `receive`. Read into at least
+   1201 bytes or check truncation metadata. On Busy, keep the input and
+   drain output before retrying. Poll application events via `connection`.
+4. Call `close_all`, continue driving timers and output, then use
+   `take_drained`. The caller cancels and reaps any outstanding carrier I/O.
+
+| Channel | Adapter contract |
+|---|---|
+| Connected Unix datagram or L2CAP record | One packet per record. Verify negotiated payload capacity and source. |
+| Pipes or RFCOMM | One ordered channel per direction. Write `Frame::new(packet).as_bytes()` completely. Retain the unread suffix across `Frame::decode` calls. Close on malformed length or truncated EOF. |
+| Raw Ethernet | Supply and validate link headers, peer, protocol identifier and payload length. Strip padding before delivery. |
+| InfiniBand UD | Supply queue pair and address handle, verify completion status and source, remove transport headers before delivery. |
+
+The caller supplies device setup and demultiplexing. The generic API does
+not open radios, raw interfaces or verbs queues. Sub-1200-byte records
+need a separate bounded fragmentation layer. A byte stream with arbitrary
+byte loss needs resynchronization outside the ordered pipe codec.
 
 ### Crypto and trust
 
