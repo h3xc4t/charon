@@ -185,7 +185,8 @@ and datagram resources. [System socket creation](sockets.md#remaining-system-soc
 uses unfused requests outside Inline. The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
-on the engine thread and uses UDP message operations and an engine timer.
+over registered UDP messages and an engine timer, or over a fixed peer
+with caller-driven packet I/O and deadlines through `quic::Carrier`.
 Retry integrity, stateless reset and address-validation tokens reuse the
 shared crypto implementation. TLS and packet protection use rustls with AWS-LC on each supported target.
 TCP kTLS remains a separate per-direction socket capability.
