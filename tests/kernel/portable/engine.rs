@@ -85,6 +85,23 @@ pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>
     }
 }
 
+#[test]
+fn compatibility_candidates_cannot_activate_by_configuration() {
+    let mut candidates = BackendMask::POSIX_POLL
+        | BackendMask::POSIX_SELECT
+        | BackendMask::POSIX_SIGIO
+        | BackendMask::DARWIN_DISPATCH_IO
+        | BackendMask::WIN_APC
+        | BackendMask::WIN_EVENT_WAIT;
+    if cfg!(target_os = "linux") {
+        candidates |= BackendMask::POSIX_AIO;
+    }
+    Engine::<Heap>::scope(&PCB, &config(POOL | candidates), |engine| {
+        assert_eq!(engine.active_backends(), POOL);
+    })
+    .expect("pool remains available");
+}
+
 pub(super) fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {
     let mut buf = IoBuf::try_heap(bytes.len()).expect("heap");
     buf.fill_from(bytes);

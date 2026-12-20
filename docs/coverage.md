@@ -94,6 +94,16 @@ admission. Shipped AIO routes and their target limits appear below the matrix.
 | `WinApc` and `WinEventWait` | APCs require alertable waits. A direct multiple-object wait is limited to 64 handles. An IOCP integration needs a tested alertable dequeue or a thread-pool event notification, respectively. |
 | `PosixPoll` and `PosixSelect` | Both scan readiness sets. A select route must reject descriptors at or above `FD_SETSIZE` before registration. |
 
+These candidates stay disabled even when explicitly requested alongside the
+pool. `compatibility_candidates_cannot_activate_by_configuration` checks the
+active mask. Linux uses epoll or io_uring, Darwin and the BSDs use kqueue,
+Windows uses IOCP, illumos uses event ports and Redox uses its event scheme.
+No current primary needs a second readiness scan. On Darwin arm64 a socket
+pair duplicated to fd 1024 reported idle, readable and idle again via poll.
+Python's fixed-set select wrapper refused that fd before the syscall.
+An added driver must demonstrate bounded admission, cancellation, overflow
+recovery and teardown before it can enter the active mask.
+
 A compatibility secondary registers its wakeup with the primary when the
 platform supports it. The engine drains the secondary's completion queue
 under the [secondary wakeup protocol](architecture.md#engine-and-routing).
