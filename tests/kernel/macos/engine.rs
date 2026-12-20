@@ -53,3 +53,40 @@ fn punch_hole_preserves_length_and_neighbouring_blocks() {
         assert_eq!(right, vec![b'x'; bytes]);
     });
 }
+
+#[test]
+fn kernel_event_cancel_and_teardown() {
+    use crate::net::system::EventFilter;
+    use crate::op::{SocketDomain, SocketType};
+
+    each(&with_inline(), |engine| {
+        let _creation = engine
+            .submit(SyscallOp::Socket {
+                domain: SocketDomain::KernelEvent,
+                kind: SocketType::Raw,
+                setup: None,
+            })
+            .expect("event socket");
+        let socket = created(only(engine));
+        assert_socket_flags(&socket);
+        let filter = EventFilter { vendor: 1, class: u32::MAX, subclass: u32::MAX };
+        assert_eq!(filter.install(socket.as_fd()).expect("filter"), filter);
+        if engine.active_backends() == POOL | BackendMask::INLINE {
+            return;
+        }
+        let registered =
+            engine.register_as::<crate::resource::Datagram>(socket).expect("register events");
+        let receive = || SyscallOp::Recv {
+            target: registered.into(),
+            buf: IoBuf::try_heap(256).expect("heap"),
+        };
+        let ticket = engine.submit(receive()).expect("receive");
+        assert!(engine.reap().is_none());
+        let cancel = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, cancel.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        assert!(engine.reap().is_none());
+        let _pending = engine.submit(receive()).expect("pending at teardown");
+    });
+}
