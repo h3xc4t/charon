@@ -295,8 +295,8 @@ pub struct Operation<'e, 'env, S: KernelSource> {
 
 /// `Future` lets an implementation panic when polled after completion; this
 /// one does, since a caller doing so has a bug no result could report.
-#[expect(clippy::panic, reason = "Future contract: polling after Ready is a caller bug")]
 #[cold]
+#[expect(clippy::panic, reason = "Future contract: polling after Ready is a caller bug")]
 fn polled_after_completion() -> ! {
     panic!("operation polled after completion")
 }
