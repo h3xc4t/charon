@@ -160,3 +160,56 @@ fn tipc_service_and_radio_layouts() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires two mac802154_hwsim nodes on PAN 0x4321 with short addresses 0x100 and 0x101"]
+fn simulated_radio_datagram() -> Result<(), Error> {
+    use crate::net::SystemAddress;
+    use rustix::net::{RecvFlags, SendFlags, recv, sendto};
+    let a = new_socket(SocketDomain::Ieee802154, SocketType::Datagram)?;
+    let b = new_socket(SocketDomain::Ieee802154, SocketType::Datagram)?;
+    let source = SystemAddress::radio_short(0x4321, 0x100);
+    let target = SystemAddress::radio_short(0x4321, 0x101);
+    rustix::net::bind(&a, &source)?;
+    rustix::net::bind(&b, &target)?;
+    for (sender, receiver, peer) in [(&a, &b, target), (&b, &a, source)] {
+        assert_eq!(sendto(sender, b"radio", SendFlags::DONTWAIT, &peer)?, 5);
+        let mut buf = [0; 8];
+        let start = std::time::Instant::now();
+        loop {
+            match recv(receiver, &mut buf, RecvFlags::DONTWAIT) {
+                Ok((len, _)) => {
+                    assert_eq!(buf.get(..len), Some(b"radio".as_slice()));
+                    break;
+                }
+                Err(Errno::AGAIN) if start.elapsed().as_secs() < 2 => {
+                    std::thread::sleep(core::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated vcan interface named test118, can-isotp and can-j1939"]
+fn bound_can_transport_names() -> Result<(), Error> {
+    use crate::net::{CanId, CanProtocol, InterfaceIndex, J1939Pgn};
+    let index = std::fs::read_to_string("/sys/class/net/test118/ifindex")?;
+    let interface =
+        Some(InterfaceIndex::new(index.trim().parse().expect("index")).expect("positive"));
+    let rx = CanId::standard(0x321).expect("rx");
+    let tx = CanId::standard(0x123).expect("tx");
+    let iso = CanAddress::iso_tp(interface, rx, tx);
+    let j1939 = CanAddress::j1939(interface, 0, J1939Pgn::ANY, 0x80);
+    for (protocol, address) in [(CanProtocol::IsoTp, iso), (CanProtocol::J1939, j1939)] {
+        let socket = new_socket(SocketDomain::Can(protocol), SocketType::Datagram)?;
+        SocketAddress::Can(address).bind(socket.as_fd())?;
+        assert_eq!(
+            socket_name(socket.as_fd(), super::super::NameSide::Local),
+            Ok(SocketName::Can(address))
+        );
+    }
+    Ok(())
+}

@@ -280,7 +280,7 @@ and stream/datagram control sockets. Event datagram creation returned
 Raw `AF_NDRV` returned `EPERM`. The control fixture accepts attachment followed by close or explicit permission refusal.
 On Linux 6.8.0-155-generic arm64, TIPC and IEEE 802.15.4 initially returned
 `EAFNOSUPPORT`. Loading `tipc` and `ieee802154_socket` enabled TIPC RDM
-loopback and radio datagram creation. No radio traffic was exercised.
+loopback and radio datagram creation. Two simulated radios exchanged datagrams in both directions.
 AF_ALG SHA-256 over an accepted operation socket
 matched userspace SHA-256. These probes establish availability only.
 See [native verification](native-kernel-verification.md) for positive fixtures.

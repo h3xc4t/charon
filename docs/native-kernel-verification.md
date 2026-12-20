@@ -56,11 +56,18 @@ summary checklist in the PR body to record sign-off.
   protocol-specific name length and raw/ISO-TP protocol probes.
 - [x] #121 raw CAN and ISO-TP probes passed on Linux 7.3.9 x86_64 in
   debug and release. A missing protocol can produce a supported refusal.
-- [ ] Verify bound ISO-TP, J1939 and FD on a configured CAN interface.
+- [x] Linux 6.8 ARM64 passed `bound_can_transport_names` on an isolated
+  `test118` vcan link with can-isotp and can-j1939. Separate native sockets
+  exchanged 1200-byte PDUs both ways on each protocol.
+- [ ] Verify physical CAN and FD bus traffic and link loss.
 - [x] #118 Linux 6.8 ARM64 passed TIPC RDM loopback and IEEE 802.15.4
   creation after loading the protocol modules. A separate native TIPC
   probe exchanged messages across two namespaces over veth.
-- [ ] Verify IEEE 802.15.4 traffic on a simulator and physical peers (#133).
+- [x] `simulated_radio_datagram` passed both ways with two mac802154_hwsim
+  nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
+  Run both isolated fixtures with
+  `cargo test --lib -- packet_can_kernel_tests --ignored`.
+- [ ] Verify radio traffic with physical peers (#133).
 - [x] Linux 6.8 ARM64 at `83f77d3` passed the six packet/CAN tests with
   and without `CAP_NET_RAW` in debug and release. Raw and cooked names
   on all interfaces contain just the 12-byte prefix.
