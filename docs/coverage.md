@@ -73,8 +73,9 @@ and Bluetooth datagram sockets are absent. Cross-target compilation does
 not verify radio availability or peer behavior; see the native checklist.
 
 macOS `AF_SYSTEM` and `AF_NDRV`, Linux `AF_TIPC` and `AF_IEEE802154`
-support unfused creation. macOS also supports event filter setup, record
-decoding and named control lookup. `AF_ALG` remains unavailable. See the [family contracts](sockets.md#remaining-system-socket-families)
+support unfused creation. Typed bind and connect inputs cover TIPC,
+radio, kernel control and NDRV addresses as applicable. macOS also provides
+event filters, record decoding, control lookup and Ethernet II attachment. `AF_ALG` remains unavailable. See the [family contracts](sockets.md#remaining-system-socket-families)
 for native availability, individual implementation boundaries and privilege constraints.
 
 The optional [QUIC adapter](quic.md) shares AES-GCM, HKDF-SHA256 and

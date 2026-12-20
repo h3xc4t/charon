@@ -891,7 +891,10 @@ and refusals on pseudoterminals.
 ### Socket families and privileges
 
 The [remaining family contracts](sockets.md#remaining-system-socket-families)
-identify unsupported typed routes. Kernel module loading, device attachment
+distinguish creation, setup and peer traffic. Linux may refuse an unloaded
+protocol with `EAFNOSUPPORT` even if a module is installed. Darwin NDRV
+requires privilege. Control connections bypass the readiness primary even
+with the Unix pathname lookup opt-in. Kernel module loading, device attachment
 and controller callbacks require a bounded route or an explicit opt-in.
 A successful raw socket probe establishes neither compatibility with generic
 socket operations nor safe privilege or cancellation behavior.
@@ -918,7 +921,9 @@ it supports (`docs/sockets.md`):
   link-layer frames or `SOCK_DGRAM` for cooked packets; creating either
   requires `CAP_NET_RAW` and the kernel can refuse it with `PermissionDenied`.
   `PacketAddress` carries the network-order protocol and an optional positive
-  interface index. Linux `AF_CAN` supports typed raw, ISO-TP and J1939
+  interface index. Linux returns a variable-length `sockaddr_ll` with
+  a 12-byte prefix followed by the reported hardware address. An all-interface
+  bind has no hardware address. Linux `AF_CAN` supports typed raw, ISO-TP and J1939
   protocol/address layouts; `CanFrame::decode` rejects short, oversized and
   invalid-ID frames before exposing data. Its CAN FD codec describes the
   native FD layout; this API does not enable `CAN_RAW_FD_FRAMES`. NetBSD's

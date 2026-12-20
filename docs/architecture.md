@@ -182,7 +182,11 @@ routes and their opt-in tiers.
 
 [Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
 and datagram resources. [System socket creation](sockets.md#remaining-system-socket-families)
-uses unfused requests outside Inline. The lowered requests use ordinary engine routing
+uses unfused requests outside Inline. Owned `SystemAddress` values travel
+with bind and connect requests through the pool or the Linux ring.
+Darwin controller connects bypass the readiness primary. NDRV attachment
+is an explicit caller-side setup step before registration.
+The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 on the engine thread and uses UDP message operations and an engine timer.
