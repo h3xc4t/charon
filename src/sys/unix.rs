@@ -2250,7 +2250,39 @@ pub(crate) const fn socket_parts(
     kind: SocketType,
 ) -> Result<(rustix::net::AddressFamily, rustix::net::SocketType, u32), Error> {
     use rustix::net::{AddressFamily, SocketType as Type};
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SocketType::Rdm) && !matches!(domain, SocketDomain::Tipc) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     let (family, protocol) = match domain {
+        #[cfg(target_os = "linux")]
+        SocketDomain::Tipc if !matches!(kind, SocketType::Raw) => (AddressFamily::TIPC, 0),
+        #[cfg(target_os = "linux")]
+        SocketDomain::Ieee802154 if matches!(kind, SocketType::Raw | SocketType::Datagram) => {
+            (AddressFamily::IEEE802154, 0)
+        }
+        #[cfg(target_os = "linux")]
+        SocketDomain::Tipc | SocketDomain::Ieee802154 => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelEvent if matches!(kind, SocketType::Raw) => {
+            const _: () = assert!(libc::SYSPROTO_EVENT == 1);
+            (AddressFamily::SYSTEM, 1)
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelControl
+            if matches!(kind, SocketType::Stream | SocketType::Datagram) =>
+        {
+            const _: () = assert!(libc::SYSPROTO_CONTROL == 2);
+            (AddressFamily::SYSTEM, 2)
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::Ndrv if matches!(kind, SocketType::Raw) => (AddressFamily::NDRV, 0),
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelEvent | SocketDomain::KernelControl | SocketDomain::Ndrv => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         SocketDomain::Ipv4 => (AddressFamily::INET, 0),
         SocketDomain::Ipv6 => (AddressFamily::INET6, 0),
         SocketDomain::Unix => (AddressFamily::UNIX, 0),
@@ -2313,6 +2345,8 @@ pub(crate) const fn socket_parts(
         SocketType::Datagram => Type::DGRAM,
         SocketType::SeqPacket => Type::SEQPACKET,
         SocketType::Raw => Type::RAW,
+        #[cfg(target_os = "linux")]
+        SocketType::Rdm => Type::RDM,
     };
     Ok((family, kind, protocol))
 }
@@ -4411,3 +4445,33 @@ mod packet_can_kernel_tests;
 #[cfg(all(test, target_os = "netbsd"))]
 #[path = "../../tests/kernel/netbsd/sys/unix/packet_can.rs"]
 mod packet_can_kernel_tests;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn event_filter(socket: BorrowedFd<'_>, filter: [u32; 3]) -> Result<[u32; 3], Error> {
+    use rustix::ioctl::{Getter, Setter, ioctl, opcode};
+    // sys/kern_event.h: kev_request is three consecutive uint32_t fields.
+    const SET: rustix::ioctl::Opcode = opcode::write::<[u32; 3]>(b'e', 2);
+    const GET: rustix::ioctl::Opcode = opcode::read::<[u32; 3]>(b'e', 3);
+    // SAFETY: SIOCSKEVFILT reads exactly one initialized kev_request.
+    let set = unsafe { Setter::<SET, _>::new(filter) };
+    // SAFETY: the setter owns the entire request for the synchronous ioctl.
+    unsafe { ioctl(socket, set) }?;
+    // SAFETY: SIOCGKEVFILT writes the complete integer triple on success.
+    let get = unsafe { Getter::<GET, [u32; 3]>::new() };
+    // SAFETY: the getter supplies writable storage for the duration of the call.
+    Ok(unsafe { ioctl(socket, get) }?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn control_id(socket: BorrowedFd<'_>, info: &mut libc::ctl_info) -> Result<u32, Error> {
+    use rustix::ioctl::{Updater, ioctl};
+    // SAFETY: CTLIOCGINFO updates a named ctl_info in place.
+    let query = unsafe { Updater::<{ libc::CTLIOCGINFO }, _>::new(info) };
+    // SAFETY: the initialized structure is exclusively borrowed until ioctl returns.
+    unsafe { ioctl(socket, query) }?;
+    Ok(info.ctl_id)
+}
+
+#[cfg(all(test, target_os = "macos", not(miri)))]
+#[path = "../../tests/kernel/macos/sys/unix/system.rs"]
+mod system_tests;

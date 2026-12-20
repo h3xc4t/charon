@@ -181,7 +181,8 @@ configuration. `active_backends` and `supports` expose the result. The
 routes and their opt-in tiers.
 
 [Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
-and datagram resources. The lowered requests use ordinary engine routing
+and datagram resources. [System socket creation](sockets.md#remaining-system-socket-families)
+uses unfused requests outside Inline. The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 on the engine thread and uses UDP message operations and an engine timer.

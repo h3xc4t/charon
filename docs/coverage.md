@@ -72,8 +72,9 @@ Windows currently creates RFCOMM streams only. IOCP probes `ConnectEx` and
 and Bluetooth datagram sockets are absent. Cross-target compilation does
 not verify radio availability or peer behavior; see the native checklist.
 
-Apple `AF_SYSTEM` and `AF_NDRV`, Linux `AF_TIPC`, `AF_IEEE802154` and
-`AF_ALG` have no typed routes. See the [family contracts](sockets.md#remaining-system-socket-families)
+macOS `AF_SYSTEM` and `AF_NDRV`, Linux `AF_TIPC` and `AF_IEEE802154`
+support unfused creation. macOS also supports event filter setup, record
+decoding and named control lookup. `AF_ALG` remains unavailable. See the [family contracts](sockets.md#remaining-system-socket-families)
 for native availability, individual implementation boundaries and privilege constraints.
 
 The optional [QUIC adapter](quic.md) shares AES-GCM, HKDF-SHA256 and

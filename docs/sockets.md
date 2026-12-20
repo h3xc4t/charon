@@ -231,9 +231,25 @@ an ordinary `SendMsg`.
 
 ## Remaining system socket families
 
-These families have distinct native contracts and no typed Charon route.
-Their `SocketDomain` variants are unavailable. Existing generic descriptor
-operations do not imply support for their family-specific behavior.
+Use `SyscallOp::Socket` without fused setup for the following typed
+`SocketDomain` values. Creation may load a module, so these requests
+decline Inline. The kernel reports missing protocols and privileges.
+Creation alone does not attach an interface, subscribe to an event or
+connect a controller.
+
+| Target | Domain | Accepted `SocketType` |
+|---|---|---|
+| macOS | `KernelEvent`, `Ndrv` | `Raw` |
+| macOS | `KernelControl` | `Datagram`, `Stream` |
+| Linux | `Tipc` | `Datagram`, `Rdm`, `SeqPacket`, `Stream` |
+| Linux | `Ieee802154` | `Raw`, `Datagram` |
+
+On macOS, use `net::system::EventFilter::install` before registration.
+Read back the effective filter from its result. Decode only complete
+messages with `KernelEvent::decode`. Use `control_id` for name lookup
+without attaching the controller. These setup calls are synchronous.
+The remaining attachment, addressing and device-specific operations below
+require separate native verification. AF_ALG has no creation route.
 
 | Family | Use and native contract | Implementation boundary |
 |---|---|---|

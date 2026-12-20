@@ -77,3 +77,40 @@ fn isotp_socket_name_probes_kernel_protocol() {
         Ok(SocketName::Can(CanAddress::iso_tp(None, id, id)))
     );
 }
+
+#[test]
+fn system_socket_protocols_probe_availability() -> Result<(), Error> {
+    use SocketDomain::{Ieee802154, Ipv4, Tipc};
+    use SocketType::{Datagram, Raw, Rdm, SeqPacket, Stream};
+    for (domain, kind) in [(Ipv4, Rdm), (Tipc, Raw), (Ieee802154, Stream), (Ieee802154, Rdm)] {
+        let error = new_socket(domain, kind).expect_err("invalid socket pair");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(error.os_code(), 0);
+    }
+    for (domain, kind) in [
+        (Tipc, Stream),
+        (Tipc, Datagram),
+        (Tipc, Rdm),
+        (Tipc, SeqPacket),
+        (Ieee802154, Datagram),
+        (Ieee802154, Raw),
+    ] {
+        match new_socket(domain, kind) {
+            Ok(fd) => {
+                let actual = rustix::net::sockopt::socket_type(&fd)?;
+                assert_eq!(actual, socket_parts(domain, kind)?.1);
+            }
+            Err(error)
+                if matches!(
+                    error.os_code(),
+                    libc::EAFNOSUPPORT
+                        | libc::EPROTONOSUPPORT
+                        | libc::ESOCKTNOSUPPORT
+                        | libc::EPERM
+                        | libc::EACCES
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

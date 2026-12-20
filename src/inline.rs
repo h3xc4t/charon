@@ -441,6 +441,18 @@ impl Driver for Inline {
             }
             #[cfg(not(target_os = "linux"))]
             Request::FutexWake { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::Socket {
+                domain: SocketDomain::Tipc | SocketDomain::Ieee802154,
+                setup: Some(_),
+                ..
+            } => return Start::Declined,
+            #[cfg(target_os = "macos")]
+            Request::Socket {
+                domain: SocketDomain::KernelEvent | SocketDomain::KernelControl | SocketDomain::Ndrv,
+                setup: Some(_),
+                ..
+            } => return Start::Declined,
             Request::Socket { domain, kind, setup: Some(setup) } => {
                 return self.set_up_socket(cookie, domain, kind, Some(setup));
             }
