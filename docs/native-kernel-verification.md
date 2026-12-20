@@ -76,7 +76,7 @@ summary checklist in the PR body to record sign-off.
   nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
   Run both isolated fixtures with
   `cargo test --lib -- packet_can_kernel_tests --ignored`.
-- [ ] #133 / #42: IEEE 802.15.4 is verified on simulated radios only
+- [ ] #133 / #147: IEEE 802.15.4 is verified on simulated radios only
   ([native runs](native-runs.md), row #133). Run the ignored
   `engine::shared_tests::quic::radio` tests as root over two physical radios,
   with `CHARON_RADIO` naming both interfaces on PAN 0x4321 with short addresses
@@ -341,12 +341,19 @@ cargo test --lib -- --include-ignored a_host_and_its_guest_connect_both_ways
 cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_connect_both_ways
 ```
 
+## QUIC provider
+
+- [x] #119 ARM64 macOS, Linux, FreeBSD and Windows passed the QUIC feature
+  gates with AWS-LC, including 1-RTT rollover, delayed packets and retirement
+  of old keys. Linux and FreeBSD exercised independent kTLS directions.
+  Linux x86-64 also exchanged QUIC DATAGRAM payloads with aioquic 1.10.0
+  over UDP after Retry and fixture certificate validation.
+- [ ] #148 covers remaining hosted profiles and hardware TX/RX evidence.
+  All ten Linux worker machines reported fixed-off TLS hardware offload.
+  Separate NIC counters from kernel software TLS results.
+
 ## XNU
 
-- [ ] [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
-  shared TLS provider, header protection and protocol routing with native
-  cross-provider interoperability on Apple, Linux, FreeBSD and NT; record
-  per-direction kTLS capability separately where present.
 - [ ] [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
   connected and addressed Unix datagrams on applicable primaries, including
   native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
@@ -355,13 +362,14 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] #118 Darwin arm64 passed event filtering, header validation,
   cancellation, pending teardown, controller lookup and the attach or
   permission-refusal fixture. Raw NDRV creation returned `EPERM`.
-- [ ] Verify controlled event delivery and privileged NDRV attach, traffic
-  and detach on an isolated interface.
+- [ ] #147 requires controlled event delivery, positive control attachment
+  and release, and privileged NDRV traffic and teardown on a spare interface.
 
+- [x] On Apple silicon, `cargo test --lib -- metal --ignored` passed all
+  three shared, no-copy and GPU-write fixtures in debug and release.
 - [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
   Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and
-  Metal shared and no-copy storage on both architectures, including
-  synchronized GPU access and ownership through teardown.
+  repeat the Metal fixtures on Intel, including GPU access and teardown.
   [#111](https://github.com/h3xc4t/charon/pull/111)
 - [ ] Run kqueue and pool-only on the MacBook and a hosted Intel image.
   Close the existing `RawFcntl` support assertion, run the raw-control,
