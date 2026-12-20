@@ -38,9 +38,9 @@ wildcards = "deny"
 # rustix 1.1.6, errno 0.3.15, async-io and polling still use windows-sys
 # 0.61. Remove these skips when they move to windows-sys 0.101.
 skip = [
+    { crate = "syn@2", reason = "bitbybit uses syn 2, thiserror-impl through quinn-proto uses syn 3" },
     { crate = "windows-sys@0.61.2", reason = "rustix, errno, async-io and polling have not moved to 0.101" },
     { crate = "windows-link@0.2.1", reason = "pulled in by windows-sys 0.61" },
-    { crate = "syn@2", reason = "bitbybit's proc macros use syn 2; openssl-macros (`quic`) uses syn 3" },
 ]
 # Crates AGENTS.md §12 rules out.
 deny = [
@@ -49,7 +49,7 @@ deny = [
     { crate = "lazy_static" },
     # std's OnceLock replaces it in Charon's own code; rustls 0.23 and
     # tracing-core (through quinn-proto) still depend on it.
-    { crate = "once_cell", wrappers = ["rustls", "rustls-openssl", "tracing-core"] },
+    { crate = "once_cell", wrappers = ["rustls", "tracing-core"] },
     { crate = "lockfree" },
 ]
 

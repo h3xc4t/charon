@@ -102,11 +102,9 @@ silicon, which Miri cannot run. ML-KEM 0.3.8 mandates AArch64 NEON; its
 isolated round-trip test is ignored under AArch64 Miri and runs natively
 and under x86_64 Miri.
 
-With `quic`, which builds only on Linux and FreeBSD and needs the
-system OpenSSL headers, run `clippy --all-targets`, `test --lib` (both
-profiles), `doc` and the MSRV check once more with `--features quic`; CI
-does. `check-targets` cannot build `openssl-sys` for FreeBSD, so FreeBSD
-`quic` is verified natively.
+With `quic` run strict Clippy, both library profiles, docs and MSRV
+on Linux, FreeBSD, macOS and Windows. AWS-LC needs a native C toolchain
+(`clang-cl` on Windows ARM64). Check signatures, Retry and packet vectors.
 
 Run native `test --lib --features tokio,async-io -- task_readiness_tests`
 and the cross-target, docs and MSRV gates with all features when touching
