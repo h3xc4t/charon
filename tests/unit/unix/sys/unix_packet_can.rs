@@ -143,3 +143,24 @@ fn netbsd_can_is_limited_to_raw_protocol() {
         .expect_err("NetBSD CAN has no datagram protocol");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tipc_service_and_radio_layouts() -> Result<(), Error> {
+    use crate::net::{SystemAddress, TipcScope};
+    use core::num::NonZeroU32;
+    use rustix::net::addr::SocketAddrArg as _;
+    let scope = TipcScope::Node;
+    assert!(SystemAddress::service(scope, 63, 1).is_err());
+    assert!(SystemAddress::service_range(scope, 64, 3, 2).is_err());
+    for (address, len) in [
+        (SystemAddress::service(scope, 64, 1)?, 16),
+        (SystemAddress::service_range(scope, 64, 1, 2)?, 16),
+        (SystemAddress::tipc_socket(NonZeroU32::MIN, 1), 16),
+        (SystemAddress::radio_short(1, 42), 20),
+        (SystemAddress::radio_extended(2, [3; 8]), 20),
+    ] {
+        assert_eq!(address.as_any().addr_len(), len);
+    }
+    Ok(())
+}

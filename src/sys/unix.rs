@@ -4444,11 +4444,11 @@ mod bluetooth_unit_tests;
 #[path = "../../tests/unit/unix/sys/unix_packet_can.rs"]
 mod packet_can_unit_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(miri)))]
 #[path = "../../tests/kernel/linux/sys/unix/packet_can.rs"]
 mod packet_can_kernel_tests;
 
-#[cfg(all(test, target_os = "netbsd"))]
+#[cfg(all(test, target_os = "netbsd", not(miri)))]
 #[path = "../../tests/kernel/netbsd/sys/unix/packet_can.rs"]
 mod packet_can_kernel_tests;
 
