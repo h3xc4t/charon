@@ -716,6 +716,23 @@ impl<P> Carrier<P> {
         self.inner.connect(now, config, self.token, name)
     }
 
+    /// Receive a record from an addressed channel. The peer key must
+    /// include its incarnation if addresses can be reused. Drop truncated
+    /// records before calling this method.
+    ///
+    /// # Errors
+    /// Rejects a different source before handing any bytes to QUIC.
+    /// Otherwise has the same errors as [`Self::receive`].
+    pub fn receive_from(&mut self, now: Instant, source: &P, packet: &[u8]) -> Result<(), Error>
+    where
+        P: Eq,
+    {
+        if source != &self.peer {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        self.receive(now, packet)
+    }
+
     /// Accept exactly one complete packet from the bound peer.
     /// Receive into at least 1201 bytes or check truncation metadata first.
     ///

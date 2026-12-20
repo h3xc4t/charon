@@ -30,7 +30,8 @@ packet limit at 1200 and disables migration, segmentation and MTU discovery.
    then call `advance()`. On backpressure retain the packet. For async I/O,
    copy into owned storage before advancing and retain it until completion.
    Schedule the next poll at `deadline()` and after each application action.
-3. Feed one intact packet at a time into `receive`. Read into at least
+3. Feed one intact packet at a time into `receive` for connected channels or
+   `receive_from` for addressed channels. Read into at least
    1201 bytes or check truncation metadata. On Busy, keep the input and
    drain output before retrying. Poll application events via `connection`.
 4. Call `close_all`, continue driving timers and output, then use
