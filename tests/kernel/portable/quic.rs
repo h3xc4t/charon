@@ -222,6 +222,9 @@ fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
     assert!(client.poll(now).expect("initial").is_some());
     client.advance(); // Lose the first Initial and force retransmission.
     now = client.deadline().expect("PTO");
+    assert!(server.receive_from(now, &"stranger", &[1]).is_err());
+    let mut stream_received = false;
+    let mut datagram_received = false;
     let mut queued = false;
     for step in 0..500 {
         assert!(step < 499, "carrier exchange timed out");
@@ -230,14 +233,28 @@ fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
             && !conn.is_handshaking()
         {
             conn.datagrams().send(bytes::Bytes::from_static(b"carrier"), false).expect("send");
+            let stream = conn.streams().open(quinn_proto::Dir::Uni).expect("open");
+            let mut writer = conn.send_stream(stream);
+            assert_eq!(writer.write(b"stream").expect("write"), 6);
+            writer.finish().expect("finish");
             queued = true;
         }
         let server_id = server.connections().next();
-        if let Some(data) = server_id
-            .and_then(|key| server.connection(key))
-            .and_then(|conn| conn.datagrams().recv())
-        {
-            assert_eq!(data.as_ref(), b"carrier");
+        if let Some(conn) = server_id.and_then(|key| server.connection(key)) {
+            if let Some(data) = conn.datagrams().recv() {
+                assert_eq!(data.as_ref(), b"carrier");
+                datagram_received = true;
+            }
+            if let Some(stream) = conn.streams().accept(quinn_proto::Dir::Uni) {
+                let mut reader = conn.recv_stream(stream);
+                let mut chunks = reader.read(true).expect("read");
+                let chunk = chunks.next(64).expect("data").expect("chunk");
+                assert_eq!(chunk.bytes.as_ref(), b"stream");
+                let _finished = chunks.finalize();
+                stream_received = true;
+            }
+        }
+        if stream_received && datagram_received {
             assert!(server.connection(id).is_none());
             return;
         }
@@ -259,7 +276,7 @@ fn relay(
     let size = send(forward, packet, &mut buffer);
     let received = buffer.get(..size).expect("size");
     assert_eq!(src.poll(now).expect("pending"), Some(received));
-    if dst.receive(now, received).is_ok() {
-        src.advance();
-    }
+    let source = if forward { "client" } else { "server" };
+    dst.receive_from(now, &source, received).expect("deliver");
+    src.advance();
 }
