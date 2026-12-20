@@ -307,7 +307,6 @@ dependencies = [
  "loom",
  "lz4_flex",
  "ml-kem",
- "openssl",
  "p256",
  "p384",
  "pkcs8",

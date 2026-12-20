@@ -650,6 +650,24 @@ fn signatures_and_key_exchange_and_hpke_vectors() {
     );
     assert_eq!(&shared[..48], include_bytes!("quic/fixtures/p384.shared"));
 
+    // RFC 9180 HPKE Base mode round-trips + tamper zeroization
+    let suites = [
+        HpkeSuite::X25519HkdfSha256Aes128Gcm,
+        HpkeSuite::X25519HkdfSha256ChaCha20Poly1305,
+        HpkeSuite::P256HkdfSha256Aes128Gcm,
+        HpkeSuite::P384HkdfSha384Aes256Gcm,
+    ];
+    for suite in suites {
+        hpke_round_trip(suite);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    all(miri, target_arch = "aarch64"),
+    ignore = "ml-kem 0.3.8 mandates NEON on AArch64; Miri cannot interpret vqrdmulhq_s16"
+)]
+fn ml_kem_and_hpke_round_trip() {
     // ML-KEM-768 encap / decap round-trip
     let mlkem_sk =
         KeyExchangeSecret::from_bytes(KeyExchangeAlgorithm::MlKem768, &[0x42_u8; 64]).expect("kem");
@@ -664,31 +682,26 @@ fn signatures_and_key_exchange_and_hpke_vectors() {
     key_exchange(&mlkem_sk, &ct_kem, &mut ss_dec).expect("decap");
     assert_eq!(ss_enc, ss_dec);
 
-    // RFC 9180 HPKE Base mode round-trips + tamper zeroization
-    let suites = [
-        HpkeSuite::X25519HkdfSha256Aes128Gcm,
-        HpkeSuite::X25519HkdfSha256ChaCha20Poly1305,
-        HpkeSuite::P256HkdfSha256Aes128Gcm,
-        HpkeSuite::P384HkdfSha384Aes256Gcm,
-        HpkeSuite::MlKem768HkdfSha256Aes128Gcm,
-    ];
-    for suite in suites {
-        let (sk, pk) = HpkePrivateKey::generate(suite).expect("hpke gen");
-        assert!(format!("{sk:?}").contains("[redacted]"));
-        let msg_pt = b"hpke secret envelope";
-        let mut sealed = crate::fallible::vec(msg_pt.len() + suite.wire_overhead()).expect("alloc");
-        sealed.resize(msg_pt.len() + suite.wire_overhead(), 0);
-        let n = hpke_seal(&pk, b"info", b"aad", msg_pt, &mut sealed).expect("hpke seal");
-        let mut opened = [0xAA_u8; 64];
-        let m = hpke_open(&sk, b"info", b"aad", &sealed[..n], &mut opened).expect("hpke open");
-        assert_eq!(&opened[..m], msg_pt);
+    hpke_round_trip(HpkeSuite::MlKem768HkdfSha256Aes128Gcm);
+}
 
-        // Wrong AAD fails authentication and wipes destination slice.
-        let mut wiped = vec![0xBB_u8; msg_pt.len()];
-        assert_eq!(
-            hpke_open(&sk, b"info", b"wrong", &sealed[..n], &mut wiped).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        assert!(wiped.iter().all(|&b| b == 0), "hpke open failure must wipe dst");
-    }
+fn hpke_round_trip(suite: HpkeSuite) {
+    let (sk, pk) = HpkePrivateKey::generate(suite).expect("hpke gen");
+    assert!(format!("{sk:?}").contains("[redacted]"));
+    let msg_pt = b"hpke secret envelope";
+    let sealed_len = msg_pt.len().checked_add(suite.wire_overhead()).expect("sealed length");
+    let mut sealed = crate::fallible::vec(sealed_len).expect("alloc");
+    sealed.resize(sealed_len, 0);
+    let n = hpke_seal(&pk, b"info", b"aad", msg_pt, &mut sealed).expect("hpke seal");
+    let mut opened = [0xAA_u8; 64];
+    let m = hpke_open(&sk, b"info", b"aad", &sealed[..n], &mut opened).expect("hpke open");
+    assert_eq!(&opened[..m], msg_pt);
+
+    // Wrong AAD fails authentication and wipes destination slice.
+    let mut wiped = vec![0xBB_u8; msg_pt.len()];
+    assert_eq!(
+        hpke_open(&sk, b"info", b"wrong", &sealed[..n], &mut wiped).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert!(wiped.iter().all(|&b| b == 0), "hpke open failure must wipe dst");
 }

@@ -50,6 +50,12 @@ summary checklist in the PR body to record sign-off.
 
 ## Linux
 
+- [x] [#121](https://github.com/h3xc4t/charon/pull/121): Linux 6.8 ARM64
+  exposed the existing SocketCAN name failure on main. The fix branch passed
+  native Clippy and 770 QUIC-feature library tests in each profile, including
+  protocol-specific name length and raw/ISO-TP protocol probes.
+- [ ] Repeat #121 on x86_64 and a CAN interface for bound ISO-TP and J1939.
+
 - [ ] [#118](https://github.com/h3xc4t/charon/pull/118): run typed TIPC
   and IEEE 802.15.4 on a supporting kernel, then verify the AF_ALG compatibility
   policy and accepted operation socket lifetime if admitted. Initial Linux
@@ -107,7 +113,7 @@ summary checklist in the PR body to record sign-off.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then AF_XDP and RDMA capability and refusal on their scoped
   hardware. Record each probe and run independently.
-  [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
+  [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/124)
 - [x] Verify typed file locks (`locks::*`: whole-file and byte-range
   conflicts, shared holders, refused waits and ranges past `off_t`,
   registered and stale ids) and the process, pipe and futex operations
@@ -254,6 +260,15 @@ separately on a NIC that supports launch time.
   `WSAENETDOWN`).
 
 ## XNU
+
+- [ ] [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
+  shared TLS provider, header protection and protocol routing with native
+  cross-provider interoperability on Apple, Linux, FreeBSD and NT; record
+  per-direction kTLS capability separately where present.
+- [ ] [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
+  connected and addressed Unix datagrams on applicable primaries, including
+  native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
+  cancellation and teardown. Preserve UDP interoperability.
 
 - [ ] [#118](https://github.com/h3xc4t/charon/pull/118): verify kernel-event
   filters, message boundaries and cancellation; an isolated kernel control

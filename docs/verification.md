@@ -105,6 +105,11 @@ before relying on a detail.
 | Dafny, F*, Isabelle | Separate verified languages | No | Varies | Not applicable | High | No route to Rust code |
 | loom, Miri | Exhaustive thread schedules; an interpreter that detects undefined behaviour | Yes | Yes | Yes | Low | Already in use; not proofs, but complementary |
 
+For AArch64 Miri, the ML-KEM round-trip fixture is isolated because `ml-kem`
+0.3.8 selects mandatory NEON instructions that Miri cannot interpret. Keep
+native AArch64 and x86_64 Miri coverage for that fixture; other crypto
+vectors still execute under AArch64 Miri.
+
 ## The choice: Kani for code, Lean for models
 
 **Kani** is the only candidate that meets all five requirements. It checks

@@ -97,8 +97,10 @@ crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
 threads never exit, which `-Zmiri-ignore-leaks` allows. Miri with
 `crypto` passes the `SOFT_CRYPTO` `--config` from the CI `miri` job:
-RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on Apple
-silicon, which Miri cannot run.
+RustCrypto picks SHA-2, SHA-3, AES and POLYVAL instructions at runtime on Apple
+silicon, which Miri cannot run. ML-KEM 0.3.8 mandates AArch64 NEON; its
+isolated round-trip test is ignored under AArch64 Miri and runs natively
+and under x86_64 Miri.
 
 With `quic`, which builds only on Linux and FreeBSD and needs the
 system OpenSSL headers, run `clippy --all-targets`, `test --lib` (both

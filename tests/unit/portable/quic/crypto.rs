@@ -80,7 +80,7 @@ impl Fixture {
         let endpoint = Arc::new(endpoint);
         let server_config = quinn_proto::ServerConfig::new(
             Arc::new(ServerConfig::new(server_tls).expect("server TLS")),
-            Arc::new(TokenKey::new(&provider, [7; 32]).expect("token key")),
+            Arc::new(TokenKey::new(&provider, &[7; 32]).expect("token key")),
         );
         let server = Endpoint::new(
             Arc::clone(&endpoint),
@@ -364,6 +364,7 @@ fn retry_tag_matches_rfc_9001() {
         0xba,
     ];
     assert_eq!(retry_tag(&odcid, &[&packet]), Some(tag));
+    assert_eq!(retry_tag(&odcid, &[&packet[..7], &packet[7..]]), Some(tag));
     let mut wrong = packet;
     wrong[19] ^= 1;
     assert_ne!(retry_tag(&odcid, &[&wrong]), Some(tag));
@@ -374,6 +375,11 @@ fn reset_hmac_verifies_only_its_own_signature() {
     let key = HmacKey::new(&provider(), &[3; 32]).expect("reset key");
     let mut signature = [0_u8; HMAC_LEN];
     key.sign(b"connection id", &mut signature);
+    let suite = Suites::find(&provider(), CipherSuite::TLS13_AES_128_GCM_SHA256).expect("suite");
+    let expected = suite
+        .hkdf_provider
+        .hmac_sign(&rustls::crypto::tls13::OkmBlock::new(&[3; 32]), b"connection id");
+    assert_eq!(signature.as_slice(), expected.as_ref());
     assert!(key.verify(b"connection id", &signature).is_ok());
     assert!(key.verify(b"connection iD", &signature).is_err());
     assert!(key.verify(b"connection id", &signature[..31]).is_err());
@@ -383,15 +389,29 @@ fn reset_hmac_verifies_only_its_own_signature() {
 
 #[test]
 fn token_keys_seal_and_refuse_tampering() {
-    let key = TokenKey::new(&provider(), [5; 32]).expect("token key");
+    let key = TokenKey::new(&provider(), &[5; 32]).expect("token key");
     let aead = key.aead_from_hkdf(b"random");
     let mut sealed = b"token".to_vec();
     aead.seal(&mut sealed, b"aad").expect("seal");
     assert_eq!(sealed.len(), 5 + TAG_LEN);
+    // Compare the migrated endpoint primitive against the independent TLS provider.
+    let suites = Suites::from_provider(&provider()).expect("suites");
+    let expander = suites.initial.suite.hkdf_provider.extract_from_secret(None, &[5; 32]);
+    let mut previous_key = [0_u8; 32];
+    expander.expand_slice(&[b"random"], &mut previous_key).expect("derive");
+    let previous_suite =
+        Suites::find(&provider(), CipherSuite::TLS13_AES_256_GCM_SHA384).expect("suite");
+    let previous =
+        previous_suite.quic.expect("QUIC").packet_key(previous_key.into(), [0; 12].into());
+    let mut previous_body = b"token".to_vec();
+    let previous_tag = previous.encrypt_in_place(0, b"aad", &mut previous_body).expect("seal");
+    previous_body.extend_from_slice(previous_tag.as_ref());
+    assert_eq!(sealed, previous_body);
     let mut copy = sealed.clone();
     assert_eq!(aead.open(&mut copy, b"aad").expect("open"), b"token");
     let mut copy = sealed.clone();
     assert!(aead.open(&mut copy, b"AAD").is_err());
+    assert_eq!(&copy[..5], &[0; 5]);
     assert!(key.aead_from_hkdf(b"other").open(&mut sealed, b"aad").is_err());
 }
 
@@ -405,7 +425,7 @@ fn configurations_quic_cannot_use_are_refused() {
     without_aes256
         .cipher_suites
         .retain(|suite| suite.suite() != CipherSuite::TLS13_AES_256_GCM_SHA384);
-    assert!(TokenKey::new(&without_aes256, [0; 32]).is_none());
+    assert!(TokenKey::new(&without_aes256, &[0; 32]).is_err());
     assert!(accept_version(0xff00_001d).is_err());
     let config = Arc::new(ClientConfig::new(client).expect("client TLS"));
     let params = TransportParameters::read(Side::Client, &mut &[][..]).expect("default parameters");

@@ -11,11 +11,17 @@ The optional `quic` feature drives a `quinn-proto` endpoint over Charon
 UDP operations and timers. It is off by default. The application
 registers a UDP socket and drives the endpoint on the engine thread.
 
+The [portable provider draft](https://github.com/h3xc4t/charon/pull/119)
+tracks the remaining TLS and packet-key migration. The
+[datagram transport draft](https://github.com/h3xc4t/charon/pull/120)
+tracks typed non-IP carriers, starting with connected and addressed
+Unix-domain datagrams. Current endpoints require IP UDP sockets.
+
 ### Crypto and trust
 
-TLS 1.3 runs in `rustls`, with no default features. Every primitive comes
-from the operating system's crypto library through a rustls
-`CryptoProvider`:
+TLS 1.3 runs in `rustls`, with no default features. The TLS provider
+uses the operating system's crypto library. The `quic` feature also
+activates `crypto` for shared endpoint authentication and encryption:
 
 | Target | Provider | QUIC suites | Status |
 |---|---|---|---|
@@ -30,15 +36,15 @@ The provided constructors use the native provider.
 
 `quinn-proto` ships its rustls glue only with `ring` or `aws-lc-rs`, so
 `src/quic/crypto.rs` implements the `quinn_proto::crypto` traits over
-`rustls::quic` for QUIC version 1. Each
-glue primitive comes from the provider:
+`rustls::quic` for QUIC version 1. Endpoint crypto uses Charon's shared
+primitives and packet/header protection uses the selected TLS suite:
 
 | quinn-proto need | Source |
 |---|---|
 | packet and header protection | the suite's `rustls::quic` keys |
-| Retry integrity tag (AES-128-GCM, fixed key and nonce) | the provider's library directly (`openssl::symm` on Linux and FreeBSD, the OS AES-GCM primitive below elsewhere); rustls 0.23 builds no 16-byte `AeadKey` outside the crate |
-| address-validation token key (HKDF-SHA256, then AES-256-GCM with a zero nonce) | the suite's `hkdf_provider`, then the AES-256 suite's QUIC packet key |
-| stateless-reset HMAC-SHA256 | `Hkdf::hmac_sign`; verified with a constant-time comparison from `subtle` |
+| Retry integrity tag (AES-128-GCM, fixed key and nonce) | `charon::crypto::aead_seal` over the pseudo-packet |
+| address-validation token key (HKDF-SHA256, then AES-256-GCM with a zero nonce) | `KdfKey` and `kdf_derive`, then shared in-place AEAD with `AeadKey`; each token uses a distinct derived key |
+| stateless-reset HMAC-SHA256 | `MacKey`, `mac_into` and constant-time `mac_verify` |
 
 ### Windows and macOS providers
 

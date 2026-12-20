@@ -256,7 +256,6 @@ static HKDF_SHA384: HkdfUsingHmac<'static> = HkdfUsingHmac(&HMAC_SHA384);
 // AEAD.
 
 const TAG_LEN: usize = 16;
-const NONCE_LEN: usize = 12;
 
 /// AES-GCM with a 128- or 256-bit key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -487,19 +486,6 @@ impl quic::HeaderProtectionKey for HeaderKey {
     fn sample_len(&self) -> usize {
         SAMPLE_LEN
     }
-}
-
-/// AES-128-GCM tag over `aad` with an empty plaintext (the RFC 9001 §5.8
-/// Retry integrity tag).
-pub(crate) fn aes128_gcm_tag(
-    key: &[u8; 16],
-    nonce: &[u8; NONCE_LEN],
-    aad: &[u8],
-) -> Option<[u8; TAG_LEN]> {
-    let gcm = os::GcmKey::new(key).ok()?;
-    let mut tag = [0_u8; TAG_LEN];
-    gcm.seal(nonce, aad, &mut [], &mut tag).ok()?;
-    Some(tag)
 }
 
 // Suites. Limits: RFC 9001 §6.6 and Appendix B.
