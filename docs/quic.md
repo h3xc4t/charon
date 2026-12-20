@@ -49,6 +49,22 @@ not open radios, raw interfaces or verbs queues. Sub-1200-byte records
 need a separate bounded fragmentation layer. A byte stream with arbitrary
 byte loss needs resynchronization outside the ordered pipe codec.
 
+### Segmentation
+
+`quic::Segment` adds a versioned 16-byte header to a record fragment:
+magic `0x43`, format version `1`, zero flags and reserved bytes, a 32-bit
+record ID, 16-bit offset and total length, and 16-bit payload length.
+The record total is at most 1200 bytes and each segment carries at most
+1184 payload bytes. `Segment::decode` rejects unknown versions, reserved
+fields, range errors and truncation.
+
+`quic::Reassembler::try_new` allocates no collection beyond four fixed
+record slots and 4800 bytes of record storage. It expires incomplete
+records at the caller-supplied duration, rejects conflicting overlap,
+preserves exact duplicates, and reports `Busy` when every slot is occupied.
+The caller supplies peer identity and a usable clock; delivery occurs once
+when all record bytes arrive.
+
 ### Crypto and trust
 
 Linux, macOS, FreeBSD and Windows use the same per-configuration
