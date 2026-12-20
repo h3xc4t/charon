@@ -18,7 +18,7 @@ use crate::op::{Completion, Done, SyscallOp, TerminalOutcome, Ticket};
 use crate::resource::{Datagram, Registered, ResourceId};
 use crate::state::{Canceling, Running, Unsubmitted};
 
-use super::crypto::{HmacKey, os_provider};
+use super::crypto::{HmacKey, tls_provider};
 use super::{ClientConfig, Connection, ServerConfig};
 
 const UDP_CAPACITY: usize = 65_535;
@@ -150,7 +150,7 @@ impl<'e> Endpoint<'e> {
     ) -> Result<Self, Error> {
         let connections = crate::fallible::vec(limit.get())?;
         let scratch = crate::fallible::vec(UDP_CAPACITY)?;
-        let provider = os_provider();
+        let provider = tls_provider();
         let mut secret = zeroize::Zeroizing::new([0; 32]);
         provider
             .secure_random

@@ -25,8 +25,6 @@ use super::{RawBuf, RawBufs, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
-#[cfg(feature = "quic")]
-pub(crate) mod cng;
 pub(crate) mod handles;
 pub(crate) mod message;
 use crate::slab::PageSize;

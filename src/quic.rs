@@ -10,8 +10,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod crypto;
 mod endpoint;
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-pub(crate) mod provider;
 
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, ConnectionId, Endpoint, SendMode};
@@ -23,7 +21,7 @@ pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportCo
 /// # Errors
 /// Returns an error if the trust store or QUIC TLS configuration is unavailable.
 pub fn client_config(alpn: Vec<Vec<u8>>) -> Result<ClientConfig, rustls::Error> {
-    let provider = Arc::new(crypto::os_provider());
+    let provider = Arc::new(crypto::tls_provider());
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -41,7 +39,7 @@ pub fn client_config_with_roots(
     alpn: Vec<Vec<u8>>,
     roots: rustls::RootCertStore,
 ) -> Result<ClientConfig, rustls::Error> {
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::os_provider()))
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::tls_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -68,7 +66,7 @@ pub fn server_config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, rustls::Error> {
-    let provider = Arc::new(crypto::os_provider());
+    let provider = Arc::new(crypto::tls_provider());
     let mut secret = zeroize::Zeroizing::new([0; 32]);
     provider.secure_random.fill(&mut *secret).map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
     let tokens = crypto::TokenKey::new(&provider, &secret).map_err(|err| {
@@ -83,3 +81,7 @@ pub fn server_config(
         .map(|config| ServerConfig::new(Arc::new(config), Arc::new(tokens)))
         .ok_or_else(|| rustls::Error::General("QUIC server encryption unavailable".into()))
 }
+
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/unit/portable/quic/provider.rs"]
+mod provider_tests;

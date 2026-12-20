@@ -12,7 +12,7 @@ use quinn_proto::{
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 fn provider() -> CryptoProvider {
-    os_provider()
+    tls_provider()
 }
 
 /// P-256 fixture chain (CA and `localhost` leaf, valid until 2126) made
@@ -36,13 +36,11 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     server.alpn_protocols = vec![b"fixture".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA_DER)).expect("root");
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     client.alpn_protocols = vec![b"fixture".to_vec()];
     (Arc::new(server), Arc::new(client))
 }
@@ -259,7 +257,7 @@ fn connected(connection: &mut Connection) -> bool {
 }
 
 #[test]
-fn handshake_completes_through_the_os_provider() {
+fn handshake_completes_through_the_tls_provider() {
     let mut fixture = Fixture::new(false, false);
     let elapsed = fixture.connect();
     assert!(
@@ -500,11 +498,8 @@ fn initial_protection_matches_rfc_9001() {
 #[test]
 fn chacha_packet_and_repeated_masks_match_rfc_9001() {
     use rustls::crypto::cipher::{AeadKey as TlsKey, Iv};
-    let suite = Suites::find(
-        &rustls::crypto::aws_lc_rs::default_provider(),
-        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-    )
-    .expect("ChaCha20");
+    let suite = Suites::find(&tls_provider(), CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        .expect("ChaCha20");
     let algorithm = suite.quic.expect("QUIC keys");
     let key = |s| TlsKey::from(<[u8; 32]>::try_from(hex(s)).expect("key"));
     let packet = PacketKey(algorithm.packet_key(
