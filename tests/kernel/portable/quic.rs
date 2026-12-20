@@ -280,3 +280,49 @@ fn relay(
     dst.receive_from(now, &source, received).expect("deliver");
     src.advance();
 }
+
+#[cfg(unix)]
+#[test]
+fn carrier_over_named_unix_datagrams() {
+    use std::os::unix::net::SocketAddr;
+    let scratch = crate::engine::unix_tests::Scratch::new("quic");
+    let addr = |name| SocketAddr::from_pathname(scratch.path.join(name)).expect("path");
+    named_exchange(&addr("a"), &addr("b"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carrier_over_abstract_unix_datagrams() {
+    use std::os::{linux::net::SocketAddrExt as _, unix::net::SocketAddr};
+    let addr = |suffix| {
+        SocketAddr::from_abstract_name(format!("charon-{}\0{suffix}", std::process::id()))
+            .expect("abstract")
+    };
+    named_exchange(&addr("a"), &addr("b"));
+}
+
+#[cfg(unix)]
+fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::SocketAddr) {
+    use crate::net::UnixAddress;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    fn key(source: &SocketAddr) -> UnixAddress {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt as _;
+            if let Some(bytes) = source.as_abstract_name() {
+                return UnixAddress::abstract_name(bytes).expect("abstract peer");
+            }
+        }
+        UnixAddress::path(source.as_pathname().expect("named peer")).expect("path peer")
+    }
+    let left = UnixDatagram::bind_addr(a).expect("bind client");
+    let right = UnixDatagram::bind_addr(b).expect("bind server");
+    carrier_exchange(|forward, packet, buffer| {
+        let (tx, rx, src, dst) =
+            if forward { (&left, &right, a, b) } else { (&right, &left, b, a) };
+        assert_eq!(tx.send_to_addr(packet, dst).expect("send"), packet.len());
+        let (len, source) = rx.recv_from(buffer).expect("receive");
+        assert_eq!(key(&source), key(src));
+        len
+    });
+}

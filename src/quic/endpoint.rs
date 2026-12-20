@@ -670,14 +670,23 @@ impl<P> Carrier<P> {
         validation: AddressValidation,
     ) -> Result<Self, Error> {
         let mut bytes = [0; 16];
-        tls_provider()
-            .secure_random
-            .fill(&mut bytes)
-            .map_err(|_| Error::new(ErrorKind::Unsupported))?;
+        let provider = tls_provider();
+        provider.secure_random.fill(&mut bytes).map_err(|_| Error::new(ErrorKind::Unsupported))?;
         bytes[0] = 0xfd;
         let token = SocketAddr::new(IpAddr::V6(bytes.into()), 1);
         if let Some(config) = &mut server {
-            config.migration(false).preferred_address_v4(None).preferred_address_v6(None);
+            // Cloned server configurations must never share address-token authority.
+            let mut secret = zeroize::Zeroizing::new([0; 32]);
+            provider
+                .secure_random
+                .fill(&mut *secret)
+                .map_err(|_| Error::new(ErrorKind::Unsupported))?;
+            let key = super::crypto::TokenKey::new(&provider, &secret)?;
+            config
+                .token_key(Arc::new(key))
+                .migration(false)
+                .preferred_address_v4(None)
+                .preferred_address_v6(None);
             fix_mtu(
                 Arc::get_mut(&mut config.transport)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
