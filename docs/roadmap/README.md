@@ -34,6 +34,7 @@ gated by their acceptance criteria.
 | 17 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
 | 18 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
 | 19 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+| 20 | Checked Bluetooth socket address conversions | [#152](https://github.com/h3xc4t/charon/pull/152) |
 
 ## Final stack
 
