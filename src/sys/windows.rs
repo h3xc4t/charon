@@ -2279,26 +2279,15 @@ pub(crate) fn socket_name(
     let family = u16::from_ne_bytes(*family);
     #[cfg(any(windows, test))]
     if family == windows_sys::Win32::Devices::Bluetooth::AF_BTH {
-        use windows_sys::Win32::Devices::Bluetooth::{BTHPROTO_RFCOMM, SOCKADDR_BTH};
+        use windows_sys::Win32::Devices::Bluetooth::BTHPROTO_RFCOMM;
         let protocol = socket_protocol(handle)?;
         if protocol.iAddressFamily != i32::from(family)
             || protocol.iSocketType != windows_sys::Win32::Networking::WinSock::SOCK_STREAM
             || protocol.iProtocol != i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
-            || bytes.len() < size_of::<SOCKADDR_BTH>()
         {
             return Err(unsupported());
         }
-        // SAFETY: the length check covers this packed sockaddr; unaligned
-        // reads match the byte-slice alignment guarantee.
-        let raw = unsafe { bytes.as_ptr().cast::<SOCKADDR_BTH>().read_unaligned() };
-        let octets = raw.btAddr.to_be_bytes();
-        let device = crate::net::BluetoothDeviceAddress::new(
-            octets.get(2..).and_then(|bytes| bytes.try_into().ok()).ok_or_else(unsupported)?,
-        );
-        let channel = u8::try_from(raw.port).map_err(|_| unsupported())?;
-        return crate::net::BluetoothAddress::rfcomm(device, channel)
-            .map(SocketName::Bluetooth)
-            .ok_or_else(unsupported);
+        return decode_bth(bytes);
     }
     if family == AF_UNIX {
         return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
@@ -2306,6 +2295,38 @@ pub(crate) fn socket_name(
     let port = bytes.get(2..4).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
     super::lookup::address(i32::from(family), bytes, u16::from_be_bytes(*port))
         .map(SocketName::Ip)
+        .ok_or_else(unsupported)
+}
+
+/// Byte arrays mirror the packed `SOCKADDR_BTH` without unaligned fields.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerBth {
+    family: [u8; 2],
+    device: [u8; 8],
+    service: [u8; 16],
+    port: [u8; 4],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
+    assert!(size_of::<PeerBth>() == size_of::<SOCKADDR_BTH>());
+    assert!(offset_of!(PeerBth, device) == offset_of!(SOCKADDR_BTH, btAddr));
+    assert!(offset_of!(PeerBth, port) == offset_of!(SOCKADDR_BTH, port));
+};
+
+/// Decodes an RFCOMM `SOCKADDR_BTH`; short or out-of-range records are `Unsupported`.
+fn decode_bth(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let raw = crate::abi::prefix::<PeerBth>(bytes).ok_or_else(unsupported)?;
+    let octets = u64::from_ne_bytes(raw.device).to_be_bytes();
+    let device = crate::net::BluetoothDeviceAddress::new(
+        octets.get(2..).and_then(|bytes| bytes.try_into().ok()).ok_or_else(unsupported)?,
+    );
+    let channel = u8::try_from(u32::from_ne_bytes(raw.port)).map_err(|_| unsupported())?;
+    crate::net::BluetoothAddress::rfcomm(device, channel)
+        .map(crate::net::SocketName::Bluetooth)
         .ok_or_else(unsupported)
 }
 
@@ -2706,3 +2727,7 @@ pub(crate) fn disconnect_pipe(handle: BorrowedHandle<'_>) -> Result<u32, Error> 
     let ok = unsafe { DisconnectNamedPipe(handle.as_raw_handle()) };
     check(ok).map(|()| 0).map_err(Error::from_win32)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/windows/sys/windows_name.rs"]
+mod name_tests;
