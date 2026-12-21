@@ -266,7 +266,7 @@ pub enum NetlinkFrameError {
     },
     /// Aligning `nlmsg_len` to 4 bytes would overflow `usize`.
     LengthOverflow,
-    /// An `NLMSG_ERROR` record carried fewer payload bytes than `nlmsgerr`.
+    /// An `NLMSG_ERROR` record was short or exceeded Linux's errno range.
     MalformedErrorPayload,
 }
 
@@ -295,7 +295,7 @@ impl NetlinkRecord<'_> {
     /// # Errors
     ///
     /// [`NetlinkFrameError::MalformedErrorPayload`] if `payload` is shorter
-    /// than `libc::nlmsgerr` (or contains `i32::MIN`).
+    /// than `libc::nlmsgerr` or the errno magnitude exceeds 4095.
     pub fn error_code(&self) -> Result<Option<i32>, NetlinkFrameError> {
         const _: () = assert!(size_of::<libc::nlmsgerr>() == 20);
         if self.payload.len() < size_of::<libc::nlmsgerr>() {
@@ -304,15 +304,12 @@ impl NetlinkRecord<'_> {
         let code_bytes =
             self.payload.first_chunk::<4>().ok_or(NetlinkFrameError::MalformedErrorPayload)?;
         let raw = i32::from_ne_bytes(*code_bytes);
-        if raw == 0 {
-            return Ok(None);
+        // Linux include/linux/err.h MAX_ERRNO bounds rustix's encoded errno.
+        match raw {
+            0 => Ok(None),
+            -4095..=4095 => Ok(Some(raw.abs())),
+            _ => Err(NetlinkFrameError::MalformedErrorPayload),
         }
-        let positive = if raw < 0 {
-            raw.checked_neg().ok_or(NetlinkFrameError::MalformedErrorPayload)?
-        } else {
-            raw
-        };
-        Ok(Some(positive))
     }
 }
 

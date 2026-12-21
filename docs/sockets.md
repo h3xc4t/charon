@@ -329,6 +329,8 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     `NetlinkReplyTracker`, `RouteRecords` / `RouteReplyTracker`) decode
     kernel bytes as integers, distinguish solicited replies from
     concurrent notifications, and cap record counts (`LimitReached`).
+    Linux `NLMSG_ERROR` accepts zero for an ACK and errno magnitudes
+    up to 4095 (`MAX_ERRNO`). Larger values return `MalformedErrorPayload`.
   - IOCP carries addressed datagrams through `WSASendMsg` and
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. Planned:

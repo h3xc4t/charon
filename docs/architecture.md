@@ -104,7 +104,8 @@ in-flight operations on the socket. Inline also binds and listens on IP,
 Unix-domain, supported Bluetooth and Linux/Apple VM (`AF_VSOCK`) sockets;
 Windows supports RFCOMM only. A bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
-under P6. Linux packet and CAN binds also decline Inline under P6 and run
+under P6. [Netlink reply decoding](sockets.md) validates error codes before OS error conversion.
+Linux packet and CAN binds also decline Inline under P6 and run
 on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
 raw `CanAddress` share the socket bind/connect and name-decoding paths;
 `socket_parts` checks packet raw/cooked, CAN and Bluetooth protocol/type

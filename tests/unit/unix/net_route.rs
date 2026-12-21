@@ -4,6 +4,28 @@ use super::*;
 mod netlink {
     use super::*;
 
+    #[test]
+    fn netlink_errno_bounds() {
+        for raw in [i32::MIN, -4096, -4095, 4095, 4096, i32::MAX] {
+            let mut payload = [0_u8; size_of::<libc::nlmsgerr>()];
+            payload.first_chunk_mut::<4>().expect("errno").copy_from_slice(&raw.to_ne_bytes());
+            let record = NetlinkRecord {
+                header: NetlinkHeader::new(36, NetlinkHeader::ERROR, NetlinkFlags::empty(), 5, 10),
+                payload: &payload,
+            };
+            if matches!(raw, -4095 | 4095) {
+                assert_eq!(record.error_code(), Ok(Some(4095)));
+            } else {
+                assert_eq!(record.error_code(), Err(NetlinkFrameError::MalformedErrorPayload));
+                let mut tracker = NetlinkReplyTracker::new(10, 5, 1);
+                assert_eq!(
+                    tracker.observe(&record).expect_err("errno").kind(),
+                    ErrorKind::InvalidInput
+                );
+            }
+        }
+    }
+
     fn push_record(
         out: &mut Vec<u8>,
         kind: u16,
