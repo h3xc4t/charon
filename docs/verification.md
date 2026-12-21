@@ -293,6 +293,12 @@ replay window, a marked ID and every ID rejected before stay rejected.
 The negative controls ignore one reserved byte, encode the record length
 as the offset and omit the highest ID from the shifted window.
 
+`message_chunks_fit_and_leave_room_for_continuation` covers
+[`quic::Local`](quic.md#local-sockets-and-pipes) with the `quic` feature.
+For every buffered length and incoming count, the checked sum must fit
+the packet slot. A continued message needs at least one free byte.
+The negative control accepts a continuation that fills the slot.
+
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.
 `windows_handle_frame_bounds_and_unique_ownership` proves that each

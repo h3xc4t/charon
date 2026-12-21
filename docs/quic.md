@@ -200,4 +200,11 @@ rejection after key retirement. The tests load a fixed P-256 certificate chain f
 fixture in `tests/kernel/portable/quic.rs` exercises Retry, application
 datagrams and cancellation through each applicable engine primary.
 
+The local channel fixtures exchange stream data and a datagram reply
+after losing the first Initial. Unix tests include descriptor disposal,
+peer replacement, FIFO pairs and cancellation with a partial write.
+Windows tests cover AF_UNIX streams and byte and message pipes, including
+reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
+the message-size bound.
+
 [Architecture](architecture.md) · [Sockets](sockets.md) · [Options](options.md)
