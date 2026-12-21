@@ -7,7 +7,7 @@ and synchronize the stack after each merge.
 
 ## Feature stack
 
-[QUIC](../quic.md) covers the provider and fixed-peer API.
+[QUIC](../quic.md) covers the provider, fixed-peer API and segmented records.
 The [transport inventory](quic-datagram-transports.md)
 separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
@@ -15,27 +15,26 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Bounded carrier I/O and fragment reassembly | [#127](https://github.com/h3xc4t/charon/pull/127) |
-| 2 | Unix socket and pipe carriers | [#128](https://github.com/h3xc4t/charon/pull/128) |
-| 3 | IP socket carriers and SCTP records | [#129](https://github.com/h3xc4t/charon/pull/129) |
-| 4 | Hyper-V sockets and VM carriers | [#130](https://github.com/h3xc4t/charon/pull/130) |
-| 5 | Bluetooth L2CAP and RFCOMM carriers | [#131](https://github.com/h3xc4t/charon/pull/131) |
-| 6 | CAN XL, ISO-TP, J1939 and raw CAN carriers | [#132](https://github.com/h3xc4t/charon/pull/132) |
-| 7 | IEEE 802.15.4 radio transport | [#133](https://github.com/h3xc4t/charon/pull/133) |
-| 8 | TIPC and Netlink userspace transports | [#134](https://github.com/h3xc4t/charon/pull/134) |
-| 9 | Raw Ethernet and packet device carriers | [#135](https://github.com/h3xc4t/charon/pull/135) |
-| 10 | TUN, TAP and virtual interface carriers | [#136](https://github.com/h3xc4t/charon/pull/136) |
-| 11 | Bidirectional IPC message carriers | [#137](https://github.com/h3xc4t/charon/pull/137) |
-| 12 | Shared-memory packet queues | [#138](https://github.com/h3xc4t/charon/pull/138) |
-| 13 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
-| 14 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
-| 15 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
-| 16 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
-| 17 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
-| 18 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-| 19 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 20 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 21 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+| 1 | Unix socket and pipe carriers | [#128](https://github.com/h3xc4t/charon/pull/128) |
+| 2 | IP socket carriers and SCTP records | [#129](https://github.com/h3xc4t/charon/pull/129) |
+| 3 | Hyper-V sockets and VM carriers | [#130](https://github.com/h3xc4t/charon/pull/130) |
+| 4 | Bluetooth L2CAP and RFCOMM carriers | [#131](https://github.com/h3xc4t/charon/pull/131) |
+| 5 | CAN XL, ISO-TP, J1939 and raw CAN carriers | [#132](https://github.com/h3xc4t/charon/pull/132) |
+| 6 | IEEE 802.15.4 radio transport | [#133](https://github.com/h3xc4t/charon/pull/133) |
+| 7 | TIPC and Netlink userspace transports | [#134](https://github.com/h3xc4t/charon/pull/134) |
+| 8 | Raw Ethernet and packet device carriers | [#135](https://github.com/h3xc4t/charon/pull/135) |
+| 9 | TUN, TAP and virtual interface carriers | [#136](https://github.com/h3xc4t/charon/pull/136) |
+| 10 | Bidirectional IPC message carriers | [#137](https://github.com/h3xc4t/charon/pull/137) |
+| 11 | Shared-memory packet queues | [#138](https://github.com/h3xc4t/charon/pull/138) |
+| 12 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
+| 13 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
+| 14 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
+| 15 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
+| 16 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| 17 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 18 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
+| 19 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
+| 20 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack
 

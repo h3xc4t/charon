@@ -199,7 +199,7 @@ fn carrier_frame_boundaries() {
     assert_eq!(Frame::decode(&[0, 1, 7, 0, 1, 8]).expect("two"), Some((&[7][..], &[0, 1, 8][..])));
 }
 
-fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
+fn carrier_configs() -> (crate::quic::ClientConfig, crate::quic::ServerConfig) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA)).expect("fixture CA");
     let alpn = || vec![b"charon-carrier".to_vec()];
@@ -210,6 +210,11 @@ fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
         PrivatePkcs8KeyDer::from(KEY).into(),
     )
     .expect("server TLS");
+    (client_cfg, server_cfg)
+}
+
+fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
+    let (client_cfg, server_cfg) = carrier_configs();
     let mut client = Carrier::new("server", None, NonZeroUsize::MIN, AddressValidation::Handshake)
         .expect("client");
     let mut server =
@@ -279,6 +284,114 @@ fn relay(
     let source = if forward { "client" } else { "server" };
     dst.receive_from(now, &source, received).expect("deliver");
     src.advance();
+}
+
+/// Segmented records over 64-byte Unix datagrams: every QUIC packet
+/// crosses the socket as up to 25 versioned segments.
+#[cfg(unix)]
+#[test]
+fn records_over_small_unix_datagrams() {
+    use core::num::NonZeroU16;
+    use core::time::Duration;
+
+    use crate::quic::Records;
+
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+    let (client_cfg, server_cfg) = carrier_configs();
+    let frame = NonZeroU16::new(64).expect("frame");
+    let ttl = Duration::from_millis(100);
+    let client = Carrier::new("server", None, NonZeroUsize::MIN, AddressValidation::Handshake)
+        .expect("client");
+    let server =
+        Carrier::new("client", Some(server_cfg), NonZeroUsize::MIN, AddressValidation::Retry)
+            .expect("server");
+    let mut client = Records::new(client, frame, ttl).expect("client records");
+    let mut server = Records::new(server, frame, ttl).expect("server records");
+    let mut now = Instant::now();
+    let id =
+        client.connect(now, client_cfg, TransportConfig::default(), "localhost").expect("connect");
+    let mut sent = [false; 2];
+    let mut got = [false; 2];
+    let mut pending = [None, None];
+    for step in 0..2_000 {
+        assert!(step < 1_999, "segmented exchange timed out: {got:?}");
+        let server_id = server.connections().next();
+        let server_conn = server_id.and_then(|key| server.connection(key));
+        got[0] |= stream_turn(server_conn, &mut sent[0], b"from server", b"from client");
+        got[1] |= stream_turn(client.connection(id), &mut sent[1], b"from client", b"from server");
+        if got == [true; 2] {
+            return;
+        }
+        relay_records(now, &mut client, &mut server, (&a, &b), "client", &mut pending[0]);
+        relay_records(now, &mut server, &mut client, (&b, &a), "server", &mut pending[1]);
+        now = now.checked_add(Duration::from_millis(1)).expect("clock");
+    }
+}
+
+#[cfg(unix)]
+fn relay_records(
+    now: Instant,
+    src: &mut crate::quic::Records<&'static str>,
+    dst: &mut crate::quic::Records<&'static str>,
+    (tx, rx): (&std::os::unix::net::UnixDatagram, &std::os::unix::net::UnixDatagram),
+    source: &'static str,
+    pending: &mut Option<Vec<u8>>,
+) {
+    if let Some(segment) = pending.take() {
+        deliver_or_keep(now, dst, &segment, source, pending);
+    }
+    while pending.is_none()
+        && let Some(segment) = src.poll(now).expect("poll")
+    {
+        assert!(segment.len() <= 64);
+        assert_eq!(tx.send(segment).expect("send"), segment.len());
+        src.advance().expect("advance");
+        let mut buffer = [0; 65];
+        let len = rx.recv(&mut buffer).expect("receive");
+        deliver_or_keep(now, dst, buffer.get(..len).expect("size"), source, pending);
+    }
+}
+
+/// On Busy keep the segment until the receiver has drained its output.
+#[cfg(unix)]
+fn deliver_or_keep(
+    now: Instant,
+    dst: &mut crate::quic::Records<&'static str>,
+    segment: &[u8],
+    source: &'static str,
+    pending: &mut Option<Vec<u8>>,
+) {
+    if let Err(error) = dst.receive_from(now, &source, segment) {
+        assert_eq!(error.kind(), crate::error::ErrorKind::Busy, "segment refused");
+        *pending = Some(segment.to_vec());
+    }
+}
+
+/// Open the outgoing stream once allowed, then report the incoming one.
+#[cfg(unix)]
+fn stream_turn(
+    conn: Option<&mut crate::quic::Connection>,
+    sent: &mut bool,
+    outgoing: &[u8],
+    incoming: &[u8],
+) -> bool {
+    let Some(conn) = conn else { return false };
+    if !*sent
+        && !conn.is_handshaking()
+        && let Some(stream) = conn.streams().open(quinn_proto::Dir::Uni)
+    {
+        let mut writer = conn.send_stream(stream);
+        assert_eq!(writer.write(outgoing).expect("write"), outgoing.len());
+        writer.finish().expect("finish");
+        *sent = true;
+    }
+    let Some(stream) = conn.streams().accept(quinn_proto::Dir::Uni) else { return false };
+    let mut reader = conn.recv_stream(stream);
+    let mut chunks = reader.read(true).expect("read");
+    let chunk = chunks.next(64).expect("data").expect("chunk");
+    assert_eq!(chunk.bytes.as_ref(), incoming);
+    let _finished = chunks.finalize();
+    true
 }
 
 #[cfg(unix)]

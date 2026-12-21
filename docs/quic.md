@@ -45,25 +45,46 @@ packet limit at 1200 and disables migration, segmentation and MTU discovery.
 | InfiniBand UD | Supply queue pair and address handle, verify completion status and source, remove transport headers before delivery. |
 
 The caller supplies device setup and demultiplexing. The generic API does
-not open radios, raw interfaces or verbs queues. Sub-1200-byte records
-need a separate bounded fragmentation layer. A byte stream with arbitrary
-byte loss needs resynchronization outside the ordered pipe codec.
+not open radios, raw interfaces or verbs queues. Links whose frames hold
+fewer than 1200 bytes use [segmented records](#segmented-records). A byte
+stream with arbitrary byte loss needs resynchronization outside the
+ordered pipe codec.
 
-### Segmentation
+### Segmented records
 
-`quic::Segment` adds a versioned 16-byte header to a record fragment:
-magic `0x43`, format version `1`, zero flags and reserved bytes, a 32-bit
-record ID, 16-bit offset and total length, and 16-bit payload length.
-The record total is at most 1200 bytes and each segment carries at most
-1184 payload bytes. `Segment::decode` rejects unknown versions, reserved
-fields, range errors and truncation.
+`quic::Records` wraps a fresh `Carrier` for a link with a fixed frame
+budget of 17 to 1200 bytes. It splits each QUIC packet into
+`quic::Segment`s and reassembles incoming segments with a
+`quic::Reassembler`. Drive it like a carrier: `poll` until empty and send
+each segment, then `advance`. Feed each received frame to `receive` or
+`receive_from`, and wake at `deadline`.
 
-`quic::Reassembler::try_new` allocates no collection beyond four fixed
-record slots and 4800 bytes of record storage. It expires incomplete
-records at the caller-supplied duration, rejects conflicting overlap,
-preserves exact duplicates, and reports `Busy` when every slot is occupied.
-The caller supplies peer identity and a usable clock; delivery occurs once
-when all record bytes arrive.
+A segment has a 16-byte header: magic `0x43`, format version `1`, zero
+flags and reserved bytes, a 32-bit record ID, 16-bit offset and record
+length, and 16-bit payload length. A record holds 1 to 1200 bytes and a
+segment carries 1 to 1184 payload bytes. `Segment::decode` accepts only
+this canonical form. It rejects unknown versions, nonzero reserved
+fields, truncation, trailing bytes and ranges outside the record.
+
+| Bound | Limit | When exceeded |
+|---|---|---|
+| Incomplete incoming records | 4, each 1200 bytes plus a coverage bitmap | `Busy`; retry after `deadline` or drop |
+| Incomplete record lifetime | The caller's `ttl` | The record is discarded at `ttl` |
+| Delivered IDs remembered | The highest one and the 63 before it | Older IDs are refused with `AlreadyExists` |
+| Finished record awaiting QUIC | 1 | `Busy` until `poll` drains the carrier's queued reply |
+| Outgoing packet | 1, kept until its last segment is advanced | `poll` returns the same segment |
+| Outgoing record IDs | 2^32 per value, starting at zero | `LimitReached`; replace the carrier |
+
+Each record ID is delivered at most once. Exact duplicate fragments are
+absorbed. A fragment whose bytes or record length conflict with earlier
+fragments is refused with `InvalidInput`, and the reassembler stays
+unchanged. Loss is left to QUIC, which retransmits in new records.
+
+One `Records` value serves one peer incarnation. Replace it with the
+peer. `receive_from` rejects segments from the previous incarnation
+before reassembly, and the new value starts with empty slots and
+window. `Records` copies every frame, so it owns no kernel-visible
+buffers. Cancel and reap link I/O before dropping or replacing it.
 
 ### Crypto and trust
 

@@ -1,0 +1,533 @@
+//! Versioned segmentation and bounded per-peer reassembly for carrier
+//! links whose frames are smaller than one QUIC packet.
+
+use core::num::NonZeroU16;
+use core::time::Duration;
+use std::time::Instant;
+
+use crate::error::{Error, ErrorKind};
+
+use super::endpoint::{Carrier, PACKET_LIMIT};
+use super::{ClientConfig, Connection, ConnectionId, TransportConfig};
+
+/// Versioned carrier segment header bytes.
+pub const SEGMENT_HEADER_LEN: usize = 16;
+/// Maximum payload bytes in one versioned carrier segment.
+pub const SEGMENT_PAYLOAD_LIMIT: usize = PACKET_LIMIT - SEGMENT_HEADER_LEN;
+/// Maximum in-flight records in a peer's bounded reassembler.
+pub const REASSEMBLER_RECORD_LIMIT: usize = 4;
+
+const MAGIC: u8 = 0x43;
+const VERSION: u8 = 1;
+/// Delivered record IDs remembered behind the highest delivered ID.
+const REPLAY_WINDOW: u32 = 64;
+const COVERAGE_WORDS: usize = PACKET_LIMIT.div_ceil(64);
+
+const _: () = assert!(SEGMENT_HEADER_LEN + SEGMENT_PAYLOAD_LIMIT == PACKET_LIMIT);
+const _: () = assert!(REPLAY_WINDOW == u64::BITS);
+
+const fn invalid() -> Error {
+    Error::new(ErrorKind::InvalidInput)
+}
+
+fn be16(input: &[u8], at: usize) -> Result<u16, Error> {
+    let end = at.checked_add(2).ok_or_else(invalid)?;
+    let bytes = input.get(at..end).ok_or_else(invalid)?;
+    Ok(u16::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))
+}
+
+/// Validate a segment's range against its record.
+fn check_range(offset: u16, total: u16, payload: usize) -> Result<(), Error> {
+    let total = usize::from(total);
+    if !(1..=PACKET_LIMIT).contains(&total)
+        || !(1..=SEGMENT_PAYLOAD_LIMIT).contains(&payload)
+        || usize::from(offset).checked_add(payload).is_none_or(|end| end > total)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// One record fragment decoded from a versioned carrier segment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedSegment<'a> {
+    /// Sender-selected record identifier.
+    pub id: u32,
+    /// Byte offset of this segment in the record.
+    pub offset: u16,
+    /// Complete record length.
+    pub total: u16,
+    /// Segment payload.
+    pub payload: &'a [u8],
+}
+
+/// Explicit versioned segmentation for carrier links below QUIC.
+#[derive(Debug)]
+pub struct Segment {
+    bytes: [u8; PACKET_LIMIT],
+    len: usize,
+}
+
+impl Segment {
+    /// Encode one record fragment.
+    ///
+    /// # Errors
+    /// Rejects an empty record or payload, an oversized record or segment,
+    /// and ranges outside the record.
+    pub fn new(id: u32, offset: u16, total: u16, payload: &[u8]) -> Result<Self, Error> {
+        check_range(offset, total, payload.len())?;
+        let payload_len = u16::try_from(payload.len()).map_err(|_| invalid())?;
+        let end = SEGMENT_HEADER_LEN.checked_add(payload.len()).ok_or_else(invalid)?;
+        let mut bytes = [0; PACKET_LIMIT];
+        let (header, body) = bytes.split_at_mut(SEGMENT_HEADER_LEN);
+        let mut fields = [0; SEGMENT_HEADER_LEN];
+        let [m, v, _flags, _reserved, i0, i1, i2, i3, o0, o1, t0, t1, p0, p1, _, _] = &mut fields;
+        *m = MAGIC;
+        *v = VERSION;
+        [*i0, *i1, *i2, *i3] = id.to_be_bytes();
+        [*o0, *o1] = offset.to_be_bytes();
+        [*t0, *t1] = total.to_be_bytes();
+        [*p0, *p1] = payload_len.to_be_bytes();
+        header.copy_from_slice(&fields);
+        body.get_mut(..payload.len()).ok_or_else(invalid)?.copy_from_slice(payload);
+        Ok(Self { bytes, len: end })
+    }
+
+    /// Complete encoded segment.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.bytes.split_at(self.len).0
+    }
+
+    /// Decode and validate one complete segment.
+    ///
+    /// # Errors
+    /// Rejects unknown magic or versions, nonzero flags or reserved bytes,
+    /// truncation, trailing bytes and ranges outside the record.
+    pub fn decode(input: &[u8]) -> Result<DecodedSegment<'_>, Error> {
+        let (header, payload) = input.split_at_checked(SEGMENT_HEADER_LEN).ok_or_else(invalid)?;
+        let [m, v, flags, reserved, i0, i1, i2, i3, _, _, _, _, _, _, r0, r1] =
+            *<&[u8; SEGMENT_HEADER_LEN]>::try_from(header).map_err(|_| invalid())?;
+        if m != MAGIC || v != VERSION || flags != 0 || reserved != 0 || r0 != 0 || r1 != 0 {
+            return Err(invalid());
+        }
+        let id = u32::from_be_bytes([i0, i1, i2, i3]);
+        let offset = be16(header, 8)?;
+        let total = be16(header, 10)?;
+        if usize::from(be16(header, 12)?) != payload.len() {
+            return Err(invalid());
+        }
+        check_range(offset, total, payload.len())?;
+        Ok(DecodedSegment { id, offset, total, payload })
+    }
+}
+
+/// A complete record produced by [`Reassembler`].
+#[derive(Debug)]
+pub struct Reassembled {
+    bytes: [u8; PACKET_LIMIT],
+    len: u16,
+}
+
+impl Reassembled {
+    /// Complete record bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.split_at(usize::from(self.len)).0
+    }
+}
+
+#[derive(Debug)]
+struct RecordSlot {
+    id: u32,
+    total: u16,
+    received: u16,
+    expires: Instant,
+    bytes: [u8; PACKET_LIMIT],
+    coverage: [u64; COVERAGE_WORDS],
+}
+
+impl RecordSlot {
+    fn covered(&self, index: usize) -> bool {
+        self.coverage.get(index / 64).is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    /// Check every byte against earlier fragments without changing state.
+    fn conflicts(&self, offset: usize, payload: &[u8]) -> bool {
+        payload.iter().enumerate().any(|(step, byte)| {
+            let index = offset.saturating_add(step);
+            self.covered(index) && self.bytes.get(index) != Some(byte)
+        })
+    }
+
+    /// Commit a validated fragment.
+    fn merge(&mut self, offset: usize, payload: &[u8]) {
+        for (step, &byte) in payload.iter().enumerate() {
+            let index = offset.saturating_add(step);
+            if self.covered(index) {
+                continue;
+            }
+            if let (Some(slot), Some(word)) =
+                (self.bytes.get_mut(index), self.coverage.get_mut(index / 64))
+            {
+                *slot = byte;
+                *word |= 1 << (index % 64);
+                self.received = self.received.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Delivered record IDs: the highest one and a bitmap of the 63 before it.
+#[derive(Debug, Default)]
+struct ReplayWindow {
+    highest: Option<u32>,
+    seen: u64,
+}
+
+impl ReplayWindow {
+    /// True if `id` was delivered or is too old to tell.
+    const fn rejects(&self, id: u32) -> bool {
+        let Some(highest) = self.highest else { return false };
+        let Some(behind) = highest.checked_sub(id) else { return false };
+        behind >= REPLAY_WINDOW || self.seen & (1 << behind) != 0
+    }
+
+    fn mark(&mut self, id: u32) {
+        let Some(highest) = self.highest else {
+            self.highest = Some(id);
+            self.seen = 1;
+            return;
+        };
+        if let Some(behind) = highest.checked_sub(id) {
+            self.seen |= 1_u64.checked_shl(behind).unwrap_or(0);
+        } else {
+            let ahead = id.wrapping_sub(highest);
+            self.seen = self.seen.checked_shl(ahead).unwrap_or(0) | 1;
+            self.highest = Some(id);
+        }
+    }
+}
+
+/// Bounded reassembly state for one peer incarnation.
+///
+/// Holds four record slots of 1200 bytes plus a coverage bitmap each, and
+/// a 64-record replay window. Record IDs must increase per incarnation;
+/// bind a fresh reassembler to each peer incarnation.
+#[derive(Debug)]
+pub struct Reassembler {
+    ttl: Duration,
+    slots: [Option<RecordSlot>; REASSEMBLER_RECORD_LIMIT],
+    delivered: ReplayWindow,
+}
+
+impl Reassembler {
+    /// Reserve fixed state for four records.
+    ///
+    /// # Errors
+    /// Rejects a zero expiry duration.
+    pub fn try_new(ttl: Duration) -> Result<Self, Error> {
+        if ttl.is_zero() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            ttl,
+            slots: [const { None }; REASSEMBLER_RECORD_LIMIT],
+            delivered: ReplayWindow::default(),
+        })
+    }
+
+    /// Discard incomplete records whose expiry is at or before `now`.
+    pub fn expire(&mut self, now: Instant) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|record| now >= record.expires) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Earliest expiry of an incomplete record.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.slots.iter().flatten().map(|record| record.expires).min()
+    }
+
+    /// Number of incomplete records held.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    /// Add one validated segment and return its record once complete.
+    /// Each record ID is delivered at most once. A rejected segment leaves
+    /// the reassembler unchanged apart from expiry at `now`.
+    ///
+    /// # Errors
+    /// `AlreadyExists` for a delivered ID or one more than 63 IDs behind the
+    /// highest delivered ID. `InvalidInput` for a range outside the record,
+    /// a total that differs from earlier fragments or conflicting overlap.
+    /// `Busy` when all four slots hold other incomplete records; retry after
+    /// [`Self::deadline`] or drop the segment.
+    pub fn push(
+        &mut self,
+        now: Instant,
+        segment: &DecodedSegment<'_>,
+    ) -> Result<Option<Reassembled>, Error> {
+        self.expire(now);
+        check_range(segment.offset, segment.total, segment.payload.len())?;
+        if self.delivered.rejects(segment.id) {
+            return Err(Error::new(ErrorKind::AlreadyExists));
+        }
+        let offset = usize::from(segment.offset);
+        let existing =
+            self.slots.iter().position(|slot| slot.as_ref().is_some_and(|r| r.id == segment.id));
+        let index = if let Some(index) = existing {
+            let record = self.slots.get(index).and_then(Option::as_ref).ok_or_else(invalid)?;
+            if record.total != segment.total || record.conflicts(offset, segment.payload) {
+                return Err(invalid());
+            }
+            index
+        } else {
+            let index = self
+                .slots
+                .iter()
+                .position(Option::is_none)
+                .ok_or_else(|| Error::new(ErrorKind::Busy))?;
+            let expires = now.checked_add(self.ttl).ok_or_else(invalid)?;
+            *self.slots.get_mut(index).ok_or_else(invalid)? = Some(RecordSlot {
+                id: segment.id,
+                total: segment.total,
+                received: 0,
+                expires,
+                bytes: [0; PACKET_LIMIT],
+                coverage: [0; COVERAGE_WORDS],
+            });
+            index
+        };
+        let slot = self.slots.get_mut(index).ok_or_else(invalid)?;
+        let record = slot.as_mut().ok_or_else(invalid)?;
+        record.merge(offset, segment.payload);
+        if record.received != record.total {
+            return Ok(None);
+        }
+        let done = Reassembled { bytes: record.bytes, len: record.total };
+        *slot = None;
+        self.delivered.mark(segment.id);
+        // Drop incomplete records that the window can no longer accept.
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|r| self.delivered.rejects(r.id)) {
+                *slot = None;
+            }
+        }
+        Ok(Some(done))
+    }
+}
+
+/// The packet being segmented and the next fragment to send.
+#[derive(Debug)]
+struct Outgoing {
+    id: u32,
+    packet: [u8; PACKET_LIMIT],
+    total: u16,
+    offset: u16,
+    segment: Segment,
+}
+
+/// A fixed-peer QUIC carrier over a link whose frames are smaller than one
+/// QUIC packet.
+///
+/// Splits each outgoing packet into versioned segments that fit `frame`
+/// bytes and reassembles incoming segments with a [`Reassembler`]. One
+/// value owns one peer incarnation's receive slots, one finished record
+/// awaiting the carrier, one transmit slot and its timers. Bind a fresh value to each peer incarnation; segments
+/// from a previous incarnation fail [`Self::receive_from`] before
+/// reassembly. Outgoing record IDs start at zero and never repeat.
+///
+/// The value copies every frame, so it owns no kernel-visible buffers. The
+/// caller owns link I/O. Cancel and reap outstanding operations on the
+/// link before dropping or replacing it.
+#[derive(Debug)]
+pub struct Records<P> {
+    carrier: Carrier<P>,
+    reassembler: Reassembler,
+    /// Payload bytes per segment.
+    budget: usize,
+    next_id: Option<u32>,
+    outgoing: Option<Outgoing>,
+    /// A finished record the carrier refused while it held a stateless reply.
+    held: Option<Reassembled>,
+}
+
+impl<P> Records<P> {
+    /// Wrap a fresh carrier. `frame` is the largest link payload, including
+    /// the 16-byte segment header; values above 1200 send at most 1200.
+    ///
+    /// # Errors
+    /// Rejects a frame of 16 bytes or fewer and a zero expiry duration.
+    pub fn new(carrier: Carrier<P>, frame: NonZeroU16, ttl: Duration) -> Result<Self, Error> {
+        let budget = usize::from(frame.get())
+            .min(PACKET_LIMIT)
+            .checked_sub(SEGMENT_HEADER_LEN)
+            .filter(|budget| *budget > 0)
+            .ok_or_else(invalid)?;
+        let reassembler = Reassembler::try_new(ttl)?;
+        Ok(Self { carrier, reassembler, budget, next_id: Some(0), outgoing: None, held: None })
+    }
+
+    /// The caller's actual route, including any peer incarnation.
+    pub const fn peer(&self) -> &P {
+        self.carrier.peer()
+    }
+
+    /// Start a TLS handshake. See [`Carrier::connect`].
+    ///
+    /// # Errors
+    /// Returns the protocol's configuration or admission error.
+    pub fn connect(
+        &mut self,
+        now: Instant,
+        config: ClientConfig,
+        transport: TransportConfig,
+        name: &str,
+    ) -> Result<ConnectionId<'static>, quinn_proto::ConnectError> {
+        self.carrier.connect(now, config, transport, name)
+    }
+
+    /// Receive a segment from an addressed link.
+    ///
+    /// # Errors
+    /// Rejects a different source before reassembly. Otherwise has the
+    /// same errors as [`Self::receive`].
+    pub fn receive_from(&mut self, now: Instant, source: &P, segment: &[u8]) -> Result<(), Error>
+    where
+        P: Eq,
+    {
+        if source != self.carrier.peer() {
+            return Err(invalid());
+        }
+        self.receive(now, segment)
+    }
+
+    /// Accept one complete segment from the bound peer and hand a finished
+    /// record to QUIC.
+    ///
+    /// # Errors
+    /// Has the errors of [`Segment::decode`] and [`Reassembler::push`].
+    /// Also `Busy` while a finished record waits for the carrier to release
+    /// a queued reply: keep the segment, drain [`Self::poll`], then retry.
+    /// No error consumes the segment. Drop it unless the error is `Busy`.
+    pub fn receive(&mut self, now: Instant, segment: &[u8]) -> Result<(), Error> {
+        self.deliver_held(now)?;
+        let segment = Segment::decode(segment)?;
+        if let Some(record) = self.reassembler.push(now, &segment)? {
+            self.held = Some(record);
+            // A stateless reply queued while handling the previous record
+            // refuses this one with Busy; poll releases it.
+            self.retry_held(now)?;
+        }
+        Ok(())
+    }
+
+    /// Hand the held record to QUIC.
+    fn deliver_held(&mut self, now: Instant) -> Result<(), Error> {
+        let Some(record) = self.held.take() else { return Ok(()) };
+        self.carrier.receive(now, record.as_bytes()).inspect_err(|_| self.held = Some(record))
+    }
+
+    /// Hand the held record to QUIC unless the carrier is still busy.
+    fn retry_held(&mut self, now: Instant) -> Result<(), Error> {
+        match self.deliver_held(now) {
+            Err(error) if error.kind() == ErrorKind::Busy => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Drive timers and return the next segment to send. Repeat until
+    /// empty. The segment stays queued until [`Self::advance`].
+    ///
+    /// # Errors
+    /// `LimitReached` once all 2^32 record IDs are used; replace the
+    /// carrier. Otherwise has the errors of [`Carrier::poll`].
+    pub fn poll(&mut self, now: Instant) -> Result<Option<&[u8]>, Error> {
+        self.reassembler.expire(now);
+        if self.outgoing.is_none() {
+            self.retry_held(now)?;
+            let id = self.next_id.ok_or_else(|| Error::new(ErrorKind::LimitReached))?;
+            let Some(bytes) = self.carrier.poll(now)? else { return Ok(None) };
+            let total = u16::try_from(bytes.len()).map_err(|_| invalid())?;
+            let mut packet = [0; PACKET_LIMIT];
+            packet.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+            self.carrier.advance();
+            self.retry_held(now)?;
+            self.next_id = id.checked_add(1);
+            let segment = self.segment(id, &packet, total, 0)?;
+            self.outgoing = Some(Outgoing { id, packet, total, offset: 0, segment });
+        }
+        Ok(self.outgoing.as_ref().map(|out| out.segment.as_bytes()))
+    }
+
+    /// Release the queued segment after sending, copying or deliberate loss.
+    ///
+    /// # Errors
+    /// Cannot fail for a segment produced by [`Self::poll`].
+    pub fn advance(&mut self) -> Result<(), Error> {
+        let Some(out) = self.outgoing.take() else { return Ok(()) };
+        let sent = out.segment.as_bytes().len().saturating_sub(SEGMENT_HEADER_LEN);
+        let offset =
+            u16::try_from(usize::from(out.offset).saturating_add(sent)).map_err(|_| invalid())?;
+        if offset < out.total {
+            let segment = self.segment(out.id, &out.packet, out.total, offset)?;
+            self.outgoing = Some(Outgoing { offset, segment, ..out });
+        }
+        Ok(())
+    }
+
+    fn segment(&self, id: u32, packet: &[u8], total: u16, offset: u16) -> Result<Segment, Error> {
+        let start = usize::from(offset);
+        let end = start.saturating_add(self.budget).min(usize::from(total));
+        Segment::new(id, offset, total, packet.get(start..end).ok_or_else(invalid)?)
+    }
+
+    /// Next wakeup: the QUIC timer or the earliest reassembly expiry.
+    /// Poll again after any input or application action.
+    pub fn deadline(&mut self) -> Option<Instant> {
+        match (self.carrier.deadline(), self.reassembler.deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Incomplete incoming records held.
+    #[must_use]
+    pub fn pending_records(&self) -> usize {
+        self.reassembler.pending()
+    }
+
+    /// All live and drained connection IDs.
+    pub fn connections(&self) -> impl Iterator<Item = ConnectionId<'static>> + '_ {
+        self.carrier.connections()
+    }
+
+    /// Access application events, streams and QUIC datagrams.
+    pub fn connection(&mut self, id: ConnectionId<'static>) -> Option<&mut Connection> {
+        self.carrier.connection(id)
+    }
+
+    /// Release a drained connection's slot.
+    pub fn take_drained(&mut self, id: ConnectionId<'static>) -> Option<Connection> {
+        self.carrier.take_drained(id)
+    }
+
+    /// Stop new admission and close all connections. Keep polling to drain.
+    pub fn close_all(&mut self, now: Instant, code: super::VarInt, reason: &bytes::Bytes) {
+        self.carrier.close_all(now, code, reason);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/portable/quic/records.rs"]
+mod tests;
+
+#[cfg(kani)]
+#[path = "../../tests/kani/portable/quic/records.rs"]
+mod proofs;
