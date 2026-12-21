@@ -633,5 +633,5 @@ fn quic_over_windows_unix_stream() {
     let listener = bind_listener(&address);
     let client = std::net::TcpStream::from(connect_client(&address));
     let server = std::net::TcpStream::from(accept_client(&listener));
-    super::super::shared_tests::quic::byte_exchange(&client, &server, &server, &client);
+    quic::byte_exchange(&client, &server, &server, &client);
 }

@@ -141,7 +141,7 @@ impl<P> Local<P> {
 
     /// Accept at most one packet. Return the number of input bytes copied.
     /// Resubmit any stream suffix. For records check truncation metadata
-    /// or receive into at least 1201 bytes. Do not request ancillary rights.
+    /// or receive into at least 1201 bytes. Use `recv_unix` on Unix sockets.
     ///
     /// # Errors
     /// A different peer, empty chunk or wrong boundary returns `InvalidInput`.
@@ -172,15 +172,10 @@ impl<P> Local<P> {
             }
             _ if bytes.is_empty() => return Err(invalid()),
             (LocalMode::Record, LocalRead::End | LocalRead::More) => {
-                let Some(end) = self.used.checked_add(bytes.len()).filter(|&n| n <= PACKET_LIMIT)
-                else {
+                let Some(end) = record_end(self.used, bytes.len(), boundary) else {
                     self.used = 0;
                     return Err(invalid());
                 };
-                if boundary == LocalRead::More && end == PACKET_LIMIT {
-                    self.used = 0;
-                    return Err(invalid());
-                }
                 self.incoming.get_mut(self.used..end).ok_or_else(invalid)?.copy_from_slice(bytes);
                 self.used = end;
                 self.ready = boundary == LocalRead::End;
@@ -266,4 +261,76 @@ impl<P> Local<P> {
     pub fn close_all(&mut self, now: Instant, code: super::VarInt, reason: &bytes::Bytes) {
         self.carrier.close_all(now, code, reason);
     }
+}
+
+// A continuation must leave room for at least one final byte.
+fn record_end(used: usize, count: usize, boundary: LocalRead) -> Option<usize> {
+    let end = used.checked_add(count)?;
+    (end < PACKET_LIMIT || (end == PACKET_LIMIT && boundary == LocalRead::End)).then_some(end)
+}
+
+#[cfg(kani)]
+#[path = "../../tests/kani/portable/quic/local.rs"]
+mod proofs;
+
+/// Read one local socket record or stream chunk without waiting.
+///
+/// Returns the byte count and the sender name if supplied. For unnamed
+/// sockets use the connected peer's incarnation. For addressed datagrams
+/// validate the name and incarnation before passing bytes to
+/// [`Local::receive_from`]. A zero-byte stream read is EOF.
+///
+/// # Errors
+/// macOS requires [`crate::quirks::Quirks::RECV_HANDLES_LATE_CLOEXEC`]
+/// before reading (Q13). Concurrent process creation may inherit rights
+/// and excess rights on control truncation can leak on that kernel.
+/// An empty buffer, non-Unix socket, truncated data, descriptor rights or
+/// invalid source is rejected. Discard the buffer on error. Close a stream
+/// after a consumed invalid chunk. All visible rights are closed.
+/// Other socket errors, including `WouldBlock`, preserve the OS code.
+#[cfg(unix)]
+pub fn recv_unix(
+    socket: std::os::fd::BorrowedFd<'_>,
+    buffer: &mut [u8],
+    quirks: crate::quirks::Quirks,
+) -> Result<(usize, Option<crate::net::UnixAddress>), Error> {
+    use crate::net::UnixAddress;
+    use crate::quirks::Quirks;
+    use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SocketAddrUnix};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if cfg!(target_os = "macos") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    if buffer.is_empty()
+        || rustix::net::getsockname(socket)?.address_family() != AddressFamily::UNIX
+    {
+        return Err(invalid());
+    }
+    let flags = core::cfg_select! {
+        target_os = "macos" => RecvFlags::DONTWAIT,
+        _ => RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+    };
+    let mut space =
+        [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(crate::op::MAX_HANDLES))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let result =
+        rustix::net::recvmsg(socket, &mut [std::io::IoSliceMut::new(buffer)], &mut control, flags)?;
+    // Draining drops each OwnedFd, even when the data was truncated.
+    let unexpected = control.drain().count() != 0;
+    if unexpected || result.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) {
+        return Err(invalid());
+    }
+    let Some(address) = result.address else { return Ok((result.bytes, None)) };
+    let unix = SocketAddrUnix::try_from(address)?;
+    #[cfg(target_os = "linux")]
+    if let Some(name) = unix.abstract_name() {
+        return Ok((result.bytes, Some(UnixAddress::abstract_name(name)?)));
+    }
+    let source = unix
+        .path_bytes()
+        .filter(|name| !name.is_empty())
+        .map(|bytes| UnixAddress::path(std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))))
+        .transpose()?;
+    Ok((result.bytes, source))
 }

@@ -53,7 +53,8 @@ the active completion backend.
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
-descriptors close-on-exec after `recvmsg`. Pool descriptor receipt on
+descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
+also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
 Unix peer descriptors and synchronous Windows pipes. Windows Winsock

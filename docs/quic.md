@@ -66,10 +66,14 @@ source before accepting addressed datagrams.
 | `Atomic(limit)` | Byte channels guaranteeing indivisible writes of at least 1202 bytes | Same framing. Submit the whole frame in one write. Construction returns the carrier intact if the guarantee is too small. |
 
 Unix socket pairs need no names. Windows AF_UNIX supports streams only.
-Use a plain receive without ancillary storage on Unix so unexpected
-`SCM_RIGHTS` cannot install descriptors. Receive records into at least
-1201 bytes or check truncation metadata. Pass `Truncated` for discarded
-tails, then drain any remaining pipe message before reading the next one.
+Use `recv_unix` for nonblocking Unix socket input. It reports the sender
+when available, rejects truncated data and closes unexpected descriptor
+rights. On macOS, plain reads can leak rights. The helper requires
+[Q13](quirks.md#q13-macos-marks-received-descriptors-close-on-exec-after-recvmsg)
+even for a peer expected to send only data. Use trusted peers there.
+For other receive paths check truncation metadata or read into at least
+1201 bytes. Pass `Truncated` for discarded tails, then drain any remaining
+pipe message before reading the next one.
 
 - Call `receive_from` with the peer key. It consumes at most one packet.
   Resubmit any stream suffix. `Busy` consumes nothing. Poll output then

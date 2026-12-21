@@ -158,6 +158,10 @@ fn forward(
 }
 
 use crate::quic::{Carrier, Frame, Local, LocalMode, LocalRead, PACKET_LIMIT};
+#[cfg(unix)]
+use crate::{quic::recv_unix, quirks::Quirks};
+#[cfg(unix)]
+use std::os::fd::AsFd as _;
 
 #[test]
 fn carrier_over_pipes() {
@@ -194,7 +198,7 @@ fn carrier_over_unix_datagrams() {
     carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
         let (tx, rx) = if forward { (&a, &b) } else { (&b, &a) };
         assert_eq!(tx.send(packet).expect("send"), packet.len());
-        rx.recv(buffer).expect("receive")
+        recv_unix(rx.as_fd(), buffer, Quirks::RECV_HANDLES_LATE_CLOEXEC).expect("receive").0
     });
 }
 
@@ -248,6 +252,7 @@ pub(crate) fn carrier_exchange(
     let mut stream_received = false;
     let mut datagram_received = false;
     let mut queued = false;
+    let mut replied = false;
     for step in 0..500 {
         assert!(step < 499, "carrier exchange timed out");
         if !queued
@@ -266,6 +271,7 @@ pub(crate) fn carrier_exchange(
             if let Some(data) = conn.datagrams().recv() {
                 assert_eq!(data.as_ref(), b"carrier");
                 datagram_received = true;
+                conn.datagrams().send(bytes::Bytes::from_static(b"reply"), false).expect("reply");
             }
             if let Some(stream) = conn.streams().accept(quinn_proto::Dir::Uni) {
                 let mut reader = conn.recv_stream(stream);
@@ -276,7 +282,11 @@ pub(crate) fn carrier_exchange(
                 stream_received = true;
             }
         }
-        if stream_received && datagram_received {
+        if let Some(data) = client.connection(id).and_then(|conn| conn.datagrams().recv()) {
+            assert_eq!(data.as_ref(), b"reply");
+            replied = true;
+        }
+        if stream_received && datagram_received && replied {
             assert!(server.connection(id).is_none());
             return;
         }
@@ -458,8 +468,9 @@ fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::So
         let (tx, rx, src, dst) =
             if forward { (&left, &right, a, b) } else { (&right, &left, b, a) };
         assert_eq!(tx.send_to_addr(packet, dst).expect("send"), packet.len());
-        let (len, source) = rx.recv_from(buffer).expect("receive");
-        assert_eq!(key(&source), key(src));
+        let (len, source) =
+            recv_unix(rx.as_fd(), buffer, Quirks::RECV_HANDLES_LATE_CLOEXEC).expect("receive");
+        assert_eq!(source, Some(key(src)));
         len
     });
 }
@@ -486,7 +497,7 @@ fn carrier_over_unix_seqpacket() {
     carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
         let (tx, rx) = if forward { (&a, &b) } else { (&b, &a) };
         assert_eq!(rustix::io::write(tx, packet).expect("send"), packet.len());
-        rustix::io::read(rx, buffer).expect("receive")
+        recv_unix(rx.as_fd(), buffer, Quirks::empty()).expect("receive").0
     });
 }
 
@@ -581,4 +592,99 @@ fn local_atomic_admission_and_concurrent_cancellation() {
         assert!(link.poll(now).expect("poll").is_some());
         assert_eq!(link.written(1).expect_err("short").kind(), ErrorKind::BrokenPipe);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_receive_discards_unwanted_rights() {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::io::{IoSlice, Write as _};
+    // Isolate descriptor counts and prevent concurrent fixture processes
+    // from inheriting the temporarily open read end on macOS (Q13).
+    const CHILD: &str = "CHARON_QUIC_RIGHTS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "engine::shared_tests::quic::local_receive_discards_unwanted_rights"])
+            .env(CHILD, "1")
+            .status()
+            .expect("isolated receiver");
+        assert!(status.success());
+        return;
+    }
+    let count = || {
+        let path = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+        std::fs::read_dir(path).expect("list descriptors").count()
+    };
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+    let (read, mut write) = std::io::pipe().expect("sent pipe");
+    {
+        let rights = [read.as_fd()];
+        let mut storage = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut storage);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        assert_eq!(sendmsg(&a, &[IoSlice::new(b"x")], &mut control, SendFlags::empty()), Ok(1));
+    }
+    drop(read);
+    let before = count();
+    let mut buffer = [0; PACKET_LIMIT + 1];
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        recv_unix(b.as_fd(), &mut buffer, Quirks::empty()).expect_err("Q13").kind(),
+        crate::error::ErrorKind::Unsupported
+    );
+    let error =
+        recv_unix(b.as_fd(), &mut buffer, Quirks::RECV_HANDLES_LATE_CLOEXEC).expect_err("rights");
+    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+    assert_eq!(count(), before);
+    // No copy of the read end may survive delivery.
+    assert_eq!(write.write(b"x").expect_err("no reader").kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_cancel_read_while_writing_preserves_frame() {
+    use std::io::{Read as _, Write as _};
+    each(&POLLERS, |engine| {
+        let (reader, _writer) = std::io::pipe().expect("inbound");
+        let (mut peer, mut tx) = std::io::pipe().expect("outbound");
+        let mut link = local_peer(LocalMode::Exclusive);
+        let now = Instant::now();
+        let (config, _) = carrier_configs();
+        let _id =
+            link.connect(now, config, TransportConfig::default(), "localhost").expect("client");
+        let wire = link.poll(now).expect("poll").expect("initial").to_vec();
+        let ticket = engine.submit(super::read_op(reader.as_fd().into(), 64)).expect("read");
+        assert!(engine.reap().is_none());
+        let (prefix, rest) = wire.split_at(1);
+        tx.write_all(prefix).expect("partial write");
+        link.written(prefix.len()).expect("progress");
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, super::SKIPPED);
+        assert_eq!(link.poll(now).expect("suffix"), Some(rest));
+        tx.write_all(rest).expect("finish");
+        link.written(rest.len()).expect("complete");
+        drop(tx);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).expect("EOF");
+        assert_eq!(received, wire);
+        assert_eq!((engine.in_flight(), engine.in_limbo()), (0, 0));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn local_truncated_record_does_not_consume_its_successor() {
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+    let mut buffer = [0; PACKET_LIMIT];
+    let flags = Quirks::RECV_HANDLES_LATE_CLOEXEC;
+    a.send(&[0; PACKET_LIMIT + 1]).expect("oversized");
+    a.send(b"next").expect("successor");
+    assert_eq!(
+        recv_unix(b.as_fd(), &mut buffer, flags).expect_err("truncation").kind(),
+        crate::error::ErrorKind::InvalidInput
+    );
+    let (size, _) = recv_unix(b.as_fd(), &mut buffer, flags).expect("receive");
+    assert_eq!(buffer.get(..size), Some(b"next".as_slice()));
 }
