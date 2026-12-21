@@ -62,7 +62,7 @@ Prefer a single owner, scoped threads and bounded channels. Spawn threads fallib
 
 Validate byte availability, layout, representational validity and protocol semantics separately. Decode multi-byte fields with explicit endianness. Keep raw fields as integers until validated. Use compile-time layout assertions for ABI structures. Expose validated views with private fields. Bound framing and stuffing expansion before writing.
 
-For typed byte conversions, prefer bytemuck when alignment is guaranteed and zerocopy when it is unknown. Bluetooth socket addresses use `bytemuck::bytes_of` on aligned, padding-free values and `zerocopy::FromBytes::read_from_prefix` to copy potentially unaligned input. Neither checks protocol semantics.
+For typed byte conversions, prefer bytemuck for aligned data. When alignment is unknown, try `bytemuck::try_from_bytes` on the exact record first. Fall back to an owned `zerocopy::FromBytes::read_from_bytes` copy only for `TargetAlignmentGreaterAndInputNotAligned`. Reject other conversion errors. Validate protocol semantics separately.
 
 Use `bitflags::from_bits` for received flags unless the protocol specifies ignoring or forwarding unknown bits. Use width-checked bit fields for packed values.
 

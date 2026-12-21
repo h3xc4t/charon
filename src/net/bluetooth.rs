@@ -251,12 +251,13 @@ impl BluetoothDeviceAddress {
 #[expect(unsafe_code, reason = "implements SocketAddrArg for Bluetooth sockaddr layouts")]
 mod unix {
     use super::{BluetoothAddress, BluetoothProtocol, Error, ErrorKind};
+    use alloc::borrow::Cow;
     use core::mem::size_of;
     use zerocopy::FromBytes;
 
     #[cfg(target_os = "linux")]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrRfcomm {
         family: libc::sa_family_t,
         address: [u8; 6],
@@ -266,7 +267,7 @@ mod unix {
 
     #[cfg(target_os = "freebsd")]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrRfcomm {
         len: u8,
         family: u8,
@@ -276,7 +277,7 @@ mod unix {
 
     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrRfcomm {
         len: u8,
         family: libc::sa_family_t,
@@ -288,7 +289,7 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrL2cap {
         family: libc::sa_family_t,
         psm: u16,
@@ -300,7 +301,7 @@ mod unix {
 
     #[cfg(target_os = "freebsd")]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrL2cap {
         len: u8,
         family: u8,
@@ -313,7 +314,7 @@ mod unix {
 
     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
     #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, FromBytes)]
     struct SockAddrL2cap {
         len: u8,
         family: libc::sa_family_t,
@@ -417,18 +418,29 @@ mod unix {
         }
     }
 
+    fn prefix<T: bytemuck::Pod + FromBytes>(bytes: &[u8]) -> Result<Cow<'_, T>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let head = bytes.get(..size_of::<T>()).ok_or_else(invalid)?;
+        match bytemuck::try_from_bytes(head) {
+            Ok(raw) => Ok(Cow::Borrowed(raw)),
+            Err(bytemuck::PodCastError::TargetAlignmentGreaterAndInputNotAligned) => {
+                T::read_from_bytes(head).map(Cow::Owned).map_err(|_| invalid())
+            }
+            Err(_) => Err(invalid()),
+        }
+    }
+
     pub(super) fn decode(
         bytes: &[u8],
         protocol: BluetoothProtocol,
     ) -> Result<BluetoothAddress, Error> {
-        let invalid = || Error::new(ErrorKind::InvalidInput);
         match protocol {
             BluetoothProtocol::Rfcomm => {
-                let (raw, _) = SockAddrRfcomm::read_from_prefix(bytes).map_err(|_| invalid())?;
+                let raw = prefix::<SockAddrRfcomm>(bytes)?;
                 BluetoothAddress::from_rfcomm_raw(raw.address, raw.channel)
             }
             BluetoothProtocol::L2cap => {
-                let (raw, _) = SockAddrL2cap::read_from_prefix(bytes).map_err(|_| invalid())?;
+                let raw = prefix::<SockAddrL2cap>(bytes)?;
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 {
                     BluetoothAddress::from_l2cap_raw(raw.address, raw.psm, raw.cid)

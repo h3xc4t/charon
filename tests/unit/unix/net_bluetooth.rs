@@ -40,3 +40,12 @@ fn bluetooth_sockaddr_round_trips_rfccomm_and_l2cap() {
     assert_eq!(round_trip(&rfcomm), rfcomm);
     assert_eq!(round_trip(&l2cap), l2cap);
 }
+
+#[test]
+fn bluetooth_borrows_aligned_and_copies_only_unaligned_prefixes() {
+    let storage = [0u16; 9];
+    let bytes = bytemuck::cast_slice::<_, u8>(&storage);
+    assert!(matches!(prefix::<SockAddrL2cap>(bytes), Ok(Cow::Borrowed(_))));
+    assert!(matches!(prefix::<SockAddrL2cap>(&bytes[1..]), Ok(Cow::Owned(_))));
+    assert!(prefix::<SockAddrL2cap>(&bytes[..size_of::<SockAddrL2cap>() - 1]).is_err());
+}
