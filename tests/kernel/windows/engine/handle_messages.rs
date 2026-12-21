@@ -624,3 +624,14 @@ fn waiting_pool_passes_sockets_with_q14() {
     })
     .expect("opted-in engine");
 }
+
+#[cfg(feature = "quic")]
+#[test]
+fn quic_over_windows_unix_stream() {
+    let path = SocketPath(ntfs().join(format!("charon-quic-{}.sock", std::process::id())));
+    let address = unix_address(&path.0);
+    let listener = bind_listener(&address);
+    let client = std::net::TcpStream::from(connect_client(&address));
+    let server = std::net::TcpStream::from(accept_client(&listener));
+    quic::byte_exchange(&client, &server, &server, &client);
+}

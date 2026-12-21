@@ -367,3 +367,73 @@ fn message_pipes_round_trip_with_write_and_read() {
     })
     .expect("engine");
 }
+
+#[cfg(feature = "quic")]
+#[test]
+fn quic_over_named_pipes() {
+    use super::super::shared_tests::quic::{byte_exchange, carrier_exchange};
+    use crate::quic::LocalMode;
+    use std::io::Write as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
+
+    let pair = |tag, mode| {
+        let path = format!(r"\\.\pipe\charon-quic-{}-{tag}", std::process::id());
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: the name is terminated and the handle is synchronous.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                mode | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+        // SAFETY: the new handle is owned only by this file.
+        let server = unsafe { File::from_raw_handle(raw) };
+        (client(&path), server)
+    };
+    let (a, b) = pair("byte", 0);
+    byte_exchange(&a, &b, &b, &a);
+    let mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE;
+    let (mut send, receive) = pair("request", mode);
+    let (mut reply, read_reply) = pair("reply", mode);
+    let mut continued = false;
+    carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
+        let (writer, reader) =
+            if forward { (&mut send, &receive) } else { (&mut reply, &read_reply) };
+        assert_eq!(writer.write(packet).expect("message"), packet.len());
+        let mut used = 0;
+        loop {
+            let chunk = buffer.get_mut(used..).expect("capacity");
+            let mut n = 0;
+            let size = u32::try_from(chunk.len().min(97)).expect("bounded");
+            // SAFETY: the synchronous read borrows the writable chunk and count until return.
+            let ok = unsafe {
+                ReadFile(
+                    reader.as_raw_handle(),
+                    chunk.as_mut_ptr(),
+                    size,
+                    &raw mut n,
+                    core::ptr::null_mut(),
+                )
+            };
+            let error = std::io::Error::last_os_error();
+            used += usize::try_from(n).expect("size");
+            if ok != 0 {
+                break used;
+            }
+            assert_eq!(error.raw_os_error(), i32::try_from(ERROR_MORE_DATA).ok());
+            assert!(n > 0);
+            continued = true;
+        }
+    });
+    assert!(continued);
+}

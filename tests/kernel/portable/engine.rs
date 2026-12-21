@@ -416,4 +416,4 @@ mod net_ops;
     any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)
 ))]
 #[path = "quic.rs"]
-mod quic;
+pub(super) mod quic;

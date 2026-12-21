@@ -225,6 +225,8 @@ bitflags! {
         /// With this flag macOS kqueue receives descriptors and marks each
         /// one close-on-exec straight after `recvmsg`. If marking fails,
         /// the receipt is truncated and every delivered descriptor closed.
+        /// The local QUIC receive helper also requires this flag on macOS
+        /// and closes unexpected rights before returning an error.
         /// No effect on other systems, which receive atomically.
         const RECV_HANDLES_LATE_CLOEXEC = 1 << 11;
 

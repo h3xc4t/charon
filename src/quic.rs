@@ -10,10 +10,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod crypto;
 mod endpoint;
+mod local;
 mod records;
 
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
+#[cfg(unix)]
+pub use local::recv_unix;
+pub use local::{Local, LocalMode, LocalRead};
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
 pub use records::{
     DecodedSegment, REASSEMBLER_RECORD_LIMIT, Reassembled, Reassembler, Records,
