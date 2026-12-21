@@ -18,6 +18,22 @@ use crate::error::{Error, ErrorKind};
 use crate::op::VnodeEvents;
 use crate::slots::BySlot;
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct EventHeader {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+}
+
+const _: () = {
+    assert!(size_of::<EventHeader>() == size_of::<libc::inotify_event>());
+    assert!(
+        core::mem::offset_of!(EventHeader, len) == core::mem::offset_of!(libc::inotify_event, len)
+    );
+};
+
 /// Pre-allocated read buffer size for draining `inotify_event` records.
 const EVENT_BUF_LEN: usize = 4096;
 
@@ -153,16 +169,15 @@ impl Inotify {
         let header_size = size_of::<libc::inotify_event>();
         let mut offset = 0usize;
         while let Some(rest) = self.buf.get(offset..len) {
-            if rest.len() < header_size {
-                break;
-            }
-            // SAFETY: `rest` has at least `size_of::<libc::inotify_event>()` bytes.
-            let ev = unsafe { rest.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
-            let name_len = usize::try_from(ev.len).unwrap_or(0);
-            let Some(step) = header_size.checked_add(name_len) else {
+            let Some(ev) = crate::abi::prefix::<EventHeader>(rest) else {
                 break;
             };
-            offset = offset.saturating_add(step);
+            let Ok(name_len) = usize::try_from(ev.len) else { break };
+            let Some(step) = header_size.checked_add(name_len).filter(|&n| n <= rest.len()) else {
+                break;
+            };
+            let Some(next) = offset.checked_add(step) else { break };
+            offset = next;
             if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                 self.complete_all_overflow(out);
                 return;

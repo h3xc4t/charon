@@ -251,7 +251,7 @@ impl BluetoothDeviceAddress {
 #[expect(unsafe_code, reason = "implements SocketAddrArg for Bluetooth sockaddr layouts")]
 mod unix {
     use super::{BluetoothAddress, BluetoothProtocol, Error, ErrorKind};
-    use alloc::borrow::Cow;
+    use crate::abi::prefix;
     use core::mem::size_of;
     use zerocopy::FromBytes;
 
@@ -418,29 +418,19 @@ mod unix {
         }
     }
 
-    fn prefix<T: bytemuck::Pod + FromBytes>(bytes: &[u8]) -> Result<Cow<'_, T>, Error> {
-        let invalid = || Error::new(ErrorKind::InvalidInput);
-        let head = bytes.get(..size_of::<T>()).ok_or_else(invalid)?;
-        match bytemuck::try_from_bytes(head) {
-            Ok(raw) => Ok(Cow::Borrowed(raw)),
-            Err(bytemuck::PodCastError::TargetAlignmentGreaterAndInputNotAligned) => {
-                T::read_from_bytes(head).map(Cow::Owned).map_err(|_| invalid())
-            }
-            Err(_) => Err(invalid()),
-        }
-    }
-
     pub(super) fn decode(
         bytes: &[u8],
         protocol: BluetoothProtocol,
     ) -> Result<BluetoothAddress, Error> {
         match protocol {
             BluetoothProtocol::Rfcomm => {
-                let raw = prefix::<SockAddrRfcomm>(bytes)?;
+                let raw = prefix::<SockAddrRfcomm>(bytes)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
                 BluetoothAddress::from_rfcomm_raw(raw.address, raw.channel)
             }
             BluetoothProtocol::L2cap => {
-                let raw = prefix::<SockAddrL2cap>(bytes)?;
+                let raw = prefix::<SockAddrL2cap>(bytes)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 {
                     BluetoothAddress::from_l2cap_raw(raw.address, raw.psm, raw.cid)

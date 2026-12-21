@@ -1,5 +1,6 @@
 use super::*;
 use crate::net::BluetoothDeviceAddress;
+use alloc::borrow::Cow;
 use rustix::net::addr::SocketAddrArg as _;
 
 fn round_trip(address: &BluetoothAddress) -> BluetoothAddress {
@@ -45,7 +46,7 @@ fn bluetooth_sockaddr_round_trips_rfccomm_and_l2cap() {
 fn bluetooth_borrows_aligned_and_copies_only_unaligned_prefixes() {
     let storage = [0u16; 9];
     let bytes = bytemuck::cast_slice::<_, u8>(&storage);
-    assert!(matches!(prefix::<SockAddrL2cap>(bytes), Ok(Cow::Borrowed(_))));
-    assert!(matches!(prefix::<SockAddrL2cap>(&bytes[1..]), Ok(Cow::Owned(_))));
-    assert!(prefix::<SockAddrL2cap>(&bytes[..size_of::<SockAddrL2cap>() - 1]).is_err());
+    assert!(matches!(prefix::<SockAddrL2cap>(bytes), Some(Cow::Borrowed(_))));
+    assert!(matches!(prefix::<SockAddrL2cap>(&bytes[1..]), Some(Cow::Owned(_))));
+    assert!(prefix::<SockAddrL2cap>(&bytes[..size_of::<SockAddrL2cap>() - 1]).is_none());
 }

@@ -45,6 +45,13 @@ mod readme_doctests;
 #[macro_use]
 mod macros;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+mod abi;
 pub mod backend;
 mod bounce;
 pub mod buf;
