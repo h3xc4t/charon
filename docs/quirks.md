@@ -1390,14 +1390,7 @@ wait. An abstract name has no path and is not affected.
 | Refuse (default) | No backend takes a connect to a path: `Unsupported`, returned intact, the socket unconnected | Unix-domain stream and datagram sockets connect only to abstract names (Linux and Android), or outside the engine |
 | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` | The primary connects to paths as to any address | A stalled lookup holds the engine thread inside the call that started the connect |
 
-`quic::recv_unix` applies Q13 before reading on macOS. A plain datagram
-receive without control storage can install unreachable descriptors on
-XNU. The helper drains and closes delivered rights and rejects the data.
-The inheritance window before close and excess-rights risk on truncation
-remain. `local_receive_discards_unwanted_rights` checks default refusal,
-descriptor count and pipe closure in an isolated process.
-
-The `RecvHandles` gate is in the engine, before any primary sees the request, and covers
+The gate is in the engine, before any primary sees the request, and covers
 linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both
 sides are tested on Linux io_uring and epoll, on FreeBSD and macOS arm64
 kqueue (`unix_domain::a_path_connect_needs_q12`), and on Windows 11
