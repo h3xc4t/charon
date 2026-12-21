@@ -814,6 +814,27 @@ pub(crate) fn rename_at(
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     const NAME_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    const ROOT_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory);
+    /// The fixed part of `FILE_RENAME_INFORMATION` (`ntifs.h`), the
+    /// directory handle as its bits and the padding before it named.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+    struct RenameHeader {
+        flags: u32,
+        pad: [u8; ROOT_OFFSET - 4],
+        root: [u8; size_of::<usize>()],
+        name_len: u32,
+    }
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(size_of::<RenameHeader>() == NAME_OFFSET);
+        assert!(offset_of!(RenameHeader, flags) == offset_of!(FILE_RENAME_INFORMATION, Anonymous));
+        assert!(offset_of!(RenameHeader, root) == ROOT_OFFSET);
+        assert!(
+            offset_of!(RenameHeader, name_len)
+                == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
+        );
+    };
     #[repr(C, align(8))]
     struct RenameBuf {
         bytes: [u8; NAME_OFFSET + 255 * 2],
@@ -836,24 +857,16 @@ pub(crate) fn rename_at(
         units = units.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
     }
     let name_bytes = units.checked_mul(2).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    let header = FILE_RENAME_INFORMATION {
-        Anonymous: windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION_0 {
-            Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
-        },
-        RootDirectory: to_dir.as_raw_handle(),
-        FileNameLength: name_bytes,
-        FileName: [0],
+    let header = RenameHeader {
+        flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        pad: [0; ROOT_OFFSET - 4],
+        root: to_dir.as_raw_handle().addr().to_ne_bytes(),
+        name_len: name_bytes,
     };
-    // SAFETY: `RenameBuf` is 8-byte aligned and holds `NAME_OFFSET` header bytes
-    // before the UTF-16 `FileName` payload. Copying `NAME_OFFSET` bytes writes
-    // only the fixed header fields without overwriting the UTF-16 name.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            (&raw const header).cast::<u8>(),
-            buf.bytes.as_mut_ptr(),
-            NAME_OFFSET,
-        );
-    }
+    let Some(header_dst) = buf.bytes.get_mut(..NAME_OFFSET) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    header_dst.copy_from_slice(bytemuck::bytes_of(&header));
     let total_len = u32::try_from(NAME_OFFSET)
         .ok()
         .and_then(|off| off.checked_add(name_bytes))

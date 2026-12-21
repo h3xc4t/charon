@@ -13,7 +13,7 @@ use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
 };
-use crate::sys::control::{Record, Values};
+use crate::sys::control::{Header, Record, Values};
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 use crate::{
@@ -192,11 +192,44 @@ fn put(bytes: &mut [u8], offset: usize, data: &[u8]) -> Result<(), Errno> {
     Ok(())
 }
 
+/// `in_pktinfo` (`netinet/in.h`): the interface, the local address a send
+/// uses and the destination of a received header.
+#[cfg(not(bsd_dstaddr))]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PacketInfoV4 {
+    index: u32,
+    local: [u8; 4],
+    destination: [u8; 4],
+}
+
+/// `in6_pktinfo` (`netinet6/in6.h`): the address and the interface.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PacketInfoV6 {
+    address: [u8; 16],
+    index: u32,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    #[cfg(not(bsd_dstaddr))]
+    {
+        assert!(size_of::<PacketInfoV4>() == size_of::<libc::in_pktinfo>());
+        assert!(offset_of!(PacketInfoV4, index) == offset_of!(libc::in_pktinfo, ipi_ifindex));
+        assert!(offset_of!(PacketInfoV4, local) == offset_of!(libc::in_pktinfo, ipi_spec_dst));
+        assert!(offset_of!(PacketInfoV4, destination) == offset_of!(libc::in_pktinfo, ipi_addr));
+    }
+    assert!(size_of::<PacketInfoV6>() == size_of::<libc::in6_pktinfo>());
+    assert!(offset_of!(PacketInfoV6, address) == offset_of!(libc::in6_pktinfo, ipi6_addr));
+    assert!(offset_of!(PacketInfoV6, index) == offset_of!(libc::in6_pktinfo, ipi6_ifindex));
+};
+
 /// The level, type and data of the packet-info record for `info`.
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 fn packet_info_record(info: SendPacketInfo) -> (libc::c_int, libc::c_int, [u8; 20], u32) {
     let mut data = [0; 20];
-    let index = info.interface.map_or(0, NonZeroU32::get).to_ne_bytes();
+    let index = info.interface.map_or(0, NonZeroU32::get);
     match info.source {
         IpAddr::V4(source) => {
             let kind = core::cfg_select! {
@@ -205,17 +238,19 @@ fn packet_info_record(info: SendPacketInfo) -> (libc::c_int, libc::c_int, [u8; 2
                     libc::IP_SENDSRCADDR
                 }}
                 _ => {{
-                    // in_pktinfo: ipi_ifindex, ipi_spec_dst, ipi_addr.
-                    data[..4].copy_from_slice(&index);
-                    data[4..8].copy_from_slice(&source.octets());
+                    let record =
+                        PacketInfoV4 { index, local: source.octets(), destination: [0; 4] };
+                    if let Some(head) = data.first_chunk_mut::<{ size_of::<PacketInfoV4>() }>() {
+                        *head = bytemuck::must_cast(record);
+                    }
                     libc::IP_PKTINFO
                 }}
             };
             (libc::IPPROTO_IP, kind, data, IPV4_LEN)
         }
         IpAddr::V6(source) => {
-            data[..16].copy_from_slice(&source.octets());
-            data[16..20].copy_from_slice(&index);
+            let record = PacketInfoV6 { address: source.octets(), index };
+            data = bytemuck::must_cast(record);
             (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, data, IPV6_LEN)
         }
     }
@@ -274,15 +309,9 @@ impl SendControl {
             .and_then(|end| end.checked_next_multiple_of(CONTROL_ALIGN))
             .ok_or(Errno::INVAL)?;
         let record = self.bytes.get_mut(start..end).ok_or(Errno::INVAL)?;
-        if LENGTH_BYTES == 4 {
-            let length = u32::try_from(cmsg_len).map_err(|_| Errno::INVAL)?;
-            put(record, LENGTH_OFFSET, &length.to_ne_bytes())?;
-        } else {
-            let length = u64::try_from(cmsg_len).map_err(|_| Errno::INVAL)?;
-            put(record, LENGTH_OFFSET, &length.to_ne_bytes())?;
-        }
-        put(record, LEVEL_OFFSET, &level.to_ne_bytes())?;
-        put(record, KIND_OFFSET, &kind.to_ne_bytes())?;
+        Header::new(cmsg_len, level, kind)
+            .and_then(|header| header.write(record))
+            .ok_or(Errno::INVAL)?;
         put(record, HEADER, data)?;
         Ok(end)
     }
@@ -378,19 +407,10 @@ const fn larger(a: usize, b: usize) -> usize {
 /// One buffer serves every direction in a ring slot.
 const CONTROL_BYTES: usize = larger(larger(RECEIVE_BYTES, SEND_CONTROL_BYTES), ERROR_QUEUE_BYTES);
 const HEADER: usize = crate::num::usize_from(HEADER_LEN);
-const LENGTH_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_len);
-const LEVEL_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_level);
-const KIND_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_type);
-// SAFETY: cmsghdr contains only integer fields.
-const EMPTY_CMSG: libc::cmsghdr = unsafe { core::mem::zeroed() };
-const LENGTH_BYTES: usize = size_of_val(&EMPTY_CMSG.cmsg_len);
-const _: () = assert!(matches!(LENGTH_BYTES, 4 | 8) && CONTROL_ALIGN.is_power_of_two());
+const _: () = assert!(CONTROL_ALIGN.is_power_of_two());
 
 const _: () = {
-    assert!(LENGTH_OFFSET + LENGTH_BYTES <= HEADER);
-    assert!(LEVEL_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(KIND_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(HEADER >= size_of::<libc::cmsghdr>());
+    assert!(HEADER >= size_of::<Header>());
     #[cfg(not(bsd_dstaddr))]
     assert!(size_of::<libc::in_pktinfo>() == crate::num::usize_from(IPV4_LEN));
     #[cfg(bsd_dstaddr)]
@@ -501,11 +521,7 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
 }
 
 fn record_size(bytes: &[u8]) -> Option<usize> {
-    if LENGTH_BYTES == 4 {
-        Some(crate::num::usize_from(u32::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)))
-    } else {
-        usize::try_from(u64::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)).ok()
-    }
+    Header::read(bytes).as_ref().map(Header::len)
 }
 
 fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPacketInfo>, ()> {
@@ -516,17 +532,15 @@ fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPac
                 (IpAddr::from(record), 0)
             }}
             _ => {{
-                let record: [u8; 12] = bytes.try_into().map_err(|_| ())?;
-                let index = u32::from_ne_bytes(field(&record, 0).ok_or(())?);
+                let record = crate::abi::exact::<PacketInfoV4>(bytes).ok_or(())?;
                 #[cfg(target_os = "linux")]
-                i32::try_from(index).map_err(|_| ())?;
-                (IpAddr::from(field::<4>(&record, 8).ok_or(())?), index)
+                i32::try_from(record.index).map_err(|_| ())?;
+                (IpAddr::from(record.destination), record.index)
             }}
         },
         (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-            let record: [u8; 20] = bytes.try_into().map_err(|_| ())?;
-            let index = u32::from_ne_bytes(field(&record, 16).ok_or(())?);
-            (IpAddr::from(field::<16>(&record, 0).ok_or(())?), index)
+            let record = crate::abi::exact::<PacketInfoV6>(bytes).ok_or(())?;
+            (IpAddr::from(record.address), record.index)
         }
         _ => return Ok(None),
     };
@@ -534,10 +548,9 @@ fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPac
 }
 
 fn record(bytes: &[u8]) -> Option<(usize, Record)> {
+    let Header { level, kind, .. } = Header::read(bytes)?;
     let len = record_size(bytes)?;
     let (data, next) = crate::sys::control::extent(bytes, HEADER, len, CONTROL_ALIGN)?;
-    let level = i32::from_ne_bytes(field(bytes, LEVEL_OFFSET)?);
-    let kind = i32::from_ne_bytes(field(bytes, KIND_OFFSET)?);
     #[cfg(target_os = "linux")]
     if (level, kind) == (libc::SOL_UDP, libc::UDP_GRO) {
         return Some((next, crate::sys::control::segment(data)?));
@@ -663,19 +676,40 @@ const TSTAMP_STAGES: [(u32, crate::net::TransmitStage); 3] = [
 /// an unknown stage is malformed. Any other error is skipped.
 #[cfg(target_os = "linux")]
 fn extended_error(data: &[u8]) -> Option<Record> {
-    use core::mem::offset_of;
-
-    (data.len() >= size_of::<libc::sock_extended_err>()).then_some(())?;
-    let errno = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_errno))?);
-    let origin = *data.get(offset_of!(libc::sock_extended_err, ee_origin))?;
-    if origin != libc::SO_EE_ORIGIN_TIMESTAMPING || errno != libc::ENOMSG.cast_unsigned() {
+    let error = crate::abi::prefix::<ExtendedError>(data)?;
+    if error.origin != libc::SO_EE_ORIGIN_TIMESTAMPING
+        || error.errno != libc::ENOMSG.cast_unsigned()
+    {
         return Some(Record::Other);
     }
-    let info = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_info))?);
-    let id = u32::from_ne_bytes(field(data, offset_of!(libc::sock_extended_err, ee_data))?);
-    let stage = TSTAMP_STAGES.iter().find(|(raw, _)| *raw == info)?.1;
-    Some(Record::Transmit(crate::net::TransmitReport { id, stage }))
+    let stage = TSTAMP_STAGES.iter().find(|(raw, _)| *raw == error.info)?.1;
+    Some(Record::Transmit(crate::net::TransmitReport { id: error.data, stage }))
 }
+
+/// `sock_extended_err` (`linux/errqueue.h`); an offender address may follow.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct ExtendedError {
+    errno: u32,
+    origin: u8,
+    kind: u8,
+    code: u8,
+    pad: u8,
+    info: u32,
+    data: u32,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    use libc::sock_extended_err as Native;
+    assert!(size_of::<ExtendedError>() == size_of::<Native>());
+    assert!(offset_of!(ExtendedError, errno) == offset_of!(Native, ee_errno));
+    assert!(offset_of!(ExtendedError, origin) == offset_of!(Native, ee_origin));
+    assert!(offset_of!(ExtendedError, info) == offset_of!(Native, ee_info));
+    assert!(offset_of!(ExtendedError, data) == offset_of!(Native, ee_data));
+};
 
 const fn lost_segments() -> ReceivedSegments {
     if COALESCES { ReceivedSegments::Unknown } else { ReceivedSegments::Single }

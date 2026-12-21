@@ -7,7 +7,7 @@ use core::ptr;
 use rustix::io::Errno;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
-use super::records::{ALIGN, HEADER, KIND, LEVEL, record};
+use super::records::{ALIGN, HEADER, Header, record};
 use super::{MAX_HANDLES, Send, receipt};
 use crate::cookie::CompletionCookie;
 use crate::net::RawHandleBuf;
@@ -28,8 +28,8 @@ struct Control {
 
 const _: () = {
     assert!(offset_of!(Control, bytes) == 0);
-    assert!(LEVEL == offset_of!(libc::cmsghdr, cmsg_level));
-    assert!(KIND == offset_of!(libc::cmsghdr, cmsg_type));
+    assert!(offset_of!(Header, level) == offset_of!(libc::cmsghdr, cmsg_level));
+    assert!(offset_of!(Header, kind) == offset_of!(libc::cmsghdr, cmsg_type));
     assert!(HEADER == size_of::<libc::cmsghdr>());
     assert!(ALIGN == align_of::<Control>());
 };
@@ -44,9 +44,8 @@ impl Control {
             send.count.checked_mul(FD).and_then(|n| HEADER.checked_add(n)).ok_or(Errno::INVAL)?;
         let space =
             len.checked_next_multiple_of(ALIGN).filter(|n| *n <= SPACE).ok_or(Errno::INVAL)?;
-        self.bytes[..LEVEL].copy_from_slice(&len.to_ne_bytes());
-        self.bytes[LEVEL..KIND].copy_from_slice(&libc::SOL_SOCKET.to_ne_bytes());
-        self.bytes[KIND..HEADER].copy_from_slice(&libc::SCM_RIGHTS.to_ne_bytes());
+        let header = Header { len, level: libc::SOL_SOCKET, kind: libc::SCM_RIGHTS };
+        self.bytes[..HEADER].copy_from_slice(bytemuck::bytes_of(&header));
         for (output, handle) in self.bytes[HEADER..]
             .as_chunks_mut::<FD>()
             .0

@@ -19,6 +19,7 @@ use crate::graph::KernelTls;
 use crate::net::TlsContentType;
 #[cfg(feature = "crypto")]
 use crate::net::TlsDirection;
+use crate::sys::control::Header;
 use crate::sys::{RawBuf, Ready};
 
 /// Linux `<linux/tls.h>` socket option constants and layouts.
@@ -163,20 +164,11 @@ const CONTROL_ALIGN: usize = crate::num::usize_from(unsafe { libc::CMSG_SPACE(1)
 const HEADER: usize = crate::num::usize_from(HEADER_LEN);
 const TX_BYTES: usize = crate::num::usize_from(TX_CMSG_SPACE);
 const RX_BYTES: usize = crate::num::usize_from(RX_CMSG_SPACE);
-const LENGTH_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_len);
-const LEVEL_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_level);
-const KIND_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_type);
-// SAFETY: cmsghdr contains only integer fields.
-const EMPTY_CMSG: libc::cmsghdr = unsafe { core::mem::zeroed() };
-const LENGTH_BYTES: usize = size_of_val(&EMPTY_CMSG.cmsg_len);
 
 const _: () = {
-    assert!(matches!(LENGTH_BYTES, 4 | 8) && CONTROL_ALIGN.is_power_of_two());
+    assert!(CONTROL_ALIGN.is_power_of_two());
     assert!(TX_CMSG_LEN < 256 && TX_CMSG_SPACE < 256 && RX_CMSG_SPACE < 256);
-    assert!(LENGTH_OFFSET + LENGTH_BYTES <= HEADER);
-    assert!(LEVEL_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(KIND_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(HEADER >= size_of::<libc::cmsghdr>());
+    assert!(HEADER >= size_of::<Header>());
 };
 
 /// Aligned control buffer carrying one `TLS_SET_RECORD_TYPE` record.
@@ -242,18 +234,6 @@ pub(crate) enum DecodedTlsControl {
     Malformed,
 }
 
-fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..)?.first_chunk().copied()
-}
-
-fn record_size(bytes: &[u8]) -> Option<usize> {
-    if LENGTH_BYTES == 4 {
-        Some(crate::num::usize_from(u32::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)))
-    } else {
-        usize::try_from(u64::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)).ok()
-    }
-}
-
 /// Decodes a single kTLS RX ancillary record buffer using validated integer
 /// offsets and bounds (AGENTS §10).
 pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTlsControl {
@@ -262,20 +242,15 @@ pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTls
     }
     let mut found = None;
     while !bytes.is_empty() {
-        let Some(len) = record_size(bytes) else {
+        let Some(header) = Header::read(bytes) else {
             return DecodedTlsControl::Malformed;
         };
-        let Some((data, next)) = crate::sys::control::extent(bytes, HEADER, len, CONTROL_ALIGN)
+        let Some((data, next)) =
+            crate::sys::control::extent(bytes, HEADER, header.len(), CONTROL_ALIGN)
         else {
             return DecodedTlsControl::Malformed;
         };
-        let (Some(level_bytes), Some(kind_bytes)) =
-            (field::<4>(bytes, LEVEL_OFFSET), field::<4>(bytes, KIND_OFFSET))
-        else {
-            return DecodedTlsControl::Malformed;
-        };
-        let level = i32::from_ne_bytes(level_bytes);
-        let kind = i32::from_ne_bytes(kind_bytes);
+        let Header { level, kind, .. } = header;
         if level == abi::CMSG_LEVEL && kind == abi::CMSG_GET_TYPE {
             let expected = crate::num::usize_from(abi::RX_DATA_LEN);
             if data.len() != expected {

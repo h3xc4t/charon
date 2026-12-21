@@ -30,18 +30,72 @@ impl TipcScope {
     }
 }
 
+/// `sockaddr_tipc` (`linux/tipc.h`, 16 bytes), which the libc crate lacks,
+/// followed by the rest of the storage.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct Tipc {
+    family: u16,
+    kind: u8,
+    scope: u8,
+    words: [u32; 3],
+    tail: [u8; 16],
+}
+
+/// `sockaddr_ieee802154` (`net/af_ieee802154.h`, 20 bytes), which the libc
+/// crate lacks: the inner address starts at offset four and its union at
+/// ten. The rest of the storage follows.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct Radio {
+    family: u16,
+    pad: u16,
+    kind: i32,
+    pan: u16,
+    address: [u8; 8],
+    tail: [u8; 2],
+    spare: [u8; 12],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(Tipc, tail) == 16);
+    assert!(offset_of!(Radio, kind) == 4 && offset_of!(Radio, pan) == 8);
+    assert!(offset_of!(Radio, address) == 10 && offset_of!(Radio, spare) == 20);
+};
+
+/// `sockaddr_ctl` (`sys/kern_control.h`).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct Control {
+    len: u8,
+    family: u8,
+    system: u16,
+    id: u32,
+    unit: u32,
+    reserved: [u32; 5],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    use core::mem::offset_of;
+    use libc::sockaddr_ctl as Native;
+    assert!(size_of::<Control>() == size_of::<Native>());
+    assert!(offset_of!(Control, system) == offset_of!(Native, ss_sysaddr));
+    assert!(offset_of!(Control, id) == offset_of!(Native, sc_id));
+    assert!(offset_of!(Control, unit) == offset_of!(Native, sc_unit));
+};
+
 #[cfg(target_os = "linux")]
 impl SystemAddress {
-    // linux/tipc.h, sockaddr_tipc
-    fn tipc(kind: u8, scope: u8, words: [u32; 3]) -> Self {
-        let mut bytes = [0; 32];
-        bytes[..2].copy_from_slice(&rustix::net::AddressFamily::TIPC.as_raw().to_ne_bytes());
-        bytes[2] = kind;
-        bytes[3] = scope;
-        for (out, word) in bytes[4..16].as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            out.copy_from_slice(&word.to_ne_bytes());
-        }
-        Self { bytes, len: 16 }
+    const fn tipc(kind: u8, scope: u8, words: [u32; 3]) -> Self {
+        let family = rustix::net::AddressFamily::TIPC.as_raw();
+        let record = Tipc { family, kind, scope, words, tail: [0; 16] };
+        Self { bytes: bytemuck::must_cast(record), len: 16 }
     }
 
     /// A named TIPC service in the default lookup domain.
@@ -73,21 +127,18 @@ impl SystemAddress {
 
     /// A resolved TIPC port reference and node.
     #[must_use]
-    pub fn tipc_socket(port: core::num::NonZeroU32, node: u32) -> Self {
+    pub const fn tipc_socket(port: core::num::NonZeroU32, node: u32) -> Self {
         Self::tipc(3, 0, [port.get(), node, 0])
     }
 
-    // net/af_ieee802154.h, sockaddr_ieee802154. The inner struct
-    // starts at offset four and its address union at offset ten.
     fn radio(pan: u16, kind: i32, address: &[u8]) -> Self {
-        let mut bytes = [0; 32];
-        bytes[..2].copy_from_slice(&rustix::net::AddressFamily::IEEE802154.as_raw().to_ne_bytes());
-        bytes[4..8].copy_from_slice(&kind.to_ne_bytes());
-        bytes[8..10].copy_from_slice(&pan.to_ne_bytes());
-        for (out, byte) in bytes[10..18].iter_mut().zip(address) {
+        let family = rustix::net::AddressFamily::IEEE802154.as_raw();
+        let mut record =
+            Radio { family, pad: 0, kind, pan, address: [0; 8], tail: [0; 2], spare: [0; 12] };
+        for (out, byte) in record.address.iter_mut().zip(address) {
             *out = *byte;
         }
-        Self { bytes, len: 20 }
+        Self { bytes: bytemuck::must_cast(record), len: 20 }
     }
 
     /// IEEE 802.15.4 short address, including broadcast.
@@ -111,17 +162,18 @@ impl SystemAddress {
     /// # Errors
     /// Rejects a zero controller identifier.
     pub fn control(id: u32, unit: u32) -> Result<Self, Error> {
-        const _: () = assert!(size_of::<libc::sockaddr_ctl>() == 32);
         if id == 0 {
             return Err(invalid(()));
         }
-        let mut bytes = [0; 32];
-        bytes[0] = 32;
-        bytes[1] = u8::try_from(libc::AF_SYSTEM).map_err(invalid)?;
-        bytes[2..4].copy_from_slice(&2_u16.to_ne_bytes()); // AF_SYS_KERNCONTROL
-        bytes[4..8].copy_from_slice(&id.to_ne_bytes());
-        bytes[8..12].copy_from_slice(&unit.to_ne_bytes());
-        Ok(Self { bytes, len: 32 })
+        let record = Control {
+            len: 32,
+            family: u8::try_from(libc::AF_SYSTEM).map_err(invalid)?,
+            system: 2, // AF_SYS_KERNCONTROL
+            id,
+            unit,
+            reserved: [0; 5],
+        };
+        Ok(Self { bytes: bytemuck::must_cast(record), len: 32 })
     }
 
     /// A named interface for an NDRV bind.

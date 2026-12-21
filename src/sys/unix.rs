@@ -4349,21 +4349,21 @@ fn can_isotp_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
 // `socket_family` already decoded; `tail` absorbs per-OS trailing fields.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
-struct PeerV4 {
+pub(super) struct PeerV4 {
     head: [u8; 2],
     port: u16,
-    ip: [u8; 4],
+    pub(super) ip: [u8; 4],
     tail: [u8; size_of::<libc::sockaddr_in>() - 8],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
-struct PeerV6 {
+pub(super) struct PeerV6 {
     head: [u8; 2],
     port: u16,
-    flowinfo: u32,
-    ip: [u8; 16],
-    scope_id: u32,
+    pub(super) flowinfo: u32,
+    pub(super) ip: [u8; 16],
+    pub(super) scope_id: u32,
     tail: [u8; size_of::<libc::sockaddr_in6>() - 28],
 }
 

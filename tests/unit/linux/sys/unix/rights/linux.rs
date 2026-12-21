@@ -2,9 +2,7 @@ use super::*;
 
 /// Writes a record header at the start of `bytes`.
 fn header(bytes: &mut [u8], len: usize, level: i32, kind: i32) {
-    bytes[..LEVEL].copy_from_slice(&len.to_ne_bytes());
-    bytes[LEVEL..KIND].copy_from_slice(&level.to_ne_bytes());
-    bytes[KIND..HEADER].copy_from_slice(&kind.to_ne_bytes());
+    bytes[..HEADER].copy_from_slice(bytemuck::bytes_of(&Header { len, level, kind }));
 }
 
 const SHORT: usize = HEADER - 1;

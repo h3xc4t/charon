@@ -918,6 +918,21 @@ pub mod system {
         }
     }
 
+    /// The fixed part of `kern_event_msg` (`sys/kern_event.h`), which the
+    /// libc crate lacks: `KEV_MSG_HEADER_SIZE` is 24.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+    struct KernelEventHeader {
+        total: u32,
+        vendor: u32,
+        class: u32,
+        subclass: u32,
+        id: u32,
+        code: u32,
+    }
+
+    const _: () = assert!(size_of::<KernelEventHeader>() == 24);
+
     /// One complete Darwin kernel event, borrowing its uninterpreted payload.
     #[derive(Debug, PartialEq, Eq)]
     pub struct KernelEvent<'a> {
@@ -938,14 +953,17 @@ pub mod system {
         /// Rejects a short header or any mismatch with the advertised length.
         pub fn decode(record: &'a [u8]) -> Result<Self, Error> {
             let invalid = || Error::new(ErrorKind::InvalidInput);
-            let (header, payload) = record.split_at_checked(24).ok_or_else(invalid)?;
-            let mut fields = header.as_chunks::<4>().0.iter().map(|word| u32::from_ne_bytes(*word));
-            let mut field = || fields.next().ok_or_else(invalid);
-            if usize::try_from(field()?).ok() != Some(record.len()) {
+            let (header, payload) = record.split_first_chunk::<24>().ok_or_else(invalid)?;
+            let header: KernelEventHeader = bytemuck::must_cast(*header);
+            if usize::try_from(header.total).ok() != Some(record.len()) {
                 return Err(invalid());
             }
-            let category = EventFilter { vendor: field()?, class: field()?, subclass: field()? };
-            Ok(Self { category, id: field()?, code: field()?, payload })
+            let category = EventFilter {
+                vendor: header.vendor,
+                class: header.class,
+                subclass: header.subclass,
+            };
+            Ok(Self { category, id: header.id, code: header.code, payload })
         }
     }
 
