@@ -250,7 +250,7 @@ pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTls
         else {
             return DecodedTlsControl::Malformed;
         };
-        let Header { level, kind, .. } = header;
+        let (level, kind) = (header.level, header.kind);
         if level == abi::CMSG_LEVEL && kind == abi::CMSG_GET_TYPE {
             let expected = crate::num::usize_from(abi::RX_DATA_LEN);
             if data.len() != expected {

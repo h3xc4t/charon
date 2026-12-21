@@ -75,9 +75,9 @@ impl Header {
         Some(Self { len: Length::try_from(len).ok()?, level, kind })
     }
 
-    /// The header at the start of `bytes`, if they hold one.
-    pub(super) fn read(bytes: &[u8]) -> Option<Self> {
-        crate::abi::prefix::<Self>(bytes).map(|header| *header)
+    /// The header at the start of `bytes`, borrowed when they are aligned.
+    pub(super) fn read(bytes: &[u8]) -> Option<alloc::borrow::Cow<'_, Self>> {
+        crate::abi::prefix::<Self>(bytes)
     }
 
     /// The record length this header declares, its header included.
@@ -198,3 +198,7 @@ pub(super) fn byte_value(data: &[u8]) -> Option<u8> {
 #[cfg(kani)]
 #[path = "../../tests/kani/windows/sys/control.rs"]
 mod proofs;
+
+#[cfg(test)]
+#[path = "../../tests/unit/portable/sys/control.rs"]
+mod tests;

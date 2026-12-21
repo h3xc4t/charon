@@ -32,7 +32,7 @@ const _: () = assert!(RECORD == size_of::<syscall::Event>() && WORD == size_of::
 struct RawEvent {
     id: usize,
     flags: usize,
-    data: usize,
+    data: u64,
 }
 
 const _: () = {
@@ -44,11 +44,11 @@ const _: () = {
 };
 const WAKE: CompletionCookie = CompletionCookie::internal(1);
 
-const fn record(id: usize, flags: usize, data: usize) -> [u8; RECORD] {
+const fn record(id: usize, flags: usize, data: u64) -> [u8; RECORD] {
     bytemuck::must_cast(RawEvent { id, flags, data })
 }
 
-fn write_record(queue: BorrowedFd<'_>, id: usize, flags: usize, data: usize) -> Result<(), Errno> {
+fn write_record(queue: BorrowedFd<'_>, id: usize, flags: usize, data: u64) -> Result<(), Errno> {
     match rustix::io::write(queue, &record(id, flags, data))? {
         RECORD => Ok(()),
         _ => Err(Errno::IO),
@@ -65,12 +65,7 @@ fn associate(
     flags: EventFlags,
     cookie: CompletionCookie,
 ) -> Result<(), Errno> {
-    write_record(
-        queue,
-        fd_id(fd)?,
-        flags.bits(),
-        usize::try_from(cookie.raw_value()).map_err(|_| Errno::OVERFLOW)?,
-    )
+    write_record(queue, fd_id(fd)?, flags.bits(), cookie.raw_value())
 }
 
 #[derive(Debug)]
@@ -376,7 +371,12 @@ impl DriverTrait for Driver<'_> {
                 usize::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(usize::MAX),
             )
         });
-        write_record(self.queue.as_fd(), EVENT_TIMEOUT_ID, flags, duration)?;
+        write_record(
+            self.queue.as_fd(),
+            EVENT_TIMEOUT_ID,
+            flags,
+            crate::num::u64_from_usize(duration),
+        )?;
         let mut bytes = [0; 64 * RECORD];
         let count = match rustix::io::read(&self.queue, &mut bytes) {
             Ok(count) => count,
@@ -396,7 +396,7 @@ impl DriverTrait for Driver<'_> {
             if EventFlags::from_bits(flags).is_none() {
                 return Err(Error::new(ErrorKind::Other));
             }
-            let cookie = CompletionCookie::new_with_raw_value(crate::num::u64_from_usize(data));
+            let cookie = CompletionCookie::new_with_raw_value(data);
             if cookie == WAKE && fd_id(self.wake.read.as_fd()) == Ok(id) {
                 self.drain_wake()?;
             } else if !cookie.is_internal() {

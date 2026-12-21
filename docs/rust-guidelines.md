@@ -64,6 +64,17 @@ Validate byte availability, layout, representational validity and protocol seman
 
 For typed byte conversions, prefer bytemuck for aligned data. When alignment is unknown, try `bytemuck::try_from_bytes` on the exact record first. Fall back to an owned `zerocopy::FromBytes::read_from_bytes` copy only for `TargetAlignmentGreaterAndInputNotAligned`. Reject other conversion errors. Validate protocol semantics separately.
 
+Rank conversions: infallible by reference, then fallible by reference or infallible by value, then fallible by value. Prefer forms whose size and alignment the compiler checks (`must_cast`, `must_cast_ref`, `bytes_of`, `From`) over runtime checks. Choose the first rule that applies:
+
+| Source and use | Conversion |
+|---|---|
+| Typed, aligned storage, such as a record to its bytes | `bytes_of` or `must_cast_ref` |
+| The view escapes the statement, is mutated in place, or the record exceeds 32 bytes | `crate::abi::prefix`, keeping the `Cow` |
+| A `[u8; N]` the code already has or needs, such as `as_chunks`, `split_first_chunk` or an exact-length `try_into` | `must_cast` by value |
+| A slice prefix with a tail | `crate::abi::prefix`, keeping the `Cow` |
+
+Never copy a record out of a fallible borrow (`prefix(..).map(|r| *r)`). The 32-byte bound limits copies; it is not a measured speed claim.
+
 Use `bitflags::from_bits` for received flags unless the protocol specifies ignoring or forwarding unknown bits. Use width-checked bit fields for packed values.
 
 ## 12. Unsafe boundaries

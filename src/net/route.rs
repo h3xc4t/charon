@@ -610,9 +610,28 @@ impl RouteHeader {
     /// [`RouteFrameError::TruncatedHeader`] if `bytes` has fewer than 4 bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RouteFrameError> {
         let head = bytes.first_chunk::<4>().ok_or(RouteFrameError::TruncatedHeader)?;
-        Ok(Self { msglen: u16::from_ne_bytes([head[0], head[1]]), version: head[2], kind: head[3] })
+        let RoutePrefix { msglen, version, kind } = bytemuck::must_cast(*head);
+        Ok(Self { msglen, version, kind })
     }
 }
+
+/// The native layout of [`RouteHeader`].
+#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct RoutePrefix {
+    msglen: u16,
+    version: u8,
+    kind: u8,
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<RoutePrefix>() == RouteHeader::PREFIX_LEN);
+    assert!(offset_of!(RoutePrefix, version) == offset_of!(libc::rt_msghdr, rtm_version));
+    assert!(offset_of!(RoutePrefix, kind) == offset_of!(libc::rt_msghdr, rtm_type));
+};
 
 /// Decoded routing message header (`rt_msghdr` prefix fields).
 #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]

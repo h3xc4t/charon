@@ -361,7 +361,7 @@ fn address(entry: &ADDRINFOEXW, port: u16) -> Option<SocketAddr> {
     // SAFETY: Windows wrote `ai_addrlen` bytes of socket address there,
     // which live as long as the list `entry` belongs to.
     let raw = unsafe { core::slice::from_raw_parts(addr.as_ptr().cast::<u8>(), entry.ai_addrlen) };
-    lookup::address(entry.ai_family, raw, port)
+    lookup::address(entry.ai_family, raw, Some(port))
 }
 
 /// The addresses of `host`, each with `port`, through `GetAddrInfoExW`

@@ -254,7 +254,8 @@ fn send_records_pack_in_order() {
     for slot in &mut found {
         let rest = &control.bytes[offset..];
         let size = record_size(rest).expect("length");
-        let Header { level, kind, .. } = Header::read(rest).expect("header");
+        let header = Header::read(rest).expect("header");
+        let (level, kind) = (header.level, header.kind);
         *slot = (level, kind);
         if kind == libc::SCM_TXTIME {
             assert_eq!(size, HEADER + 8);

@@ -13,10 +13,3 @@ pub(crate) fn prefix<T: bytemuck::Pod + FromBytes>(bytes: &[u8]) -> Option<Cow<'
         Err(_) => None,
     }
 }
-
-/// The record that fills `bytes` exactly, copied out of them.
-#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr))]
-pub(crate) fn exact<T: bytemuck::Pod + FromBytes>(bytes: &[u8]) -> Option<T> {
-    (bytes.len() == size_of::<T>()).then_some(())?;
-    prefix::<T>(bytes).map(|record| *record)
-}

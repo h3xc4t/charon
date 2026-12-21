@@ -65,28 +65,55 @@ const _: () = {
 /// out, with `port`; `None` for a family other than IPv4 and IPv6, or
 /// bytes too few for the family's. The family is read as the integer it
 /// is (AGENTS §10).
-pub(crate) fn address(family: i32, raw: &[u8], port: u16) -> Option<SocketAddr> {
+pub(crate) fn address(family: i32, raw: &[u8], port: Option<u16>) -> Option<SocketAddr> {
     match family {
         AF_INET => {
-            let raw = raw.get(..SOCKADDR_IN_LEN)?;
-            // The address bytes are in network order, the address's own.
-            let ip = *raw.get(4..8)?.as_array::<4>()?;
-            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)))
+            let record = crate::abi::prefix::<SockaddrIn>(raw)?;
+            // The port and address are in network order, the address's own.
+            let port = port.unwrap_or_else(|| u16::from_be(record.port));
+            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(record.ip), port)))
         }
         AF_INET6 => {
-            let raw = raw.get(..SOCKADDR_IN6_LEN)?;
-            let word = |at: usize| -> Option<u32> {
-                Some(u32::from_ne_bytes(*raw.get(at..at.checked_add(4)?)?.as_array()?))
-            };
-            let ip = *raw.get(8..24)?.as_array::<16>()?;
+            let record = crate::abi::prefix::<SockaddrIn6>(raw)?;
+            let port = port.unwrap_or_else(|| u16::from_be(record.port));
             // Flow information and scope as the fields hold them, as the
             // standard library converts them (and `sys::resolve` on Unix).
-            let (flowinfo, scope) = (word(4)?, word(24)?);
-            Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(ip), port, flowinfo, scope)))
+            let ip = Ipv6Addr::from(record.ip);
+            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, record.flowinfo, record.scope)))
         }
         _ => None,
     }
 }
+
+/// `SOCKADDR_IN` (`ws2def.h`) as integers.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct SockaddrIn {
+    family: u16,
+    port: u16,
+    ip: [u8; 4],
+    zero: [u8; 8],
+}
+
+/// `SOCKADDR_IN6` (`ws2ipdef.h`) as integers.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct SockaddrIn6 {
+    family: u16,
+    port: u16,
+    flowinfo: u32,
+    ip: [u8; 16],
+    scope: u32,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<SockaddrIn>() == SOCKADDR_IN_LEN);
+    assert!(offset_of!(SockaddrIn, port) == 2 && offset_of!(SockaddrIn, ip) == 4);
+    assert!(size_of::<SockaddrIn6>() == SOCKADDR_IN6_LEN);
+    assert!(offset_of!(SockaddrIn6, flowinfo) == 4 && offset_of!(SockaddrIn6, ip) == 8);
+    assert!(offset_of!(SockaddrIn6, scope) == 24);
+};
 
 /// Whether this process started Winsock, which `GetAddrInfoExW` needs, and
 /// `getsockopt` when registration asks whether a pipe is a socket:

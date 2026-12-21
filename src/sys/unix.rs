@@ -4378,6 +4378,29 @@ struct PeerVsock {
     tail: [u8; size_of::<libc::sockaddr_vm>() - 12],
 }
 
+/// The fixed prefix of `sockaddr_ll` before `sll_addr`; Linux returns only
+/// it and `sll_halen` address bytes.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerPacket {
+    head: [u8; 2],
+    protocol: u16,
+    interface: i32,
+    hardware: u16,
+    kind: u8,
+    halen: u8,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PeerPacket>() == offset_of!(libc::sockaddr_ll, sll_addr));
+    assert!(offset_of!(PeerPacket, protocol) == offset_of!(libc::sockaddr_ll, sll_protocol));
+    assert!(offset_of!(PeerPacket, interface) == offset_of!(libc::sockaddr_ll, sll_ifindex));
+    assert!(offset_of!(PeerPacket, halen) == offset_of!(libc::sockaddr_ll, sll_halen));
+};
+
 #[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
@@ -4460,19 +4483,13 @@ fn decode_name_with_can_protocol(
         libc::AF_PACKET => {
             // Linux returns only the prefix and sll_halen bytes, including
             // just the prefix for an all-interface packet socket.
-            const _: () = assert!(offset_of!(libc::sockaddr_ll, sll_addr) == 12);
-            let [_, _, p0, p1, a, b, c, d, _, _, _, len, tail @ ..] = bytes else {
-                return Err(unsupported());
-            };
-            if usize::from(*len) > tail.len() {
+            let head = prefix::<PeerPacket>(bytes).ok_or_else(unsupported)?;
+            let tail = bytes.get(size_of::<PeerPacket>()..).unwrap_or_default();
+            if usize::from(head.halen) > tail.len() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
-            crate::net::PacketAddress::from_sockaddr(
-                i32::from_ne_bytes([*a, *b, *c, *d]),
-                u16::from_ne_bytes([*p0, *p1]),
-                *len,
-            )
-            .map(SocketName::Packet)
+            crate::net::PacketAddress::from_sockaddr(head.interface, head.protocol, head.halen)
+                .map(SocketName::Packet)
         }
         #[cfg(any(target_os = "linux", target_os = "netbsd"))]
         family if family == crate::num::can_family_number() => {

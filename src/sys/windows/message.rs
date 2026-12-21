@@ -191,14 +191,14 @@ impl Control {
 fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     let header = Header::read(bytes)?;
     let (data, next) = crate::sys::control::extent(bytes, HEADER, header.len(), ALIGN)?;
-    let Header { level, kind, .. } = header;
+    let (level, kind) = (header.level, header.kind);
     let found = match (level, kind) {
         (IPPROTO_IP, IP_PKTINFO) => {
-            let record = crate::abi::exact::<PacketInfoV4>(data)?;
+            let record: PacketInfoV4 = bytemuck::must_cast(<[u8; 8]>::try_from(data).ok()?);
             Record::PacketInfo(packet_info(record.address, record.index))
         }
         (IPPROTO_IPV6, IPV6_PKTINFO) => {
-            let record = crate::abi::exact::<PacketInfoV6>(data)?;
+            let record: PacketInfoV6 = bytemuck::must_cast(<[u8; 20]>::try_from(data).ok()?);
             Record::PacketInfo(packet_info(record.address, record.index))
         }
         (IPPROTO_UDP, kind) if kind.cast_unsigned() == UDP_COALESCED_INFO => {

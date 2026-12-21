@@ -362,7 +362,8 @@ libc = { version = "0.2.191", default-features = false }
 # Raw scalar I/O passes addresses to the kernel without relibc byte references.
 redox_syscall = "0.10.0"
 
-# Native records use bytemuck for padding checks and aligned views, zerocopy for unaligned reads.
+# Native records use bytemuck for padding checks and aligned views (`min_const_generics`
+# for arrays of any length), zerocopy for unaligned reads.
 [target.'cfg(any(unix, windows))'.dependencies]
-bytemuck = { version = "1.25.2", default-features = false, features = ["derive", "must_cast"] }
+bytemuck = { version = "1.25.2", default-features = false, features = ["derive", "min_const_generics", "must_cast"] }
 zerocopy = { version = "0.8.66", default-features = false, features = ["derive"] }

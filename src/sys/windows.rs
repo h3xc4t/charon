@@ -2305,8 +2305,7 @@ pub(crate) fn socket_name(
     if family == AF_UNIX {
         return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
     }
-    let port = bytes.get(2..4).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
-    super::lookup::address(i32::from(family), bytes, u16::from_be_bytes(*port))
+    super::lookup::address(i32::from(family), bytes, None)
         .map(SocketName::Ip)
         .ok_or_else(unsupported)
 }

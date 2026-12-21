@@ -225,33 +225,28 @@ const _: () = {
     assert!(offset_of!(PacketInfoV6, index) == offset_of!(libc::in6_pktinfo, ipi6_ifindex));
 };
 
-/// The level, type and data of the packet-info record for `info`.
+/// Pushes the packet-info record for `info` at `start` and returns the
+/// aligned offset after it.
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
-fn packet_info_record(info: SendPacketInfo) -> (libc::c_int, libc::c_int, [u8; 20], u32) {
-    let mut data = [0; 20];
+fn push_packet_info(
+    control: &mut SendControl,
+    start: usize,
+    info: SendPacketInfo,
+) -> Result<usize, Errno> {
     let index = info.interface.map_or(0, NonZeroU32::get);
     match info.source {
-        IpAddr::V4(source) => {
-            let kind = core::cfg_select! {
-                bsd_dstaddr => {{
-                    data[..4].copy_from_slice(&source.octets());
-                    libc::IP_SENDSRCADDR
-                }}
-                _ => {{
-                    let record =
-                        PacketInfoV4 { index, local: source.octets(), destination: [0; 4] };
-                    if let Some(head) = data.first_chunk_mut::<{ size_of::<PacketInfoV4>() }>() {
-                        *head = bytemuck::must_cast(record);
-                    }
-                    libc::IP_PKTINFO
-                }}
-            };
-            (libc::IPPROTO_IP, kind, data, IPV4_LEN)
-        }
+        IpAddr::V4(source) => core::cfg_select! {
+            bsd_dstaddr => {
+                control.push(start, libc::IPPROTO_IP, libc::IP_SENDSRCADDR, &source.octets())
+            }
+            _ => {{
+                let record = PacketInfoV4 { index, local: source.octets(), destination: [0; 4] };
+                control.push(start, libc::IPPROTO_IP, libc::IP_PKTINFO, bytemuck::bytes_of(&record))
+            }}
+        },
         IpAddr::V6(source) => {
             let record = PacketInfoV6 { address: source.octets(), index };
-            data = bytemuck::must_cast(record);
-            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, data, IPV6_LEN)
+            control.push(start, libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, bytemuck::bytes_of(&record))
         }
     }
 }
@@ -284,9 +279,7 @@ impl SendControl {
             !cfg!(bsd_dstaddr) || !info.source.is_ipv4() || !info.source.is_unspecified()
         });
         if let Some(info) = info {
-            let (level, kind, data, data_len) = packet_info_record(info);
-            let data = data.get(..crate::num::usize_from(data_len)).ok_or(Errno::INVAL)?;
-            len = control.push(len, level, kind, data)?;
+            len = push_packet_info(&mut control, len, info)?;
         }
         if len == 0 {
             return Ok(None);
@@ -520,8 +513,10 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
     bytes.get(offset..)?.first_chunk().copied()
 }
 
+/// The declared length of the record at the start of `bytes`.
+#[cfg(any(kani, all(test, target_os = "linux")))]
 fn record_size(bytes: &[u8]) -> Option<usize> {
-    Header::read(bytes).as_ref().map(Header::len)
+    Header::read(bytes).map(|header| header.len())
 }
 
 fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPacketInfo>, ()> {
@@ -532,14 +527,15 @@ fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPac
                 (IpAddr::from(record), 0)
             }}
             _ => {{
-                let record = crate::abi::exact::<PacketInfoV4>(bytes).ok_or(())?;
+                let record: PacketInfoV4 = bytemuck::must_cast(<[u8; 12]>::try_from(bytes).map_err(|_| ())?);
                 #[cfg(target_os = "linux")]
                 i32::try_from(record.index).map_err(|_| ())?;
                 (IpAddr::from(record.destination), record.index)
             }}
         },
         (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-            let record = crate::abi::exact::<PacketInfoV6>(bytes).ok_or(())?;
+            let record: PacketInfoV6 =
+                bytemuck::must_cast(<[u8; 20]>::try_from(bytes).map_err(|_| ())?);
             (IpAddr::from(record.address), record.index)
         }
         _ => return Ok(None),
@@ -548,9 +544,9 @@ fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPac
 }
 
 fn record(bytes: &[u8]) -> Option<(usize, Record)> {
-    let Header { level, kind, .. } = Header::read(bytes)?;
-    let len = record_size(bytes)?;
-    let (data, next) = crate::sys::control::extent(bytes, HEADER, len, CONTROL_ALIGN)?;
+    let header = Header::read(bytes)?;
+    let (level, kind) = (header.level, header.kind);
+    let (data, next) = crate::sys::control::extent(bytes, HEADER, header.len(), CONTROL_ALIGN)?;
     #[cfg(target_os = "linux")]
     if (level, kind) == (libc::SOL_UDP, libc::UDP_GRO) {
         return Some((next, crate::sys::control::segment(data)?));
