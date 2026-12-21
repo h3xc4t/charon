@@ -156,3 +156,173 @@ fn forward(
         Some(())
     }
 }
+
+use crate::quic::{Carrier, Frame, PACKET_LIMIT};
+
+#[test]
+fn carrier_over_pipes() {
+    use std::io::{Read, Write};
+    let (mut reader, mut writer) = std::io::pipe().expect("pipe");
+    carrier_exchange(|_, packet, buffer| {
+        let frame = Frame::new(packet).expect("frame");
+        writer.write_all(frame.as_bytes()).expect("pipe write");
+        let mut wire = [0; PACKET_LIMIT + 2];
+        let wire = wire.get_mut(..frame.as_bytes().len()).expect("size");
+        reader.read_exact(wire).expect("pipe read");
+        let (payload, rest) = Frame::decode(wire).expect("valid").expect("complete");
+        assert_eq!(rest, &[]);
+        buffer.get_mut(..payload.len()).expect("space").copy_from_slice(payload);
+        payload.len()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn carrier_over_unix_datagrams() {
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+    carrier_exchange(|forward, packet, buffer| {
+        let (tx, rx) = if forward { (&a, &b) } else { (&b, &a) };
+        assert_eq!(tx.send(packet).expect("send"), packet.len());
+        rx.recv(buffer).expect("receive")
+    });
+}
+
+#[test]
+fn carrier_frame_boundaries() {
+    assert!(Frame::new(&[]).is_err());
+    assert!(Frame::new(&[0; PACKET_LIMIT + 1]).is_err());
+    assert!(Frame::decode(&[0, 0]).is_err());
+    assert!(Frame::decode(&[255, 255]).is_err());
+    for bytes in [&[][..], &[0], &[0, 2, 1]] {
+        assert!(Frame::decode(bytes).expect("partial").is_none());
+    }
+    assert_eq!(Frame::decode(&[0, 1, 7, 0, 1, 8]).expect("two"), Some((&[7][..], &[0, 1, 8][..])));
+}
+
+fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(CA)).expect("fixture CA");
+    let alpn = || vec![b"charon-carrier".to_vec()];
+    let client_cfg = client_config_with_roots(alpn(), roots).expect("client TLS");
+    let server_cfg = server_config(
+        alpn(),
+        vec![CertificateDer::from(LEAF)],
+        PrivatePkcs8KeyDer::from(KEY).into(),
+    )
+    .expect("server TLS");
+    let mut client = Carrier::new("server", None, NonZeroUsize::MIN, AddressValidation::Handshake)
+        .expect("client");
+    let mut server =
+        Carrier::new("client", Some(server_cfg), NonZeroUsize::MIN, AddressValidation::Retry)
+            .expect("server");
+    let mut now = Instant::now();
+    let id =
+        client.connect(now, client_cfg, TransportConfig::default(), "localhost").expect("connect");
+    assert!(server.receive(now, &[0; PACKET_LIMIT + 1]).is_err());
+    assert!(client.poll(now).expect("initial").is_some());
+    client.advance(); // Lose the first Initial and force retransmission.
+    now = client.deadline().expect("PTO");
+    assert!(server.receive_from(now, &"stranger", &[1]).is_err());
+    let mut stream_received = false;
+    let mut datagram_received = false;
+    let mut queued = false;
+    for step in 0..500 {
+        assert!(step < 499, "carrier exchange timed out");
+        if !queued
+            && let Some(conn) = client.connection(id)
+            && !conn.is_handshaking()
+        {
+            conn.datagrams().send(bytes::Bytes::from_static(b"carrier"), false).expect("send");
+            let stream = conn.streams().open(quinn_proto::Dir::Uni).expect("open");
+            let mut writer = conn.send_stream(stream);
+            assert_eq!(writer.write(b"stream").expect("write"), 6);
+            writer.finish().expect("finish");
+            queued = true;
+        }
+        let server_id = server.connections().next();
+        if let Some(conn) = server_id.and_then(|key| server.connection(key)) {
+            if let Some(data) = conn.datagrams().recv() {
+                assert_eq!(data.as_ref(), b"carrier");
+                datagram_received = true;
+            }
+            if let Some(stream) = conn.streams().accept(quinn_proto::Dir::Uni) {
+                let mut reader = conn.recv_stream(stream);
+                let mut chunks = reader.read(true).expect("read");
+                let chunk = chunks.next(64).expect("data").expect("chunk");
+                assert_eq!(chunk.bytes.as_ref(), b"stream");
+                let _finished = chunks.finalize();
+                stream_received = true;
+            }
+        }
+        if stream_received && datagram_received {
+            assert!(server.connection(id).is_none());
+            return;
+        }
+        relay(now, &mut client, &mut server, true, &mut send);
+        relay(now, &mut server, &mut client, false, &mut send);
+        now = now.checked_add(core::time::Duration::from_millis(1)).expect("clock");
+    }
+}
+
+fn relay(
+    now: Instant,
+    src: &mut Carrier<&str>,
+    dst: &mut Carrier<&str>,
+    forward: bool,
+    send: &mut impl FnMut(bool, &[u8], &mut [u8]) -> usize,
+) {
+    let Some(packet) = src.poll(now).expect("poll") else { return };
+    let mut buffer = [0; PACKET_LIMIT + 1];
+    let size = send(forward, packet, &mut buffer);
+    let received = buffer.get(..size).expect("size");
+    assert_eq!(src.poll(now).expect("pending"), Some(received));
+    let source = if forward { "client" } else { "server" };
+    dst.receive_from(now, &source, received).expect("deliver");
+    src.advance();
+}
+
+#[cfg(unix)]
+#[test]
+fn carrier_over_named_unix_datagrams() {
+    use std::os::unix::net::SocketAddr;
+    let scratch = crate::engine::unix_tests::Scratch::new("quic");
+    let addr = |name| SocketAddr::from_pathname(scratch.path.join(name)).expect("path");
+    named_exchange(&addr("a"), &addr("b"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carrier_over_abstract_unix_datagrams() {
+    use std::os::{linux::net::SocketAddrExt as _, unix::net::SocketAddr};
+    let addr = |suffix| {
+        SocketAddr::from_abstract_name(format!("charon-{}\0{suffix}", std::process::id()))
+            .expect("abstract")
+    };
+    named_exchange(&addr("a"), &addr("b"));
+}
+
+#[cfg(unix)]
+fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::SocketAddr) {
+    use crate::net::UnixAddress;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    fn key(source: &SocketAddr) -> UnixAddress {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt as _;
+            if let Some(bytes) = source.as_abstract_name() {
+                return UnixAddress::abstract_name(bytes).expect("abstract peer");
+            }
+        }
+        UnixAddress::path(source.as_pathname().expect("named peer")).expect("path peer")
+    }
+    let left = UnixDatagram::bind_addr(a).expect("bind client");
+    let right = UnixDatagram::bind_addr(b).expect("bind server");
+    carrier_exchange(|forward, packet, buffer| {
+        let (tx, rx, src, dst) =
+            if forward { (&left, &right, a, b) } else { (&right, &left, b, a) };
+        assert_eq!(tx.send_to_addr(packet, dst).expect("send"), packet.len());
+        let (len, source) = rx.recv_from(buffer).expect("receive");
+        assert_eq!(key(&source), key(src));
+        len
+    });
+}

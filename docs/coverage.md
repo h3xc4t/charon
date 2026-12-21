@@ -79,8 +79,8 @@ event filters, record decoding, control lookup and Ethernet II attachment. `AF_A
 for native availability, individual implementation boundaries and privilege constraints.
 
 The optional [QUIC adapter](quic.md) shares AES-GCM, HKDF-SHA256 and
-HMAC-SHA256 endpoint primitives through `crypto`. TLS provider, negotiated
-QUIC suites and per-descriptor native kTLS support remain independent.
+HMAC-SHA256 endpoint primitives through `crypto`. The rustls AWS-LC provider supplies TLS and QUIC packet keys.
+Per-descriptor TCP kTLS capability is independent.
 
 ## Compatibility backends
 

@@ -12,7 +12,7 @@ use quinn_proto::{
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 fn provider() -> CryptoProvider {
-    os_provider()
+    tls_provider()
 }
 
 /// P-256 fixture chain (CA and `localhost` leaf, valid until 2126) made
@@ -36,7 +36,7 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     server.alpn_protocols = vec![b"fixture".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA_DER)).expect("root");
-    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
         .with_root_certificates(roots)
@@ -257,7 +257,7 @@ fn connected(connection: &mut Connection) -> bool {
 }
 
 #[test]
-fn handshake_completes_through_the_os_provider() {
+fn handshake_completes_through_the_tls_provider() {
     let mut fixture = Fixture::new(false, false);
     let elapsed = fixture.connect();
     assert!(
@@ -307,6 +307,37 @@ fn reordered_packets_preserve_datagram_boundaries() {
     assert_eq!(datagrams.recv().as_deref(), Some(b"second datagram".as_slice()));
     assert_eq!(datagrams.recv().as_deref(), Some(b"first".as_slice()));
     assert_eq!(datagrams.recv(), None);
+}
+
+#[test]
+fn key_update_accepts_reordering_then_retires_the_old_phase() {
+    let mut fixture = Fixture::new(false, false);
+    fixture.connect();
+    fixture.client_to_server();
+    fixture.server_to_client();
+
+    let late = fixture.client_datagram(b"late");
+    let expired = fixture.client_datagram(b"expired");
+    fixture.client_connection.force_key_update();
+    let current = fixture.client_datagram(b"current");
+    fixture.deliver_to_server(current);
+    fixture.deliver_to_server(late);
+    let (_, server) = fixture.server_connection.as_mut().expect("server");
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"current".as_slice()));
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"late".as_slice()));
+    server.datagrams().send(b"reply".as_slice().into(), false).expect("reply");
+    fixture.server_to_client();
+    assert_eq!(fixture.client_connection.datagrams().recv().as_deref(), Some(b"reply".as_slice()));
+
+    // Beyond three probe timeouts on this in-memory path, within the idle timeout.
+    fixture.now += Duration::from_secs(5);
+    fixture.server_connection.as_mut().expect("server").1.handle_timeout(fixture.now);
+    fixture.deliver_to_server(expired);
+    let fresh = fixture.client_datagram(b"fresh");
+    fixture.deliver_to_server(fresh);
+    let (_, server) = fixture.server_connection.as_mut().expect("server");
+    assert_eq!(server.datagrams().recv().as_deref(), Some(b"fresh".as_slice()));
+    assert_eq!(server.datagrams().recv(), None);
 }
 
 #[test]
@@ -492,4 +523,38 @@ fn initial_protection_matches_rfc_9001() {
                  2158407dd074ee")
         );
     }
+}
+
+/// RFC 9001 Appendix A.5. Independent payload and header-protection keys.
+#[test]
+fn chacha_packet_and_repeated_masks_match_rfc_9001() {
+    use rustls::crypto::cipher::{AeadKey as TlsKey, Iv};
+    let suite = Suites::find(&tls_provider(), CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        .expect("ChaCha20");
+    let algorithm = suite.quic.expect("QUIC keys");
+    let key = |s| TlsKey::from(<[u8; 32]>::try_from(hex(s)).expect("key"));
+    let packet = PacketKey(algorithm.packet_key(
+        key("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"),
+        Iv::from(<[u8; 12]>::try_from(hex("e0459b3474bdd0e44a41c144")).expect("iv")),
+    ));
+    let hp = algorithm.header_protection_key(key(
+        "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4",
+    ));
+    let header = hex("4200bff4");
+    let mut payload = [1];
+    let tag = packet.0.encrypt_in_place(654_360_564, &header, &mut payload).expect("seal");
+    let mut sealed = BytesMut::from(payload.as_slice());
+    sealed.extend_from_slice(tag.as_ref());
+    assert_eq!(sealed.as_ref(), hex("655e5cd55c41f69080575d7999c25a5bfb"));
+    for _ in 0..2 {
+        let mut protected = header.clone();
+        let (first, pn) = protected.split_first_mut().expect("header");
+        hp.encrypt_in_place(sealed.get(1..).expect("sample"), first, pn).expect("mask");
+        assert_eq!(protected, hex("4cfe4189"));
+    }
+    let mut bad = sealed.clone();
+    assert!(crypto::PacketKey::decrypt(&packet, 654_360_565, &header, &mut bad).is_err());
+    assert!(bad.iter().all(|byte| *byte == 0));
+    crypto::PacketKey::decrypt(&packet, 654_360_564, &header, &mut sealed).expect("open");
+    assert_eq!(sealed.as_ref(), &[1]);
 }

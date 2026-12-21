@@ -2988,8 +2988,8 @@ fn granule_change<S: KernelSource>(
 /// `submit_graph` counted the free slots before taking them, and
 /// `Engine::scope` caps the table at what a cookie's slot field holds; a
 /// slot missing is a broken invariant of this crate.
-#[expect(clippy::panic, reason = "broken internal invariant: free slots were counted first")]
 #[cold]
+#[expect(clippy::panic, reason = "broken internal invariant: free slots were counted first")]
 fn slot_vanished() -> ! {
     panic!("a graph node found no free slot")
 }
@@ -3022,21 +3022,21 @@ fn bind_pair_operands<'env, S: KernelSource>(
 }
 
 /// A parcel commit follows preflight and cannot lose a descriptor or slot.
+#[cold]
 #[expect(
     clippy::panic,
     reason = "parcel commit follows exclusive registration and capacity checks"
 )]
-#[cold]
 fn parcel_commit_lost() -> ! {
     panic!("a validated parcel lost its registration")
 }
 
 /// Parcel construction checks every engine-local operand before detaching.
+#[cold]
 #[expect(
     clippy::panic,
     reason = "a validated parcel must have a binding for every registered operand"
 )]
-#[cold]
 fn branded_parcel() -> ! {
     panic!("an operation parcel has an unbound operand")
 }
@@ -3067,8 +3067,8 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
 }
 
 /// A linear graph keeps one standalone operand and ticket per input.
-#[expect(clippy::panic, reason = "chain construction prechecks shape and operand count")]
 #[cold]
+#[expect(clippy::panic, reason = "chain construction prechecks shape and operand count")]
 fn chain_shape_lost() -> ! {
     panic!("a validated linear graph lost an operation or ticket")
 }

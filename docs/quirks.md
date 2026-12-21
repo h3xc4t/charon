@@ -810,6 +810,10 @@ a lock differs by system.
 | Redox | Refused (`Unsupported`) | Refused (`Unsupported`) | — | — |
 | Windows | `LockFileEx` on bytes `0..u64::MAX` | `LockFileEx` | Handle | Mandatory for other handles' reads and writes |
 
+Windows Server 2025 can report a nonzero IOCP byte count when a pending
+`LockFileEx` completes. Charon ignores that field for locks, including on
+cancellation. See `locks_conflict_wait_and_cancel_on_the_port`.
+
 Redox relibc currently returns success from `flock` without acquiring a
 lock, so the engine refuses both lock and unlock requests. Its vectored
 I/O also reads destination memory before transferring. Charon declines

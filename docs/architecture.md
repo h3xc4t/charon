@@ -64,7 +64,8 @@ uncertainty. A sequential source may lose bytes already consumed when its sink
 fails. A seekable source can retry at the same offset.
 
 Readiness and timers can withdraw pending waits without effect. IOCP uses
-`CancelIoEx` and the completion packet's byte count. io_uring cancellation
+`CancelIoEx` and the completion packet's byte count for transfers. File locks
+and pipe connections always report zero bytes. io_uring cancellation
 races the real result. An interrupted operation with uncertain effects keeps
 that uncertainty. A linked timeout terminates when its deadline or bounded
 operation ends. A zero-copy send holds its buffer through the release
@@ -190,10 +191,11 @@ is an explicit caller-side setup step before registration.
 The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
-on the engine thread and uses UDP message operations and an engine timer.
+over registered UDP messages and an engine timer, or over a fixed peer
+with caller-driven packet I/O and deadlines through `quic::Carrier`.
 Retry integrity, stateless reset and address-validation tokens reuse the
-shared crypto implementation. TLS and QUIC packet keys use the selected
-rustls provider.
+shared crypto implementation. TLS and packet protection use rustls with AWS-LC on each supported target.
+TCP kTLS remains a separate per-direction socket capability.
 
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the

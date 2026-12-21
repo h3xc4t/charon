@@ -1,4 +1,4 @@
-//! QUIC version 1 over the engine's registered UDP sockets.
+//! QUIC version 1 over registered UDP sockets or a caller-driven fixed peer.
 //!
 //! The application runs the endpoint on the engine thread and forwards
 //! completions to it. Stream operations use the re-exported protocol types.
@@ -10,11 +10,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod crypto;
 mod endpoint;
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-pub(crate) mod provider;
 
 pub use crypto::HandshakeData;
-pub use endpoint::{AddressValidation, ConnectionId, Endpoint, SendMode};
+pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
@@ -23,7 +21,7 @@ pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportCo
 /// # Errors
 /// Returns an error if the trust store or QUIC TLS configuration is unavailable.
 pub fn client_config(alpn: Vec<Vec<u8>>) -> Result<ClientConfig, rustls::Error> {
-    let provider = Arc::new(crypto::os_provider());
+    let provider = Arc::new(crypto::tls_provider());
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -41,7 +39,7 @@ pub fn client_config_with_roots(
     alpn: Vec<Vec<u8>>,
     roots: rustls::RootCertStore,
 ) -> Result<ClientConfig, rustls::Error> {
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::os_provider()))
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::tls_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -68,7 +66,7 @@ pub fn server_config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, rustls::Error> {
-    let provider = Arc::new(crypto::os_provider());
+    let provider = Arc::new(crypto::tls_provider());
     let mut secret = zeroize::Zeroizing::new([0; 32]);
     provider.secure_random.fill(&mut *secret).map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
     let tokens = crypto::TokenKey::new(&provider, &secret).map_err(|err| {
@@ -82,4 +80,59 @@ pub fn server_config(
     crypto::ServerConfig::new(Arc::new(tls))
         .map(|config| ServerConfig::new(Arc::new(config), Arc::new(tokens)))
         .ok_or_else(|| rustls::Error::General("QUIC server encryption unavailable".into()))
+}
+
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/unit/portable/quic/provider.rs"]
+mod provider_tests;
+/// One packet and the unconsumed channel bytes.
+pub type DecodedFrame<'a> = (&'a [u8], &'a [u8]);
+
+/// A length-prefixed QUIC packet for ordered byte channels such as pipes.
+/// Keep the frame and a write offset until all bytes have been accepted.
+/// A partial write followed by permanent failure requires closing the path.
+#[derive(Debug)]
+pub struct Frame {
+    bytes: [u8; PACKET_LIMIT + 2],
+    len: usize,
+}
+
+impl Frame {
+    /// Copy an outbound packet, including its two-byte network-order length.
+    ///
+    /// # Errors
+    /// Rejects empty packets and packets above the carrier limit.
+    pub fn new(packet: &[u8]) -> Result<Self, crate::error::Error> {
+        let invalid = || crate::error::Error::new(crate::error::ErrorKind::InvalidInput);
+        let len = u16::try_from(packet.len()).map_err(|_| invalid())?;
+        if len == 0 || packet.len() > PACKET_LIMIT {
+            return Err(invalid());
+        }
+        let mut bytes = [0; PACKET_LIMIT + 2];
+        let (header, payload) = bytes.split_at_mut(2);
+        header.copy_from_slice(&len.to_be_bytes());
+        payload.get_mut(..packet.len()).ok_or_else(invalid)?.copy_from_slice(packet);
+        Ok(Self { bytes, len: packet.len().checked_add(2).ok_or_else(invalid)? })
+    }
+
+    /// The complete wire frame.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.bytes.split_at(self.len).0
+    }
+
+    /// Parse one packet and return the remaining stream bytes.
+    /// On incomplete input retain all bytes and append the next read.
+    /// EOF with buffered bytes means the channel truncated a packet.
+    ///
+    /// # Errors
+    /// Close the path on an invalid length. Resynchronization is ambiguous.
+    pub fn decode(input: &[u8]) -> Result<Option<DecodedFrame<'_>>, crate::error::Error> {
+        let [a, b, body @ ..] = input else { return Ok(None) };
+        let len = usize::from(u16::from_be_bytes([*a, *b]));
+        if !(1..=PACKET_LIMIT).contains(&len) {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+        }
+        Ok(body.split_at_checked(len))
+    }
 }

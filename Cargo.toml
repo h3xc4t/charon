@@ -74,11 +74,8 @@ checksum = ["dep:crc32fast", "dep:crc32c", "dep:adler2", "dep:twox-hash"]
 # Local task executors. The runtime-neutral readiness contract is always available.
 tokio = ["dep:tokio"]
 async-io = ["dep:async-io"]
-# QUIC adapter, shared Charon crypto and TLS provider: system OpenSSL on Linux and
-# FreeBSD, CNG on Windows, and a CryptoKit shim, Security.framework (RSA)
-# and CommonCrypto (one AES block) on macOS, which needs `xcrun swiftc` and a deployment
-# target of 10.15 or later (docs/quic.md).
-quic = ["crypto", "dep:rustls-platform-verifier", "dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography", "dep:security-framework-sys", "dep:core-foundation-sys", "dep:pkcs8", "dep:sec1"]
+# Shared endpoint primitives and one TLS 1.3 provider across supported targets.
+quic = ["crypto", "dep:rustls-platform-verifier", "dep:quinn-proto", "dep:rustls", "dep:bytes"]
 
 # docs.rs builds one page per target with a driver.
 [package.metadata.docs.rs]
@@ -130,7 +127,7 @@ lz4_flex = { version = "0.14.2", default-features = false, features = ["frame", 
 ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize", "getrandom"], optional = true }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8"], optional = true }
-# PKCS#8 and SEC1 private key codecs shared by `crypto` and the macOS `quic` provider.
+# PKCS#8 and SEC1 private key codecs for `crypto`.
 pkcs8 = { version = "0.11.0", default-features = false, optional = true }
 # Atomics whose backend the user picks through this crate's features
 # (native, `std`, `critical-section`; guide §10); `core` fixes it. No
@@ -300,26 +297,14 @@ strip = "none"
 # QUIC state machine without I/O; no default features, so no ring, no
 # rustls-ring glue and no runtime (`quic`, AGENTS.md §12).
 quinn-proto = { version = "0.11.19", default-features = false, optional = true }
-# TLS 1.3 handshake for QUIC; no default features: every primitive comes
-# from the OS provider below.
-rustls = { version = "0.23.48", default-features = false, features = ["std"], optional = true }
+# AWS-LC supplies rustls packet/header keys, TLS signatures and hybrid key exchange.
+# No TLS 1.2 or process-global provider installation.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 # `BytesMut` in quinn-proto's crypto trait signatures; already a dependency
 # of quinn-proto.
 bytes = { version = "1", default-features = false, optional = true }
-# Verify QUIC peers with the system trust store and the selected OS provider.
+# Verify QUIC peers with the system trust store and the selected TLS provider.
 rustls-platform-verifier = { version = "0.7.1", default-features = false, optional = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-# rustls CryptoProvider over the system OpenSSL, with QUIC keys for all
-# TLS 1.3 suites; not vendored, no TLS 1.2.
-rustls-openssl = { version = "0.4.2", default-features = false, optional = true }
-
-# The macOS QUIC provider (`quic`): Security.framework key, signature and
-# random APIs, and the CoreFoundation types they take (PKCS#8/SEC1 live at
-# top-level so `crypto` shares them). No default features (AGENTS.md §12).
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework-sys = { version = "2.17.0", default-features = false, optional = true }
-core-foundation-sys = { version = "0.8.7", default-features = false, optional = true }
 
 [target."cfg(windows)".dependencies]
 # `Win32_System_LibraryLoader`: the IoRing driver resolves its entry points

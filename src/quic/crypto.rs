@@ -1,9 +1,7 @@
 //! `quinn_proto::crypto` over `rustls::quic`.
 //!
-//! quinn-proto ships this glue only with `ring` or `aws-lc-rs`. Here every
-//! primitive comes from the rustls `CryptoProvider` that the caller's TLS
-//! configuration carries (system OpenSSL through `rustls-openssl` on Linux
-//! and FreeBSD). Endpoint Retry integrity, stateless reset and address
+//! The configured rustls provider supplies TLS and QUIC packet keys.
+//! Endpoint Retry integrity, stateless reset and address
 //! validation use shared Charon crypto. Only QUIC version 1 (RFC 9000) is accepted.
 
 use alloc::boxed::Box;
@@ -54,14 +52,9 @@ fn crypto_step_failed(step: &str) -> ! {
     panic!("QUIC {step} failed after its inputs were validated")
 }
 
-/// The operating system's crypto library as a rustls provider: the system
-/// OpenSSL through `rustls-openssl` on Linux and FreeBSD, Charon's own
-/// assembly over the OS primitives elsewhere.
-pub(crate) fn os_provider() -> CryptoProvider {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    return rustls_openssl::default_provider();
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    return super::provider::provider();
+/// A per-configuration TLS provider. Keep process-wide rustls defaults untouched.
+pub(crate) fn tls_provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn accept_version(version: u32) -> Result<Version, UnsupportedVersion> {
@@ -202,7 +195,10 @@ impl crypto::PacketKey for PacketKey {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain = self.0.decrypt_in_place(packet, header, payload).map_err(|_| CryptoError)?;
+        let Ok(plain) = self.0.decrypt_in_place(packet, header, payload) else {
+            zeroize::Zeroize::zeroize(&mut payload[..]);
+            return Err(CryptoError);
+        };
         let len = plain.len();
         payload.truncate(len);
         Ok(())
