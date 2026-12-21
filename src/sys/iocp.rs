@@ -256,13 +256,13 @@ struct Waiter {
 }
 
 /// Writes the record of `info` to `out` and returns its length.
-fn write_record(out: RawBuf, info: SignalInfo) -> u32 {
+const fn write_record(out: RawBuf, info: SignalInfo) -> u32 {
     // SAFETY: `out` is a `SignalBuf`'s record, allocated for one
     // `console::Record` (`SignalInfo`) and so aligned for it, which the
     // engine keeps alive and nothing else touches while the wait is in
     // flight.
     unsafe { out.ptr.cast::<console::Record>().write(info) };
-    u32::try_from(console::RECORD_LEN).unwrap_or(0)
+    const { crate::num::const_u32(console::RECORD_LEN) }
 }
 
 /// A name lookup's record, one per slot: everything `GetAddrInfoExW` and
@@ -687,7 +687,7 @@ impl<'env> Driver<'env> {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
         let mut basic = FILE_BASIC_INFO::default();
-        let basic_len = u32::try_from(size_of::<FILE_BASIC_INFO>()).unwrap_or(0);
+        let basic_len = crate::num::size_u32::<FILE_BASIC_INFO>();
         // SAFETY: `handle` is borrowed live and `basic` is writable for `basic_len` bytes.
         let got_info = unsafe {
             GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut basic).cast(), basic_len)

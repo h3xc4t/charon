@@ -1206,7 +1206,7 @@ pub(super) fn skips_port_on_success(handle: HANDLE) -> Option<bool> {
 
     let mut status = IO_STATUS_BLOCK::default();
     let mut info = FILE_IO_COMPLETION_NOTIFICATION_INFORMATION::default();
-    let len = u32::try_from(size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()).unwrap_or(0);
+    let len = crate::num::size_u32::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>();
     // SAFETY: both out-parameters are writable for the size the query expects.
     let result = unsafe {
         NtQueryInformationFile(
@@ -1589,7 +1589,7 @@ fn new_socket_with_flags(
         (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
         (SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm), SocketType::Stream) => {
-            (AF_BTH, i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0))
+            (AF_BTH, const { crate::num::const_i32(BTHPROTO_RFCOMM) })
         }
         _ => return None,
     };
@@ -1648,7 +1648,7 @@ pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::Soc
     }
     if info.iAddressFamily == i32::from(AF_BTH)
         && info.iSocketType == SOCK_STREAM
-        && info.iProtocol == i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
+        && info.iProtocol == const { crate::num::const_i32(BTHPROTO_RFCOMM) }
     {
         return Some(crate::op::SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm));
     }
@@ -2186,7 +2186,7 @@ pub(crate) fn update_context(
 pub(crate) fn is_bound(handle: BorrowedHandle<'_>) -> bool {
     use windows_sys::Win32::Networking::WinSock::{SOCKADDR_STORAGE, getsockname};
     let mut raw = SOCKADDR_STORAGE::default();
-    let mut len = i32::try_from(size_of::<SOCKADDR_STORAGE>()).unwrap_or(0);
+    let mut len = crate::num::size_i32::<SOCKADDR_STORAGE>();
     // SAFETY: the handle is valid for the duration of the borrow; `raw`
     // and `len` are writable, and `len` is `raw`'s size.
     let result =
@@ -2296,7 +2296,7 @@ pub(crate) fn socket_name(
         let protocol = socket_protocol(handle)?;
         if protocol.iAddressFamily != i32::from(family)
             || protocol.iSocketType != windows_sys::Win32::Networking::WinSock::SOCK_STREAM
-            || protocol.iProtocol != i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
+            || protocol.iProtocol != const { crate::num::const_i32(BTHPROTO_RFCOMM) }
         {
             return Err(unsupported());
         }
@@ -2601,7 +2601,7 @@ pub(crate) fn create_pipe(
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     let sa = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        nLength: crate::num::size_u32::<SECURITY_ATTRIBUTES>(),
         lpSecurityDescriptor: ptr::null_mut(),
         bInheritHandle: i32::from(setup.inherit),
     };

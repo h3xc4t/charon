@@ -171,7 +171,7 @@ struct Waiter {
 
 /// Writes `info` to `out` and returns its length, or 0 for a signal the
 /// process does not name (which the engine reports as no record).
-fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
+const fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
     let Some(info) = info else {
         return 0;
     };
@@ -180,7 +180,7 @@ fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
     // engine keeps alive and nothing else touches while the wait is in
     // flight.
     unsafe { out.ptr.cast::<signal::Record>().write(info) };
-    u32::try_from(signal::RECORD_LEN).unwrap_or(0)
+    const { crate::num::const_u32(signal::RECORD_LEN) }
 }
 
 // `VnodeEvents` uses the `NOTE_*` bits of `sys/event.h` as they are.

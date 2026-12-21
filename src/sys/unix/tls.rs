@@ -189,10 +189,13 @@ const _: () = {
 
 impl TxControl {
     /// Builds a typed `TLS_SET_RECORD_TYPE` ancillary record for `content_type`.
-    pub(crate) fn new(content_type: TlsContentType) -> Self {
+    pub(crate) const fn new(content_type: TlsContentType) -> Self {
         // SAFETY: cmsghdr contains only integer fields, including ABI padding.
         let mut header: libc::cmsghdr = unsafe { core::mem::zeroed() };
-        header.cmsg_len = u16::try_from(TX_CMSG_LEN).unwrap_or_default().into();
+        header.cmsg_len = core::cfg_select! {
+            target_os = "linux" => crate::num::usize_from(TX_CMSG_LEN),
+            _ => TX_CMSG_LEN,
+        };
         header.cmsg_level = abi::CMSG_LEVEL;
         header.cmsg_type = abi::CMSG_SET_TYPE;
         let mut data = [0_u8; TX_BYTES.saturating_sub(HEADER)];
@@ -419,7 +422,7 @@ pub(crate) fn enable_ktls(
             info.salt.copy_from_slice(iv.get(..4).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.iv.copy_from_slice(iv.get(4..12).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_128`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -449,7 +452,7 @@ pub(crate) fn enable_ktls(
             info.salt.copy_from_slice(iv.get(..4).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.iv.copy_from_slice(iv.get(4..12).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_256`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -476,7 +479,7 @@ pub(crate) fn enable_ktls(
                 rec_seq,
             };
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_chacha20_poly1305`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -545,7 +548,7 @@ pub(crate) fn enable_ktls(
         tls_vminor: abi::TLS_MINOR_VER_THREE,
         rec_seq: key.initial_seq().to_be_bytes(),
     };
-    let len = u32::try_from(size_of_val(&enable)).unwrap_or(0);
+    let len = crate::num::size_u32_of(&enable);
     // SAFETY: `enable` matches FreeBSD's `struct tls_enable`, and its key/IV
     // pointers remain valid for the duration of `setsockopt`.
     let rc = unsafe {
@@ -673,7 +676,7 @@ pub(crate) mod ring {
     }
 
     impl Slot {
-        pub(crate) fn new() -> Self {
+        pub(crate) const fn new() -> Self {
             Self {
                 // SAFETY: only raw pointers and integer fields.
                 header: UnsafeCell::new(unsafe { core::mem::zeroed() }),

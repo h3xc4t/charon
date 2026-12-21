@@ -6,6 +6,8 @@ Charon targets edition 2024 and Rust 1.100. The crate’s [contributor instructi
 
 Enforce each invariant at the highest applicable level: types, const evaluation, lint, proof, unit test, debug assertion, runtime error. Check external input once at its boundary and return a validated type. Document why any weaker check is necessary.
 
+Prefer the form that fails to compile over the one that fails at run time: `From` over `TryFrom`, `must_cast` over `cast`, a const assertion over a runtime check. Once a type or const assertion proves a bound, use the infallible form; never mask it with `unwrap_or(0)`, `unwrap_or_default()` or an ignored `if let`, which would hide a broken invariant as a silent wrong value.
+
 ## 2. Project baseline
 
 ### 2.1 Cargo.toml
@@ -34,7 +36,7 @@ Assert static layout, bounds and table consistency beside their definitions. Con
 
 ## 5. Failures
 
-Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation; `core::mem::DropGuard` can roll back a multi-step change that fails partway. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error.
+Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation; `core::mem::DropGuard` can roll back a multi-step change that fails partway. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error. Library code avoids `unwrap`, `expect`, `panic!`, `unreachable!` and runtime `assert!`; restructure so the type or a const assertion carries the invariant, or return the error.
 
 ## 6. Control flow
 
@@ -47,6 +49,10 @@ Use checked operations for external sizes and offsets, wrapping operations for m
 ## 8. Allocation and ownership
 
 Separate `core`, allocation and host interfaces where possible. Charon uses `std` for system resources and scoped threads. Give each allocation a size bound, owner and lifetime. Prefer fixed-capacity storage for constant bounds and preallocate runtime-bounded storage at setup. Make capacity exhaustion explicit and recoverable.
+
+Allocate fallibly even where Clippy's ban list does not reach: `to_vec`, `to_owned`, `to_string`, `format!`, `collect` and `Vec::new` with `push` allocate infallibly. Use fixed-size storage, `crate::fallible` or `try_reserve_exact`.
+
+Borrow instead of copying when the borrow costs no more. A copy wins when the borrow would add a runtime check, an allocation, or a lifetime that spreads through callers, and the value is at most 32 bytes and copied once. Do not copy only to change a type; reinterpret it under the conversion ranking in [wire formats](#11-wire-formats).
 
 Use generation-tagged indices for reusable slots. Keep metadata outside the storage it describes. Arena reset invalidates every allocation together. Keep kernel-visible storage alive through terminal completion, including unwind and cancellation.
 

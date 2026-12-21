@@ -10,7 +10,7 @@ A checked item means its eligible sites have been migrated or ruled out with evi
 - [ ] Audit `uring.rs`, `iocp.rs`, `ioring.rs`, `rio.rs`, `pbuf.rs`, `redox_event.rs`, signals, lookup, resolve and sparse VM. Check who owns each byte while a view exists.
 - [ ] Audit buffers, CPU operations, options, crypto, QUIC records and remaining tests. Check new code added since the inventory. Document exclusions in the PR.
 - [ ] Sweep `src` for what Clippy cannot see: stale `#[expect]`/`#[allow]` of `indexing_slicing`, `arithmetic_side_effects`, `as_conversions` and `disallowed_*`; silent fallbacks (`unwrap_or(0)`, `unwrap_or_default()`) on values a const assert already bounds; allocation outside the ban list (`to_vec`, `to_owned`, `to_string`, `format!`, `collect`, `Vec::new` with `push`); `unwrap`, `expect`, `panic!`, `unreachable!` and runtime `assert!`; copies that a borrow could replace without a hidden cost. Apply the enforcement ladder and the conversion ranking in the [Rust guidelines](../rust-guidelines.md).
-- [ ] Record the conversion ranking, the copy rule and the sweep classes in `AGENTS.md` and the Rust guidelines.
+- [x] Record the conversion ranking, the copy rule and the sweep classes in `AGENTS.md` and the Rust guidelines.
 - [ ] Run applicable native, Miri, Kani and cross-target gates. Record evidence in #152. Remove this plan when shipped.
 
 Search symbols and references first. For syntax coverage search `src` and `tests` for

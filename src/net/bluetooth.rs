@@ -363,14 +363,14 @@ mod unix {
                     };
                     #[cfg(target_os = "freebsd")]
                     let raw = SockAddrRfcomm {
-                        len: u8::try_from(size_of::<SockAddrRfcomm>()).unwrap_or(0),
+                        len: crate::num::size_u8::<SockAddrRfcomm>(),
                         family,
                         address: device.to_native(),
                         channel: channel.map_or(0, core::num::NonZeroU8::get),
                     };
                     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
                     let raw = SockAddrRfcomm {
-                        len: u8::try_from(size_of::<SockAddrRfcomm>()).unwrap_or(0),
+                        len: crate::num::size_u8::<SockAddrRfcomm>(),
                         family,
                         address: device.to_native(),
                         psm: 0,
@@ -378,7 +378,7 @@ mod unix {
                         zero: [0; 5],
                     };
                     let bytes = bytemuck::bytes_of(&raw);
-                    f(bytes.as_ptr().cast(), u32::try_from(bytes.len()).unwrap_or(0))
+                    f(bytes.as_ptr().cast(), crate::num::size_u32::<SockAddrRfcomm>())
                 }
                 BluetoothAddress::L2cap { device, psm, cid } => {
                     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
@@ -394,7 +394,7 @@ mod unix {
                     };
                     #[cfg(target_os = "freebsd")]
                     let raw = SockAddrL2cap {
-                        len: u8::try_from(size_of::<SockAddrL2cap>()).unwrap_or(0),
+                        len: crate::num::size_u8::<SockAddrL2cap>(),
                         family,
                         psm: psm.map_or(0, core::num::NonZeroU16::get).to_le(),
                         address: device.to_native(),
@@ -404,7 +404,7 @@ mod unix {
                     };
                     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
                     let raw = SockAddrL2cap {
-                        len: u8::try_from(size_of::<SockAddrL2cap>()).unwrap_or(0),
+                        len: crate::num::size_u8::<SockAddrL2cap>(),
                         family,
                         address: device.to_native(),
                         psm: psm.map_or(0, core::num::NonZeroU16::get),
@@ -412,7 +412,7 @@ mod unix {
                         zero: [0; 5],
                     };
                     let bytes = bytemuck::bytes_of(&raw);
-                    f(bytes.as_ptr().cast(), u32::try_from(bytes.len()).unwrap_or(0))
+                    f(bytes.as_ptr().cast(), crate::num::size_u32::<SockAddrL2cap>())
                 }
             }
         }
