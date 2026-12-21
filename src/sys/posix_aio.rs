@@ -661,9 +661,11 @@ const fn kevent_change(ident: usize, filter: i16, flags: u16, note: u32) -> libc
 #[cfg(any(target_os = "netbsd", target_vendor = "apple"))]
 fn submit_changes(kq: BorrowedFd<'_>, changes: &[libc::kevent]) -> Result<(), Error> {
     #[cfg(target_os = "netbsd")]
-    let count = libc::size_t::try_from(changes.len()).unwrap_or(0);
+    let count =
+        libc::size_t::try_from(changes.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     #[cfg(target_vendor = "apple")]
-    let count = libc::c_int::try_from(changes.len()).unwrap_or(0);
+    let count =
+        libc::c_int::try_from(changes.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     // SAFETY: `changes` holds `count` initialised records; no event buffer
     // is passed, so the kernel writes nothing.
     let rc = unsafe {

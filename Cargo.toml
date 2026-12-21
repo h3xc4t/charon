@@ -59,6 +59,7 @@ crypto = [
     "dep:p384",
     "dep:x25519-dalek",
     "dep:rsa",
+    "dep:getrandom",
     "dep:hpke",
     "dep:ml-kem",
     "dep:subtle",
@@ -137,6 +138,10 @@ portable-atomic = { version = "1.15.0", default-features = false }
 # default): `std` has no pool that splits one job across threads. Every
 # engine shares rayon's global pool.
 rayon = { version = "1.12.0", default-features = false, optional = true }
+# The system RNG for RSA-PSS salts, so signing borrows the stored key instead
+# of cloning it into an `rsa::pss::SigningKey` (already in the tree through
+# rsa and crypto-bigint).
+getrandom = { version = "0.4.4", default-features = false, features = ["sys_rng"], optional = true }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"], optional = true }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"], optional = true }
 sec1 = { version = "0.8.1", default-features = false, features = ["der"], optional = true }
