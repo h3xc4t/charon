@@ -193,6 +193,8 @@ and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 over registered UDP messages and an engine timer, or over a fixed peer
 with caller-driven packet I/O and deadlines through `quic::Carrier`.
+`quic::Records` carries QUIC over links with smaller frames through
+versioned `quic::Segment`s and a bounded per-peer `quic::Reassembler`.
 Retry integrity, stateless reset and address-validation tokens reuse the
 shared crypto implementation. TLS and packet protection use rustls with AWS-LC on each supported target.
 TCP kTLS remains a separate per-direction socket capability.

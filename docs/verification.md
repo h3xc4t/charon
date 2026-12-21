@@ -283,6 +283,16 @@ range has the segment size, except a shorter, nonempty last one. A single
 datagram is exactly one range, including an empty one. Its negative
 control drops the clamp to the segment size.
 
+`segment_round_trips_every_accepted_fragment`,
+`segment_decode_accepts_only_canonical_in_range_segments` and
+`replay_window_rejects_marked_ids_forever` cover `quic::records` with the
+`quic` feature. For every ID, offset, record length and payloads up to
+4 bytes, an accepted segment decodes to its fields, and a decoded segment
+fits its record and re-encodes to the same bytes. For every reachable
+replay window, a marked ID and every ID rejected before stay rejected.
+The negative controls ignore one reserved byte, encode the record length
+as the offset and omit the highest ID from the shifted window.
+
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.
 `windows_handle_frame_bounds_and_unique_ownership` proves that each

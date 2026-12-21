@@ -10,10 +10,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod crypto;
 mod endpoint;
+mod records;
 
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
+pub use records::{
+    DecodedSegment, REASSEMBLER_RECORD_LIMIT, Reassembled, Reassembler, Records,
+    SEGMENT_HEADER_LEN, SEGMENT_PAYLOAD_LIMIT, Segment,
+};
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
 #[must_use = "the configuration is required to connect"]
@@ -85,6 +90,7 @@ pub fn server_config(
 #[cfg(all(test, not(miri)))]
 #[path = "../tests/unit/portable/quic/provider.rs"]
 mod provider_tests;
+
 /// One packet and the unconsumed channel bytes.
 pub type DecodedFrame<'a> = (&'a [u8], &'a [u8]);
 
