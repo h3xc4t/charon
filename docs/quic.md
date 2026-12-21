@@ -50,6 +50,41 @@ fewer than 1200 bytes use [segmented records](#segmented-records). A byte
 stream with arbitrary byte loss needs resynchronization outside the
 ordered pipe codec.
 
+### Local sockets and pipes
+
+Wrap a fixed-peer `Carrier` in `Local::new` before connecting or with an
+Initial pending. Both ends choose the same wire format. A connected socket
+or a pair of one-way pipes supplies both directions. The peer key includes
+an incarnation, since a pathname, process ID or pipe instance can be reused.
+Keep abstract names as bytes, including embedded zeros. Validate the actual
+source before accepting addressed datagrams.
+
+| `LocalMode` | Channels | Input |
+|---|---|---|
+| `Record` | Unix datagrams, sequenced packets, Windows message-mode pipes | One packet per message. Pass `LocalRead::End` for the final or only chunk. Pass `More` for each successful prefix reported with `ERROR_MORE_DATA`. |
+| `Exclusive` | Unix streams, paired anonymous pipes or FIFOs, Windows byte pipes | Use `LocalRead::Bytes`. One writer owns each direction through all short writes of a frame. |
+| `Atomic(limit)` | Byte channels guaranteeing indivisible writes of at least 1202 bytes | Same framing. Submit the whole frame in one write. Construction returns the carrier intact if the guarantee is too small. |
+
+Unix socket pairs need no names. Windows AF_UNIX supports streams only.
+Use a plain receive without ancillary storage on Unix so unexpected
+`SCM_RIGHTS` cannot install descriptors. Receive records into at least
+1201 bytes or check truncation metadata. Pass `Truncated` for discarded
+tails, then drain any remaining pipe message before reading the next one.
+
+- Call `receive_from` with the peer key. It consumes at most one packet.
+  Resubmit any stream suffix. `Busy` consumes nothing. Poll output then
+  retry. The adapter holds at most one incoming frame, including a complete
+  packet waiting for a carrier reply to leave.
+- Call `poll` after input, application activity and timer expiry. Copy the
+  returned bytes into owned storage. Submit one write at a time. Call
+  `written` once with the terminal byte count, including known progress on
+  cancellation. Zero preserves the suffix. A short atomic or record write
+  breaks the path. Close on unknown progress or invalid stream framing.
+- At EOF, `eof` distinguishes a clean boundary, a held packet and a
+  truncated frame. For graceful shutdown drive `close_all`, timers and
+  output through `take_drained`. Cancel and reap outstanding reads and
+  writes before dropping or replacing the path.
+
 ### Segmented records
 
 `quic::Records` wraps a fresh `Carrier` for a link with a fixed frame

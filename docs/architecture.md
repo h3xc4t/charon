@@ -193,6 +193,9 @@ and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 over registered UDP messages and an engine timer, or over a fixed peer
 with caller-driven packet I/O and deadlines through `quic::Carrier`.
+[`quic::Local`](quic.md#local-sockets-and-pipes) binds that peer to a
+record or framed byte channel. It retains one input packet and the current
+write suffix. The caller owns descriptors, cancellation and I/O buffers.
 `quic::Records` carries QUIC over links with smaller frames through
 versioned `quic::Segment`s and a bounded per-peer `quic::Reassembler`.
 Retry integrity, stateless reset and address-validation tokens reuse the

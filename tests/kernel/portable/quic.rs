@@ -157,22 +157,33 @@ fn forward(
     }
 }
 
-use crate::quic::{Carrier, Frame, PACKET_LIMIT};
+use crate::quic::{Carrier, Frame, Local, LocalMode, LocalRead, PACKET_LIMIT};
 
 #[test]
 fn carrier_over_pipes() {
-    use std::io::{Read, Write};
-    let (mut reader, mut writer) = std::io::pipe().expect("pipe");
-    carrier_exchange(|_, packet, buffer| {
-        let frame = Frame::new(packet).expect("frame");
-        writer.write_all(frame.as_bytes()).expect("pipe write");
-        let mut wire = [0; PACKET_LIMIT + 2];
-        let wire = wire.get_mut(..frame.as_bytes().len()).expect("size");
-        reader.read_exact(wire).expect("pipe read");
-        let (payload, rest) = Frame::decode(wire).expect("valid").expect("complete");
-        assert_eq!(rest, &[]);
-        buffer.get_mut(..payload.len()).expect("space").copy_from_slice(payload);
-        payload.len()
+    let (a, b) = std::io::pipe().expect("first pipe");
+    let (c, d) = std::io::pipe().expect("return pipe");
+    byte_exchange(b, a, d, c);
+}
+
+pub(crate) fn byte_exchange(
+    mut send: impl std::io::Write,
+    mut receive: impl std::io::Read,
+    mut reply: impl std::io::Write,
+    mut read_reply: impl std::io::Read,
+) {
+    carrier_exchange(LocalMode::Exclusive, |forward, packet, buffer| {
+        let n = packet.len().min(173);
+        let wire = packet.split_at(n).0;
+        let output = buffer.split_at_mut(n).0;
+        if forward {
+            send.write_all(wire).expect("write");
+            receive.read_exact(output).expect("read");
+        } else {
+            reply.write_all(wire).expect("reply");
+            read_reply.read_exact(output).expect("read reply");
+        }
+        n
     });
 }
 
@@ -180,7 +191,7 @@ fn carrier_over_pipes() {
 #[test]
 fn carrier_over_unix_datagrams() {
     let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
-    carrier_exchange(|forward, packet, buffer| {
+    carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
         let (tx, rx) = if forward { (&a, &b) } else { (&b, &a) };
         assert_eq!(tx.send(packet).expect("send"), packet.len());
         rx.recv(buffer).expect("receive")
@@ -213,7 +224,10 @@ fn carrier_configs() -> (crate::quic::ClientConfig, crate::quic::ServerConfig) {
     (client_cfg, server_cfg)
 }
 
-fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
+pub(crate) fn carrier_exchange(
+    mode: LocalMode,
+    mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize,
+) {
     let (client_cfg, server_cfg) = carrier_configs();
     let mut client = Carrier::new("server", None, NonZeroUsize::MIN, AddressValidation::Handshake)
         .expect("client");
@@ -228,6 +242,9 @@ fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
     client.advance(); // Lose the first Initial and force retransmission.
     now = client.deadline().expect("PTO");
     assert!(server.receive_from(now, &"stranger", &[1]).is_err());
+    let mut client = Local::new(client, mode).expect("client mode");
+    let mut server = Local::new(server, mode).expect("server mode");
+    let boundary = if mode == LocalMode::Record { LocalRead::End } else { LocalRead::Bytes };
     let mut stream_received = false;
     let mut datagram_received = false;
     let mut queued = false;
@@ -263,27 +280,34 @@ fn carrier_exchange(mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
             assert!(server.connection(id).is_none());
             return;
         }
-        relay(now, &mut client, &mut server, true, &mut send);
-        relay(now, &mut server, &mut client, false, &mut send);
+        relay(now, &mut client, &mut server, true, boundary, &mut send);
+        relay(now, &mut server, &mut client, false, boundary, &mut send);
         now = now.checked_add(core::time::Duration::from_millis(1)).expect("clock");
     }
 }
 
 fn relay(
     now: Instant,
-    src: &mut Carrier<&str>,
-    dst: &mut Carrier<&str>,
+    src: &mut Local<&str>,
+    dst: &mut Local<&str>,
     forward: bool,
+    boundary: LocalRead,
     send: &mut impl FnMut(bool, &[u8], &mut [u8]) -> usize,
 ) {
-    let Some(packet) = src.poll(now).expect("poll") else { return };
-    let mut buffer = [0; PACKET_LIMIT + 1];
-    let size = send(forward, packet, &mut buffer);
-    let received = buffer.get(..size).expect("size");
-    assert_eq!(src.poll(now).expect("pending"), Some(received));
     let source = if forward { "client" } else { "server" };
-    dst.receive_from(now, &source, received).expect("deliver");
-    src.advance();
+    let Some(packet) = src.poll(now).expect("poll") else { return };
+    let mut remaining = packet.len();
+    let mut buffer = [0; PACKET_LIMIT + 2];
+    while remaining != 0 {
+        let packet = src.poll(now).expect("pending").expect("retained");
+        let size = send(forward, packet, &mut buffer);
+        assert!(size > 0);
+        let received = buffer.get(..size).expect("size");
+        assert_eq!(packet.get(..size), Some(received));
+        src.written(size).expect("write progress");
+        assert_eq!(dst.receive_from(now, &source, received, boundary).expect("deliver"), size);
+        remaining = remaining.checked_sub(size).expect("progress");
+    }
 }
 
 /// Segmented records over 64-byte Unix datagrams: every QUIC packet
@@ -430,7 +454,7 @@ fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::So
     }
     let left = UnixDatagram::bind_addr(a).expect("bind client");
     let right = UnixDatagram::bind_addr(b).expect("bind server");
-    carrier_exchange(|forward, packet, buffer| {
+    carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
         let (tx, rx, src, dst) =
             if forward { (&left, &right, a, b) } else { (&right, &left, b, a) };
         assert_eq!(tx.send_to_addr(packet, dst).expect("send"), packet.len());
@@ -438,4 +462,123 @@ fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::So
         assert_eq!(key(&source), key(src));
         len
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn carrier_over_unix_streams() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let exchange = |(a, b): (UnixStream, UnixStream)| byte_exchange(&a, &b, &b, &a);
+    exchange(UnixStream::pair().expect("socket pair"));
+    let scratch = crate::engine::unix_tests::Scratch::new("quic-stream");
+    let path = scratch.path.join("peer");
+    let listener = UnixListener::bind(&path).expect("listen");
+    let a = UnixStream::connect(&path).expect("connect");
+    exchange((a, listener.accept().expect("accept").0));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn carrier_over_unix_seqpacket() {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    let (a, b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)
+        .expect("sequenced pair");
+    carrier_exchange(LocalMode::Record, |forward, packet, buffer| {
+        let (tx, rx) = if forward { (&a, &b) } else { (&b, &a) };
+        assert_eq!(rustix::io::write(tx, packet).expect("send"), packet.len());
+        rustix::io::read(rx, buffer).expect("receive")
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn carrier_over_fifos() {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let scratch = crate::engine::unix_tests::Scratch::new("quic-fifos");
+    let pair = |name| {
+        let path = scratch.path.join(name);
+        assert!(
+            std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo").success()
+        );
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .expect("reader");
+        let writer = File::options().write(true).open(&path).expect("writer");
+        (writer, reader)
+    };
+    let (a, b) = pair("forward");
+    let (c, d) = pair("reverse");
+    byte_exchange(a, b, c, d);
+}
+
+fn local_peer(mode: LocalMode) -> Local<u32> {
+    let peer =
+        Carrier::new(1, None, NonZeroUsize::MIN, AddressValidation::Handshake).expect("peer");
+    Local::new(peer, mode).expect("mode")
+}
+
+#[test]
+fn local_boundaries_and_replacement() {
+    use crate::error::ErrorKind;
+    let now = Instant::now();
+    let mut stream = local_peer(LocalMode::Exclusive);
+    assert_eq!(stream.receive_from(now, &1, &[0], LocalRead::Bytes), Ok(1));
+    assert_eq!(stream.eof().expect_err("mid-header").kind(), ErrorKind::BrokenPipe);
+    assert!(stream.receive_from(now, &2, &[1, 3], LocalRead::Bytes).is_err());
+    assert_eq!(stream.receive_from(now, &1, &[2, 3], LocalRead::Bytes), Ok(2));
+    assert!(stream.eof().is_err());
+    let tail = [4, 0, 1, 5];
+    assert_eq!(stream.receive_from(now, &1, &tail, LocalRead::Bytes), Ok(1));
+    assert_eq!(stream.receive_from(now, &1, &tail[1..], LocalRead::Bytes), Ok(3));
+    assert_eq!(stream.eof(), Ok(()));
+    assert!(stream.receive_from(now, &1, &[0, 0], LocalRead::Bytes).is_err());
+
+    let mut records = local_peer(LocalMode::Record);
+    assert_eq!(records.receive_from(now, &1, &[1], LocalRead::More), Ok(1));
+    assert!(records.receive_from(now, &2, &[2], LocalRead::End).is_err());
+    assert!(records.eof().is_err());
+    assert!(records.receive_from(now, &1, &[], LocalRead::Truncated).is_err());
+    assert_eq!(records.eof(), Ok(()));
+    assert!(records.receive_from(now, &1, &[0; PACKET_LIMIT + 1], LocalRead::End).is_err());
+    assert!(records.receive_from(now, &1, &[0; PACKET_LIMIT], LocalRead::More).is_err());
+    assert_eq!(records.receive_from(now, &1, &[1], LocalRead::More), Ok(1));
+    assert_eq!(records.receive_from(now, &1, &[2], LocalRead::End), Ok(1));
+    assert_eq!(records.eof(), Ok(()));
+}
+
+#[test]
+fn local_atomic_admission_and_concurrent_cancellation() {
+    use crate::error::ErrorKind;
+    let now = Instant::now();
+    let peer =
+        Carrier::new(1, None, NonZeroUsize::MIN, AddressValidation::Handshake).expect("peer");
+    let peer = Local::new(peer, LocalMode::Atomic(PACKET_LIMIT + 1)).expect_err("too small");
+    let mut link = Local::new(peer, LocalMode::Atomic(PACKET_LIMIT + 2)).expect("retry");
+    let (config, _) = carrier_configs();
+    let _id = link.connect(now, config, TransportConfig::default(), "localhost").expect("client");
+    let wire = link.poll(now).expect("poll").expect("initial").to_vec();
+    assert_eq!(wire.len(), PACKET_LIMIT + 2);
+    assert!(link.written(usize::MAX).is_err());
+    assert_eq!(link.receive_from(now, &1, &[0, 1, 1], LocalRead::Bytes), Ok(3));
+    assert_eq!(
+        link.receive_from(now, &1, &[0, 1, 2], LocalRead::Bytes).expect_err("held").kind(),
+        ErrorKind::Busy
+    );
+    link.written(0).expect("canceled without effect");
+    assert_eq!(link.poll(now).expect("retry"), Some(wire.as_slice()));
+    assert_eq!(link.eof().expect_err("held").kind(), ErrorKind::Busy);
+    link.written(wire.len()).expect("complete");
+    let _next = link.poll(now).expect("drain");
+    assert_eq!(link.eof(), Ok(()));
+    for mode in [LocalMode::Record, LocalMode::Atomic(PACKET_LIMIT + 2)] {
+        let mut link = local_peer(mode);
+        let (config, _) = carrier_configs();
+        let _id =
+            link.connect(now, config, TransportConfig::default(), "localhost").expect("client");
+        assert!(link.poll(now).expect("poll").is_some());
+        assert_eq!(link.written(1).expect_err("short").kind(), ErrorKind::BrokenPipe);
+    }
 }
