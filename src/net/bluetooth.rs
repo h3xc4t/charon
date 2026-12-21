@@ -248,21 +248,25 @@ impl BluetoothDeviceAddress {
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-#[expect(unsafe_code, reason = "implements SocketAddrArg and decodes Bluetooth sockaddr layouts")]
+#[expect(unsafe_code, reason = "implements SocketAddrArg for Bluetooth sockaddr layouts")]
 mod unix {
     use super::{BluetoothAddress, BluetoothProtocol, Error, ErrorKind};
     use core::mem::size_of;
+    use zerocopy::FromBytes;
 
     #[cfg(target_os = "linux")]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrRfcomm {
         family: libc::sa_family_t,
         address: [u8; 6],
         channel: u8,
+        pad: u8,
     }
 
     #[cfg(target_os = "freebsd")]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrRfcomm {
         len: u8,
         family: u8,
@@ -272,6 +276,7 @@ mod unix {
 
     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrRfcomm {
         len: u8,
         family: libc::sa_family_t,
@@ -283,16 +288,19 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrL2cap {
         family: libc::sa_family_t,
         psm: u16,
         address: [u8; 6],
         cid: u16,
         address_type: u8,
+        pad: u8,
     }
 
     #[cfg(target_os = "freebsd")]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrL2cap {
         len: u8,
         family: u8,
@@ -300,10 +308,12 @@ mod unix {
         address: [u8; 6],
         cid: u16,
         address_type: u8,
+        pad: u8,
     }
 
     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
     #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit, FromBytes)]
     struct SockAddrL2cap {
         len: u8,
         family: libc::sa_family_t,
@@ -348,6 +358,7 @@ mod unix {
                         family,
                         address: device.to_native(),
                         channel: channel.map_or(0, core::num::NonZeroU8::get),
+                        pad: 0,
                     };
                     #[cfg(target_os = "freebsd")]
                     let raw = SockAddrRfcomm {
@@ -365,8 +376,8 @@ mod unix {
                         channel: channel.map_or(0, core::num::NonZeroU8::get),
                         zero: [0; 5],
                     };
-                    let ptr: *const SockAddrRfcomm = &raw const raw;
-                    f(ptr.cast(), u32::try_from(size_of::<SockAddrRfcomm>()).unwrap_or(0))
+                    let bytes = bytemuck::bytes_of(&raw);
+                    f(bytes.as_ptr().cast(), u32::try_from(bytes.len()).unwrap_or(0))
                 }
                 BluetoothAddress::L2cap { device, psm, cid } => {
                     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
@@ -378,6 +389,7 @@ mod unix {
                         address: device.to_native(),
                         cid: cid.map_or(0, core::num::NonZeroU16::get).to_le(),
                         address_type: 0,
+                        pad: 0,
                     };
                     #[cfg(target_os = "freebsd")]
                     let raw = SockAddrL2cap {
@@ -387,6 +399,7 @@ mod unix {
                         address: device.to_native(),
                         cid: cid.map_or(0, core::num::NonZeroU16::get).to_le(),
                         address_type: 0,
+                        pad: 0,
                     };
                     #[cfg(any(target_os = "netbsd", target_os = "dragonfly"))]
                     let raw = SockAddrL2cap {
@@ -397,8 +410,8 @@ mod unix {
                         channel: 0,
                         zero: [0; 5],
                     };
-                    let ptr: *const SockAddrL2cap = &raw const raw;
-                    f(ptr.cast(), u32::try_from(size_of::<SockAddrL2cap>()).unwrap_or(0))
+                    let bytes = bytemuck::bytes_of(&raw);
+                    f(bytes.as_ptr().cast(), u32::try_from(bytes.len()).unwrap_or(0))
                 }
             }
         }
@@ -410,16 +423,12 @@ mod unix {
     ) -> Result<BluetoothAddress, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         match protocol {
-            BluetoothProtocol::Rfcomm if bytes.len() >= size_of::<SockAddrRfcomm>() => {
-                // SAFETY: the length check covers this complete sockaddr; unaligned reads match
-                // the byte-slice alignment guarantee.
-                let raw = unsafe { bytes.as_ptr().cast::<SockAddrRfcomm>().read_unaligned() };
+            BluetoothProtocol::Rfcomm => {
+                let (raw, _) = SockAddrRfcomm::read_from_prefix(bytes).map_err(|_| invalid())?;
                 BluetoothAddress::from_rfcomm_raw(raw.address, raw.channel)
             }
-            BluetoothProtocol::L2cap if bytes.len() >= size_of::<SockAddrL2cap>() => {
-                // SAFETY: the length check covers this complete sockaddr; unaligned reads match
-                // the byte-slice alignment guarantee.
-                let raw = unsafe { bytes.as_ptr().cast::<SockAddrL2cap>().read_unaligned() };
+            BluetoothProtocol::L2cap => {
+                let (raw, _) = SockAddrL2cap::read_from_prefix(bytes).map_err(|_| invalid())?;
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 {
                     BluetoothAddress::from_l2cap_raw(raw.address, raw.psm, raw.cid)
@@ -429,7 +438,6 @@ mod unix {
                     BluetoothAddress::from_l2cap_raw(raw.address, raw.psm, 0)
                 }
             }
-            BluetoothProtocol::Rfcomm | BluetoothProtocol::L2cap => Err(invalid()),
         }
     }
 

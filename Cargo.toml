@@ -361,3 +361,8 @@ libc = { version = "0.2.191", default-features = false }
 libc = { version = "0.2.191", default-features = false }
 # Raw scalar I/O passes addresses to the kernel without relibc byte references.
 redox_syscall = "0.10.0"
+
+# Bluetooth sockaddr derives reject implicit padding and decode unaligned prefixes safely.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+bytemuck = { version = "1.25.2", default-features = false, features = ["derive"] }
+zerocopy = { version = "0.8.66", default-features = false, features = ["derive"] }

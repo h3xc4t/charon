@@ -9,11 +9,26 @@ fn round_trip(address: &BluetoothAddress) -> BluetoothAddress {
         // SAFETY: the callback pointer remains valid for `len` bytes
         // until this callback returns.
         let bytes = unsafe { core::slice::from_raw_parts(raw.cast::<u8>(), len) };
-        decode(bytes, address.protocol()).expect("encoded Bluetooth sockaddr decodes")
+        check_prefixes(bytes, address)
     };
     // SAFETY: this implementation invokes the callback synchronously with a
     // pointer to its initialized sockaddr, valid for the reported length.
     unsafe { address.with_sockaddr(callback) }
+}
+
+fn check_prefixes(bytes: &[u8], address: &BluetoothAddress) -> BluetoothAddress {
+    let len = bytes.len();
+    let mut storage = [0u16; 9];
+    let offset = &mut bytemuck::cast_slice_mut::<_, u8>(&mut storage)[1..];
+    offset[..len].copy_from_slice(bytes);
+    for short in 0..len {
+        assert_eq!(
+            decode(&offset[..short], address.protocol()).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(decode(offset, address.protocol()).unwrap(), *address);
+    decode(&offset[..len], address.protocol()).expect("unaligned Bluetooth sockaddr decodes")
 }
 
 #[test]
