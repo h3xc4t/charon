@@ -104,7 +104,8 @@ in-flight operations on the socket. Inline also binds and listens on IP,
 Unix-domain, supported Bluetooth and Linux/Apple VM (`AF_VSOCK`) sockets;
 Windows supports RFCOMM only. A bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
-under P6. Linux packet and CAN binds also decline Inline under P6 and run
+under P6. [Netlink reply decoding](sockets.md) validates error codes before OS error conversion.
+Linux packet and CAN binds also decline Inline under P6 and run
 on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
 raw `CanAddress` share the socket bind/connect and name-decoding paths;
 `socket_parts` checks packet raw/cooked, CAN and Bluetooth protocol/type
@@ -181,7 +182,12 @@ configuration. `active_backends` and `supports` expose the result. The
 routes and their opt-in tiers.
 
 [Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
-and datagram resources. The lowered requests use ordinary engine routing
+and datagram resources. [System socket creation](sockets.md#remaining-system-socket-families)
+uses unfused requests outside Inline. Owned `SystemAddress` values travel
+with bind and connect requests through the pool or the Linux ring.
+Darwin controller connects bypass the readiness primary. NDRV attachment
+is an explicit caller-side setup step before registration.
+The lowered requests use ordinary engine routing
 and can be submitted directly or added as graph nodes. The optional
 [QUIC adapter](quic.md) runs its protocol state machine
 on the engine thread and uses UDP message operations and an engine timer.

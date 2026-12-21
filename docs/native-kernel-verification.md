@@ -54,20 +54,26 @@ summary checklist in the PR body to record sign-off.
   exposed the existing SocketCAN name failure on main. The fix branch passed
   native Clippy and 770 QUIC-feature library tests in each profile, including
   protocol-specific name length and raw/ISO-TP protocol probes.
-- [ ] Repeat #121 on x86_64 and a CAN interface for bound ISO-TP and J1939.
-
-- [ ] [#118](https://github.com/h3xc4t/charon/pull/118): run typed TIPC
-  and IEEE 802.15.4 on a supporting kernel, then verify the AF_ALG compatibility
-  policy and accepted operation socket lifetime if admitted. Initial Linux
-  arm64 probes returned `EAFNOSUPPORT` for TIPC/802.15.4 and passed AF_ALG
-  SHA-256. See [family catalogue](sockets.md#remaining-system-socket-families).
-
-- [ ] Run `cargo test --lib -- packet_can_kernel_tests` with and without
-  `CAP_NET_RAW`: verify raw and cooked `AF_PACKET` bind/name round-trips,
-  exact privilege refusal, and the `AF_CAN` raw-family probe/name decoding.
-  On a vcan fixture, record interface and protocol availability separately;
-  ISO-TP/J1939 and kernel-enabled CAN FD need the matching kernel modules and
-  FD option. No native packet/CAN run is recorded yet.
+- [x] #121 raw CAN and ISO-TP probes passed on Linux 7.3.9 x86_64 in
+  debug and release. A missing protocol can produce a supported refusal.
+- [x] Linux 6.8 ARM64 passed `bound_can_transport_names` on an isolated
+  `test118` vcan link with can-isotp and can-j1939. Separate native sockets
+  exchanged 1200-byte PDUs both ways on each protocol.
+- [ ] Verify physical CAN and FD bus traffic and link loss.
+- [x] #118 Linux 6.8 ARM64 passed TIPC RDM loopback and IEEE 802.15.4
+  creation after loading the protocol modules. A separate native TIPC
+  probe exchanged messages across two namespaces over veth.
+- [x] `simulated_radio_datagram` passed both ways with two mac802154_hwsim
+  nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
+  Run both isolated fixtures with
+  `cargo test --lib -- packet_can_kernel_tests --ignored`.
+- [ ] Verify radio traffic with physical peers (#133).
+- [x] Linux 6.8 ARM64 at `83f77d3` passed the six packet/CAN tests with
+  and without `CAP_NET_RAW` in debug and release. Raw and cooked names
+  on all interfaces contain just the 12-byte prefix.
+- [x] Linux 7.3.9 x86_64 passed pinned vectored transfers with both
+  fixed opcodes enabled, ring clamping and copying-send tests. See
+  [#42](https://github.com/h3xc4t/charon/pull/42) for setup flag measurements.
 - [ ] Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
   multi-node NUMA placement (including
   `numa_huge_pages_are_exact_or_out_of_memory` with huge pages free on
@@ -81,8 +87,9 @@ summary checklist in the PR body to record sign-off.
 - [x] Verify `vm::sparse::CpuMemory` on Linux ARM64 in debug and release:
   sparse file blocks, overlap, visibility, partial reads, failed flush or
   replacement, cancellation and retention of uncertain addresses at teardown.
-- [ ] Repeat `cargo test --lib sparse` in debug and release on a Linux
-  x86_64 workstation.
+- [x] Linux 7.3.9 x86_64 without `CONFIG_ANON_VMA_NAME` verified sparse
+  refusal in debug and release.
+- [ ] Repeat positive x86_64 sparse tests with anonymous VMA naming enabled.
 - [ ] Verify hardware sparse bindings on a GPU with native bind, flush and
   invalidate operations. Verify DMA visibility and ownership, cancellation
   after submission, partial changes and quiescent teardown before exposing
@@ -270,10 +277,11 @@ separately on a NIC that supports launch time.
   native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
   cancellation and teardown. Preserve UDP interoperability.
 
-- [ ] [#118](https://github.com/h3xc4t/charon/pull/118): verify kernel-event
-  filters, message boundaries and cancellation; an isolated kernel control
-  connection and release; privileged NDRV attach/detach. Initial Darwin
-  arm64 probes passed event filter and control lookup; NDRV returned `EPERM`.
+- [x] #118 Darwin arm64 passed event filtering, header validation,
+  cancellation, pending teardown, controller lookup and the attach or
+  permission-refusal fixture. Raw NDRV creation returned `EPERM`.
+- [ ] Verify controlled event delivery and privileged NDRV attach, traffic
+  and detach on an isolated interface.
 
 - [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
   Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and

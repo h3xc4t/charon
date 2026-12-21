@@ -2250,7 +2250,39 @@ pub(crate) const fn socket_parts(
     kind: SocketType,
 ) -> Result<(rustix::net::AddressFamily, rustix::net::SocketType, u32), Error> {
     use rustix::net::{AddressFamily, SocketType as Type};
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SocketType::Rdm) && !matches!(domain, SocketDomain::Tipc) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     let (family, protocol) = match domain {
+        #[cfg(target_os = "linux")]
+        SocketDomain::Tipc if !matches!(kind, SocketType::Raw) => (AddressFamily::TIPC, 0),
+        #[cfg(target_os = "linux")]
+        SocketDomain::Ieee802154 if matches!(kind, SocketType::Raw | SocketType::Datagram) => {
+            (AddressFamily::IEEE802154, 0)
+        }
+        #[cfg(target_os = "linux")]
+        SocketDomain::Tipc | SocketDomain::Ieee802154 => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelEvent if matches!(kind, SocketType::Raw) => {
+            const _: () = assert!(libc::SYSPROTO_EVENT == 1);
+            (AddressFamily::SYSTEM, 1)
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelControl
+            if matches!(kind, SocketType::Stream | SocketType::Datagram) =>
+        {
+            const _: () = assert!(libc::SYSPROTO_CONTROL == 2);
+            (AddressFamily::SYSTEM, 2)
+        }
+        #[cfg(target_os = "macos")]
+        SocketDomain::Ndrv if matches!(kind, SocketType::Raw) => (AddressFamily::NDRV, 0),
+        #[cfg(target_os = "macos")]
+        SocketDomain::KernelEvent | SocketDomain::KernelControl | SocketDomain::Ndrv => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         SocketDomain::Ipv4 => (AddressFamily::INET, 0),
         SocketDomain::Ipv6 => (AddressFamily::INET6, 0),
         SocketDomain::Unix => (AddressFamily::UNIX, 0),
@@ -2313,6 +2345,8 @@ pub(crate) const fn socket_parts(
         SocketType::Datagram => Type::DGRAM,
         SocketType::SeqPacket => Type::SEQPACKET,
         SocketType::Raw => Type::RAW,
+        #[cfg(target_os = "linux")]
+        SocketType::Rdm => Type::RDM,
     };
     Ok((family, kind, protocol))
 }
@@ -4361,14 +4395,20 @@ fn decode_name_with_can_protocol(
             Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.nl_pid, raw.nl_groups)))
         }
         #[cfg(target_os = "linux")]
-        libc::AF_PACKET if bytes.len() >= size_of::<libc::sockaddr_ll>() => {
-            // SAFETY: `bytes` holds a whole `sockaddr_ll`; read unaligned,
-            // as a slice promises no alignment.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_ll>().read_unaligned() };
+        libc::AF_PACKET => {
+            // Linux returns only the prefix and sll_halen bytes, including
+            // just the prefix for an all-interface packet socket.
+            const _: () = assert!(offset_of!(libc::sockaddr_ll, sll_addr) == 12);
+            let [_, _, p0, p1, a, b, c, d, _, _, _, len, tail @ ..] = bytes else {
+                return Err(unsupported());
+            };
+            if usize::from(*len) > tail.len() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
             crate::net::PacketAddress::from_sockaddr(
-                raw.sll_ifindex,
-                raw.sll_protocol,
-                raw.sll_halen,
+                i32::from_ne_bytes([*a, *b, *c, *d]),
+                u16::from_ne_bytes([*p0, *p1]),
+                *len,
             )
             .map(SocketName::Packet)
         }
@@ -4404,10 +4444,90 @@ mod bluetooth_unit_tests;
 #[path = "../../tests/unit/unix/sys/unix_packet_can.rs"]
 mod packet_can_unit_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(miri)))]
 #[path = "../../tests/kernel/linux/sys/unix/packet_can.rs"]
 mod packet_can_kernel_tests;
 
-#[cfg(all(test, target_os = "netbsd"))]
+#[cfg(all(test, target_os = "netbsd", not(miri)))]
 #[path = "../../tests/kernel/netbsd/sys/unix/packet_can.rs"]
 mod packet_can_kernel_tests;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn event_filter(socket: BorrowedFd<'_>, filter: [u32; 3]) -> Result<[u32; 3], Error> {
+    use rustix::ioctl::{Getter, Setter, ioctl, opcode};
+    // sys/kern_event.h: kev_request is three consecutive uint32_t fields.
+    const SET: rustix::ioctl::Opcode = opcode::write::<[u32; 3]>(b'e', 2);
+    const GET: rustix::ioctl::Opcode = opcode::read::<[u32; 3]>(b'e', 3);
+    // SAFETY: SIOCSKEVFILT reads exactly one initialized kev_request.
+    let set = unsafe { Setter::<SET, _>::new(filter) };
+    // SAFETY: the setter owns the entire request for the synchronous ioctl.
+    unsafe { ioctl(socket, set) }?;
+    // SAFETY: SIOCGKEVFILT writes the complete integer triple on success.
+    let get = unsafe { Getter::<GET, [u32; 3]>::new() };
+    // SAFETY: the getter supplies writable storage for the duration of the call.
+    Ok(unsafe { ioctl(socket, get) }?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn control_id(socket: BorrowedFd<'_>, info: &mut libc::ctl_info) -> Result<u32, Error> {
+    use rustix::ioctl::{Updater, ioctl};
+    // SAFETY: CTLIOCGINFO updates a named ctl_info in place.
+    let query = unsafe { Updater::<{ libc::CTLIOCGINFO }, _>::new(info) };
+    // SAFETY: the initialized structure is exclusively borrowed until ioctl returns.
+    unsafe { ioctl(socket, query) }?;
+    Ok(info.ctl_id)
+}
+
+#[cfg(all(test, target_os = "macos", not(miri)))]
+#[path = "../../tests/kernel/macos/sys/unix/system.rs"]
+mod system_tests;
+
+/// Darwin net/ndrv.h uses a pointer to a synchronous array of demux descriptors.
+#[cfg(target_os = "macos")]
+pub(crate) fn attach_ndrv(
+    address: crate::net::SystemAddress,
+    family: core::num::NonZeroU32,
+    ether_type: u16,
+) -> Result<std::os::fd::OwnedFd, Error> {
+    use std::os::fd::AsRawFd as _;
+    #[repr(C)]
+    struct Demux {
+        kind: u16,
+        length: u16,
+        data: [u8; 28],
+    }
+    #[repr(C)]
+    struct Protocol {
+        version: u32,
+        family: u32,
+        count: u32,
+        #[cfg(target_pointer_width = "64")]
+        padding: u32,
+        list: *const Demux,
+    }
+    const _: () = assert!(size_of::<Demux>() == 32);
+    const _: () =
+        assert!(size_of::<Protocol>() == 3 * size_of::<usize>() || size_of::<Protocol>() == 16);
+    let fd = new_socket(SocketDomain::Ndrv, SocketType::Raw)?;
+    rustix::net::bind(&fd, &address)?;
+    let mut demux = Demux { kind: 4, length: 2, data: [0; 28] };
+    demux.data[..2].copy_from_slice(&ether_type.to_be_bytes());
+    let protocol = Protocol {
+        version: 1,
+        family: family.get(),
+        count: 1,
+        #[cfg(target_pointer_width = "64")]
+        padding: 0,
+        list: &raw const demux,
+    };
+    let len = libc::socklen_t::try_from(size_of::<Protocol>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: NDRV_SETDMXSPEC copies the protocol and its one initialized
+    // descriptor during this call. The private fd remains bound throughout.
+    let result =
+        unsafe { libc::setsockopt(fd.as_raw_fd(), 0, 4, (&raw const protocol).cast(), len) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(fd)
+}

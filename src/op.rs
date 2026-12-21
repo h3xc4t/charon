@@ -318,6 +318,21 @@ flat_enum! {
 /// The address family of a socket [`SyscallOp::Socket`] creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SocketDomain {
+    /// macOS kernel notifications. Raw, receive-only. Install an event filter before receiving.
+    #[cfg(target_os = "macos")]
+    KernelEvent,
+    /// macOS named kernel control. Stream or datagram according to the controller.
+    #[cfg(target_os = "macos")]
+    KernelControl,
+    /// macOS raw network driver socket. Attachment requires additional privileges.
+    #[cfg(target_os = "macos")]
+    Ndrv,
+    /// Linux cluster IPC. Supports stream, sequenced packet, datagram and reliable datagram.
+    #[cfg(target_os = "linux")]
+    Tipc,
+    /// Linux IEEE 802.15.4 MAC datagram or raw socket.
+    #[cfg(target_os = "linux")]
+    Ieee802154,
     /// IPv4 (`AF_INET`).
     Ipv4,
     /// IPv6 (`AF_INET6`).
@@ -606,6 +621,9 @@ pub enum SmbusBit {
 /// The communication style of a socket [`SyscallOp::Socket`] creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SocketType {
+    /// Reliable datagram (`SOCK_RDM`) for Linux TIPC.
+    #[cfg(target_os = "linux")]
+    Rdm,
     /// A reliable byte stream (`SOCK_STREAM`; TCP for the IP families).
     Stream,
     /// Datagrams (`SOCK_DGRAM`; UDP for the IP families, cooked `AF_PACKET`,

@@ -23,10 +23,22 @@ fn complete(
     memory.submit(first, count, op).expect("submit").complete()
 }
 
+#[expect(clippy::expect_used, reason = "a supported kernel must admit the test reservation")]
+fn fixture(count: u32) -> Option<CpuMemory> {
+    if !sys::os::names() || !sys::os::populates() {
+        assert!(matches!(
+            CpuMemory::new(order(), count),
+            Err(error) if error.kind() == ErrorKind::Unsupported && error.os_code() == 0
+        ));
+        return None;
+    }
+    Some(CpuMemory::new(order(), count).expect("reserve"))
+}
+
 #[test]
 fn sparse_native_holes_visibility_cancellation_and_rebind() {
     use CpuOperation::*;
-    let mut memory = CpuMemory::new(order(), 4).expect("reserve");
+    let Some(mut memory) = fixture(4) else { return };
     let len = 2 * order().bytes();
     let transferred = TerminalOutcome::Completed(u32::try_from(len).expect("len"));
     let first = vec![0x4a; len];
@@ -93,7 +105,7 @@ fn sparse_native_holes_visibility_cancellation_and_rebind() {
 #[test]
 fn sparse_failed_native_write_poison_is_local() {
     use CpuOperation::*;
-    let mut memory = CpuMemory::new(order(), 3).expect("reserve");
+    let Some(mut memory) = fixture(3) else { return };
     assert_eq!(complete(&mut memory, 0, TWO, Bind), TerminalOutcome::Completed(0));
     // Reopen the private file read-only to force an actual positional-write
     // failure without altering the mappings the reservation owns.
@@ -136,7 +148,7 @@ fn sparse_failed_native_write_poison_is_local() {
 #[test]
 #[expect(clippy::mem_forget, reason = "verify a deliberately leaked staging token")]
 fn sparse_forgotten_staging_holds_span() {
-    let mut memory = CpuMemory::new(order(), 3).expect("reserve");
+    let Some(mut memory) = fixture(3) else { return };
     core::mem::forget(memory.submit(1, TWO, CpuOperation::Bind).expect("stage"));
     assert_eq!(
         memory.submit(0, TWO, CpuOperation::Bind).expect_err("busy").kind(),
@@ -152,7 +164,7 @@ fn sparse_failed_native_flush_poison_is_local() {
     // to exercise the exact production flush syscall and terminal path.
     std::thread::scope(|scope| {
         std::thread::Builder::new().spawn_scoped(scope, || {
-            let mut memory = CpuMemory::new(order(), 2).expect("reserve");
+            let Some(mut memory) = fixture(2) else { return };
             assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::Bind), TerminalOutcome::Completed(0));
             let bytes = vec![2; 2 * order().bytes()];
             assert_eq!(complete(&mut memory, 0, TWO, CpuOperation::HostWriteAll(&bytes)), TerminalOutcome::Completed(u32::try_from(bytes.len()).expect("len")));
@@ -207,7 +219,7 @@ fn deny_native_call(syscall: libc::c_long, errno: libc::c_int) {
 fn sparse_failed_replacement_preserves_other_granules() {
     std::thread::scope(|scope| {
         std::thread::Builder::new().spawn_scoped(scope, || {
-            let mut memory = CpuMemory::new(order(), 3).expect("reserve");
+            let Some(mut memory) = fixture(3) else { return };
             // A fixed low address prevents other tests from reusing the
             // released parts of this reservation before we probe them.
             let base = NonNull::new(core::ptr::without_provenance_mut::<u8>((1 << 38) + (1 << 20))).expect("low address");
@@ -244,7 +256,7 @@ fn sparse_failed_replacement_preserves_other_granules() {
 #[test]
 fn sparse_partial_native_read_reports_count_and_poison() {
     use CpuOperation::*;
-    let mut memory = CpuMemory::new(order(), 2).expect("reserve");
+    let Some(mut memory) = fixture(2) else { return };
     let input = vec![3; 2 * order().bytes()];
     let mut output = vec![0; order().bytes()];
     assert_eq!(complete(&mut memory, 0, TWO, Bind), TerminalOutcome::Completed(0));

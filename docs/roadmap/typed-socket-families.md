@@ -19,7 +19,7 @@ the rejection of Windows Unix datagrams.
     native Linux and NetBSD runs remain in the
     [kernel checklist](../native-kernel-verification.md).
   - [x] Bluetooth: typed RFCOMM and L2CAP addresses, protocol/type validation, Unix sockaddr conversion for Linux, FreeBSD, NetBSD and DragonFly, and Windows RFCOMM. Windows L2CAP and Bluetooth datagram sockets are explicitly absent; IOCP probes `ConnectEx` and `AcceptEx` independently. Native adapter, permission, peer-loss and cancellation evidence remains in the [kernel checklist](../native-kernel-verification.md).
-  - [ ] Other system families (`AF_SYSTEM` and `AF_NDRV` on macOS, `AF_TIPC`, `AF_IEEE802154` and `AF_ALG` on Linux), each only when a caller needs it.
+  - [x] [System sockets](../sockets.md#remaining-system-socket-families) cover macOS events, controls and NDRV plus Linux TIPC and IEEE 802.15.4. AF_ALG remains unavailable.
 - [ ] For each new family, test address round-trips, intact capability
   refusal, bounded non-IP readiness and duplicated socket-mode restoration.
   Record results in the [native kernel checklist](../native-kernel-verification.md).

@@ -8,6 +8,10 @@
 //! `Uncertain`, like any failed connect.
 
 pub(crate) mod bluetooth;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system_address;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use system_address::*;
 #[cfg(any(unix, windows))]
 mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
@@ -344,12 +348,22 @@ pub enum SocketAddress<'a> {
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),
+    /// A typed system socket endpoint.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    System(SystemAddress),
     /// A Linux packet socket address (`AF_PACKET`).
     #[cfg(target_os = "linux")]
     Packet(PacketAddress),
     /// A Linux or NetBSD CAN socket address (`AF_CAN`).
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     Can(CanAddress),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<SystemAddress> for SocketAddress<'_> {
+    fn from(address: SystemAddress) -> Self {
+        Self::System(address)
+    }
 }
 
 impl From<core::net::SocketAddr> for SocketAddress<'_> {
@@ -428,6 +442,8 @@ impl SocketAddress<'_> {
             Self::Netlink(_) => false,
             #[cfg(target_os = "linux")]
             Self::Packet(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(_) => false,
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(_) => false,
         }
@@ -457,6 +473,8 @@ impl SocketAddress<'_> {
             Self::Netlink(ref nl) => rustix::net::connect(fd, nl),
             #[cfg(target_os = "linux")]
             Self::Packet(ref packet) => rustix::net::connect(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(ref system) => rustix::net::connect(fd, system),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(ref can) => rustix::net::connect(fd, can),
         }
@@ -481,6 +499,8 @@ impl SocketAddress<'_> {
             Self::Netlink(ref nl) => rustix::net::bind(fd, nl),
             #[cfg(target_os = "linux")]
             Self::Packet(ref packet) => rustix::net::bind(fd, packet),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::System(ref system) => rustix::net::bind(fd, system),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::Can(ref can) => rustix::net::bind(fd, can),
         }
@@ -867,3 +887,99 @@ fn invalid<E>(_: E) -> Error {
 #[cfg(all(test, unix))]
 #[path = "../tests/unit/unix/net.rs"]
 mod tests;
+
+/// macOS event filtering and named kernel control lookup.
+#[cfg(target_os = "macos")]
+pub mod system {
+    use crate::error::{Error, ErrorKind};
+    use std::os::fd::BorrowedFd;
+
+    /// A vendor, class and subclass filter for an Apple kernel event socket.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EventFilter {
+        /// Kernel event vendor code.
+        pub vendor: u32,
+        /// Event class, or zero for any.
+        pub class: u32,
+        /// Event subclass, or zero for any.
+        pub subclass: u32,
+    }
+
+    impl EventFilter {
+        /// Replace the filter and return the kernel's selected filter.
+        ///
+        /// # Errors
+        /// Returns the native ioctl error. A failed readback can follow a
+        /// successful change. All aliases observe the same filter.
+        pub fn install(self, socket: BorrowedFd<'_>) -> Result<Self, Error> {
+            let [vendor, class, subclass] =
+                crate::sys::unix::event_filter(socket, [self.vendor, self.class, self.subclass])?;
+            Ok(Self { vendor, class, subclass })
+        }
+    }
+
+    /// One complete Darwin kernel event, borrowing its uninterpreted payload.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct KernelEvent<'a> {
+        /// Vendor and event category.
+        pub category: EventFilter,
+        /// Kernel event sequence.
+        pub id: u32,
+        /// Vendor-specific event code.
+        pub code: u32,
+        /// Data following the fixed header.
+        pub payload: &'a [u8],
+    }
+
+    impl<'a> KernelEvent<'a> {
+        /// Decode one record returned without truncation by the kernel.
+        ///
+        /// # Errors
+        /// Rejects a short header or any mismatch with the advertised length.
+        pub fn decode(record: &'a [u8]) -> Result<Self, Error> {
+            let invalid = || Error::new(ErrorKind::InvalidInput);
+            let (header, payload) = record.split_at_checked(24).ok_or_else(invalid)?;
+            let mut fields = header.as_chunks::<4>().0.iter().map(|word| u32::from_ne_bytes(*word));
+            let mut field = || fields.next().ok_or_else(invalid);
+            if usize::try_from(field()?).ok() != Some(record.len()) {
+                return Err(invalid());
+            }
+            let category = EventFilter { vendor: field()?, class: field()?, subclass: field()? };
+            Ok(Self { category, id: field()?, code: field()?, payload })
+        }
+    }
+
+    /// Resolve a controller on an unconnected kernel control socket.
+    /// No controller connection or interface is created.
+    ///
+    /// # Errors
+    /// Rejects empty names, embedded NUL or a name without space for the
+    /// terminator. Preserves native lookup errors.
+    pub fn control_id(socket: BorrowedFd<'_>, name: &[u8]) -> Result<u32, Error> {
+        if name.is_empty() || name.contains(&0) || name.len() >= libc::MAX_KCTL_NAME {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let mut info = libc::ctl_info { ctl_id: 0, ctl_name: [0; libc::MAX_KCTL_NAME] };
+        for (out, byte) in info.ctl_name.iter_mut().zip(name) {
+            *out = i8::from_ne_bytes([*byte]);
+        }
+        crate::sys::unix::control_id(socket, &mut info)
+    }
+
+    /// Bind an independent NDRV socket and install one Ethernet II filter.
+    /// Call during setup outside the engine loop. Last close detaches it.
+    ///
+    /// # Errors
+    /// Invalid interface, length field instead of `EtherType`, lack of
+    /// privilege or native attachment failure. Errors close the new fd.
+    pub fn open_ndrv(
+        name: &[u8],
+        family: core::num::NonZeroU32,
+        ether_type: u16,
+    ) -> Result<std::os::fd::OwnedFd, Error> {
+        if ether_type < 0x0600 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        crate::sys::unix::attach_ndrv(super::SystemAddress::ndrv(name)?, family, ether_type)
+    }
+}

@@ -231,14 +231,43 @@ an ordinary `SendMsg`.
 
 ## Remaining system socket families
 
-These families have distinct native contracts and no typed Charon route.
-Their `SocketDomain` variants are unavailable. Existing generic descriptor
-operations do not imply support for their family-specific behavior.
+Use `SyscallOp::Socket` without fused setup for the following typed
+`SocketDomain` values. Creation may load a module, so these requests
+decline Inline. The kernel reports missing protocols and privileges.
+Creation alone does not attach an interface, subscribe to an event or
+connect a controller.
+
+| Target | Domain | Accepted `SocketType` |
+|---|---|---|
+| macOS | `KernelEvent`, `Ndrv` | `Raw` |
+| macOS | `KernelControl` | `Datagram`, `Stream` |
+| Linux | `Tipc` | `Datagram`, `Rdm`, `SeqPacket`, `Stream` |
+| Linux | `Ieee802154` | `Raw`, `Datagram` |
+
+On macOS, use `net::system::EventFilter::install` before registration.
+Read back the effective filter from its result. Decode only complete
+messages with `KernelEvent::decode`. Use `control_id` for name lookup
+without attaching the controller. These setup calls are synchronous.
+Pass `SystemAddress::control(id, unit)` to `Connect` after lookup.
+Unit zero requests automatic selection. Controller callbacks stay off the
+readiness primary. For Ethernet II, `net::system::open_ndrv` binds a fresh
+socket and installs one filter during synchronous setup. The caller owns
+the returned descriptor. Last close releases the attachment, including on
+setup failure. Use `SystemAddress::ndrv` for a bare bind.
+
+On Linux, `SystemAddress::service`, `service_range` and `tipc_socket` encode
+TIPC names, publications and resolved peers. Use `TipcScope` to choose node
+or cluster visibility. Service types below 64 are reserved.
+`radio_short` and `radio_extended` pair a PAN with a short or extended
+IEEE 802.15.4 address. Configure the interface separately. These addresses
+support bind and connect input. Native address readback and packet adapters
+remain separate work in [#133](https://github.com/h3xc4t/charon/pull/133)
+and [#134](https://github.com/h3xc4t/charon/pull/134). AF_ALG has no creation route.
 
 | Family | Use and native contract | Implementation boundary |
 |---|---|---|
 | Apple `AF_SYSTEM`, `SYSPROTO_EVENT` | Kernel notifications; raw socket, `kev_request` filter and length-prefixed `kern_event_msg`. | Receive-only event interface with explicit filter, truncation detection and kqueue cancellation. The initial filter accepts no events. |
-| Apple `AF_SYSTEM`, `SYSPROTO_CONTROL` | Named kernel control, including virtual tunnel interfaces; datagram or stream depending on controller. | Resolve name with `CTLIOCGINFO`; typed `sockaddr_ctl` and controller-specific commands. Controller connection and callbacks need a boundedness and privilege contract before admission. |
+| Apple `AF_SYSTEM`, `SYSPROTO_CONTROL` | Named kernel control, including virtual tunnel interfaces; datagram or stream depending on controller. | Resolve name with `CTLIOCGINFO`; typed `sockaddr_ctl` and controller-specific commands. Controller-specific commands require separate privilege checks. |
 | Apple `AF_NDRV` | Raw link-layer access; interface name, protocol demultiplexing and privileged attachment. | Explicit attachment and release, bounded frames, typed `NDRV_SETDMXSPEC`; verify on an isolated interface. |
 | Linux `AF_TIPC` | Cluster services and topology subscriptions; stream, datagram, sequenced packet and reliable datagram (`SOCK_RDM`). | Distinct service, service range and socket identities; preserve scope, message boundaries and reliable-datagram semantics. |
 | Linux `AF_IEEE802154` | Low-rate wireless MAC; datagram/raw endpoint addressing and interface configuration through Netlink. | Validate PAN and short/extended addresses, separate raw privilege and configuration, test simulator and hardware. |
@@ -248,9 +277,11 @@ On Darwin 27.3.0 arm64, unprivileged probes opened raw kernel-event sockets
 and stream/datagram control sockets. Event datagram creation returned
 `EPROTOTYPE`; the network-event filter round-tripped. A control lookup for
 `com.apple.net.utun_control` succeeded; an unknown name returned `ENOENT`.
-Raw `AF_NDRV` returned `EPERM`. No control was connected or interface bound.
-On Linux 6.8.0-155-generic arm64, TIPC and IEEE 802.15.4 socket creation
-returned `EAFNOSUPPORT`; AF_ALG SHA-256 over an accepted operation socket
+Raw `AF_NDRV` returned `EPERM`. The control fixture accepts attachment followed by close or explicit permission refusal.
+On Linux 6.8.0-155-generic arm64, TIPC and IEEE 802.15.4 initially returned
+`EAFNOSUPPORT`. Loading `tipc` and `ieee802154_socket` enabled TIPC RDM
+loopback and radio datagram creation. Two simulated radios exchanged datagrams in both directions.
+AF_ALG SHA-256 over an accepted operation socket
 matched userspace SHA-256. These probes establish availability only.
 See [native verification](native-kernel-verification.md) for positive fixtures.
 
@@ -298,6 +329,8 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     `NetlinkReplyTracker`, `RouteRecords` / `RouteReplyTracker`) decode
     kernel bytes as integers, distinguish solicited replies from
     concurrent notifications, and cap record counts (`LimitReached`).
+    Linux `NLMSG_ERROR` accepts zero for an ACK and errno magnitudes
+    up to 4095 (`MAX_ERRNO`). Larger values return `MalformedErrorPayload`.
   - IOCP carries addressed datagrams through `WSASendMsg` and
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. Planned:

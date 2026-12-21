@@ -471,7 +471,13 @@ struct MetalStorage {
     // Release the Metal object before the no-copy allocation, if one is owned.
     object: ObjcObject,
     capacity: usize,
-    #[cfg_attr(not(test), expect(dead_code, reason = "owns the no-copy allocation until drop"))]
+    #[cfg_attr(
+        any(not(test), miri),
+        expect(
+            dead_code,
+            reason = "only native tests inspect the no-copy allocation retained until drop"
+        )
+    )]
     memory: Option<MetalMemory>,
 }
 
