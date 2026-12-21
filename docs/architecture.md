@@ -64,7 +64,8 @@ uncertainty. A sequential source may lose bytes already consumed when its sink
 fails. A seekable source can retry at the same offset.
 
 Readiness and timers can withdraw pending waits without effect. IOCP uses
-`CancelIoEx` and the completion packet's byte count. io_uring cancellation
+`CancelIoEx` and the completion packet's byte count for transfers. File locks
+and pipe connections always report zero bytes. io_uring cancellation
 races the real result. An interrupted operation with uncertain effects keeps
 that uncertainty. A linked timeout terminates when its deadline or bounded
 operation ends. A zero-copy send holds its buffer through the release

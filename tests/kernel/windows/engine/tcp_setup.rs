@@ -249,10 +249,10 @@ fn graph_waits_for_connect_setup_before_starting_dependents() {
 #[test]
 fn set_option_changes_registered_tcp_and_refuses_other_targets() {
     each(&IOCP_INLINE, |engine| {
-        let (stream, _peer) = tcp_pair(LOOPBACKS[1]);
-        let retained = stream.try_clone().expect("retain readback");
+        let (tcp, _peer) = tcp_pair(LOOPBACKS[1]);
+        let retained = tcp.try_clone().expect("retain readback");
         let option = SocketOption::TcpNoDelay(true);
-        let borrowed = OwnedDescriptor::from(stream.try_clone().expect("clone"));
+        let borrowed = OwnedDescriptor::from(tcp.try_clone().expect("clone"));
         let rejected = engine
             .submit(SyscallOp::SetOption { target: borrowed.as_handle().into(), option })
             .expect_err("borrowed socket");
@@ -266,7 +266,7 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
             .expect_err("datagram socket");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
 
-        let id = engine.register(stream).expect("register TCP").id();
+        let id = engine.register(tcp).expect("register TCP").id();
         for enabled in [true, false] {
             let ticket = engine
                 .submit(SyscallOp::SetOption {
@@ -301,15 +301,16 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
         assert_eq!(set(SocketOption::Linger(Linger::Disabled)), TerminalOutcome::Completed(0));
         let size = core::num::NonZeroU32::new(65_536).expect("nonzero");
         assert_eq!(set(SocketOption::RecvBuffer(size)), TerminalOutcome::Completed(0));
-        assert_eq!(socket_option::<i32>(&retained, WinSock::SO_RCVBUF), 65_536);
         assert_eq!(set(SocketOption::SendBuffer(size)), TerminalOutcome::Completed(0));
-        assert_eq!(socket_option::<i32>(&retained, WinSock::SO_SNDBUF), 65_536);
         // The stream is IPv6: the hop limit applies and the IPv4 TTL fails.
         assert_eq!(set(SocketOption::HopLimit(17)), TerminalOutcome::Completed(0));
         let hops: i32 = option_at(&retained, WinSock::IPPROTO_IPV6, WinSock::IPV6_UNICAST_HOPS);
         assert_eq!(hops, 17);
         core::assert_matches!(set(SocketOption::Ttl(17)), TerminalOutcome::Failed { .. });
-        drop(engine.unregister(id).expect("unregister"));
+        // Windows Server can retain the old buffer sizes on a duplicate.
+        let original = stream(engine.unregister(id).expect("unregister"));
+        assert_eq!(socket_option::<i32>(&original, WinSock::SO_RCVBUF), 65_536);
+        assert_eq!(socket_option::<i32>(&original, WinSock::SO_SNDBUF), 65_536);
         let rejected = engine
             .submit(SyscallOp::SetOption { target: id.into(), option })
             .expect_err("stale registration");

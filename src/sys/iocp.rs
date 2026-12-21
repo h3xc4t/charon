@@ -1972,14 +1972,20 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, result));
             return;
         }
+        // LockFileEx and ConnectNamedPipe transfer no payload. Their packet
+        // byte count can be arbitrary, including on cancellation.
+        let transferred = match cookie.kind() {
+            Some(SyscallOpKind::LockFile | SyscallOpKind::PipeConnect) => 0,
+            _ => packet.transferred,
+        };
         let result = if status >= 0 {
-            Ok(packet.transferred)
+            Ok(transferred)
         } else {
             // SAFETY: a pure status conversion.
             eof_as_zero(unsafe { RtlNtStatusToDosError(status) })
         };
         // An aborted or failed transfer still reports what it moved.
-        let moved = NonZeroU32::new(packet.transferred).map_or(Moved::Nothing, Moved::Bytes);
+        let moved = NonZeroU32::new(transferred).map_or(Moved::Nothing, Moved::Bytes);
         out.push_back(Event { moved, ..Event::new(cookie, result) });
     }
 }
