@@ -2247,7 +2247,7 @@ pub(crate) const fn socket_parts(
     domain: SocketDomain,
     kind: SocketType,
 ) -> Result<(rustix::net::AddressFamily, rustix::net::SocketType, u32), Error> {
-    use rustix::net::{AddressFamily, SocketType as Type};
+    use rustix::net::AddressFamily;
     #[cfg(target_os = "linux")]
     if matches!(kind, SocketType::Rdm) && !matches!(domain, SocketDomain::Tipc) {
         return Err(Error::new(ErrorKind::Unsupported));
@@ -2286,6 +2286,12 @@ pub(crate) const fn socket_parts(
         SocketDomain::Unix => (AddressFamily::UNIX, 0),
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         SocketDomain::Vsock => (AddressFamily::VSOCK, 0),
+        #[cfg(target_os = "freebsd")]
+        SocketDomain::HyperV if matches!(kind, SocketType::Stream) => {
+            (crate::net::hyperv::FAMILY, 0)
+        }
+        #[cfg(target_os = "freebsd")]
+        SocketDomain::HyperV => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(target_os = "linux")]
         SocketDomain::Netlink(protocol) => {
             if !matches!(kind, SocketType::Datagram | SocketType::Raw) {
@@ -2338,15 +2344,19 @@ pub(crate) const fn socket_parts(
             (crate::num::route_address_family(), protocol.as_raw())
         }
     };
-    let kind = match kind {
+    Ok((family, socket_type(kind), protocol))
+}
+
+const fn socket_type(kind: SocketType) -> rustix::net::SocketType {
+    use rustix::net::SocketType as Type;
+    match kind {
         SocketType::Stream => Type::STREAM,
         SocketType::Datagram => Type::DGRAM,
         SocketType::SeqPacket => Type::SEQPACKET,
         SocketType::Raw => Type::RAW,
         #[cfg(target_os = "linux")]
         SocketType::Rdm => Type::RDM,
-    };
-    Ok((family, kind, protocol))
+    }
 }
 
 /// Creates a non-blocking, close-on-exec socket, and hands it over as a
@@ -2374,7 +2384,7 @@ pub(crate) fn new_socket(
 }
 
 /// Whether `fd` is an IP, Unix-domain, Bluetooth or VM socket (`AF_VSOCK`
-/// on Linux and Apple), on which `listen`, and `bind` to anything but a
+/// on Linux and Apple, `AF_HYPERV` on FreeBSD), on which `listen`, and `bind` to anything but a
 /// Unix-domain path, never wait: they take the socket's lock, which no
 /// holder keeps across a sleep, and touch no file system. Anything that is
 /// not a socket, or whose address cannot be read, is not.
@@ -2395,6 +2405,12 @@ pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
         core::cfg_select! {
             any(target_os = "linux", target_vendor = "apple") => {
                 ip_or_unix || family == AddressFamily::VSOCK
+            }
+            // An unbound Hyper-V socket reports no family in its name.
+            target_os = "freebsd" => {
+                ip_or_unix
+                    || rustix::net::sockopt::socket_domain(fd)
+                        .is_ok_and(|domain| domain == crate::net::hyperv::FAMILY)
             }
             _ => ip_or_unix,
         }
@@ -3109,7 +3125,7 @@ fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+pub(crate) fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     rustix::net::sockopt::socket_error(fd)??;
     match rustix::net::getpeername(fd) {
         Ok(_) => Ok(0),
@@ -4218,6 +4234,10 @@ pub(crate) fn socket_name(
     if socket_family(bytes) == Some(libc::AF_BLUETOOTH) {
         return crate::net::bluetooth::decode_unix_sockaddr(bytes, bluetooth_socket_protocol(fd)?)
             .map(crate::net::SocketName::Bluetooth);
+    }
+    #[cfg(target_os = "freebsd")]
+    if let Some(address) = crate::net::hyperv::decode(bytes) {
+        return Ok(crate::net::SocketName::HyperV(address));
     }
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     let can_protocol = if socket_family(bytes) == Some(crate::num::can_family_number()) {

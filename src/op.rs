@@ -356,6 +356,10 @@ pub enum SocketDomain {
     /// virtio transports.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock,
+    /// Hyper-V stream socket (`AF_HYPERV`), addressed by a
+    /// [`HyperVAddress`](crate::net::HyperVAddress).
+    #[cfg(any(windows, target_os = "freebsd"))]
+    HyperV,
     /// Netlink socket (`AF_NETLINK`) on Linux, parameterized by its
     /// [`NetlinkProtocol`](crate::net::NetlinkProtocol); requires
     /// [`SocketType::Datagram`] or [`SocketType::Raw`].

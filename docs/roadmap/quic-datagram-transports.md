@@ -32,7 +32,7 @@ require a QUIC provider port.
 
 | Carrier | Targets and adaptation |
 |---|---|
-| VM sockets | Linux and Apple vsock, Windows and FreeBSD Hyper-V sockets. Frame streams. Probe actual datagram or sequenced-packet support per hypervisor. Include VM, service, port and incarnation in peer identity. |
+| VM sockets | Linux and Apple vsock, Windows and FreeBSD Hyper-V sockets. Frame streams. Probe actual datagram or sequenced-packet support per hypervisor. Include VM, service and port in peer identity. No system reports a guest restart in it, so the caller drops the path on one. |
 | Bluetooth | Linux, FreeBSD, NetBSD and DragonFlyBSD where supported. L2CAP sequenced packets use negotiated record size or segmentation. Frame RFCOMM, including Windows AF_BTH. Never assume a Windows L2CAP socket. |
 | CAN XL | Linux SocketCAN. Direct records only when the negotiated XL payload after encapsulation fits. Validate interface, addressing, SDT, acceptance field, length and peer mapping. Test XL independently of FD. |
 | CAN ISO-TP and J1939 | Linux. Prefer kernel reassembly. Verify PDU limits, paired addresses, PGN and session semantics, flow control, timeouts and peer loss. Require unicast and a bidirectional path. |

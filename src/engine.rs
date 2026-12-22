@@ -3816,8 +3816,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Anything with a route into [`OwnedDescriptor`] is accepted: `std`'s
     /// files, sockets and pipes, and through them socket2, mio and tokio
     /// (`into_std`). On Windows that is an `OwnedHandle` or an
-    /// `OwnedSocket`; a socket must be an overlapped IPv4 or IPv6 stream
-    /// socket, as `std`'s TCP sockets are, and closes with `closesocket`.
+    /// `OwnedSocket`; a socket must be overlapped, as `std`'s sockets are,
+    /// and closes with `closesocket`.
     /// macOS reads the listener
     /// flag from the socket's process metadata. Where that query is
     /// unavailable on Apple, a stream socket is classified as `Sequential`.
@@ -3846,7 +3846,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
     /// link opened with `O_PATH`, say), the system refuses to say what it
     /// is, or the backend refuses it. On Windows any socket other than an
-    /// IPv4 or IPv6 stream or UDP socket is [`ErrorKind::Unsupported`].
+    /// IPv4, IPv6, `AF_UNIX` or Hyper-V stream or a UDP socket is
+    /// [`ErrorKind::Unsupported`].
     pub fn register(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
@@ -4287,7 +4288,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// neither bound nor connected; [`ErrorKind::InvalidInput`] for a Unix-domain name too long
     /// for this system's `sun_path`; [`ErrorKind::Unsupported`] for a
     /// family other than IPv4, IPv6, Unix-domain, (on Linux and Apple)
-    /// `AF_VSOCK` and (on Linux) `AF_NETLINK`.
+    /// `AF_VSOCK`, (on Windows and FreeBSD) `AF_HYPERV` and (on Linux) `AF_NETLINK`.
     pub fn local_address<'fd>(
         &self,
         target: impl Into<TargetDescriptor<'env, 'fd>>,
@@ -4895,7 +4896,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// `'static` borrows or registered files, as for [`queue`](Self::queue).
     /// A [`SendMsgZeroCopy`](SyscallOp::SendMsgZeroCopy) can be the
     /// last operation in the chain. A kernel link cannot delay a
-    /// successor until the send's release notification.
+    /// successor until the send's release notification. Nor can it wait for
+    /// a [`Connect`](SyscallOp::Connect) to a
+    /// [`VsockAddress`](crate::net::VsockAddress), which the driver may
+    /// have to finish itself, so a chain with one is
+    /// [`ErrorKind::Unsupported`]. To bound such a connect, run a separate
+    /// [`Timeout`](SyscallOp::Timeout) and cancel the one that loses.
     /// A registered file cannot be unregistered until its link completes:
     ///
     #[doc = include_str!("../tests/doctest/compile-fail/unix/engine/submit_chain.md")]

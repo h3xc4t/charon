@@ -1179,7 +1179,8 @@ impl<'env> Driver<'env> {
             Ok(found) => found,
             Err(start) => return start,
         };
-        if matches!(domain, crate::op::SocketDomain::Bluetooth(_)) {
+        if matches!(domain, crate::op::SocketDomain::Bluetooth(_) | crate::op::SocketDomain::HyperV)
+        {
             match super::windows::has_accept_ex(target.descriptor) {
                 Ok(true) => {}
                 Ok(false) => return Start::Declined,
@@ -1233,7 +1234,9 @@ impl<'env> Driver<'env> {
         let wildcard = match domain {
             crate::op::SocketDomain::Ipv4 => SocketAddr::from(([0; 4], 0)),
             crate::op::SocketDomain::Ipv6 => SocketAddr::from(([0_u16; 8], 0)),
-            crate::op::SocketDomain::Unix | crate::op::SocketDomain::Bluetooth(_) => {
+            crate::op::SocketDomain::Unix
+            | crate::op::SocketDomain::Bluetooth(_)
+            | crate::op::SocketDomain::HyperV => {
                 return Start::Rejected(Error::new(ErrorKind::InvalidInput));
             }
         };
@@ -1264,14 +1267,63 @@ impl<'env> Driver<'env> {
         target: super::Target<'_>,
         address: crate::net::BluetoothAddress,
     ) -> Start {
+        use crate::net::{BluetoothAddress, BluetoothDeviceAddress, BluetoothProtocol};
+        let Some(wildcard) = BluetoothAddress::rfcomm(BluetoothDeviceAddress::ANY, 0) else {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        };
+        self.start_connect_probed(
+            cookie,
+            target,
+            |domain| {
+                domain == crate::op::SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm)
+                    && address.is_connectable()
+            },
+            |socket| super::windows::bind_bluetooth(socket, wildcard),
+            |socket, room, entry| {
+                // SAFETY: the room, entry and socket remain live until the packet.
+                unsafe { super::windows::connect_ex_bluetooth(socket, address, room, entry) }
+            },
+        )
+    }
+
+    fn start_connect_hyperv(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        address: crate::net::HyperVAddress,
+    ) -> Start {
+        use crate::net::{HyperVAddress, HyperVId};
+        // `HV_GUID_ZERO` for both leaves the local name to the provider.
+        let wildcard = HyperVAddress::new(HyperVId::ANY, HyperVId::ANY);
+        self.start_connect_probed(
+            cookie,
+            target,
+            |domain| domain == crate::op::SocketDomain::HyperV,
+            |socket| super::windows::bind_hyperv(socket, wildcard),
+            |socket, room, entry| {
+                // SAFETY: the room, entry and socket remain live until the packet.
+                unsafe { super::windows::connect_ex_hyperv(socket, address, room, entry) }
+            },
+        )
+    }
+
+    /// [`start_connect`](Self::start_connect) for a family whose provider
+    /// may lack `ConnectEx`. `accepts` refuses an unsuitable socket or
+    /// address before any effect. `connect` gets the slot's room and entry, which
+    /// stay untouched and live, as the socket does, until the packet.
+    fn start_connect_probed(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        accepts: impl FnOnce(crate::op::SocketDomain) -> bool,
+        bind: impl FnOnce(BorrowedHandle<'_>) -> Result<(), Error>,
+        connect: impl FnOnce(BorrowedHandle<'_>, *mut AddressRoom, *mut OVERLAPPED) -> Result<(), Error>,
+    ) -> Start {
         let (socket, domain, entry, room) = match self.socket_target(cookie, target) {
             Ok(found) => found,
             Err(start) => return start,
         };
-        if domain != crate::op::SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm) {
-            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
-        }
-        if !address.is_connectable() {
+        if !accepts(domain) {
             return Start::Rejected(Error::new(ErrorKind::InvalidInput));
         }
         match super::windows::has_connect_ex(target.descriptor) {
@@ -1282,24 +1334,15 @@ impl<'env> Driver<'env> {
         if !self.reserve_socket_call(cookie, socket, SocketCall::Connect) {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        if !super::windows::is_bound(target.descriptor) {
-            let Some(wildcard) =
-                crate::net::BluetoothAddress::rfcomm(crate::net::BluetoothDeviceAddress::ANY, 0)
-            else {
-                return Start::Rejected(Error::new(ErrorKind::InvalidInput));
-            };
-            if let Err(error) = super::windows::bind_bluetooth(target.descriptor, wildcard) {
-                self.fail_socket_call(cookie, error);
-                return Start::Accepted;
-            }
+        if !super::windows::is_bound(target.descriptor)
+            && let Err(error) = bind(target.descriptor)
+        {
+            self.fail_socket_call(cookie, error);
+            return Start::Accepted;
         }
         // SAFETY: the slot's entry is not in use and lies inside the array.
         unsafe { entry.write(OVERLAPPED::default()) };
-        // SAFETY: the room, entry and socket remain live until the packet.
-        let started = unsafe {
-            super::windows::connect_ex_bluetooth(target.descriptor, address, room, entry)
-        };
-        if let Err(error) = started {
+        if let Err(error) = connect(target.descriptor, room, entry) {
             self.fail_socket_call(cookie, error);
         }
         Start::Accepted
@@ -2104,6 +2147,9 @@ impl DriverTrait for Driver<'_> {
             }
             Request::Connect { target, address: crate::net::SocketAddress::Bluetooth(address) } => {
                 self.start_connect_bluetooth(cookie, target, address)
+            }
+            Request::Connect { target, address: crate::net::SocketAddress::HyperV(address) } => {
+                self.start_connect_hyperv(cookie, target, address)
             }
             Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
             Request::WaitChild { handle, .. } => self.start_wait_child(cookie, handle),

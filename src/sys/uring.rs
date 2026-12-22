@@ -29,6 +29,7 @@ use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use super::unix::message::{self, ring as udp};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
@@ -43,7 +44,7 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
 use super::unix::rights::{self, linux as rights_linux};
-use crate::net::SocketAddress;
+use crate::net::{SocketAddress, SocketName, VsockAddress};
 
 use super::pbuf::{self, KernelPbufRing};
 use super::{
@@ -83,6 +84,15 @@ type Dirs = [Option<HeldDescriptor>; 2];
 struct SignalRead {
     fd: RawFd,
     out: RawBuf,
+    canceled: bool,
+}
+
+/// A VM-socket connect in flight. The driver holds its descriptor in `dirs`.
+#[derive(Debug, Clone, Copy)]
+struct VsockConnect {
+    address: VsockAddress,
+    /// Whether the entry in flight is the poll that follows `EALREADY`.
+    polling: bool,
     canceled: bool,
 }
 
@@ -686,6 +696,9 @@ impl FixedBuffers {
 /// `POLLIN`.
 const POLLIN: u32 = 0x1;
 
+/// `POLLOUT`.
+const POLLOUT: u32 = 0x4;
+
 /// The io_uring driver.
 #[derive(Debug)]
 pub(crate) struct Driver<'env> {
@@ -735,6 +748,8 @@ pub(crate) struct Driver<'env> {
     /// Signal waits in flight, to submit again when the kernel gives up
     /// on one (`terminal`).
     waits: BySlot<SignalRead>,
+    /// VM-socket connects in flight (`vsock_connected`).
+    connects: BySlot<VsockConnect>,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
@@ -832,6 +847,7 @@ impl<'env> Driver<'env> {
             sent: BySlot::new(usize_from(capacity))?,
             unreleased: 0,
             waits: BySlot::new(usize_from(capacity))?,
+            connects: BySlot::new(usize_from(capacity))?,
             fixed_files,
             fixed_buffers: None,
             pbuf_ring: None,
@@ -1181,6 +1197,8 @@ impl<'env> Driver<'env> {
                         unsafe { unix.write_sockaddr(cell.get().cast()) }
                     }
                     SocketAddress::Vsock(vsock) => {
+                        // `vsock_connected` may need the socket again.
+                        dirs[0] = Some(target.persist().map_err(Start::Rejected)?);
                         // SAFETY: as above.
                         unsafe { vsock.write_sockaddr(cell.get().cast()) }
                     }
@@ -1672,7 +1690,8 @@ impl<'env> Driver<'env> {
         self.dirs.insert(cookie, dirs).map_err(|_| Start::Rejected(Errno::BUSY.into()))
     }
 
-    /// Remembers a signal wait or kTLS receive until `cookie` completes.
+    /// Remembers a signal wait, VM-socket connect, kTLS receive or futex
+    /// word until `cookie` completes.
     fn track(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Result<(), Start> {
         if let Request::SignalWait { target, out, .. } = *request {
             let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };
@@ -1680,6 +1699,13 @@ impl<'env> Driver<'env> {
             return self
                 .waits
                 .insert(cookie, read)
+                .map_err(|_| Start::Rejected(Errno::BUSY.into()));
+        }
+        if let Request::Connect { address: SocketAddress::Vsock(address), .. } = *request {
+            let connect = VsockConnect { address, polling: false, canceled: false };
+            return self
+                .connects
+                .insert(cookie, connect)
                 .map_err(|_| Start::Rejected(Errno::BUSY.into()));
         }
         if matches!(*request, Request::TlsRecv { .. }) {
@@ -1731,6 +1757,64 @@ impl<'env> Driver<'env> {
                 Some(Err(errno.into()))
             }
         }
+    }
+
+    /// Like `signal_retry` for a VM-socket connect. The kernel may reissue
+    /// one before the peer has answered and report `EALREADY` although the
+    /// connection goes on (`docs/quirks.md`). The driver then polls until
+    /// the socket has an error or a peer. A poll can end early for the same
+    /// reason and is then repeated, but only while the socket is not ready:
+    /// on a ready one every poll would end at once.
+    fn vsock_connected(
+        &mut self,
+        cookie: CompletionCookie,
+        connect: VsockConnect,
+        res: i32,
+    ) -> Option<Result<u32, Error>> {
+        let already = Errno::ALREADY;
+        let goes_on = connect.polling || res.checked_neg() == Some(already.raw_os_error());
+        if !goes_on || (connect.polling && res < 0) {
+            return Some(result_of(cookie, res));
+        }
+        let Some([Some(socket), _]) = self.dirs.get(cookie) else {
+            return Some(Err(already.into()));
+        };
+        let socket = socket.borrow();
+        if connect.polling {
+            let mut ready = [PollFd::new(&socket, PollFlags::OUT)];
+            let early = poll(&mut ready, Some(&Timespec::default())) == Ok(0);
+            let peer = super::unix::finish_connect(socket)
+                .map_err(|errno| if errno == Errno::AGAIN { Errno::NOTCONN } else { errno })
+                .map_err(Error::from)
+                .and_then(|_| super::unix::socket_name(socket, super::NameSide::Peer));
+            match peer {
+                Err(error) if early && error.os_code() == Errno::NOTCONN.raw_os_error() => {}
+                Err(error) => return Some(Err(error)),
+                Ok(SocketName::Vsock(peer)) if peer == connect.address => return Some(Ok(0)),
+                // Another connect of the caller's own was in progress.
+                Ok(_) => return Some(Err(already.into())),
+            }
+        }
+        if connect.canceled {
+            // The cancel request found nothing to cancel between entries.
+            return Some(Err(Errno::CANCELED.into()));
+        }
+        let mut sqe = io_uring_sqe {
+            opcode: IoringOp::PollAdd,
+            fd: socket.as_raw_fd(),
+            ..Default::default()
+        };
+        sqe.op_flags.poll32_events = POLLOUT;
+        sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
+        if self.connects.insert(cookie, VsockConnect { polling: true, ..connect }).is_err() {
+            return Some(Err(already.into()));
+        }
+        // SAFETY: the SQE contains no pointers.
+        if unsafe { self.ring.push(sqe) }.is_err() {
+            self.connects.remove(cookie);
+            return Some(Err(already.into()));
+        }
+        None
     }
 
     /// Puts a newly registered descriptor in the fixed-file table at the
@@ -1838,6 +1922,7 @@ impl<'env> Driver<'env> {
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
+                self.connects.remove(cookie);
                 self.tls_rx.remove(cookie);
                 self.futexes.remove(cookie);
                 Start::Rejected(errno.into())
@@ -1891,8 +1976,14 @@ impl<'env> Driver<'env> {
         let fixed_before = self.fixed_transfers.get();
         let last = chain.len().saturating_sub(1);
         for (position, (cookie, request)) in chain.clone().enumerate() {
-            let status = if matches!(request, Request::TlsSend { .. } | Request::TlsRecv { .. })
-                || (position < last && matches!(request, Request::SendMsgZeroCopy { .. }))
+            // Nor can one wait for the poll that may follow a VM-socket connect.
+            let status = if matches!(
+                request,
+                Request::TlsSend { .. }
+                    | Request::TlsRecv { .. }
+                    | Request::Connect { address: SocketAddress::Vsock(_), .. }
+            ) || (position < last
+                && matches!(request, Request::SendMsgZeroCopy { .. }))
             {
                 Start::Declined
             } else {
@@ -2041,6 +2132,7 @@ impl DriverTrait for Driver<'_> {
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
+                self.connects.remove(cookie);
                 self.tls_rx.remove(cookie);
                 self.futexes.remove(cookie);
                 Start::Rejected(errno.into())
@@ -2058,6 +2150,9 @@ impl DriverTrait for Driver<'_> {
         if let Some(mut read) = self.waits.remove(cookie) {
             read.canceled = true;
             self.waits.insert(cookie, read).ok();
+        }
+        if let Some(connect) = self.connects.get_mut(cookie) {
+            connect.canceled = true;
         }
         let mut sqe = io_uring_sqe { opcode: IoringOp::AsyncCancel, fd: -1, ..Default::default() };
         sqe.addr_or_splice_off_in.user_data = io_uring_user_data::from_u64(cookie.raw_value());
@@ -2207,7 +2302,10 @@ impl Driver<'_> {
         // A signalfd read is polled again on every signal sent to the
         // process, wanted or not, and the kernel gives up after 128 tries
         // (`APOLL_MAX_RETRY`) with `EAGAIN`; the wait goes on.
-        let result = self.signal_retry(cookie, res)?;
+        let result = match self.connects.remove(cookie) {
+            Some(connect) => self.vsock_connected(cookie, connect, res)?,
+            None => self.signal_retry(cookie, res)?,
+        };
         // The matching held descriptor also guards against stale cookies.
         let held = self.dirs.remove(cookie);
         self.futexes.remove(cookie);

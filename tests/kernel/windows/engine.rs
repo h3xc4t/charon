@@ -2317,6 +2317,8 @@ mod coexistence;
 mod device_controls;
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
+#[path = "engine/hyperv.rs"]
+mod hyperv;
 #[path = "engine/ioring.rs"]
 mod ioring;
 #[path = "engine/placeholders.rs"]

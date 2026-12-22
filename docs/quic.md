@@ -50,6 +50,26 @@ fewer than 1200 bytes use [segmented records](#segmented-records). A byte
 stream with arbitrary byte loss needs resynchronization outside the
 ordered pipe codec.
 
+### VM sockets
+
+**vsock.** On Linux and macOS, pass a connected descriptor and a carrier keyed by
+`VsockAddress` to `Local::vsock`. It checks the peer CID and port and uses
+two-byte framing for streams or record boundaries for sequenced packets.
+Provider support depends on the guest and host. Datagrams are refused.
+
+**Hyper-V.** On Windows and FreeBSD, pass a connected descriptor and a
+carrier keyed by `HyperVAddress` to `Local::hyperv`. It checks the peer and
+uses two-byte framing. IOCP connects only a registered socket: connect,
+`unregister` it, bind the carrier and register it again. On FreeBSD key an
+accepted socket's carrier by `HyperVAddress::PORT_UNKNOWN`, which says only
+that the peer runs on the host. TLS authenticates it.
+
+Use the same socket for all I/O. On disconnect or guest restart, reap
+pending I/O and discard the path. A reused CID and port, or a VM's GUID, do
+not identify the previous guest. Establish a fresh authenticated connection.
+A Linux host gets [no signal of a guest restart](quirks.md#socket-families-and-privileges)
+until it writes, so set an idle timeout or a keep-alive in `TransportConfig`.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -187,6 +207,15 @@ A native C toolchain builds AWS-LC. Windows ARM64 requires `clang-cl`
 in the Visual Studio build environment. Set `CC_aarch64_pc_windows_msvc`
 to its path if discovery fails.
 
+AWS-LC seeds its random generator from CPU timing jitter and aborts the
+process if that source fails its setup or health tests. Charon cannot
+catch the abort. On Windows Server 2025 x64 as a KVM guest running
+Hyper-V, 7 of at most 160 release test runs aborted (aws-lc-sys 0.47.0).
+Return addresses on the stack of one crash dump point to
+`tree_jitter_initialize`. Built with
+`AWS_LC_SYS_NO_JITTER_ENTROPY=1`, which drops that source, 150 runs had no
+abort. Whether to build that way is the application's choice.
+
 `quic::client_config` uses `rustls-platform-verifier` and the OS trust
 store. On Linux and FreeBSD it loads the system roots for WebPKI.
 `quic::client_config_with_roots` accepts a caller-supplied root store.
@@ -250,6 +279,8 @@ datagrams and cancellation through each applicable engine primary.
 The local channel fixtures exchange stream data and a datagram reply
 after losing the first Initial. Unix tests include descriptor disposal,
 peer replacement, FIFO pairs and cancellation with a partial write.
+VM tests cross vsock streams and sequenced packets, reuse both ports after
+an abandoned frame, and cross Hyper-V loopback streams.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

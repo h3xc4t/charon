@@ -102,8 +102,9 @@ DragonFly and Apple systems, it can update `TCP_NODELAY` on a registered TCP
 stream. A graph applies that update when its node starts after its
 dependencies succeed. An independent submission does not serialize with other
 in-flight operations on the socket. Inline also binds and listens on IP,
-Unix-domain, supported Bluetooth and Linux/Apple VM (`AF_VSOCK`) sockets;
-Windows supports RFCOMM only. A bind to a Unix-domain path
+Unix-domain, supported Bluetooth, Linux/Apple VM (`AF_VSOCK`) and
+Windows/FreeBSD Hyper-V (`AF_HYPERV`) sockets; Windows Bluetooth supports
+RFCOMM only. A bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
 under P6. [Netlink reply decoding](sockets.md) validates error codes before OS error conversion.
 Linux packet and CAN binds also decline Inline under P6 and run
@@ -196,6 +197,8 @@ with caller-driven packet I/O and deadlines through `quic::Carrier`.
 [`quic::Local`](quic.md#local-sockets-and-pipes) binds that peer to a
 record or framed byte channel. It retains one input packet and the current
 write suffix. The caller owns descriptors, cancellation and I/O buffers.
+On Linux and macOS, [VM sockets](quic.md#vm-sockets) select framing by
+socket type after the caller establishes the connection.
 [IP tunnels](quic.md#ip-carriers) reuse this framing for TCP and record
 delivery for SCTP and raw IP. Linux `quic::Sctp` owns its connected
 descriptor and performs nonblocking message I/O outside engine dispatch.
@@ -793,9 +796,8 @@ native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
 - Extend typed socket families beyond IPv4/IPv6, Unix-domain,
-  Linux/Apple `AF_VSOCK`, Linux `AF_NETLINK`, and BSD/Apple/System V
-  `AF_ROUTE` sockets (`AF_HYPERV` with a distinct GUID-pair
-  address and remaining families), non-IP IOCP extension support,
+  Linux/Apple `AF_VSOCK`, Windows/FreeBSD `AF_HYPERV`, Linux `AF_NETLINK`,
+  and BSD/Apple/System V `AF_ROUTE` sockets, non-IP IOCP extension support,
   move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).

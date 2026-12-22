@@ -1059,6 +1059,53 @@ it supports (`docs/sockets.md`):
   (`WSAENOBUFS`) and a path without a listener (`WSAECONNREFUSED`) fail
   at once (Windows 11 arm64, `a_unix_stream_binds_a_path_and_connects`). `AcceptEx` accepts with room for two
   `SOCKADDR_UN` addresses.
+- **Hyper-V sockets on Windows:** without the Hyper-V socket driver
+  creation fails with `WSAENETDOWN` and `NoEffect`. `ConnectEx` needs a bound
+  socket, so IOCP binds one to `HV_GUID_ZERO`. Only the peer's address
+  identifies a connection: a listener bound to `HV_GUID_LOOPBACK` reports
+  `HV_GUID_CHILDREN`, and each connection gets new service GUIDs for the
+  client's own name, which the accepted socket reports as its peer, and for
+  the accepted socket's own name
+  (Windows Server 2025, `hyperv::a_hyperv_stream_connects_and_names_each_end`).
+- **Hyper-V sockets on FreeBSD:** the `hv_sock` module provides them on a
+  Hyper-V guest and creation otherwise fails with `EAFNOSUPPORT`.
+  `sockaddr_hvs` holds a port and no VM identifier, and the peer of an
+  accepted socket is `HyperVAddress::PORT_UNKNOWN`. An unbound socket has no
+  name (`Unsupported`). The kernel does not check whether a socket is already
+  bound: a second `bind`, or `connect` on a bound socket, links it into the
+  bound list twice and the next walk never ends. Charon checks first and
+  refuses either with `InvalidInput`, which also applies to reconnecting a
+  socket whose connect failed. Do not bind or connect a duplicate from another
+  thread meanwhile (`hyperv::a_hyperv_socket_is_refused_or_binds_once`,
+  [`hv_sock.c`](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/dev/hyperv/hvsock/hv_sock.c)).
+- **VM sockets have separate providers per type:** virtio and loopback carry
+  streams and sequenced packets, VMCI carries streams and datagrams. Without
+  a datagram provider, creating a datagram socket fails with `ENODEV`.
+- **A VM-socket connect on io_uring reports `EALREADY` and still connects:**
+  under load the kernel reissues a pending `IORING_OP_CONNECT` before the
+  peer has answered, and `vsock_connect` then returns `EALREADY`. With four
+  processes over `vsock_loopback`, 6,319 of 8,000 connects did so on Linux
+  7.3.9 x86-64 and 2,069 of 8,000 on Linux 6.8 ARM64. All of them connected,
+  and epoll had none. The driver
+  keeps the operation, polls the socket and completes once it has an error
+  or a peer, or is cancelled. If the caller already had a connect in
+  progress, a new one to the same address waits for it and one to another
+  address fails with `EALREADY`. A kernel link cannot wait for the poll, so a
+  linked chain or link timeout with such a connect is `Unsupported`;
+  `submit_graph` and `submit_portable_chain` run it in steps. To bound one,
+  run a separate `Timeout` and cancel the one that loses.
+  Tests: `a_vsock_connect_already_in_progress_is_polled_until_it_ends`,
+  `vsock::a_vsock_connect_is_ordered_but_not_linked`,
+  `vsock::a_vsock_stream_binds_connects_and_names_each_end`.
+  [`io_connect`](https://github.com/torvalds/linux/blob/v7.0/io_uring/net.c),
+  [`vsock_connect`](https://github.com/torvalds/linux/blob/v7.0/net/vmw_vsock/af_vsock.c)
+- **A guest restart does not end a host's VM socket (Linux vhost):** after a
+  reset the host's connection stays established and silent, for longer than
+  180 seconds. The first write is accepted and lost, later ones fail with
+  `EPIPE`, and reads then report an ordinary end of stream. One manual run
+  each for stream and sequenced packet, Linux 7.3 host and Linux 6.1 guest
+  under the same CID; a repeatable test belongs to the
+  [kernel checklist](native-kernel-verification.md) (#42).
 - **Privileged socket creation and binding:** `SOCK_RAW` (across IP,
   `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`), `AF_XDP`,
   and privileged `AF_NETLINK` multicast/protocol sockets fail with

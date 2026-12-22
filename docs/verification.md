@@ -319,6 +319,11 @@ leaves earlier entries intact. The Windows receive adopts only after
 the complete frame passes validation. The caller vouches for ownership
 and provider provenance.
 
+`hyperv_ports_are_exactly_the_template_services` covers every port and
+every GUID: a port maps to the template service that carries it, and only
+template services map back. The negative control
+`hyperv_ids_do_not_all_have_ports` claims that every GUID has a port.
+
 ## Writing a proof
 
 - Put harnesses in `tests/kani/<platform>/` and declare them as a gated

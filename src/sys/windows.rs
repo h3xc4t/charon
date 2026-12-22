@@ -233,9 +233,9 @@ pub(crate) fn classify(
     Ok(ResourceKind::Sequential)
 }
 
-/// Classifies a pipe, IP UDP socket, IP or `AF_UNIX` stream, or another
-/// connected stream whose peer process is known. Only IP and `AF_UNIX`
-/// streams can be registered as listeners.
+/// Classifies a pipe, IP UDP socket, IP, `AF_UNIX` or Hyper-V stream, or
+/// another connected stream whose peer process is known. Only IP, `AF_UNIX`
+/// and Hyper-V streams can be registered as listeners.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     use windows_sys::Win32::Networking::WinSock::{
         SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, SOL_SOCKET, WSAENOTSOCK,
@@ -250,8 +250,11 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
         Err(error) if error.os_code() == WSAENOTSOCK => return Ok(ResourceKind::Sequential),
         Err(error) => return Err(error),
     }
-    let unix = stream_domain(handle) == Some(crate::op::SocketDomain::Unix);
-    if !ip_stream(handle) && !unix {
+    let local = matches!(
+        stream_domain(handle),
+        Some(crate::op::SocketDomain::Unix | crate::op::SocketDomain::HyperV)
+    );
+    if !ip_stream(handle) && !local {
         return handles::peer_pid(handle)
             .map(|_| ResourceKind::Sequential)
             .map_err(|_| Error::new(ErrorKind::Unsupported));
@@ -1391,6 +1394,7 @@ pub(crate) fn perform_blocking(
         | Request::Connect { .. }
         | Request::Bind { address: crate::net::SocketAddress::Ip(_), .. }
         | Request::Bind { address: crate::net::SocketAddress::Bluetooth(_), .. }
+        | Request::Bind { address: crate::net::SocketAddress::HyperV(_), .. }
         | Request::Listen { .. }
         | Request::SetOption { .. }
         | Request::Shutdown { .. }
@@ -1539,7 +1543,7 @@ pub(crate) fn release(socket: std::os::windows::io::OwnedSocket) -> Result<u32, 
     })
 }
 
-/// Creates an overlapped, non-inheritable IPv4/IPv6 TCP or RFCOMM socket,
+/// Creates an overlapped, non-inheritable IPv4/IPv6 TCP, RFCOMM or Hyper-V socket,
 /// or `None` for any other domain and type, which no Windows backend
 /// creates. L2CAP is not supported. Never blocks. Winsock must have started.
 ///
@@ -1581,8 +1585,9 @@ fn new_socket_with_flags(
     use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
     use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM};
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSASocketW,
+        AF_HYPERV, AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSASocketW,
     };
+    use windows_sys::Win32::System::Hypervisor::HV_PROTOCOL_RAW;
     // Windows `AF_UNIX` takes no protocol and has only stream sockets.
     let (family, protocol) = match (domain, kind) {
         (SocketDomain::Ipv4, SocketType::Stream) => (AF_INET, IPPROTO_TCP),
@@ -1590,6 +1595,9 @@ fn new_socket_with_flags(
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
         (SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm), SocketType::Stream) => {
             (AF_BTH, const { crate::num::const_i32(BTHPROTO_RFCOMM) })
+        }
+        (SocketDomain::HyperV, SocketType::Stream) => {
+            (AF_HYPERV, const { crate::num::const_i32(HV_PROTOCOL_RAW) })
         }
         _ => return None,
     };
@@ -1637,12 +1645,15 @@ pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::
     ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
 }
 
-/// The domain of an IPv4, IPv6, Unix-domain or RFCOMM stream socket, read
+/// The domain of an IPv4, IPv6, Unix-domain, RFCOMM or Hyper-V stream socket, read
 /// from `SO_PROTOCOL_INFOW` without changing the socket.
 pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
     use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM};
-    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCK_STREAM};
+    use windows_sys::Win32::Networking::WinSock::{AF_HYPERV, AF_UNIX, SOCK_STREAM};
     let info = socket_protocol(handle).ok()?;
+    if info.iAddressFamily == i32::from(AF_HYPERV) && info.iSocketType == SOCK_STREAM {
+        return Some(crate::op::SocketDomain::HyperV);
+    }
     if info.iAddressFamily == i32::from(AF_UNIX) && info.iSocketType == SOCK_STREAM {
         return Some(crate::op::SocketDomain::Unix);
     }
@@ -2117,26 +2128,62 @@ pub(crate) unsafe fn connect_ex_bluetooth(
     room: *mut AddressRoom,
     entry: *mut OVERLAPPED,
 ) -> Result<(), Error> {
-    use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
+    // SAFETY: the caller's contract; `SOCKADDR_BTH` is a whole socket address.
+    unsafe { connect_ex_name(socket, bluetooth_sockaddr(address, true)?, room, entry) }
+}
+
+/// Starts an overlapped `ConnectEx` to a Hyper-V service.
+///
+/// # Errors
+///
+/// As for [`connect_ex_bluetooth`].
+///
+/// # Safety
+///
+/// As for [`connect_ex_bluetooth`].
+pub(crate) unsafe fn connect_ex_hyperv(
+    socket: BorrowedHandle<'_>,
+    address: crate::net::HyperVAddress,
+    room: *mut AddressRoom,
+    entry: *mut OVERLAPPED,
+) -> Result<(), Error> {
+    // SAFETY: the caller's contract; `SOCKADDR_HV` is a whole socket address.
+    unsafe { connect_ex_name(socket, hyperv_sockaddr(address), room, entry) }
+}
+
+/// `ConnectEx` to `raw`, copied into `room`.
+///
+/// # Safety
+///
+/// `T` is a whole socket address. `room` and `entry` stay valid and the
+/// socket stays open until its packet.
+unsafe fn connect_ex_name<T: Copy>(
+    socket: BorrowedHandle<'_>,
+    raw: T,
+    room: *mut AddressRoom,
+    entry: *mut OVERLAPPED,
+) -> Result<(), Error> {
     use windows_sys::Win32::Networking::WinSock::{
         LPFN_CONNECTEX, WSA_IO_PENDING, WSAGetLastError, WSAID_CONNECTEX,
     };
+    const {
+        assert!(size_of::<T>() <= size_of::<AddressRoom>());
+        assert!(align_of::<T>() <= align_of::<AddressRoom>());
+    }
     // SAFETY: `LPFN_CONNECTEX` is the type of `WSAID_CONNECTEX`.
     let function = unsafe { extension::<LPFN_CONNECTEX>(socket, WSAID_CONNECTEX) };
     let Some(function) = function? else { return Err(Error::new(ErrorKind::Unsupported)) };
-    let raw = bluetooth_sockaddr(address, true)?;
-    let name = room.cast::<SOCKADDR_BTH>();
-    // SAFETY: AddressRoom is aligned to 8, SOCKADDR_BTH is packed to 1,
-    // and this slot is reserved and unused until the completion packet.
+    let name = room.cast::<T>();
+    // SAFETY: the room holds an aligned `T` (asserted above), and this slot
+    // is reserved and unused until the completion packet.
     unsafe { name.write(raw) };
     // SAFETY: the caller keeps the room and entry valid and the socket open
-    // until the completion packet; `name` is a whole SOCKADDR_BTH.
+    // until the completion packet; `name` is a whole `T`.
     let ok = unsafe {
         function(
             socket.as_raw_handle().addr(),
             name.cast(),
-            i32::try_from(size_of::<SOCKADDR_BTH>())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+            crate::num::size_i32::<T>(),
             ptr::null(),
             0,
             ptr::null_mut(),
@@ -2249,6 +2296,35 @@ pub(crate) fn bind_bluetooth(
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
+const fn hyperv_sockaddr(
+    address: crate::net::HyperVAddress,
+) -> windows_sys::Win32::System::Hypervisor::SOCKADDR_HV {
+    use windows_sys::Win32::Networking::WinSock::AF_HYPERV;
+    use windows_sys::Win32::System::Hypervisor::SOCKADDR_HV;
+    use windows_sys::core::GUID;
+    SOCKADDR_HV {
+        Family: AF_HYPERV,
+        Reserved: 0,
+        VmId: GUID::from_u128(address.vm().digits()),
+        ServiceId: GUID::from_u128(address.service().digits()),
+    }
+}
+
+/// `bind` to a Hyper-V service. Never blocks.
+pub(crate) fn bind_hyperv(
+    handle: BorrowedHandle<'_>,
+    address: crate::net::HyperVAddress,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::bind;
+    use windows_sys::Win32::System::Hypervisor::SOCKADDR_HV;
+    let raw = hyperv_sockaddr(address);
+    let len = crate::num::size_i32::<SOCKADDR_HV>();
+    // SAFETY: the handle is valid for this call and `raw` is an initialized
+    // `SOCKADDR_HV` of the length passed.
+    let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
 /// Room for any socket address Winsock reports, aligned for the
 /// structures read out of it.
 #[repr(C, align(8))]
@@ -2268,7 +2344,7 @@ pub(crate) fn socket_name(
     side: super::NameSide,
 ) -> Result<crate::net::SocketName, Error> {
     use crate::net::SocketName;
-    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, getpeername, getsockname};
+    use windows_sys::Win32::Networking::WinSock::{AF_HYPERV, AF_UNIX, getpeername, getsockname};
     let mut room = NameRoom([0; size_of::<NameRoom>()]);
     let mut len =
         i32::try_from(size_of::<NameRoom>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
@@ -2301,6 +2377,9 @@ pub(crate) fn socket_name(
             return Err(unsupported());
         }
         return decode_bth(bytes);
+    }
+    if family == AF_HYPERV {
+        return decode_hyperv(bytes).map(SocketName::HyperV).ok_or_else(unsupported);
     }
     if family == AF_UNIX {
         return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
@@ -2340,6 +2419,59 @@ fn decode_bth(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
     crate::net::BluetoothAddress::rfcomm(device, channel)
         .map(crate::net::SocketName::Bluetooth)
         .ok_or_else(unsupported)
+}
+
+/// Mirrors a `GUID`, its first three fields in native order.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+impl PeerGuid {
+    fn id(self) -> crate::net::HyperVId {
+        crate::net::HyperVId::new(
+            (u128::from(self.data1) << 96)
+                | (u128::from(self.data2) << 80)
+                | (u128::from(self.data3) << 64)
+                | u128::from(u64::from_be_bytes(self.data4)),
+        )
+    }
+}
+
+/// Mirrors `SOCKADDR_HV`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerHyperV {
+    family: u16,
+    reserved: u16,
+    vm: PeerGuid,
+    service: PeerGuid,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    use windows_sys::Win32::System::Hypervisor::SOCKADDR_HV;
+    use windows_sys::core::GUID;
+    assert!(size_of::<PeerGuid>() == size_of::<GUID>());
+    assert!(offset_of!(PeerGuid, data4) == offset_of!(GUID, data4));
+    assert!(size_of::<PeerHyperV>() == size_of::<SOCKADDR_HV>());
+    assert!(offset_of!(PeerHyperV, vm) == offset_of!(SOCKADDR_HV, VmId));
+    assert!(offset_of!(PeerHyperV, service) == offset_of!(SOCKADDR_HV, ServiceId));
+    // `ACCEPT_ADDRESS` is sized for `SOCKADDR_UN`.
+    assert!(
+        size_of::<SOCKADDR_HV>()
+            <= size_of::<windows_sys::Win32::Networking::WinSock::SOCKADDR_UN>()
+    );
+};
+
+/// Decodes a `SOCKADDR_HV`; `None` if the record is short.
+fn decode_hyperv(bytes: &[u8]) -> Option<crate::net::HyperVAddress> {
+    let raw = crate::abi::prefix::<PeerHyperV>(bytes)?;
+    Some(crate::net::HyperVAddress::new(raw.vm.id(), raw.service.id()))
 }
 
 /// `bind` to a Unix-domain path, which creates the socket file.

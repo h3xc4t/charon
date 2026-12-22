@@ -118,3 +118,87 @@ fn uring_cmd_entries_place_every_field() {
     bytes.extend_from_slice(&area.__pad2[0].to_ne_bytes());
     assert_eq!(bytes, cmd);
 }
+
+/// An `EALREADY` from a VM-socket connect is not reported while the
+/// connection goes on. The driver polls instead, again after a poll that
+/// ends early. A cancel ends it before or during the polls. A connection to
+/// another address reports the `EALREADY`, and a socket that is ready
+/// without a peer reports `ENOTCONN` instead of being polled for ever.
+#[test]
+fn a_vsock_connect_already_in_progress_is_polled_until_it_ends() {
+    use arbitrary_int::u24;
+    use rustix::event::{EventfdFlags, eventfd};
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, connect, listen, socket_with};
+
+    let tcp = || {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        socket_with(AddressFamily::INET, SocketType::STREAM, flags, None).expect("socket")
+    };
+    let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
+    let Ok(mut driver) = Driver::new(8, 0, 0, 0, 0, wake.as_fd()) else {
+        return;
+    };
+    // A zero backlog holds one connection. The next connect stays in
+    // progress until that one is accepted, as a VM socket's may.
+    let listener = tcp();
+    bind(&listener, &core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("bind");
+    listen(&listener, 0).expect("listen");
+    let port = rustix::net::getsockname(&listener).expect("name");
+    let (first, pending) = (tcp(), tcp());
+    assert_eq!(connect(&first, &port), Err(Errno::INPROGRESS));
+    let mut accepting = [PollFd::new(&listener, PollFlags::IN)];
+    assert_eq!(poll(&mut accepting, None), Ok(1));
+    assert_eq!(connect(&pending, &port), Err(Errno::INPROGRESS));
+
+    let cookie = CompletionCookie::for_slot(SyscallOpKind::Connect, u24::new(1), 0);
+    let address = VsockAddress::new(VsockAddress::CID_LOCAL, 1);
+    let begin = |driver: &mut Driver<'_>, socket: &OwnedFd, polling| {
+        let descriptor = socket.try_clone().expect("duplicate");
+        let held = HeldDescriptor::Owned { descriptor, _registration: None };
+        assert!(driver.dirs.insert(cookie, [Some(held), None]).is_ok());
+        let connect = VsockConnect { address, polling, canceled: false };
+        assert!(driver.connects.insert(cookie, connect).is_ok());
+    };
+    let report = |driver: &mut Driver<'_>, out: &mut VecDeque<Event>, res| {
+        driver.on_cqe(out, cookie.raw_value(), res, IoringCqeFlags::empty());
+    };
+    let ends = |driver: &mut Driver<'_>, out: &mut VecDeque<Event>, errno: Errno| {
+        while out.is_empty() {
+            driver.poll(out, Wait::Yes).expect("poll");
+        }
+        let event = out.pop_front().expect("an event");
+        assert_eq!((event.cookie, event.result), (cookie, Err(errno.into())));
+        assert!(out.is_empty(), "one terminal event");
+        assert!(driver.dirs.get(cookie).is_none() && driver.connects.get(cookie).is_none());
+    };
+    let already = Errno::ALREADY.raw_os_error().wrapping_neg();
+    let writable = i32::try_from(POLLOUT).expect("small");
+    let mut out = VecDeque::new();
+
+    // Cancelled during the polls that follow, then before them.
+    for (polling, res) in [(false, already), (true, writable)] {
+        begin(&mut driver, &pending, polling);
+        report(&mut driver, &mut out, res);
+        driver.poll(&mut out, Wait::No).expect("poll");
+        assert!(out.is_empty(), "still in progress");
+        assert!(driver.connects.get(cookie).is_some_and(|connect| connect.polling));
+        driver.cancel(cookie);
+        ends(&mut driver, &mut out, Errno::CANCELED);
+
+        begin(&mut driver, &pending, polling);
+        driver.cancel(cookie);
+        report(&mut driver, &mut out, res);
+        ends(&mut driver, &mut out, Errno::CANCELED);
+    }
+
+    begin(&mut driver, &tcp(), true);
+    report(&mut driver, &mut out, writable);
+    ends(&mut driver, &mut out, Errno::NOTCONN);
+
+    // The connection it waited for is not the one it asked for.
+    begin(&mut driver, &pending, false);
+    report(&mut driver, &mut out, already);
+    let _accepted = rustix::net::accept(&listener).expect("accept");
+    ends(&mut driver, &mut out, Errno::ALREADY);
+}

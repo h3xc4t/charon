@@ -9,8 +9,8 @@ the rejection of Windows Unix datagrams.
 - [ ] Define sealed family, type and protocol combinations where a family
   restricts its types or protocols.
 - [ ] After Unix-domain coverage, stage platform families from the [socket catalogue](../sockets.md), one slice per group below. Each slice adds the family's typed address, its valid types and protocols, capability probes and intact refusal where the target lacks it. AF_XDP ring execution has its own [plan](af-xdp.md).
-  - [x] VM sockets (Linux and Apple `AF_VSOCK`): typed `VsockAddress` (CID and port), distinct from Hyper-V GUID pairs; creation, `Inline` bind and listen, connect and accept, local/peer decoding, refusals and duplicate mode restoration.
-  - [ ] Hyper-V sockets: Windows and FreeBSD `AF_HYPERV` with a GUID-pair address distinct from `VsockAddress`; needs a Hyper-V host or guest to verify ([#42](https://github.com/h3xc4t/charon/pull/42)).
+  - [x] VM sockets (Linux and Apple `AF_VSOCK`): typed `VsockAddress` (CID and port), distinct from `HyperVAddress`; creation, `Inline` bind and listen, connect and accept, local/peer decoding, refusals and duplicate mode restoration.
+  - [x] Hyper-V sockets: Windows `AF_HYPERV` with a partition and service GUID, FreeBSD `AF_HYPERV` with a port; creation, `Inline` bind and listen, connect and accept, local/peer decoding and refusals.
   - [x] Netlink and route: Linux `AF_NETLINK` (raw and datagram) and BSD and macOS `AF_ROUTE` (raw).
   - [x] Packet and CAN: Linux `AF_PACKET` raw/cooked and `AF_CAN` raw,
     ISO-TP and J1939 with classical/FD frame codecs; NetBSD's probed raw

@@ -657,8 +657,11 @@ above:
 
 - **VM sockets (`AF_VSOCK` / `VsockAddress`):** shipped for streams on Linux
   (io_uring, epoll, pool) and Apple (`cfg(target_vendor = "apple")`, kqueue, pool;
-  bare macOS hosts lack a transport and refuse creation with `ENODEV`); Windows
-  and FreeBSD `AF_HYPERV` remain planned with a distinct GUID-pair address.
+  bare macOS hosts lack a transport and refuse creation with `ENODEV`).
+- **Hyper-V sockets (`AF_HYPERV` / `HyperVAddress`):** shipped for streams on
+  Windows (`Inline` bind and listen, IOCP `ConnectEx` and `AcceptEx`) and
+  FreeBSD guests (`Inline`, kqueue). Windows addresses a partition and service
+  GUID, FreeBSD a port.
 - **Netlink and routing sockets (`AF_NETLINK` / `NetlinkAddress`, `AF_ROUTE`):**
   shipped on Linux (`SocketDomain::Netlink`, `Datagram`/`Raw`, `BlockingPool`
   bind, `Connect`, `Send`/`Recv`, `NetlinkRecords`/`NetlinkReplyTracker`) and
