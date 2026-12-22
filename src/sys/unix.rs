@@ -3125,7 +3125,7 @@ fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     not(any(target_os = "linux", kqueue, event_ports)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+pub(crate) fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     rustix::net::sockopt::socket_error(fd)??;
     match rustix::net::getpeername(fd) {
         Ok(_) => Ok(0),

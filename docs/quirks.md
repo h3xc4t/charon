@@ -1065,8 +1065,7 @@ it supports (`docs/sockets.md`):
   identifies a connection: a listener bound to `HV_GUID_LOOPBACK` reports
   `HV_GUID_CHILDREN`, and each connection gets new service GUIDs for the
   client's own name, which the accepted socket reports as its peer, and for
-  the accepted socket's own name. A
-  duplicate made before `ConnectEx` completes has no peer address
+  the accepted socket's own name
   (Windows Server 2025, `hyperv::a_hyperv_stream_connects_and_names_each_end`).
 - **Hyper-V sockets on FreeBSD:** the `hv_sock` module provides them on a
   Hyper-V guest and creation otherwise fails with `EAFNOSUPPORT`.
@@ -1082,11 +1081,28 @@ it supports (`docs/sockets.md`):
 - **VM sockets have separate providers per type:** virtio and loopback carry
   streams and sequenced packets, VMCI carries streams and datagrams. Without
   a datagram provider, creating a datagram socket fails with `ENODEV`.
+- **A VM-socket connect on io_uring reports `EALREADY` and still connects:**
+  under load the kernel reissues a pending `IORING_OP_CONNECT` before the
+  peer has answered, and `vsock_connect` then returns `EALREADY`. On Linux
+  7.3.9 x86-64 with four processes over `vsock_loopback`, 6,319 of 8,000
+  connects did so, and all of them connected; epoll had none. The driver
+  keeps the operation, polls the socket and completes once it has an error
+  or a peer, or is cancelled. If the caller already had a connect in
+  progress, a new one to the same address waits for it and one to another
+  address fails with `EALREADY`. A kernel link cannot wait for the poll, so a
+  linked chain or link timeout with such a connect is `Unsupported`;
+  `submit_graph` runs it in steps.
+  Tests: `a_vsock_connect_already_in_progress_is_polled_until_it_ends`,
+  `vsock::a_vsock_stream_binds_connects_and_names_each_end`.
+  [`io_connect`](https://github.com/torvalds/linux/blob/v7.0/io_uring/net.c),
+  [`vsock_connect`](https://github.com/torvalds/linux/blob/v7.0/net/vmw_vsock/af_vsock.c)
 - **A guest restart does not end a host's VM socket (Linux vhost):** after a
   reset the host's connection stays established and silent, for longer than
   180 seconds. The first write is accepted and lost, later ones fail with
-  `EPIPE`, and reads then report an ordinary end of stream (Linux 7.3 host,
-  Linux 6.1 guest under the same CID, stream and sequenced packet).
+  `EPIPE`, and reads then report an ordinary end of stream. One manual run
+  each for stream and sequenced packet, Linux 7.3 host and Linux 6.1 guest
+  under the same CID; a repeatable test belongs to the
+  [kernel checklist](native-kernel-verification.md) (#42).
 - **Privileged socket creation and binding:** `SOCK_RAW` (across IP,
   `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`), `AF_XDP`,
   and privileged `AF_NETLINK` multicast/protocol sockets fail with

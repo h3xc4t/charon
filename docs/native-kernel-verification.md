@@ -152,6 +152,9 @@ summary checklist in the PR body to record sign-off.
 - [x] #68: verify software ETF transmit-time pacing on Linux 6.8 ARM64
   through io_uring and epoll in both profiles. Hardware offload remains
   a separate fixture.
+- [ ] #42: script the guest reset under a connected Linux vhost socket and
+  record how long the host's connection stays established, for stream and
+  sequenced packet. One manual run each exists ([quirks](quirks.md)).
 - [x] #76: verify VM sockets (`AF_VSOCK`, `SocketDomain::Vsock`,
   `VsockAddress`) on Linux 6.8 ARM64 with `vsock_loopback` across io_uring,
   epoll, pool-only and `Inline` in debug and release: stream creation,
