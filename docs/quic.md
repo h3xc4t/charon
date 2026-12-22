@@ -92,8 +92,8 @@ Bluetooth Low Energy channels are refused.
 Pairing, encryption and discovery stay with the caller and the system's
 Bluetooth service. TLS authenticates the peer, not its device address.
 
-A lost link or a removed adapter ends pending I/O with the system's error.
-Reap it, discard the path and bind a new carrier to a new
+A lost link, a removed adapter or a revoked bond ends pending I/O with the
+system's error. Reap it, discard the path and bind a new carrier to a new
 socket. The other end may [notice nothing](quirks.md#socket-families-and-privileges),
 so keep an idle timeout in `TransportConfig`.
 
@@ -309,7 +309,8 @@ peer replacement, FIFO pairs and cancellation with a partial write.
 VM tests cross vsock streams and sequenced packets, reuse both ports after
 an abandoned frame, and cross Hyper-V loopback streams.
 Bluetooth tests cross RFCOMM and L2CAP between two machines, with a
-different MTU in each direction, and lose an adapter during a receive.
+different MTU in each direction, and lose an adapter or the bond during a
+receive.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

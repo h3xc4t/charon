@@ -171,7 +171,7 @@ summary checklist in the PR body to record sign-off.
   and `SendZeroCopy` refusals, unprivileged `RTM_NEWLINK` `PermissionDenied`,
   cancellation, teardown and duplicate blocking-mode restoration (plus
   x86_64 hosted re-check below with hosted images).
-- [ ] #79: Linux is verified over a real link, without pairing
+- [ ] #79: Linux is verified over a real link, with and without pairing
   ([native runs](native-runs.md), row #131). Verify Bluetooth RFCOMM and
   L2CAP independently on each available BSD adapter, including socket creation, address/name
   conversion, missing-adapter and permission refusal, peer loss,
