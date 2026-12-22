@@ -166,3 +166,7 @@ impl RawIp {
 #[cfg(test)]
 #[path = "../../tests/unit/portable/quic/inet.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../../tests/kani/portable/quic/inet.rs"]
+mod proofs;

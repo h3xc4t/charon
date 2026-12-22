@@ -299,6 +299,18 @@ For every buffered length and incoming count, the checked sum must fit
 the packet slot. A continued message needs at least one free byte.
 The negative control accepts a continuation that fills the slot.
 
+`ipv6_admits_only_complete_pinned_packets` covers the
+[raw IP decoder](quic.md#ip-carriers) with `quic`. It varies both IPv6
+addresses, the first byte, next header, reported length and available
+bytes through one byte beyond the carrier limit. The negative control
+removes the protocol check.
+
+On Linux run `cargo test --features quic --lib -- --ignored carrier_over_sctp
+sctp_partial_and_wrong_stream_retire_path raw_ip_privilege_denied` as a user
+without `CAP_NET_RAW` on an SCTP-capable kernel. Run the same test binary
+with `--ignored carrier_over_raw_ip` in a private network namespace with
+loopback up and `CAP_NET_RAW`. The two raw tests require opposite privileges.
+
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.
 `windows_handle_frame_bounds_and_unique_ownership` proves that each
