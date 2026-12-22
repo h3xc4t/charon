@@ -1,14 +1,19 @@
 use super::*;
 
 fn set_header(bytes: &mut [u8], len: u32, level: i32, kind: i32) {
-    let field = &mut bytes[LENGTH_OFFSET..LENGTH_OFFSET + LENGTH_BYTES];
-    if LENGTH_BYTES == 4 {
-        field.copy_from_slice(&len.to_ne_bytes());
-    } else {
-        field.copy_from_slice(&u64::from(len).to_ne_bytes());
+    Header::new(crate::num::usize_from(len), level, kind)
+        .and_then(|header| header.write(bytes))
+        .expect("header fits");
+}
+
+/// Writes `value` as a native-endian signed integer of `width` bytes.
+fn put_signed(bytes: &mut [u8], offset: usize, width: usize, value: i64) {
+    let field = &mut bytes[offset..][..width];
+    match width {
+        4 => field.copy_from_slice(&i32::try_from(value).expect("fits i32").to_ne_bytes()),
+        8 => field.copy_from_slice(&value.to_ne_bytes()),
+        _ => panic!("unsupported width {width}"),
     }
-    bytes[LEVEL_OFFSET..LEVEL_OFFSET + 4].copy_from_slice(&level.to_ne_bytes());
-    bytes[KIND_OFFSET..KIND_OFFSET + 4].copy_from_slice(&kind.to_ne_bytes());
 }
 
 #[test]
@@ -86,10 +91,6 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
     assert_eq!(decode_control(&storage[..len - 2], false).1, ReceivedSegments::Unknown);
 }
 
-#[allow(
-    clippy::useless_conversion,
-    reason = "time_t and the fraction field are i64 on some targets only"
-)]
 fn stamp_record(storage: &mut [u8], seconds: i64, fraction: i64) -> usize {
     let len = HEADER.checked_add(size_of::<Stamp>()).expect("record length");
     set_header(
@@ -98,20 +99,11 @@ fn stamp_record(storage: &mut [u8], seconds: i64, fraction: i64) -> usize {
         libc::SOL_SOCKET,
         TIMESTAMP_KIND,
     );
-    let mut time = EMPTY_STAMP;
-    time.tv_sec = seconds.try_into().expect("seconds fit time_t");
-    #[cfg(target_os = "linux")]
-    {
-        time.tv_nsec = fraction.try_into().expect("fraction fits");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        time.tv_usec = fraction.try_into().expect("fraction fits");
-    }
-    // SAFETY: `time` is a fully initialized integer structure, read as its bytes.
-    let bytes =
-        unsafe { core::slice::from_raw_parts((&raw const time).cast::<u8>(), size_of::<Stamp>()) };
-    storage[HEADER..len].copy_from_slice(bytes);
+    let stamp = &mut storage[HEADER..len];
+    stamp.fill(0);
+    let seconds_width = size_of_val(&EMPTY_STAMP.tv_sec);
+    put_signed(stamp, core::mem::offset_of!(Stamp, tv_sec), seconds_width, seconds);
+    put_signed(stamp, FRACTION_OFFSET, FRACTION_BYTES, fraction);
     len
 }
 
@@ -262,8 +254,8 @@ fn send_records_pack_in_order() {
     for slot in &mut found {
         let rest = &control.bytes[offset..];
         let size = record_size(rest).expect("length");
-        let level = i32::from_ne_bytes(field(rest, LEVEL_OFFSET).expect("level"));
-        let kind = i32::from_ne_bytes(field(rest, KIND_OFFSET).expect("kind"));
+        let header = Header::read(rest).expect("header");
+        let (level, kind) = (header.level, header.kind);
         *slot = (level, kind);
         if kind == libc::SCM_TXTIME {
             assert_eq!(size, HEADER + 8);

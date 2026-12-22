@@ -4345,10 +4345,105 @@ fn can_isotp_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
     Ok(CanProtocol::IsoTp.as_raw())
 }
 
+// Peer address mirrors. `head` holds the family (and BSD length) bytes that
+// `socket_family` already decoded; `tail` absorbs per-OS trailing fields.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+pub(super) struct PeerV4 {
+    head: [u8; 2],
+    port: u16,
+    pub(super) ip: [u8; 4],
+    tail: [u8; size_of::<libc::sockaddr_in>() - 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+pub(super) struct PeerV6 {
+    head: [u8; 2],
+    port: u16,
+    pub(super) flowinfo: u32,
+    pub(super) ip: [u8; 16],
+    pub(super) scope_id: u32,
+    tail: [u8; size_of::<libc::sockaddr_in6>() - 28],
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerVsock {
+    head: [u8; 2],
+    reserved: u16,
+    port: u32,
+    cid: u32,
+    tail: [u8; size_of::<libc::sockaddr_vm>() - 12],
+}
+
+/// The fixed prefix of `sockaddr_ll` before `sll_addr`; Linux returns only
+/// it and `sll_halen` address bytes.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerPacket {
+    head: [u8; 2],
+    protocol: u16,
+    interface: i32,
+    hardware: u16,
+    kind: u8,
+    halen: u8,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PeerPacket>() == offset_of!(libc::sockaddr_ll, sll_addr));
+    assert!(offset_of!(PeerPacket, protocol) == offset_of!(libc::sockaddr_ll, sll_protocol));
+    assert!(offset_of!(PeerPacket, interface) == offset_of!(libc::sockaddr_ll, sll_ifindex));
+    assert!(offset_of!(PeerPacket, halen) == offset_of!(libc::sockaddr_ll, sll_halen));
+};
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerNetlink {
+    head: [u8; 2],
+    pad: u16,
+    pid: u32,
+    groups: u32,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PeerV4>() == size_of::<libc::sockaddr_in>());
+    assert!(offset_of!(PeerV4, port) == offset_of!(libc::sockaddr_in, sin_port));
+    assert!(offset_of!(PeerV4, ip) == offset_of!(libc::sockaddr_in, sin_addr));
+    assert!(size_of::<PeerV6>() == size_of::<libc::sockaddr_in6>());
+    assert!(offset_of!(PeerV6, port) == offset_of!(libc::sockaddr_in6, sin6_port));
+    assert!(offset_of!(PeerV6, flowinfo) == offset_of!(libc::sockaddr_in6, sin6_flowinfo));
+    assert!(offset_of!(PeerV6, ip) == offset_of!(libc::sockaddr_in6, sin6_addr));
+    assert!(offset_of!(PeerV6, scope_id) == offset_of!(libc::sockaddr_in6, sin6_scope_id));
+};
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PeerVsock>() == size_of::<libc::sockaddr_vm>());
+    assert!(offset_of!(PeerVsock, port) == offset_of!(libc::sockaddr_vm, svm_port));
+    assert!(offset_of!(PeerVsock, cid) == offset_of!(libc::sockaddr_vm, svm_cid));
+};
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PeerNetlink>() == size_of::<libc::sockaddr_nl>());
+    assert!(offset_of!(PeerNetlink, pid) == offset_of!(libc::sockaddr_nl, nl_pid));
+    assert!(offset_of!(PeerNetlink, groups) == offset_of!(libc::sockaddr_nl, nl_groups));
+};
+
 fn decode_name_with_can_protocol(
     bytes: &[u8],
     can_protocol: Option<u32>,
 ) -> Result<crate::net::SocketName, Error> {
+    use crate::abi::prefix;
     use crate::net::SocketName;
     use core::mem::offset_of;
     use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -4356,22 +4451,18 @@ fn decode_name_with_can_protocol(
     let _ = can_protocol;
     let family = socket_family(bytes);
     match family.ok_or_else(unsupported)? {
-        libc::AF_INET if bytes.len() >= size_of::<libc::sockaddr_in>() => {
-            // SAFETY: `bytes` holds a whole `sockaddr_in`; read unaligned,
-            // as a slice promises no alignment.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in>().read_unaligned() };
-            // `s_addr` and `sin_port` are in network order.
-            let ip = Ipv4Addr::from(raw.sin_addr.s_addr.to_ne_bytes());
-            let port = u16::from_be(raw.sin_port);
-            Ok(SocketName::Ip(SocketAddrV4::new(ip, port).into()))
+        libc::AF_INET => {
+            let raw = prefix::<PeerV4>(bytes).ok_or_else(unsupported)?;
+            // The address and port are in network order.
+            let port = u16::from_be(raw.port);
+            Ok(SocketName::Ip(SocketAddrV4::new(Ipv4Addr::from(raw.ip), port).into()))
         }
-        libc::AF_INET6 if bytes.len() >= size_of::<libc::sockaddr_in6>() => {
-            // SAFETY: as for `AF_INET`, a whole `sockaddr_in6`.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in6>().read_unaligned() };
-            let ip = Ipv6Addr::from(raw.sin6_addr.s6_addr);
-            let port = u16::from_be(raw.sin6_port);
+        libc::AF_INET6 => {
+            let raw = prefix::<PeerV6>(bytes).ok_or_else(unsupported)?;
+            let port = u16::from_be(raw.port);
             // As the standard library converts it.
-            let address = SocketAddrV6::new(ip, port, raw.sin6_flowinfo, raw.sin6_scope_id);
+            let ip = Ipv6Addr::from(raw.ip);
+            let address = SocketAddrV6::new(ip, port, raw.flowinfo, raw.scope_id);
             Ok(SocketName::Ip(address.into()))
         }
         libc::AF_UNIX => {
@@ -4379,36 +4470,26 @@ fn decode_name_with_can_protocol(
             SocketName::from_sun_path(path)
         }
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        libc::AF_VSOCK if bytes.len() >= size_of::<libc::sockaddr_vm>() => {
-            // SAFETY: `bytes` holds a whole `sockaddr_vm`; read unaligned,
-            // as a slice promises no alignment.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_vm>().read_unaligned() };
-            Ok(SocketName::Vsock(crate::net::VsockAddress::new(raw.svm_cid, raw.svm_port)))
+        libc::AF_VSOCK => {
+            let raw = prefix::<PeerVsock>(bytes).ok_or_else(unsupported)?;
+            Ok(SocketName::Vsock(crate::net::VsockAddress::new(raw.cid, raw.port)))
         }
         #[cfg(target_os = "linux")]
-        libc::AF_NETLINK if bytes.len() >= size_of::<libc::sockaddr_nl>() => {
-            // SAFETY: `bytes` holds a whole `sockaddr_nl`; read unaligned,
-            // as a slice promises no alignment.
-            let raw = unsafe { bytes.as_ptr().cast::<libc::sockaddr_nl>().read_unaligned() };
-            Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.nl_pid, raw.nl_groups)))
+        libc::AF_NETLINK => {
+            let raw = prefix::<PeerNetlink>(bytes).ok_or_else(unsupported)?;
+            Ok(SocketName::Netlink(crate::net::NetlinkAddress::new(raw.pid, raw.groups)))
         }
         #[cfg(target_os = "linux")]
         libc::AF_PACKET => {
             // Linux returns only the prefix and sll_halen bytes, including
             // just the prefix for an all-interface packet socket.
-            const _: () = assert!(offset_of!(libc::sockaddr_ll, sll_addr) == 12);
-            let [_, _, p0, p1, a, b, c, d, _, _, _, len, tail @ ..] = bytes else {
-                return Err(unsupported());
-            };
-            if usize::from(*len) > tail.len() {
+            let head = prefix::<PeerPacket>(bytes).ok_or_else(unsupported)?;
+            let tail = bytes.get(size_of::<PeerPacket>()..).unwrap_or_default();
+            if usize::from(head.halen) > tail.len() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
-            crate::net::PacketAddress::from_sockaddr(
-                i32::from_ne_bytes([*a, *b, *c, *d]),
-                u16::from_ne_bytes([*p0, *p1]),
-                *len,
-            )
-            .map(SocketName::Packet)
+            crate::net::PacketAddress::from_sockaddr(head.interface, head.protocol, head.halen)
+                .map(SocketName::Packet)
         }
         #[cfg(any(target_os = "linux", target_os = "netbsd"))]
         family if family == crate::num::can_family_number() => {

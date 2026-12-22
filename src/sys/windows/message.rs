@@ -21,15 +21,13 @@ use crate::net::{
     SendPacketInfo, SendSegmentation,
 };
 use crate::op::{MAX_IOV, SocketDomain};
-use crate::sys::control::{Record, Values};
+use crate::sys::control::{Header, Record, Values};
 use crate::sys::{RawBufs, RecvMsg, SendMsg};
 
 const HEADER: usize = size_of::<CMSGHDR>();
 const ALIGN: usize = align_of::<usize>();
 const V4_LEN: usize = HEADER + size_of::<IN_PKTINFO>();
 const V6_LEN: usize = HEADER + size_of::<IN6_PKTINFO>();
-const V4_ADDRESS_END: usize = HEADER + 4;
-const V6_ADDRESS_END: usize = HEADER + 16;
 const V4_SPACE: usize = V4_LEN.next_multiple_of(ALIGN);
 const V6_SPACE: usize = V6_LEN.next_multiple_of(ALIGN);
 /// `UDP_COALESCED_INFO` and `UDP_SEND_MSG_SIZE` records carry a `DWORD`
@@ -45,9 +43,31 @@ const CONTROL_SPACE: usize = V6_SPACE + SEGMENT_SPACE + 2 * VALUE_SPACE;
 /// RIO `pControlContext` prefixes the `CMSGHDR` records with a `usize` total
 /// byte length (including the prefix itself).
 pub(crate) const RIO_CONTROL_SPACE: usize = size_of::<usize>() + CONTROL_SPACE;
-const LEVEL: usize = offset_of!(CMSGHDR, cmsg_level);
-const KIND: usize = offset_of!(CMSGHDR, cmsg_type);
-const I32_BYTES: usize = size_of::<i32>();
+
+/// `IN_PKTINFO` (`ws2ipdef.h`): the address and the interface.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PacketInfoV4 {
+    address: [u8; 4],
+    index: u32,
+}
+
+/// `IN6_PKTINFO` (`ws2ipdef.h`): the address and the interface.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PacketInfoV6 {
+    address: [u8; 16],
+    index: u32,
+}
+
+const _: () = {
+    assert!(size_of::<PacketInfoV4>() == size_of::<IN_PKTINFO>());
+    assert!(offset_of!(PacketInfoV4, address) == offset_of!(IN_PKTINFO, ipi_addr));
+    assert!(offset_of!(PacketInfoV4, index) == offset_of!(IN_PKTINFO, ipi_ifindex));
+    assert!(size_of::<PacketInfoV6>() == size_of::<IN6_PKTINFO>());
+    assert!(offset_of!(PacketInfoV6, address) == offset_of!(IN6_PKTINFO, ipi6_addr));
+    assert!(offset_of!(PacketInfoV6, index) == offset_of!(IN6_PKTINFO, ipi6_ifindex));
+};
 
 #[repr(C)]
 struct Control {
@@ -126,34 +146,32 @@ impl Control {
     /// Writes a send's records and returns the bytes they occupy.
     /// `CONTROL_SPACE` holds both records, so `None` is unreachable.
     fn send(&mut self, message: &SendMsg) -> Option<usize> {
-        let used = message.packet_info.map_or(0, |info| self.packet_info(info));
+        let used = message.packet_info.map_or(Some(0), |info| self.packet_info(info))?;
         let SendSegmentation::Offload(size) = message.segmentation else {
             return Some(used);
         };
         let (head, data) = self.bytes.get_mut(used..)?.split_first_chunk_mut::<HEADER>()?;
         data.first_chunk_mut::<4>()?.copy_from_slice(&u32::from(size.get()).to_ne_bytes());
-        header(head, SEGMENT_LEN, IPPROTO_UDP, UDP_SEND_MSG_SIZE);
+        Header::new(SEGMENT_LEN, IPPROTO_UDP, UDP_SEND_MSG_SIZE)?.write(head)?;
         used.checked_add(SEGMENT_SPACE)
     }
 
-    fn packet_info(&mut self, info: SendPacketInfo) -> usize {
-        let index = info.interface.map_or(0, NonZeroU32::get).to_ne_bytes();
+    fn packet_info(&mut self, info: SendPacketInfo) -> Option<usize> {
+        let index = info.interface.map_or(0, NonZeroU32::get);
         let (level, kind, len, space) = match info.source {
             IpAddr::V4(source) => {
-                self.bytes[HEADER..V4_ADDRESS_END].copy_from_slice(&source.octets());
-                self.bytes[V4_ADDRESS_END..V4_LEN].copy_from_slice(&index);
+                let record = PacketInfoV4 { address: source.octets(), index };
+                self.bytes.get_mut(HEADER..V4_LEN)?.copy_from_slice(bytemuck::bytes_of(&record));
                 (IPPROTO_IP, IP_PKTINFO, V4_LEN, V4_SPACE)
             }
             IpAddr::V6(source) => {
-                self.bytes[HEADER..V6_ADDRESS_END].copy_from_slice(&source.octets());
-                self.bytes[V6_ADDRESS_END..V6_LEN].copy_from_slice(&index);
+                let record = PacketInfoV6 { address: source.octets(), index };
+                self.bytes.get_mut(HEADER..V6_LEN)?.copy_from_slice(bytemuck::bytes_of(&record));
                 (IPPROTO_IPV6, IPV6_PKTINFO, V6_LEN, V6_SPACE)
             }
         };
-        if let Some(head) = self.bytes.first_chunk_mut() {
-            header(head, len, level, kind);
-        }
-        space
+        Header::new(len, level, kind)?.write(&mut self.bytes)?;
+        Some(space)
     }
 
     fn received(&self, reported: u32, truncated: bool) -> crate::sys::control::Decoded {
@@ -170,21 +188,19 @@ impl Control {
     }
 }
 
-/// Writes a record header at the start of `record`.
-fn header(record: &mut [u8; HEADER], len: usize, level: i32, kind: i32) {
-    record[..LEVEL].copy_from_slice(&len.to_ne_bytes());
-    record[LEVEL..KIND].copy_from_slice(&level.to_ne_bytes());
-    record[KIND..HEADER].copy_from_slice(&kind.to_ne_bytes());
-}
-
 fn record(bytes: &[u8]) -> Option<(usize, Record)> {
-    let len = usize::from_ne_bytes(*bytes.first_chunk()?);
-    let (data, next) = crate::sys::control::extent(bytes, HEADER, len, ALIGN)?;
-    let level = i32::from_ne_bytes(*bytes.get(LEVEL..)?.first_chunk::<I32_BYTES>()?);
-    let kind = i32::from_ne_bytes(*bytes.get(KIND..)?.first_chunk::<I32_BYTES>()?);
+    let header = Header::read(bytes)?;
+    let (data, next) = crate::sys::control::extent(bytes, HEADER, header.len(), ALIGN)?;
+    let (level, kind) = (header.level, header.kind);
     let found = match (level, kind) {
-        (IPPROTO_IP, IP_PKTINFO) => Record::PacketInfo(packet_info::<4>(data)?),
-        (IPPROTO_IPV6, IPV6_PKTINFO) => Record::PacketInfo(packet_info::<16>(data)?),
+        (IPPROTO_IP, IP_PKTINFO) => {
+            let record: PacketInfoV4 = bytemuck::must_cast(<[u8; 8]>::try_from(data).ok()?);
+            Record::PacketInfo(packet_info(record.address, record.index))
+        }
+        (IPPROTO_IPV6, IPV6_PKTINFO) => {
+            let record: PacketInfoV6 = bytemuck::must_cast(<[u8; 20]>::try_from(data).ok()?);
+            Record::PacketInfo(packet_info(record.address, record.index))
+        }
         (IPPROTO_UDP, kind) if kind.cast_unsigned() == UDP_COALESCED_INFO => {
             crate::sys::control::segment(data)?
         }
@@ -199,15 +215,8 @@ fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     Some((next, found))
 }
 
-fn packet_info<const N: usize>(data: &[u8]) -> Option<ReceivedPacketInfo>
-where
-    IpAddr: From<[u8; N]>,
-{
-    let (address, index) = data.split_first_chunk::<N>()?;
-    Some(ReceivedPacketInfo {
-        destination: IpAddr::from(*address),
-        interface: NonZeroU32::new(u32::from_ne_bytes(index.try_into().ok()?)),
-    })
+fn packet_info(address: impl Into<IpAddr>, index: u32) -> ReceivedPacketInfo {
+    ReceivedPacketInfo { destination: address.into(), interface: NonZeroU32::new(index) }
 }
 
 /// Native header, address, vectors and control storage for one slot.

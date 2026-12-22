@@ -79,25 +79,23 @@ impl Drop for List {
 /// IPv4 and IPv6, or an address shorter than its family's. The family is
 /// read as the integer it is (AGENTS §10).
 fn address(entry: &libc::addrinfo, port: u16) -> Option<SocketAddr> {
-    let len = usize_from(entry.ai_addrlen);
-    if entry.ai_addr.is_null() {
-        return None;
-    }
+    use super::unix::{PeerV4, PeerV6};
+    let addr = NonNull::new(entry.ai_addr)?;
+    // SAFETY: the resolver wrote `ai_addrlen` bytes of socket address
+    // there, which live as long as the list `entry` belongs to.
+    let raw = unsafe {
+        core::slice::from_raw_parts(addr.as_ptr().cast::<u8>(), usize_from(entry.ai_addrlen))
+    };
     match entry.ai_family {
-        libc::AF_INET if len >= size_of::<libc::sockaddr_in>() => {
-            // SAFETY: the resolver wrote a `sockaddr_in` of this length;
-            // read unaligned, as nothing promises the alignment.
-            let raw = unsafe { entry.ai_addr.cast::<libc::sockaddr_in>().read_unaligned() };
-            // `s_addr` is in network order, its bytes the address's.
-            let ip = Ipv4Addr::from(raw.sin_addr.s_addr.to_ne_bytes());
-            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        libc::AF_INET => {
+            let peer = crate::abi::prefix::<PeerV4>(raw)?;
+            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(peer.ip), port)))
         }
-        libc::AF_INET6 if len >= size_of::<libc::sockaddr_in6>() => {
-            // SAFETY: as for `AF_INET`, a `sockaddr_in6`.
-            let raw = unsafe { entry.ai_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
-            let ip = Ipv6Addr::from(raw.sin6_addr.s6_addr);
+        libc::AF_INET6 => {
+            let peer = crate::abi::prefix::<PeerV6>(raw)?;
+            let ip = Ipv6Addr::from(peer.ip);
             // As the standard library converts it.
-            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, raw.sin6_flowinfo, raw.sin6_scope_id)))
+            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, peer.flowinfo, peer.scope_id)))
         }
         _ => None,
     }

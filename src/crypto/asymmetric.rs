@@ -455,15 +455,16 @@ fn sign_rsa_pss<D>(sk: &RsaPrivateKey, message: &[u8], dst: &mut [u8]) -> Result
 where
     D: sha2::Digest + rsa::signature::digest::FixedOutputReset + Clone + pkcs8::AssociatedOid,
 {
-    use rsa::signature::SignatureEncoding as _;
-    let signer = rsa::pss::SigningKey::<D>::new(sk.clone());
-    let sig = signer.try_sign(message).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    let bytes = sig.to_bytes();
-    let Some(target) = dst.get_mut(..bytes.len()) else {
+    let digest = D::digest(message);
+    let scheme = rsa::pss::Pss::<D>::new();
+    let sig = sk
+        .sign_with_rng(&mut getrandom::SysRng, scheme, &digest)
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let Some(target) = dst.get_mut(..sig.len()) else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    target.copy_from_slice(&bytes);
-    Ok(bytes.len())
+    target.copy_from_slice(&sig);
+    Ok(sig.len())
 }
 
 /// Verifies `signature` over `message` under `key`.
@@ -496,42 +497,24 @@ pub fn verify(key: &VerifyingKey, message: &[u8], signature: &[u8]) -> Result<()
             let sig = p384::ecdsa::Signature::from_der(signature).map_err(|_| invalid())?;
             vk.verify(message, &sig).map_err(|_| invalid())
         }
-        (VerifyAlgorithm::RsaPssSha256, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pss::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pss::VerifyingKey::<Sha256>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
-        (VerifyAlgorithm::RsaPssSha384, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pss::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pss::VerifyingKey::<Sha384>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
-        (VerifyAlgorithm::RsaPssSha512, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pss::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pss::VerifyingKey::<Sha512>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
-        (VerifyAlgorithm::RsaPkcs1v15Sha256, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pkcs1v15::VerifyingKey::<Sha256>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
-        (VerifyAlgorithm::RsaPkcs1v15Sha384, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pkcs1v15::VerifyingKey::<Sha384>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
-        (VerifyAlgorithm::RsaPkcs1v15Sha512, VerifyingKeyInner::Rsa(pk)) => {
-            let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| invalid())?;
-            rsa::pkcs1v15::VerifyingKey::<Sha512>::new((**pk).clone())
-                .verify(message, &sig)
-                .map_err(|_| invalid())
-        }
+        (VerifyAlgorithm::RsaPssSha256, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::pss::Pss::<Sha256>::new(), &Sha256::digest(message), signature)
+            .map_err(|_| invalid()),
+        (VerifyAlgorithm::RsaPssSha384, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::pss::Pss::<Sha384>::new(), &Sha384::digest(message), signature)
+            .map_err(|_| invalid()),
+        (VerifyAlgorithm::RsaPssSha512, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::pss::Pss::<Sha512>::new(), &Sha512::digest(message), signature)
+            .map_err(|_| invalid()),
+        (VerifyAlgorithm::RsaPkcs1v15Sha256, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(message), signature)
+            .map_err(|_| invalid()),
+        (VerifyAlgorithm::RsaPkcs1v15Sha384, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::Pkcs1v15Sign::new::<Sha384>(), &Sha384::digest(message), signature)
+            .map_err(|_| invalid()),
+        (VerifyAlgorithm::RsaPkcs1v15Sha512, VerifyingKeyInner::Rsa(pk)) => pk
+            .verify(rsa::Pkcs1v15Sign::new::<Sha512>(), &Sha512::digest(message), signature)
+            .map_err(|_| invalid()),
         _ => Err(Error::new(ErrorKind::InvalidInput)),
     }
 }

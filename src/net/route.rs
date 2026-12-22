@@ -171,6 +171,23 @@ bitflags::bitflags! {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct NetlinkWire {
+    len: u32,
+    kind: u16,
+    flags: u16,
+    seq: u32,
+    port_id: u32,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<NetlinkWire>() == size_of::<libc::nlmsghdr>());
+    assert!(size_of::<NetlinkWire>() == NetlinkHeader::HEADER_LEN);
+};
+
 /// Decoded 16-byte Linux Netlink message header (`nlmsghdr`).
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,14 +235,14 @@ impl NetlinkHeader {
 
     /// Encodes the 16-byte `nlmsghdr` into native-endian wire bytes.
     #[must_use]
-    pub fn encode(self) -> [u8; Self::HEADER_LEN] {
-        let mut raw = [0_u8; Self::HEADER_LEN];
-        raw[0..4].copy_from_slice(&self.len.to_ne_bytes());
-        raw[4..6].copy_from_slice(&self.kind.to_ne_bytes());
-        raw[6..8].copy_from_slice(&self.flags.bits().to_ne_bytes());
-        raw[8..12].copy_from_slice(&self.seq.to_ne_bytes());
-        raw[12..16].copy_from_slice(&self.port_id.to_ne_bytes());
-        raw
+    pub const fn encode(self) -> [u8; Self::HEADER_LEN] {
+        bytemuck::must_cast(NetlinkWire {
+            len: self.len,
+            kind: self.kind,
+            flags: self.flags.bits(),
+            seq: self.seq,
+            port_id: self.port_id,
+        })
     }
 
     /// Decodes a 16-byte `nlmsghdr` from integer bytes without assuming alignment.
@@ -234,14 +251,14 @@ impl NetlinkHeader {
     ///
     /// [`NetlinkFrameError::TruncatedHeader`] if `bytes` is shorter than 16 bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, NetlinkFrameError> {
-        const _: () = assert!(size_of::<libc::nlmsghdr>() == NetlinkHeader::HEADER_LEN);
-        let head = bytes.first_chunk::<16>().ok_or(NetlinkFrameError::TruncatedHeader)?;
+        let head =
+            crate::abi::prefix::<NetlinkWire>(bytes).ok_or(NetlinkFrameError::TruncatedHeader)?;
         Ok(Self {
-            len: u32::from_ne_bytes([head[0], head[1], head[2], head[3]]),
-            kind: u16::from_ne_bytes([head[4], head[5]]),
-            flags: NetlinkFlags::from_bits_retain(u16::from_ne_bytes([head[6], head[7]])),
-            seq: u32::from_ne_bytes([head[8], head[9], head[10], head[11]]),
-            port_id: u32::from_ne_bytes([head[12], head[13], head[14], head[15]]),
+            len: head.len,
+            kind: head.kind,
+            flags: NetlinkFlags::from_bits_retain(head.flags),
+            seq: head.seq,
+            port_id: head.port_id,
         })
     }
 }
@@ -593,9 +610,28 @@ impl RouteHeader {
     /// [`RouteFrameError::TruncatedHeader`] if `bytes` has fewer than 4 bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RouteFrameError> {
         let head = bytes.first_chunk::<4>().ok_or(RouteFrameError::TruncatedHeader)?;
-        Ok(Self { msglen: u16::from_ne_bytes([head[0], head[1]]), version: head[2], kind: head[3] })
+        let RoutePrefix { msglen, version, kind } = bytemuck::must_cast(*head);
+        Ok(Self { msglen, version, kind })
     }
 }
+
+/// The native layout of [`RouteHeader`].
+#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct RoutePrefix {
+    msglen: u16,
+    version: u8,
+    kind: u8,
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<RoutePrefix>() == RouteHeader::PREFIX_LEN);
+    assert!(offset_of!(RoutePrefix, version) == offset_of!(libc::rt_msghdr, rtm_version));
+    assert!(offset_of!(RoutePrefix, kind) == offset_of!(libc::rt_msghdr, rtm_type));
+};
 
 /// Decoded routing message header (`rt_msghdr` prefix fields).
 #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]

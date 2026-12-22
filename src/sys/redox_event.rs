@@ -25,17 +25,30 @@ use crate::timers::Timers;
 const WORD: usize = size_of::<usize>();
 const RECORD: usize = 3 * WORD;
 const _: () = assert!(RECORD == size_of::<syscall::Event>() && WORD == size_of::<u64>());
-const WAKE: CompletionCookie = CompletionCookie::internal(1);
 
-fn record(id: usize, flags: usize, data: usize) -> [u8; RECORD] {
-    let mut bytes = [0; RECORD];
-    for (chunk, word) in bytes.as_chunks_mut::<WORD>().0.iter_mut().zip([id, flags, data]) {
-        chunk.copy_from_slice(&word.to_ne_bytes());
-    }
-    bytes
+/// `syscall::Event` with its flags as the integer the kernel writes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct RawEvent {
+    id: usize,
+    flags: usize,
+    data: u64,
 }
 
-fn write_record(queue: BorrowedFd<'_>, id: usize, flags: usize, data: usize) -> Result<(), Errno> {
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<RawEvent>() == RECORD);
+    assert!(offset_of!(RawEvent, id) == offset_of!(syscall::Event, id));
+    assert!(offset_of!(RawEvent, flags) == offset_of!(syscall::Event, flags));
+    assert!(offset_of!(RawEvent, data) == offset_of!(syscall::Event, data));
+};
+const WAKE: CompletionCookie = CompletionCookie::internal(1);
+
+const fn record(id: usize, flags: usize, data: u64) -> [u8; RECORD] {
+    bytemuck::must_cast(RawEvent { id, flags, data })
+}
+
+fn write_record(queue: BorrowedFd<'_>, id: usize, flags: usize, data: u64) -> Result<(), Errno> {
     match rustix::io::write(queue, &record(id, flags, data))? {
         RECORD => Ok(()),
         _ => Err(Errno::IO),
@@ -52,12 +65,7 @@ fn associate(
     flags: EventFlags,
     cookie: CompletionCookie,
 ) -> Result<(), Errno> {
-    write_record(
-        queue,
-        fd_id(fd)?,
-        flags.bits(),
-        usize::from_ne_bytes(cookie.raw_value().to_ne_bytes()),
-    )
+    write_record(queue, fd_id(fd)?, flags.bits(), cookie.raw_value())
 }
 
 #[derive(Debug)]
@@ -363,7 +371,12 @@ impl DriverTrait for Driver<'_> {
                 usize::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(usize::MAX),
             )
         });
-        write_record(self.queue.as_fd(), EVENT_TIMEOUT_ID, flags, duration)?;
+        write_record(
+            self.queue.as_fd(),
+            EVENT_TIMEOUT_ID,
+            flags,
+            crate::num::u64_from_usize(duration),
+        )?;
         let mut bytes = [0; 64 * RECORD];
         let count = match rustix::io::read(&self.queue, &mut bytes) {
             Ok(count) => count,
@@ -376,19 +389,14 @@ impl DriverTrait for Driver<'_> {
             return Err(Error::new(ErrorKind::Other));
         }
         for record in records {
-            let (words, _) = record.as_chunks::<WORD>();
-            let [id, flags, data] = words else {
-                return Err(Error::new(ErrorKind::Other));
-            };
-            let id = usize::from_ne_bytes(*id);
-            let flags = usize::from_ne_bytes(*flags);
+            let RawEvent { id, flags, data } = bytemuck::must_cast(*record);
             if id == EVENT_TIMEOUT_ID {
                 continue;
             }
             if EventFlags::from_bits(flags).is_none() {
                 return Err(Error::new(ErrorKind::Other));
             }
-            let cookie = CompletionCookie::new_with_raw_value(u64::from_ne_bytes(*data));
+            let cookie = CompletionCookie::new_with_raw_value(data);
             if cookie == WAKE && fd_id(self.wake.read.as_fd()) == Ok(id) {
                 self.drain_wake()?;
             } else if !cookie.is_internal() {

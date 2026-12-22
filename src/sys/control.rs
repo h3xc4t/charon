@@ -28,6 +28,78 @@ pub(super) enum Record {
     Other,
 }
 
+/// The length field of a control record header: a `size_t` on Linux and
+/// Windows, a `socklen_t` on the BSDs and macOS. musl splits Linux's into a
+/// `socklen_t` and padding, which the kernel still reads as one `size_t`.
+type Length = core::cfg_select! {
+    any(windows, target_os = "linux") => usize,
+    _ => u32,
+};
+
+/// A control record header (`cmsghdr` in `sys/socket.h`, `CMSGHDR` in
+/// `ws2def.h`) as the kernel lays it out.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+pub(super) struct Header {
+    len: Length,
+    pub(super) level: i32,
+    pub(super) kind: i32,
+}
+
+#[cfg(unix)]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<Header>() == size_of::<libc::cmsghdr>());
+    assert!(offset_of!(Header, level) == offset_of!(libc::cmsghdr, cmsg_level));
+    assert!(offset_of!(Header, kind) == offset_of!(libc::cmsghdr, cmsg_type));
+};
+
+#[cfg(windows)]
+const _: () = {
+    use core::mem::offset_of;
+    use windows_sys::Win32::Networking::WinSock::CMSGHDR;
+    assert!(size_of::<Header>() == size_of::<CMSGHDR>());
+    assert!(offset_of!(Header, len) == offset_of!(CMSGHDR, cmsg_len));
+    assert!(offset_of!(Header, level) == offset_of!(CMSGHDR, cmsg_level));
+    assert!(offset_of!(Header, kind) == offset_of!(CMSGHDR, cmsg_type));
+};
+
+impl Header {
+    /// The header of a record of `len` bytes, its header included, or
+    /// `None` when the length field cannot hold `len`.
+    #[cfg_attr(
+        all(target_os = "macos", not(darwin_msg_nosignal), not(test)),
+        expect(dead_code, reason = "macOS before 11 sends no control records")
+    )]
+    pub(super) fn new(len: usize, level: i32, kind: i32) -> Option<Self> {
+        Some(Self { len: Length::try_from(len).ok()?, level, kind })
+    }
+
+    /// The header at the start of `bytes`, borrowed when they are aligned.
+    pub(super) fn read(bytes: &[u8]) -> Option<alloc::borrow::Cow<'_, Self>> {
+        crate::abi::prefix::<Self>(bytes)
+    }
+
+    /// The record length this header declares, its header included.
+    pub(super) const fn len(&self) -> usize {
+        core::cfg_select! {
+            any(windows, target_os = "linux") => self.len,
+            _ => crate::num::usize_from(self.len),
+        }
+    }
+
+    /// Writes this header at the start of `record`, or `None` when the
+    /// record is shorter than a header.
+    #[cfg_attr(
+        all(target_os = "macos", not(darwin_msg_nosignal), not(test)),
+        expect(dead_code, reason = "macOS before 11 sends no control records")
+    )]
+    pub(super) fn write(&self, record: &mut [u8]) -> Option<()> {
+        record.get_mut(..size_of::<Self>())?.copy_from_slice(bytemuck::bytes_of(self));
+        Some(())
+    }
+}
+
 pub(super) fn extent(
     bytes: &[u8],
     header: usize,
@@ -126,3 +198,7 @@ pub(super) fn byte_value(data: &[u8]) -> Option<u8> {
 #[cfg(kani)]
 #[path = "../../tests/kani/windows/sys/control.rs"]
 mod proofs;
+
+#[cfg(test)]
+#[path = "../../tests/unit/portable/sys/control.rs"]
+mod tests;

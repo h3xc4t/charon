@@ -337,53 +337,7 @@ impl CanAddress {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn from_sockaddr(
-        interface: i32,
-        address: &[u8],
-        protocol: CanProtocol,
-    ) -> Result<Self, Error> {
-        let interface = InterfaceIndex::from_raw(interface)?;
-        match protocol {
-            CanProtocol::Raw => Ok(Self::raw(interface)),
-            CanProtocol::IsoTp => {
-                let rx_id = u32::from_ne_bytes(
-                    address.get(..4).and_then(|bytes| bytes.try_into().ok()).ok_or_else(invalid)?,
-                );
-                let tx_id = u32::from_ne_bytes(
-                    address
-                        .get(4..8)
-                        .and_then(|bytes| bytes.try_into().ok())
-                        .ok_or_else(invalid)?,
-                );
-                Ok(Self::iso_tp(
-                    interface,
-                    CanId::from_raw(rx_id).ok_or_else(invalid)?,
-                    CanId::from_raw(tx_id).ok_or_else(invalid)?,
-                ))
-            }
-            CanProtocol::J1939 => {
-                let name = u64::from_ne_bytes(
-                    address.get(..8).and_then(|bytes| bytes.try_into().ok()).ok_or_else(invalid)?,
-                );
-                let pgn = u32::from_ne_bytes(
-                    address
-                        .get(8..12)
-                        .and_then(|bytes| bytes.try_into().ok())
-                        .ok_or_else(invalid)?,
-                );
-                let node = *address.get(12).ok_or_else(invalid)?;
-                Ok(Self::j1939(interface, name, J1939Pgn::from_raw(pgn).ok_or_else(invalid)?, node))
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     pub(crate) fn decode_sockaddr(bytes: &[u8], protocol: CanProtocol) -> Result<Self, Error> {
-        let interface = bytes
-            .get(4..8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(i32::from_ne_bytes)
-            .ok_or_else(invalid)?;
         // Linux reports the protocol-specific sockaddr_can length: 8 for
         // raw, 16 for ISO-TP and 24 for J1939.
         let end = match protocol {
@@ -391,23 +345,73 @@ impl CanAddress {
             CanProtocol::IsoTp => 16,
             CanProtocol::J1939 => 24,
         };
-        let address = bytes.get(8..end).ok_or_else(invalid)?;
-        Self::from_sockaddr(interface, address, protocol)
+        let bytes = bytes.get(..end).ok_or_else(invalid)?;
+        let head = crate::abi::prefix::<CanHead>(bytes).ok_or_else(invalid)?;
+        let interface = InterfaceIndex::from_raw(head.interface)?;
+        let address = bytes.get(size_of::<CanHead>()..).ok_or_else(invalid)?;
+        match protocol {
+            CanProtocol::Raw => Ok(Self::raw(interface)),
+            CanProtocol::IsoTp => {
+                let ids = <[u8; 8]>::try_from(address).map_err(|_| invalid())?;
+                let [rx_id, tx_id]: [u32; 2] = bytemuck::must_cast(ids);
+                Ok(Self::iso_tp(
+                    interface,
+                    CanId::from_raw(rx_id).ok_or_else(invalid)?,
+                    CanId::from_raw(tx_id).ok_or_else(invalid)?,
+                ))
+            }
+            CanProtocol::J1939 => {
+                let raw = <[u8; 16]>::try_from(address).map_err(|_| invalid())?;
+                let raw: CanJ1939 = bytemuck::must_cast(raw);
+                let pgn = J1939Pgn::from_raw(raw.pgn).ok_or_else(invalid)?;
+                Ok(Self::j1939(interface, raw.name, pgn, raw.address))
+            }
+        }
     }
 
     #[cfg(target_os = "netbsd")]
     pub(crate) fn decode_sockaddr(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < 16 || bytes.first() != Some(&16) {
+        if bytes.len() < size_of::<RawSockaddrCan>() {
             return Err(invalid());
         }
-        let interface = bytes
-            .get(4..8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(i32::from_ne_bytes)
-            .ok_or_else(invalid)?;
-        Ok(Self::raw(InterfaceIndex::from_raw(interface)?))
+        let head = crate::abi::prefix::<CanHead>(bytes).ok_or_else(invalid)?;
+        if head.head[0] != 16 {
+            return Err(invalid());
+        }
+        Ok(Self::raw(InterfaceIndex::from_raw(head.interface)?))
     }
 }
+
+/// The `sockaddr_can` prefix both ABIs share: the family bytes (Linux
+/// `can_family`; NetBSD `can_len` and `can_family`), padding and the
+/// interface.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct CanHead {
+    head: [u8; 2],
+    padding: [u8; 2],
+    interface: i32,
+}
+
+/// The J1939 member of Linux's `sockaddr_can` address union
+/// (`linux/can.h`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct CanJ1939 {
+    name: u64,
+    pgn: u32,
+    address: u8,
+    padding: [u8; 3],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<CanHead>() == offset_of!(RawSockaddrCan, address));
+    assert!(offset_of!(CanHead, interface) == offset_of!(RawSockaddrCan, interface));
+    #[cfg(target_os = "linux")]
+    assert!(offset_of!(CanJ1939, pgn) == 8 && offset_of!(CanJ1939, address) == 12);
+};
 
 #[cfg(target_os = "linux")]
 #[repr(C, align(8))]
@@ -461,26 +465,13 @@ unsafe impl rustix::net::addr::SocketAddrArg for CanAddress {
             Self::Raw { interface } => interface,
             #[cfg(target_os = "linux")]
             Self::IsoTp { interface, rx_id, tx_id } => {
-                address
-                    .get_mut(..4)
-                    .unwrap_or_default()
-                    .copy_from_slice(&rx_id.as_raw().to_ne_bytes());
-                address
-                    .get_mut(4..8)
-                    .unwrap_or_default()
-                    .copy_from_slice(&tx_id.as_raw().to_ne_bytes());
+                address = bytemuck::must_cast([rx_id.as_raw(), tx_id.as_raw(), 0, 0]);
                 interface
             }
             #[cfg(target_os = "linux")]
             Self::J1939 { interface, name, pgn, address: node } => {
-                address.get_mut(..8).unwrap_or_default().copy_from_slice(&name.to_ne_bytes());
-                address
-                    .get_mut(8..12)
-                    .unwrap_or_default()
-                    .copy_from_slice(&pgn.as_raw().to_ne_bytes());
-                if let Some(slot) = address.get_mut(12) {
-                    *slot = node;
-                }
+                let raw = CanJ1939 { name, pgn: pgn.as_raw(), address: node, padding: [0; 3] };
+                address = bytemuck::must_cast(raw);
                 interface
             }
         };
@@ -598,28 +589,18 @@ impl<'a> CanFrame<'a> {
     /// flags or an out-of-range standard identifier; and, on Linux,
     /// [`CanFrameError::InvalidFlags`] for unknown FD flags.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, CanFrameError> {
-        if bytes.len() == 16 {
-            let id = CanId::from_raw(decode_u32(bytes.get(..4).ok_or(CanFrameError::Truncated)?)?)
-                .ok_or(CanFrameError::InvalidIdentifier)?;
-            let len = *bytes.get(4).ok_or(CanFrameError::Truncated)?;
-            if len > 8 {
-                return Err(CanFrameError::InvalidLength);
+        let fd = cfg!(target_os = "linux") && bytes.len() == 72;
+        if bytes.len() == 16 || fd {
+            let head = crate::abi::prefix::<CanFrameHead>(bytes).ok_or(CanFrameError::Truncated)?;
+            let id = CanId::from_raw(head.id).ok_or(CanFrameError::InvalidIdentifier)?;
+            let data = bytes.get(size_of::<CanFrameHead>()..).ok_or(CanFrameError::Truncated)?;
+            let data = data.get(..usize::from(head.len)).ok_or(CanFrameError::InvalidLength)?;
+            #[cfg(target_os = "linux")]
+            if fd {
+                let flags = CanFdFlags::from_bits(head.flags).ok_or(CanFrameError::InvalidFlags)?;
+                return Self::fd(id, flags, data);
             }
-            let data = bytes.get(8..8 + usize::from(len)).ok_or(CanFrameError::Truncated)?;
             return Self::classic(id, data);
-        }
-        #[cfg(target_os = "linux")]
-        if bytes.len() == 72 {
-            let id = CanId::from_raw(decode_u32(bytes.get(..4).ok_or(CanFrameError::Truncated)?)?)
-                .ok_or(CanFrameError::InvalidIdentifier)?;
-            let len = *bytes.get(4).ok_or(CanFrameError::Truncated)?;
-            if len > 64 {
-                return Err(CanFrameError::InvalidLength);
-            }
-            let flags = CanFdFlags::from_bits(*bytes.get(5).ok_or(CanFrameError::Truncated)?)
-                .ok_or(CanFrameError::InvalidFlags)?;
-            let data = bytes.get(8..8 + usize::from(len)).ok_or(CanFrameError::Truncated)?;
-            return Self::fd(id, flags, data);
         }
         if bytes.len() < 16 {
             Err(CanFrameError::Truncated)
@@ -670,22 +651,21 @@ impl<'a> CanFrame<'a> {
     /// Encodes the frame in the native CAN ABI layout.
     #[must_use]
     pub fn encode(self) -> EncodedCanFrame {
-        let mut bytes = [0; 72];
-        bytes.get_mut(..4).unwrap_or_default().copy_from_slice(&self.id.as_raw().to_ne_bytes());
-        if let Some(len) = bytes.get_mut(4) {
-            *len = self.len;
-        }
-        #[cfg(target_os = "linux")]
-        if matches!(self.kind, CanFrameKind::Fd)
-            && let Some(flags) = bytes.get_mut(5)
-        {
-            *flags = self.flags.bits();
-        }
-        let data_len = usize::from(self.len);
-        if let Some(target) = bytes.get_mut(8..8 + data_len) {
+        let flags = core::cfg_select! {
+            target_os = "linux" => {
+                if matches!(self.kind, CanFrameKind::Fd) { self.flags.bits() } else { 0 }
+            }
+            _ => 0,
+        };
+        let mut frame = CanFrameBytes {
+            head: CanFrameHead { id: self.id.as_raw(), len: self.len, flags, reserved: [0; 2] },
+            data: [0; 64],
+        };
+        // The constructors bound the payload to 64 bytes.
+        if let Some(target) = frame.data.get_mut(..self.data.len()) {
             target.copy_from_slice(self.data);
         }
-        EncodedCanFrame { bytes, kind: self.kind }
+        EncodedCanFrame { bytes: bytemuck::must_cast(frame), kind: self.kind }
     }
 }
 
@@ -732,11 +712,34 @@ impl From<CanFrameError> for Error {
     }
 }
 
+/// The header of `can_frame` and `canfd_frame` (`linux/can.h`,
+/// `netcan/can.h`): identifier, payload length, FD flags and reserved bytes.
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
-fn decode_u32(bytes: &[u8]) -> Result<u32, CanFrameError> {
-    let bytes = bytes.first_chunk::<4>().ok_or(CanFrameError::Truncated)?;
-    Ok(u32::from_ne_bytes(*bytes))
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct CanFrameHead {
+    id: u32,
+    len: u8,
+    flags: u8,
+    reserved: [u8; 2],
 }
+
+/// A frame header with room for the longest (FD) payload.
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct CanFrameBytes {
+    head: CanFrameHead,
+    data: [u8; 64],
+}
+
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<CanFrameHead>() == offset_of!(RawCanFrame, data));
+    assert!(offset_of!(CanFrameHead, len) == offset_of!(RawCanFrame, len));
+    assert!(size_of::<CanFrameBytes>() == 72);
+};
 
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 const _: () = {

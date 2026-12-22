@@ -5,6 +5,22 @@ mod netlink {
     use super::*;
 
     #[test]
+    fn netlink_native_header_at_odd_offset_preserves_unknown_flags() {
+        let header = NetlinkHeader::new(16, 23, NetlinkFlags::from_bits_retain(0xffff), 42, 71);
+        let mut words = [0u32; 5];
+        let bytes = bytemuck::cast_slice_mut::<_, u8>(&mut words);
+        let mut expected = [0u8; 16];
+        expected[..4].copy_from_slice(&16u32.to_ne_bytes());
+        expected[4..6].copy_from_slice(&23u16.to_ne_bytes());
+        expected[6..8].fill(0xff);
+        expected[8..12].copy_from_slice(&42u32.to_ne_bytes());
+        expected[12..].copy_from_slice(&71u32.to_ne_bytes());
+        assert_eq!(header.encode(), expected);
+        bytes[1..17].copy_from_slice(&expected);
+        assert_eq!(NetlinkHeader::decode(&bytes[1..]), Ok(header));
+    }
+
+    #[test]
     fn netlink_errno_bounds() {
         for raw in [i32::MIN, -4096, -4095, 4095, 4096, i32::MAX] {
             let mut payload = [0_u8; size_of::<libc::nlmsgerr>()];

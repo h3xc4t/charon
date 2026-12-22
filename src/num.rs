@@ -13,6 +13,73 @@ pub(crate) const fn usize_from(value: u32) -> usize {
     value as usize
 }
 
+/// `size_of::<T>()` as the `u32` a native length argument takes; a type
+/// too large fails to compile.
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: the size is asserted at compile time"
+)]
+pub(crate) const fn size_u32<T>() -> u32 {
+    const { assert!(size_of::<T>() <= usize_from(u32::MAX)) };
+    size_of::<T>() as u32
+}
+
+/// [`size_u32`] for the type of `value`.
+#[cfg(all(feature = "crypto", any(target_os = "linux", target_os = "freebsd")))]
+pub(crate) const fn size_u32_of<T>(_value: &T) -> u32 {
+    size_u32::<T>()
+}
+
+/// `size_of::<T>()` as the `i32` a Winsock length argument takes; a type
+/// too large fails to compile.
+#[cfg(windows)]
+pub(crate) const fn size_i32<T>() -> i32 {
+    const { assert!(size_of::<T>() <= usize_from(i32::MAX.cast_unsigned())) };
+    size_u32::<T>().cast_signed()
+}
+
+/// `size_of::<T>()` as the `u8` a BSD-style `sa_len` holds; a type too
+/// large fails to compile.
+#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: the size is asserted at compile time"
+)]
+pub(crate) const fn size_u8<T>() -> u8 {
+    const { assert!(size_of::<T>() <= 255) };
+    size_of::<T>() as u8
+}
+
+/// Narrows a `usize` constant to `u32`. Call it inside `const { }`, where an
+/// out-of-range value fails to compile.
+#[cfg(any(kqueue, windows))]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "lossless: the range is asserted"
+)]
+pub(crate) const fn const_u32(value: usize) -> u32 {
+    assert!(value <= usize_from(u32::MAX));
+    value as u32
+}
+
+/// Narrows a `u32` constant to `i32`. Call it inside `const { }`, where an
+/// out-of-range value fails to compile.
+#[cfg(windows)]
+pub(crate) const fn const_i32(value: u32) -> i32 {
+    assert!(value <= i32::MAX.cast_unsigned());
+    value.cast_signed()
+}
+
 // Every supported target has a pointer width of at most 64 bits, so
 // `usize -> u64` never truncates.
 const _: () = assert!(usize::BITS <= u64::BITS, "usize must fit in u64");

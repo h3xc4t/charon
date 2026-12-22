@@ -6,6 +6,8 @@ Charon targets edition 2024 and Rust 1.100. The crate’s [contributor instructi
 
 Enforce each invariant at the highest applicable level: types, const evaluation, lint, proof, unit test, debug assertion, runtime error. Check external input once at its boundary and return a validated type. Document why any weaker check is necessary.
 
+Prefer the form that fails to compile over the one that fails at run time: `From` over `TryFrom`, `must_cast` over `cast`, a const assertion over a runtime check. Once a type or const assertion proves a bound, use the infallible form; never mask it with `unwrap_or(0)`, `unwrap_or_default()` or an ignored `if let`, which would hide a broken invariant as a silent wrong value.
+
 ## 2. Project baseline
 
 ### 2.1 Cargo.toml
@@ -34,7 +36,7 @@ Assert static layout, bounds and table consistency beside their definitions. Con
 
 ## 5. Failures
 
-Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation; `core::mem::DropGuard` can roll back a multi-step change that fails partway. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error.
+Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation; `core::mem::DropGuard` can roll back a multi-step change that fails partway. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error. Library code avoids `unwrap`, `expect`, `panic!`, `unreachable!` and runtime `assert!`; restructure so the type or a const assertion carries the invariant, or return the error.
 
 ## 6. Control flow
 
@@ -47,6 +49,10 @@ Use checked operations for external sizes and offsets, wrapping operations for m
 ## 8. Allocation and ownership
 
 Separate `core`, allocation and host interfaces where possible. Charon uses `std` for system resources and scoped threads. Give each allocation a size bound, owner and lifetime. Prefer fixed-capacity storage for constant bounds and preallocate runtime-bounded storage at setup. Make capacity exhaustion explicit and recoverable.
+
+Allocate fallibly even where Clippy's ban list does not reach: `to_vec`, `to_owned`, `to_string`, `format!`, `collect` and `Vec::new` with `push` allocate infallibly. Use fixed-size storage, `crate::fallible` or `try_reserve_exact`.
+
+Borrow instead of copying when the borrow costs no more. A copy wins when the borrow would add a runtime check, an allocation, or a lifetime that spreads through callers, and the value is at most 32 bytes and copied once. Do not copy only to change a type; reinterpret it under the conversion ranking in [wire formats](#11-wire-formats).
 
 Use generation-tagged indices for reusable slots. Keep metadata outside the storage it describes. Arena reset invalidates every allocation together. Keep kernel-visible storage alive through terminal completion, including unwind and cancellation.
 
@@ -61,6 +67,31 @@ Prefer a single owner, scoped threads and bounded channels. Spawn threads fallib
 ## 11. Wire formats
 
 Validate byte availability, layout, representational validity and protocol semantics separately. Decode multi-byte fields with explicit endianness. Keep raw fields as integers until validated. Use compile-time layout assertions for ABI structures. Expose validated views with private fields. Bound framing and stuffing expansion before writing.
+
+For typed byte conversions, prefer bytemuck for aligned data. When alignment is unknown, try `bytemuck::try_from_bytes` on the exact record first. Fall back to an owned `zerocopy::FromBytes::read_from_bytes` copy only for `TargetAlignmentGreaterAndInputNotAligned`. Reject other conversion errors. Validate protocol semantics separately.
+
+Rank conversions: infallible by reference, then fallible by reference or infallible by value, then fallible by value. Prefer forms whose size and alignment the compiler checks (`must_cast`, `must_cast_ref`, `bytes_of`, `From`) over runtime checks. Choose the first rule that applies:
+
+| Source and use | Conversion |
+|---|---|
+| Typed, aligned storage, such as a record to its bytes | `bytes_of` or `must_cast_ref` |
+| The view escapes the statement, is mutated in place, or the record exceeds 32 bytes | `crate::abi::prefix`, keeping the `Cow` |
+| A `[u8; N]` the code already has or needs, such as `as_chunks`, `split_first_chunk` or an exact-length `try_into` | `must_cast` by value |
+| A slice prefix with a tail | `crate::abi::prefix`, keeping the `Cow` |
+
+Never copy a record out of a fallible borrow (`prefix(..).map(|r| *r)`). The 32-byte bound limits copies; it is not a measured speed claim.
+
+Protocol headers with fixed layouts, such as the QUIC segment header (`quic::records`) and the TLS record header (`crypto`), are `#[repr(C)]` zerocopy structs: `FromBytes`, `IntoBytes`, `Immutable`, `KnownLayout` and `Unaligned`, with multi-byte fields as `zerocopy::byteorder` types (`network_endian::U16`, `U32`). Alignment 1 makes every view infallible. Take the header with `first_chunk` or `split_first_chunk` and convert with `transmute_ref!` to read or `transmute!` to build; both are checked at compile time and work in `const fn`. Assert the struct size against the protocol constant. A single scalar, such as a 2-byte length prefix, stays `u16::from_be_bytes`. Packed bit fields use `bitbybit`. Variable-length or TLV records are bounded first, then decoded field by field. Native ABI mirrors keep the field types of their C headers (`sin_port: u16`, converted with `u16::from_be`), because `abi::prefix` needs `bytemuck::Pod`, which zerocopy's byte-order types do not implement.
+
+These stay outside the conversion helpers:
+
+| Site | Reason |
+|---|---|
+| Kernel-shared ring slots (`uring.rs`, `ioring.rs`, `pbuf.rs`) | Memory the kernel shares; read each published slot through a raw pointer after the index acquire, never through a Rust reference. |
+| Typed kernel out-buffers (`iocp.rs`, `rio.rs`, signal records) | The kernel fills a typed Rust value; no byte view exists to convert. |
+| `SocketAddrArg` encoders, `sock_filter` arrays | A stack record's address passes to one call; that is FFI lifetime, not decoding. |
+| Buffer and CPU-operation slices | Views over engine-owned memory for the length of one call. |
+| Sparse VM guest copies | The guest can change the memory concurrently, so it is copied raw. |
 
 Use `bitflags::from_bits` for received flags unless the protocol specifies ignoring or forwarding unknown bits. Use width-checked bit fields for packed values.
 

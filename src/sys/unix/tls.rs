@@ -19,6 +19,7 @@ use crate::graph::KernelTls;
 use crate::net::TlsContentType;
 #[cfg(feature = "crypto")]
 use crate::net::TlsDirection;
+use crate::sys::control::Header;
 use crate::sys::{RawBuf, Ready};
 
 /// Linux `<linux/tls.h>` socket option constants and layouts.
@@ -163,20 +164,11 @@ const CONTROL_ALIGN: usize = crate::num::usize_from(unsafe { libc::CMSG_SPACE(1)
 const HEADER: usize = crate::num::usize_from(HEADER_LEN);
 const TX_BYTES: usize = crate::num::usize_from(TX_CMSG_SPACE);
 const RX_BYTES: usize = crate::num::usize_from(RX_CMSG_SPACE);
-const LENGTH_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_len);
-const LEVEL_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_level);
-const KIND_OFFSET: usize = core::mem::offset_of!(libc::cmsghdr, cmsg_type);
-// SAFETY: cmsghdr contains only integer fields.
-const EMPTY_CMSG: libc::cmsghdr = unsafe { core::mem::zeroed() };
-const LENGTH_BYTES: usize = size_of_val(&EMPTY_CMSG.cmsg_len);
 
 const _: () = {
-    assert!(matches!(LENGTH_BYTES, 4 | 8) && CONTROL_ALIGN.is_power_of_two());
+    assert!(CONTROL_ALIGN.is_power_of_two());
     assert!(TX_CMSG_LEN < 256 && TX_CMSG_SPACE < 256 && RX_CMSG_SPACE < 256);
-    assert!(LENGTH_OFFSET + LENGTH_BYTES <= HEADER);
-    assert!(LEVEL_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(KIND_OFFSET + size_of::<libc::c_int>() <= HEADER);
-    assert!(HEADER >= size_of::<libc::cmsghdr>());
+    assert!(HEADER >= size_of::<Header>());
 };
 
 /// Aligned control buffer carrying one `TLS_SET_RECORD_TYPE` record.
@@ -197,10 +189,13 @@ const _: () = {
 
 impl TxControl {
     /// Builds a typed `TLS_SET_RECORD_TYPE` ancillary record for `content_type`.
-    pub(crate) fn new(content_type: TlsContentType) -> Self {
+    pub(crate) const fn new(content_type: TlsContentType) -> Self {
         // SAFETY: cmsghdr contains only integer fields, including ABI padding.
         let mut header: libc::cmsghdr = unsafe { core::mem::zeroed() };
-        header.cmsg_len = u16::try_from(TX_CMSG_LEN).unwrap_or_default().into();
+        header.cmsg_len = core::cfg_select! {
+            target_os = "linux" => crate::num::usize_from(TX_CMSG_LEN),
+            _ => TX_CMSG_LEN,
+        };
         header.cmsg_level = abi::CMSG_LEVEL;
         header.cmsg_type = abi::CMSG_SET_TYPE;
         let mut data = [0_u8; TX_BYTES.saturating_sub(HEADER)];
@@ -242,18 +237,6 @@ pub(crate) enum DecodedTlsControl {
     Malformed,
 }
 
-fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..)?.first_chunk().copied()
-}
-
-fn record_size(bytes: &[u8]) -> Option<usize> {
-    if LENGTH_BYTES == 4 {
-        Some(crate::num::usize_from(u32::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)))
-    } else {
-        usize::try_from(u64::from_ne_bytes(field(bytes, LENGTH_OFFSET)?)).ok()
-    }
-}
-
 /// Decodes a single kTLS RX ancillary record buffer using validated integer
 /// offsets and bounds (AGENTS §10).
 pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTlsControl {
@@ -262,20 +245,15 @@ pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTls
     }
     let mut found = None;
     while !bytes.is_empty() {
-        let Some(len) = record_size(bytes) else {
+        let Some(header) = Header::read(bytes) else {
             return DecodedTlsControl::Malformed;
         };
-        let Some((data, next)) = crate::sys::control::extent(bytes, HEADER, len, CONTROL_ALIGN)
+        let Some((data, next)) =
+            crate::sys::control::extent(bytes, HEADER, header.len(), CONTROL_ALIGN)
         else {
             return DecodedTlsControl::Malformed;
         };
-        let (Some(level_bytes), Some(kind_bytes)) =
-            (field::<4>(bytes, LEVEL_OFFSET), field::<4>(bytes, KIND_OFFSET))
-        else {
-            return DecodedTlsControl::Malformed;
-        };
-        let level = i32::from_ne_bytes(level_bytes);
-        let kind = i32::from_ne_bytes(kind_bytes);
+        let (level, kind) = (header.level, header.kind);
         if level == abi::CMSG_LEVEL && kind == abi::CMSG_GET_TYPE {
             let expected = crate::num::usize_from(abi::RX_DATA_LEN);
             if data.len() != expected {
@@ -444,7 +422,7 @@ pub(crate) fn enable_ktls(
             info.salt.copy_from_slice(iv.get(..4).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.iv.copy_from_slice(iv.get(4..12).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_128`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -474,7 +452,7 @@ pub(crate) fn enable_ktls(
             info.salt.copy_from_slice(iv.get(..4).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.iv.copy_from_slice(iv.get(4..12).ok_or(Error::new(ErrorKind::InvalidInput))?);
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_256`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -501,7 +479,7 @@ pub(crate) fn enable_ktls(
                 rec_seq,
             };
             info.key.copy_from_slice(key.key_bytes());
-            let len = u32::try_from(size_of_val(&info)).unwrap_or(0);
+            let len = crate::num::size_u32_of(&info);
             // SAFETY: `info` matches `struct tls12_crypto_info_chacha20_poly1305`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -570,7 +548,7 @@ pub(crate) fn enable_ktls(
         tls_vminor: abi::TLS_MINOR_VER_THREE,
         rec_seq: key.initial_seq().to_be_bytes(),
     };
-    let len = u32::try_from(size_of_val(&enable)).unwrap_or(0);
+    let len = crate::num::size_u32_of(&enable);
     // SAFETY: `enable` matches FreeBSD's `struct tls_enable`, and its key/IV
     // pointers remain valid for the duration of `setsockopt`.
     let rc = unsafe {
@@ -698,7 +676,7 @@ pub(crate) mod ring {
     }
 
     impl Slot {
-        pub(crate) fn new() -> Self {
+        pub(crate) const fn new() -> Self {
             Self {
                 // SAFETY: only raw pointers and integer fields.
                 header: UnsafeCell::new(unsafe { core::mem::zeroed() }),

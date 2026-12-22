@@ -45,6 +45,8 @@ mod readme_doctests;
 #[macro_use]
 mod macros;
 
+#[cfg(any(unix, windows))]
+mod abi;
 pub mod backend;
 mod bounce;
 pub mod buf;

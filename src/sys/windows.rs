@@ -814,6 +814,27 @@ pub(crate) fn rename_at(
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     const NAME_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    const ROOT_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory);
+    /// The fixed part of `FILE_RENAME_INFORMATION` (`ntifs.h`), the
+    /// directory handle as its bits and the padding before it named.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+    struct RenameHeader {
+        flags: u32,
+        pad: [u8; ROOT_OFFSET - 4],
+        root: [u8; size_of::<usize>()],
+        name_len: u32,
+    }
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(size_of::<RenameHeader>() == NAME_OFFSET);
+        assert!(offset_of!(RenameHeader, flags) == offset_of!(FILE_RENAME_INFORMATION, Anonymous));
+        assert!(offset_of!(RenameHeader, root) == ROOT_OFFSET);
+        assert!(
+            offset_of!(RenameHeader, name_len)
+                == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
+        );
+    };
     #[repr(C, align(8))]
     struct RenameBuf {
         bytes: [u8; NAME_OFFSET + 255 * 2],
@@ -836,24 +857,16 @@ pub(crate) fn rename_at(
         units = units.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
     }
     let name_bytes = units.checked_mul(2).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    let header = FILE_RENAME_INFORMATION {
-        Anonymous: windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION_0 {
-            Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
-        },
-        RootDirectory: to_dir.as_raw_handle(),
-        FileNameLength: name_bytes,
-        FileName: [0],
+    let header = RenameHeader {
+        flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        pad: [0; ROOT_OFFSET - 4],
+        root: to_dir.as_raw_handle().addr().to_ne_bytes(),
+        name_len: name_bytes,
     };
-    // SAFETY: `RenameBuf` is 8-byte aligned and holds `NAME_OFFSET` header bytes
-    // before the UTF-16 `FileName` payload. Copying `NAME_OFFSET` bytes writes
-    // only the fixed header fields without overwriting the UTF-16 name.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            (&raw const header).cast::<u8>(),
-            buf.bytes.as_mut_ptr(),
-            NAME_OFFSET,
-        );
-    }
+    let Some(header_dst) = buf.bytes.get_mut(..NAME_OFFSET) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    header_dst.copy_from_slice(bytemuck::bytes_of(&header));
     let total_len = u32::try_from(NAME_OFFSET)
         .ok()
         .and_then(|off| off.checked_add(name_bytes))
@@ -1193,7 +1206,7 @@ pub(super) fn skips_port_on_success(handle: HANDLE) -> Option<bool> {
 
     let mut status = IO_STATUS_BLOCK::default();
     let mut info = FILE_IO_COMPLETION_NOTIFICATION_INFORMATION::default();
-    let len = u32::try_from(size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()).unwrap_or(0);
+    let len = crate::num::size_u32::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>();
     // SAFETY: both out-parameters are writable for the size the query expects.
     let result = unsafe {
         NtQueryInformationFile(
@@ -1576,7 +1589,7 @@ fn new_socket_with_flags(
         (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
         (SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm), SocketType::Stream) => {
-            (AF_BTH, i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0))
+            (AF_BTH, const { crate::num::const_i32(BTHPROTO_RFCOMM) })
         }
         _ => return None,
     };
@@ -1635,7 +1648,7 @@ pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::Soc
     }
     if info.iAddressFamily == i32::from(AF_BTH)
         && info.iSocketType == SOCK_STREAM
-        && info.iProtocol == i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
+        && info.iProtocol == const { crate::num::const_i32(BTHPROTO_RFCOMM) }
     {
         return Some(crate::op::SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm));
     }
@@ -2173,7 +2186,7 @@ pub(crate) fn update_context(
 pub(crate) fn is_bound(handle: BorrowedHandle<'_>) -> bool {
     use windows_sys::Win32::Networking::WinSock::{SOCKADDR_STORAGE, getsockname};
     let mut raw = SOCKADDR_STORAGE::default();
-    let mut len = i32::try_from(size_of::<SOCKADDR_STORAGE>()).unwrap_or(0);
+    let mut len = crate::num::size_i32::<SOCKADDR_STORAGE>();
     // SAFETY: the handle is valid for the duration of the borrow; `raw`
     // and `len` are writable, and `len` is `raw`'s size.
     let result =
@@ -2279,33 +2292,53 @@ pub(crate) fn socket_name(
     let family = u16::from_ne_bytes(*family);
     #[cfg(any(windows, test))]
     if family == windows_sys::Win32::Devices::Bluetooth::AF_BTH {
-        use windows_sys::Win32::Devices::Bluetooth::{BTHPROTO_RFCOMM, SOCKADDR_BTH};
+        use windows_sys::Win32::Devices::Bluetooth::BTHPROTO_RFCOMM;
         let protocol = socket_protocol(handle)?;
         if protocol.iAddressFamily != i32::from(family)
             || protocol.iSocketType != windows_sys::Win32::Networking::WinSock::SOCK_STREAM
-            || protocol.iProtocol != i32::try_from(BTHPROTO_RFCOMM).unwrap_or(0)
-            || bytes.len() < size_of::<SOCKADDR_BTH>()
+            || protocol.iProtocol != const { crate::num::const_i32(BTHPROTO_RFCOMM) }
         {
             return Err(unsupported());
         }
-        // SAFETY: the length check covers this packed sockaddr; unaligned
-        // reads match the byte-slice alignment guarantee.
-        let raw = unsafe { bytes.as_ptr().cast::<SOCKADDR_BTH>().read_unaligned() };
-        let octets = raw.btAddr.to_be_bytes();
-        let device = crate::net::BluetoothDeviceAddress::new(
-            octets.get(2..).and_then(|bytes| bytes.try_into().ok()).ok_or_else(unsupported)?,
-        );
-        let channel = u8::try_from(raw.port).map_err(|_| unsupported())?;
-        return crate::net::BluetoothAddress::rfcomm(device, channel)
-            .map(SocketName::Bluetooth)
-            .ok_or_else(unsupported);
+        return decode_bth(bytes);
     }
     if family == AF_UNIX {
         return SocketName::from_sun_path(bytes.get(2..).unwrap_or_default());
     }
-    let port = bytes.get(2..4).and_then(|pair| pair.as_array::<2>()).ok_or_else(unsupported)?;
-    super::lookup::address(i32::from(family), bytes, u16::from_be_bytes(*port))
+    super::lookup::address(i32::from(family), bytes, None)
         .map(SocketName::Ip)
+        .ok_or_else(unsupported)
+}
+
+/// Byte arrays mirror the packed `SOCKADDR_BTH` without unaligned fields.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct PeerBth {
+    family: [u8; 2],
+    device: [u8; 8],
+    service: [u8; 16],
+    port: [u8; 4],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
+    assert!(size_of::<PeerBth>() == size_of::<SOCKADDR_BTH>());
+    assert!(offset_of!(PeerBth, device) == offset_of!(SOCKADDR_BTH, btAddr));
+    assert!(offset_of!(PeerBth, port) == offset_of!(SOCKADDR_BTH, port));
+};
+
+/// Decodes an RFCOMM `SOCKADDR_BTH`; short or out-of-range records are `Unsupported`.
+fn decode_bth(bytes: &[u8]) -> Result<crate::net::SocketName, Error> {
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let raw = crate::abi::prefix::<PeerBth>(bytes).ok_or_else(unsupported)?;
+    let octets = u64::from_ne_bytes(raw.device).to_be_bytes();
+    let device = crate::net::BluetoothDeviceAddress::new(
+        octets.get(2..).and_then(|bytes| bytes.try_into().ok()).ok_or_else(unsupported)?,
+    );
+    let channel = u8::try_from(u32::from_ne_bytes(raw.port)).map_err(|_| unsupported())?;
+    crate::net::BluetoothAddress::rfcomm(device, channel)
+        .map(crate::net::SocketName::Bluetooth)
         .ok_or_else(unsupported)
 }
 
@@ -2568,7 +2601,7 @@ pub(crate) fn create_pipe(
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     let sa = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        nLength: crate::num::size_u32::<SECURITY_ATTRIBUTES>(),
         lpSecurityDescriptor: ptr::null_mut(),
         bInheritHandle: i32::from(setup.inherit),
     };
@@ -2706,3 +2739,7 @@ pub(crate) fn disconnect_pipe(handle: BorrowedHandle<'_>) -> Result<u32, Error> 
     let ok = unsafe { DisconnectNamedPipe(handle.as_raw_handle()) };
     check(ok).map(|()| 0).map_err(Error::from_win32)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/windows/sys/windows_name.rs"]
+mod name_tests;

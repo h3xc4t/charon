@@ -13,17 +13,9 @@ fn rx_control_decodes_valid_rejects_unknown_and_truncation() {
     let mut buf = RxControlBuffer::zeroed();
     let payload_len = crate::num::usize_from(abi::RX_DATA_LEN);
     let cmsg_len = HEADER + payload_len;
-    let level = abi::CMSG_LEVEL.to_ne_bytes();
-    let kind = abi::CMSG_GET_TYPE.to_ne_bytes();
-    if LENGTH_BYTES == 4 {
-        let len32 = u32::try_from(cmsg_len).expect("u32").to_ne_bytes();
-        buf.bytes[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&len32);
-    } else {
-        let len64 = u64::try_from(cmsg_len).expect("u64").to_ne_bytes();
-        buf.bytes[LENGTH_OFFSET..LENGTH_OFFSET + 8].copy_from_slice(&len64);
-    }
-    buf.bytes[LEVEL_OFFSET..LEVEL_OFFSET + 4].copy_from_slice(&level);
-    buf.bytes[KIND_OFFSET..KIND_OFFSET + 4].copy_from_slice(&kind);
+    Header::new(cmsg_len, abi::CMSG_LEVEL, abi::CMSG_GET_TYPE)
+        .and_then(|header| header.write(&mut buf.bytes))
+        .expect("header fits");
     buf.bytes[HEADER] = TlsContentType::Alert.as_byte();
 
     assert_eq!(

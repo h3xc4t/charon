@@ -298,21 +298,26 @@ mod route_tests {
         let total = hdr_len.checked_add(sin_len).expect("len");
 
         let pid = i32::try_from(std::process::id()).expect("pid fits i32");
-        // SAFETY: `libc::rt_msghdr` is a plain C integer struct with all-zero valid representation.
-        #[expect(unsafe_code, reason = "zero-initializes plain C rt_msghdr test fixture")]
-        let mut hdr: libc::rt_msghdr = unsafe { core::mem::zeroed() };
-        hdr.rtm_msglen = u16::try_from(total).expect("fits u16");
-        hdr.rtm_version = RouteHeader::VERSION;
-        hdr.rtm_type = u8::try_from(kind).expect("fits u8");
-        hdr.rtm_flags = libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC;
-        hdr.rtm_addrs = libc::RTA_DST;
-        hdr.rtm_pid = pid;
-        hdr.rtm_seq = seq;
-
-        // SAFETY: `hdr` is fully initialized for `hdr_len` bytes.
-        #[expect(unsafe_code, reason = "views initialized rt_msghdr as byte slice")]
-        let hdr_bytes =
-            unsafe { core::slice::from_raw_parts((&raw const hdr).cast::<u8>(), hdr_len) };
+        // Encode the named `rt_msghdr` fields at their offsets; the rest stays zero.
+        let mut hdr_bytes = vec![0_u8; hdr_len];
+        let mut put = |at: usize, bytes: &[u8]| {
+            hdr_bytes
+                .get_mut(at..)
+                .and_then(|rest| rest.get_mut(..bytes.len()))
+                .expect("field")
+                .copy_from_slice(bytes);
+        };
+        put(
+            offset_of!(libc::rt_msghdr, rtm_msglen),
+            &u16::try_from(total).expect("fits u16").to_ne_bytes(),
+        );
+        put(offset_of!(libc::rt_msghdr, rtm_version), &[RouteHeader::VERSION]);
+        put(offset_of!(libc::rt_msghdr, rtm_type), &[u8::try_from(kind).expect("fits u8")]);
+        let flags = libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC;
+        put(offset_of!(libc::rt_msghdr, rtm_flags), &flags.to_ne_bytes());
+        put(offset_of!(libc::rt_msghdr, rtm_addrs), &libc::RTA_DST.to_ne_bytes());
+        put(offset_of!(libc::rt_msghdr, rtm_pid), &pid.to_ne_bytes());
+        put(offset_of!(libc::rt_msghdr, rtm_seq), &seq.to_ne_bytes());
 
         let mut sin = [0_u8; size_of::<libc::sockaddr_in>()];
         *sin.get_mut(0).expect("sin_len") = u8::try_from(sin_len).expect("fits");
@@ -324,7 +329,7 @@ mod route_tests {
             .copy_from_slice(&[127, 0, 0, 1]);
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(hdr_bytes);
+        buf.extend_from_slice(&hdr_bytes);
         buf.extend_from_slice(&sin);
         filled(&buf)
     }

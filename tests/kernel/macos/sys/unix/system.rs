@@ -17,6 +17,11 @@ fn kernel_event_filter_and_header() -> Result<(), crate::error::Error> {
     for end in 0..record.len() {
         assert!(KernelEvent::decode(record.get(..end).unwrap_or_default()).is_err());
     }
+    // An odd offset decodes the same; a suffix the length does not cover is refused.
+    let mut shifted = [0_u8; 30];
+    shifted[1..29].copy_from_slice(record);
+    assert_eq!(KernelEvent::decode(&shifted[1..29])?, event);
+    assert!(KernelEvent::decode(&shifted[1..]).is_err());
     Ok(())
 }
 

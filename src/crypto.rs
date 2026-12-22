@@ -907,6 +907,25 @@ pub const fn tls13_wire_len(plaintext_len: usize) -> Result<usize, Error> {
     }
 }
 
+/// The TLS 1.3 outer record header as it travels, in network byte order.
+#[derive(
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
+struct TlsRecordHeader {
+    content_type: u8,
+    legacy_version: [u8; 2],
+    length: zerocopy::byteorder::network_endian::U16,
+}
+
+const _: () = assert!(size_of::<TlsRecordHeader>() == TLS_HEADER_LEN);
+
 /// Computes the 5-byte TLS 1.3 outer record header (also the AEAD associated
 /// data) for an unpadded record of `plaintext_len` bytes.
 ///
@@ -928,14 +947,12 @@ pub const fn tls13_record_header(plaintext_len: usize) -> Result<[u8; TLS_HEADER
         clippy::as_conversions,
         reason = "checked body_len <= u16::MAX immediately above in const fn"
     )]
-    let [hi, lo] = (body_len as u16).to_be_bytes();
-    Ok([
-        TlsContentType::ApplicationData.as_byte(),
-        TLS_LEGACY_VERSION[0],
-        TLS_LEGACY_VERSION[1],
-        hi,
-        lo,
-    ])
+    let length = zerocopy::byteorder::network_endian::U16::new(body_len as u16);
+    Ok(zerocopy::transmute!(TlsRecordHeader {
+        content_type: TlsContentType::ApplicationData.as_byte(),
+        legacy_version: TLS_LEGACY_VERSION,
+        length,
+    }))
 }
 
 /// Validates a 5-byte TLS 1.3 outer record header and returns its body length
@@ -949,16 +966,17 @@ pub const fn tls13_record_header(plaintext_len: usize) -> Result<[u8; TLS_HEADER
 ///   (`23`), the legacy version is not `0x0303`, or the body length falls
 ///   outside `17..=TLS_MAX_CIPHERTEXT_LEN`.
 pub const fn tls13_parse_header(record: &[u8]) -> Result<usize, Error> {
-    let [outer, major, minor, hi, lo, ..] = *record else {
+    let Some(bytes) = record.first_chunk::<TLS_HEADER_LEN>() else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    if outer != TlsContentType::ApplicationData.as_byte()
-        || major != TLS_LEGACY_VERSION[0]
-        || minor != TLS_LEGACY_VERSION[1]
+    let header: &TlsRecordHeader = zerocopy::transmute_ref!(bytes);
+    if header.content_type != TlsContentType::ApplicationData.as_byte()
+        || header.legacy_version[0] != TLS_LEGACY_VERSION[0]
+        || header.legacy_version[1] != TLS_LEGACY_VERSION[1]
     {
         return Err(Error::new(ErrorKind::InvalidData));
     }
-    let body_len = crate::num::usize_from_u16(u16::from_be_bytes([hi, lo]));
+    let body_len = crate::num::usize_from_u16(header.length.get());
     if body_len < TLS_MIN_CIPHERTEXT_LEN || body_len > TLS_MAX_CIPHERTEXT_LEN {
         return Err(Error::new(ErrorKind::InvalidData));
     }

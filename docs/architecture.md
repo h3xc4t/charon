@@ -260,7 +260,12 @@ and, with sockets, authentic provider records (T2).
 
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
-typed values. Reserve io_uring completion space for up to three entries per
+typed values. For fixed records in initialized slices, `crate::abi::prefix`
+borrows aligned data and copies only on misalignment. It accepts a suffix.
+Validate lengths, byte order and field semantics in the owning decoder.
+Never manufacture a slice over padding or uninitialized storage.
+
+Reserve io_uring completion space for up to three entries per
 single-shot operation plus wakeup polls. Stream bursts require their own
 headroom. Probe opcodes before use and retain fixed descriptors or buffers
 until their last dependent operation ends.
