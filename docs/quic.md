@@ -207,6 +207,14 @@ A native C toolchain builds AWS-LC. Windows ARM64 requires `clang-cl`
 in the Visual Studio build environment. Set `CC_aarch64_pc_windows_msvc`
 to its path if discovery fails.
 
+AWS-LC seeds its random generator from CPU timing jitter and aborts the
+process if that source fails its setup or health tests. Charon cannot
+catch the abort. On Windows Server 2025 x64 as a KVM guest running
+Hyper-V, 7 of at most 160 release test runs aborted in
+`tree_jitter_initialize` (aws-lc-sys 0.47.0). Built with
+`AWS_LC_SYS_NO_JITTER_ENTROPY=1`, which drops that source, 150 runs had no
+abort. Whether to build that way is the application's choice.
+
 `quic::client_config` uses `rustls-platform-verifier` and the OS trust
 store. On Linux and FreeBSD it loads the system roots for WebPKI.
 `quic::client_config_with_roots` accepts a caller-supplied root store.

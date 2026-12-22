@@ -1083,9 +1083,10 @@ it supports (`docs/sockets.md`):
   a datagram provider, creating a datagram socket fails with `ENODEV`.
 - **A VM-socket connect on io_uring reports `EALREADY` and still connects:**
   under load the kernel reissues a pending `IORING_OP_CONNECT` before the
-  peer has answered, and `vsock_connect` then returns `EALREADY`. On Linux
-  7.3.9 x86-64 with four processes over `vsock_loopback`, 6,319 of 8,000
-  connects did so, and all of them connected; epoll had none. The driver
+  peer has answered, and `vsock_connect` then returns `EALREADY`. With four
+  processes over `vsock_loopback`, 6,319 of 8,000 connects did so on Linux
+  7.3.9 x86-64 and 2,069 of 8,000 on Linux 6.8 ARM64. All of them connected,
+  and epoll had none. The driver
   keeps the operation, polls the socket and completes once it has an error
   or a peer, or is cancelled. If the caller already had a connect in
   progress, a new one to the same address waits for it and one to another
