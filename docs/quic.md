@@ -50,6 +50,17 @@ fewer than 1200 bytes use [segmented records](#segmented-records). A byte
 stream with arbitrary byte loss needs resynchronization outside the
 ordered pipe codec.
 
+### VM sockets
+
+On Linux and macOS, pass a connected descriptor and a carrier keyed by
+`VsockAddress` to `Local::vsock`. It checks the peer CID and port and uses
+two-byte framing for streams or record boundaries for sequenced packets.
+Provider support depends on the guest and host. Datagrams are refused.
+
+Use the same socket for all I/O. On disconnect or guest restart, reap
+pending I/O and discard the path. A reused CID and port do not identify
+the previous guest. Establish a fresh authenticated connection.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the

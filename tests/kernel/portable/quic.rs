@@ -698,6 +698,23 @@ fn local_truncated_record_does_not_consume_its_successor() {
     assert_eq!(buffer.get(..size), Some(b"next".as_slice()));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn vsock_refuses_other_families_and_datagrams_intact() {
+    use crate::net::VsockAddress;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    let peer = VsockAddress::new(VsockAddress::CID_HOST, 443);
+    let carrier =
+        Carrier::new(peer, None, NonZeroUsize::MIN, AddressValidation::Handshake).expect("route");
+    let (stream, _other) = UnixStream::pair().expect("stream");
+    let carrier = Local::vsock(carrier, stream.as_fd()).expect_err("wrong family");
+    let (socket, _other) = UnixDatagram::pair().expect("datagram");
+    let carrier = Local::vsock(carrier, socket.as_fd()).expect_err("datagram");
+    assert_eq!(carrier.peer(), &peer);
+}
+
 #[test]
 fn carrier_over_tcp() {
     use std::net::{TcpListener, TcpStream};
