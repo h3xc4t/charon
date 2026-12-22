@@ -5,6 +5,8 @@ use core::num::NonZeroU16;
 use core::time::Duration;
 use std::time::Instant;
 
+use zerocopy::byteorder::network_endian::{U16, U32};
+
 use crate::error::{Error, ErrorKind};
 
 use super::endpoint::{Carrier, PACKET_LIMIT};
@@ -30,11 +32,30 @@ const fn invalid() -> Error {
     Error::new(ErrorKind::InvalidInput)
 }
 
-fn be16(input: &[u8], at: usize) -> Result<u16, Error> {
-    let end = at.checked_add(2).ok_or_else(invalid)?;
-    let bytes = input.get(at..end).ok_or_else(invalid)?;
-    Ok(u16::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))
+/// The segment header as it travels, in network byte order.
+#[derive(
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+    zerocopy::Unaligned,
+)]
+#[repr(C)]
+struct SegmentHeader {
+    magic: u8,
+    version: u8,
+    flags: u8,
+    reserved: u8,
+    id: U32,
+    offset: U16,
+    total: U16,
+    payload_len: U16,
+    tail: [u8; 2],
 }
+
+const _: () = assert!(size_of::<SegmentHeader>() == SEGMENT_HEADER_LEN);
 
 /// Validate a segment's range against its record.
 fn check_range(offset: u16, total: u16, payload: usize) -> Result<(), Error> {
@@ -79,16 +100,19 @@ impl Segment {
         let payload_len = u16::try_from(payload.len()).map_err(|_| invalid())?;
         let end = SEGMENT_HEADER_LEN.checked_add(payload.len()).ok_or_else(invalid)?;
         let mut bytes = [0; PACKET_LIMIT];
-        let (header, body) = bytes.split_at_mut(SEGMENT_HEADER_LEN);
-        let mut fields = [0; SEGMENT_HEADER_LEN];
-        let [m, v, _flags, _reserved, i0, i1, i2, i3, o0, o1, t0, t1, p0, p1, _, _] = &mut fields;
-        *m = MAGIC;
-        *v = VERSION;
-        [*i0, *i1, *i2, *i3] = id.to_be_bytes();
-        [*o0, *o1] = offset.to_be_bytes();
-        [*t0, *t1] = total.to_be_bytes();
-        [*p0, *p1] = payload_len.to_be_bytes();
-        header.copy_from_slice(&fields);
+        let (header, body) =
+            bytes.split_first_chunk_mut::<SEGMENT_HEADER_LEN>().ok_or_else(invalid)?;
+        *header = zerocopy::transmute!(SegmentHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            reserved: 0,
+            id: U32::new(id),
+            offset: U16::new(offset),
+            total: U16::new(total),
+            payload_len: U16::new(payload_len),
+            tail: [0; 2],
+        });
         body.get_mut(..payload.len()).ok_or_else(invalid)?.copy_from_slice(payload);
         Ok(Self { bytes, len: end })
     }
@@ -105,20 +129,21 @@ impl Segment {
     /// Rejects unknown magic or versions, nonzero flags or reserved bytes,
     /// truncation, trailing bytes and ranges outside the record.
     pub fn decode(input: &[u8]) -> Result<DecodedSegment<'_>, Error> {
-        let (header, payload) = input.split_at_checked(SEGMENT_HEADER_LEN).ok_or_else(invalid)?;
-        let [m, v, flags, reserved, i0, i1, i2, i3, _, _, _, _, _, _, r0, r1] =
-            *<&[u8; SEGMENT_HEADER_LEN]>::try_from(header).map_err(|_| invalid())?;
-        if m != MAGIC || v != VERSION || flags != 0 || reserved != 0 || r0 != 0 || r1 != 0 {
+        let (header, payload) =
+            input.split_first_chunk::<SEGMENT_HEADER_LEN>().ok_or_else(invalid)?;
+        let header: &SegmentHeader = zerocopy::transmute_ref!(header);
+        if header.magic != MAGIC
+            || header.version != VERSION
+            || header.flags != 0
+            || header.reserved != 0
+            || header.tail != [0; 2]
+            || usize::from(header.payload_len.get()) != payload.len()
+        {
             return Err(invalid());
         }
-        let id = u32::from_be_bytes([i0, i1, i2, i3]);
-        let offset = be16(header, 8)?;
-        let total = be16(header, 10)?;
-        if usize::from(be16(header, 12)?) != payload.len() {
-            return Err(invalid());
-        }
+        let (offset, total) = (header.offset.get(), header.total.get());
         check_range(offset, total, payload.len())?;
-        Ok(DecodedSegment { id, offset, total, payload })
+        Ok(DecodedSegment { id: header.id.get(), offset, total, payload })
     }
 }
 

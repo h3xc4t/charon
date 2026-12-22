@@ -81,6 +81,8 @@ Rank conversions: infallible by reference, then fallible by reference or infalli
 
 Never copy a record out of a fallible borrow (`prefix(..).map(|r| *r)`). The 32-byte bound limits copies; it is not a measured speed claim.
 
+Protocol headers with fixed layouts, such as the QUIC segment header (`quic::records`) and the TLS record header (`crypto`), are `#[repr(C)]` zerocopy structs: `FromBytes`, `IntoBytes`, `Immutable`, `KnownLayout` and `Unaligned`, with multi-byte fields as `zerocopy::byteorder` types (`network_endian::U16`, `U32`). Alignment 1 makes every view infallible. Take the header with `first_chunk` or `split_first_chunk` and convert with `transmute_ref!` to read or `transmute!` to build; both are checked at compile time and work in `const fn`. Assert the struct size against the protocol constant. A single scalar, such as a 2-byte length prefix, stays `u16::from_be_bytes`. Packed bit fields use `bitbybit`. Variable-length or TLV records are bounded first, then decoded field by field. Native ABI mirrors keep the field types of their C headers (`sin_port: u16`, converted with `u16::from_be`), because `abi::prefix` needs `bytemuck::Pod`, which zerocopy's byte-order types do not implement.
+
 These stay outside the conversion helpers:
 
 | Site | Reason |
@@ -89,7 +91,6 @@ These stay outside the conversion helpers:
 | Typed kernel out-buffers (`iocp.rs`, `rio.rs`, signal records) | The kernel fills a typed Rust value; no byte view exists to convert. |
 | `SocketAddrArg` encoders, `sock_filter` arrays | A stack record's address passes to one call; that is FFI lifetime, not decoding. |
 | Buffer and CPU-operation slices | Views over engine-owned memory for the length of one call. |
-| QUIC records, crypto inputs | Network-order wire formats, decoded field by field. |
 | Sparse VM guest copies | The guest can change the memory concurrently, so it is copied raw. |
 
 Use `bitflags::from_bits` for received flags unless the protocol specifies ignoring or forwarding unknown bits. Use width-checked bit fields for packed values.
