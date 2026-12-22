@@ -4284,12 +4284,15 @@ fn bluetooth_socket_protocol(fd: BorrowedFd<'_>) -> Result<crate::net::Bluetooth
     Ok(protocol)
 }
 
-/// Reads one fixed-size option of a Bluetooth protocol.
-#[cfg(all(
-    feature = "quic",
-    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")
+/// Reads one fixed-size option of a socket.
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "quic",
+        any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")
+    )
 ))]
-fn bluetooth_option<T: bytemuck::Pod>(
+fn socket_option<T: bytemuck::Pod>(
     fd: BorrowedFd<'_>,
     level: libc::c_int,
     name: libc::c_int,
@@ -4331,7 +4334,7 @@ pub(crate) fn bluetooth_connected(
         crate::net::BluetoothProtocol::Rfcomm => SOL_RFCOMM,
         crate::net::BluetoothProtocol::L2cap => SOL_L2CAP,
     };
-    bluetooth_option::<[u16; 3]>(fd, level, CONNINFO).map(|_| ())
+    socket_option::<[u16; 3]>(fd, level, CONNINFO).map(|_| ())
 }
 
 /// The largest record a connected L2CAP socket's peer accepts.
@@ -4353,7 +4356,7 @@ pub(crate) fn l2cap_outgoing_mtu(fd: BorrowedFd<'_>) -> Result<u16, Error> {
     const _: () = assert!(size_of::<Options>() == 12);
     const _: () = assert!(core::mem::offset_of!(Options, window) == 10);
     const L2CAP_OPTIONS: libc::c_int = 1;
-    bluetooth_option::<Options>(fd, SOL_L2CAP, L2CAP_OPTIONS).map(|options| options.outgoing_mtu)
+    socket_option::<Options>(fd, SOL_L2CAP, L2CAP_OPTIONS).map(|options| options.outgoing_mtu)
 }
 
 /// The largest record a connected L2CAP socket's peer accepts.
@@ -4365,7 +4368,7 @@ pub(crate) fn l2cap_outgoing_mtu(fd: BorrowedFd<'_>) -> Result<u16, Error> {
     // `SOL_L2CAP` in FreeBSD's `ng_btsocket.h`, `BTPROTO_L2CAP` elsewhere.
     const LEVEL: libc::c_int = if cfg!(target_os = "freebsd") { 0x1609 } else { 2 };
     const SO_L2CAP_OMTU: libc::c_int = 2;
-    bluetooth_option(fd, LEVEL, SO_L2CAP_OMTU)
+    socket_option(fd, LEVEL, SO_L2CAP_OMTU)
 }
 
 /// The name in `bytes`, the reported part of a `sockaddr`.
@@ -4403,36 +4406,100 @@ fn can_socket_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
 
 #[cfg(target_os = "linux")]
 fn can_isotp_protocol(fd: BorrowedFd<'_>) -> Result<u32, Error> {
-    use crate::net::CanProtocol;
-    use std::os::fd::AsRawFd as _;
+    can_isotp_flags(fd).map(|_| crate::net::CanProtocol::IsoTp.as_raw())
+}
 
-    // Linux UAPI <linux/can/isotp.h>: SOL_CAN_ISOTP, CAN_ISOTP_OPTS,
-    // sizeof(struct can_isotp_options) == 12 (two u32 and four u8 fields).
+/// The `CAN_ISOTP_*` flags of an ISO-TP socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn can_isotp_flags(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    // `SOL_CAN_ISOTP` and `CAN_ISOTP_OPTS` in <linux/can/isotp.h>. Its
+    // `struct can_isotp_options` is two u32 and four u8 fields, flags first.
     const SOL_CAN_ISOTP: libc::c_int = 106;
     const CAN_ISOTP_OPTS: libc::c_int = 1;
-    let mut options = [0_u32; 3];
-    let mut len = 12;
-    // SAFETY: fd is borrowed, options is initialized writable storage of
-    // the requested size, and len is a writable socklen_t.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            SOL_CAN_ISOTP,
-            CAN_ISOTP_OPTS,
-            (&raw mut options).cast(),
-            &raw mut len,
-        )
+    let [flags, ..] = socket_option::<[u32; 3]>(fd, SOL_CAN_ISOTP, CAN_ISOTP_OPTS)?;
+    Ok(flags)
+}
+
+/// Whether a J1939 socket takes messages for other addresses.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub(crate) fn can_j1939_promiscuous(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    // <linux/can/j1939.h>
+    const SOL_CAN_J1939: libc::c_int = 107;
+    const SO_J1939_PROMISC: libc::c_int = 2;
+    socket_option::<libc::c_int>(fd, SOL_CAN_J1939, SO_J1939_PROMISC).map(|on| on != 0)
+}
+
+/// A `CAN_RAW` socket option in `<linux/can/raw.h>`.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CanRawOption {
+    /// Accept only this identifier under this mask (`CAN_RAW_FILTER`).
+    Filter { id: u32, mask: u32 },
+    /// Send and receive FD frames (`CAN_RAW_FD_FRAMES`).
+    FdFrames,
+    /// Send and receive XL frames (`CAN_RAW_XL_FRAMES`, Linux 6.2).
+    XlFrames,
+}
+
+/// Sets one option of a raw CAN socket.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub(crate) fn set_can_raw_option(fd: BorrowedFd<'_>, option: CanRawOption) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+
+    const SOL_CAN_RAW: libc::c_int = 101;
+    let (name, words, len) = match option {
+        CanRawOption::Filter { id, mask } => (1, [id, mask], size_of::<[u32; 2]>()),
+        CanRawOption::FdFrames => (5, [1, 0], size_of::<u32>()),
+        CanRawOption::XlFrames => (7, [1, 0], size_of::<u32>()),
     };
-    if rc != 0 {
-        let error = Errno::from_raw_os_error(
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
-        );
-        return Err(error.into());
+    let len = libc::socklen_t::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the live descriptor is borrowed for this call, and `words` is
+    // readable for `len` bytes, at most its size.
+    let result = unsafe {
+        libc::setsockopt(fd.as_raw_fd(), SOL_CAN_RAW, name, (&raw const words).cast(), len)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    if len != 12 {
-        return Err(Error::new(ErrorKind::Unsupported));
+    Ok(())
+}
+
+/// The MTU of a network interface (`SIOCGIFMTU`).
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub(crate) fn interface_mtu(
+    fd: BorrowedFd<'_>,
+    interface: crate::net::InterfaceIndex,
+) -> Result<usize, Error> {
+    use std::os::fd::AsRawFd as _;
+
+    /// `struct ifreq` with its integer member; the union is 24 bytes on
+    /// 64-bit and 16 on 32-bit systems.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+    struct Request {
+        name: [u8; libc::IFNAMSIZ],
+        mtu: i32,
+        rest: [u8; size_of::<libc::ifreq>() - libc::IFNAMSIZ - 4],
     }
-    Ok(CanProtocol::IsoTp.as_raw())
+    const _: () = assert!(size_of::<Request>() == size_of::<libc::ifreq>());
+
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let index = u32::try_from(interface.get()).map_err(|_| invalid())?;
+    let name = rustix::net::netdevice::index_to_name_inlined(fd, index)?;
+    let mut request: Request = bytemuck::Zeroable::zeroed();
+    // The name leaves room for its terminating zero.
+    request
+        .name
+        .get_mut(..name.as_bytes().len())
+        .ok_or_else(invalid)?
+        .copy_from_slice(name.as_bytes());
+    // SAFETY: the live descriptor is borrowed for this call, and `request` is
+    // initialized, writable and as large as the kernel's `struct ifreq`.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFMTU, &raw mut request) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    usize::try_from(request.mtu).map_err(|_| invalid())
 }
 
 // Peer address mirrors. `head` holds the family (and BSD length) bytes that

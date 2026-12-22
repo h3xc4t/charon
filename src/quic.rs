@@ -16,6 +16,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     windows
 ))]
 mod bluetooth;
+#[cfg(target_os = "linux")]
+mod can;
 mod crypto;
 mod endpoint;
 mod inet;
@@ -24,6 +26,8 @@ mod records;
 #[cfg(target_os = "linux")]
 mod sctp;
 
+#[cfg(target_os = "linux")]
+pub use can::CanLink;
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use inet::RawIp;

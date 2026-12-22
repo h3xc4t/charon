@@ -100,6 +100,57 @@ system's error. Reap it, discard the path and bind a new carrier to a new
 socket. The other end may [notice nothing](quirks.md#socket-families-and-privileges),
 so keep an idle timeout in `TransportConfig`.
 
+### CAN
+
+Linux carriers cross a CAN bus in five formats. Each needs two identifiers or
+addresses reserved for one pair of nodes.
+
+| Bus traffic | Carrier key | Constructor | Encapsulation |
+|---|---|---|---|
+| Classical, FD or XL frames | `CanLink::classic`, `fd` or `xl` | `Records::can` | [CAN fragments](#can-fragments), or one packet per XL frame |
+| ISO-TP | The socket's own `CanAddress::iso_tp` name | `Local::iso_tp` | One packet per PDU |
+| J1939 | The peer's `CanAddress::j1939` name | `Local::j1939` | One packet per message |
+
+**Raw frames.** `CanLink` names the interface, both identifiers and the
+format; the peer swaps the identifiers. `CanLink::open` returns a nonblocking
+socket that receives only the peer's identifier, without error frames or its
+own. It refuses with `Unsupported` a format the kernel lacks (XL needs
+Linux 6.2) or the interface's MTU cannot hold. Write each frame `poll` returns
+in one call and read into at least 2061 bytes. XL links also agree on a service
+data unit type and an acceptance field. Frames with a virtual CAN network
+identifier are refused.
+
+Read promptly: a full packet is 300 classical frames, and a frame that finds
+the receive queue full is lost without notice. `ENOBUFS` on a write means the
+transmit queue is full: keep the frame and retry it.
+
+**ISO-TP and J1939.** Bind the socket, and connect a J1939 one, through the
+engine. The constructors refuse sockets in a one-way or broadcast mode. J1939
+needs a peer-to-peer parameter group below `0xf000`; bind with that same group,
+which the kernel does not report back. A PDU the peer does not take is
+[one lost packet](quirks.md#socket-families-and-privileges), so keep the path.
+
+An interface that goes down ends pending I/O with `ENETDOWN`. Reap it and
+discard the path. A silent peer gives no signal, so keep an idle timeout in
+`TransportConfig`. Identifiers prove nothing: any node can send with them, and
+only TLS authenticates the peer. Such a node can still delay or deny traffic.
+
+#### CAN fragments
+
+Classical and FD payloads start with a four-byte header in network order: a
+two-bit format version `1`, the low ten bits of the record ID, the record
+length less one in eleven bits and the fragment index in nine. A classical
+frame carries 4 packet bytes and an FD frame 60; all but a record's last
+fragment are full. Padding an FD frame to a length controllers can send is
+zero. Any other form is refused.
+
+The receiver widens the ID to the first match from 63 before the highest one
+delivered, so up to 959 consecutive lost records leave it in step. The
+[segmented record](#segmented-records) bounds apply otherwise. Both ends must
+use the same format.
+
+NetBSD has raw classical sockets but no QUIC provider, so it has no carrier.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -314,6 +365,9 @@ an abandoned frame, and cross Hyper-V loopback streams.
 Bluetooth tests cross RFCOMM and L2CAP between two machines, with a
 different MTU in each direction, and lose an adapter or the bond during a
 receive.
+CAN tests cross classical, FD and XL frames, ISO-TP and J1939 on virtual
+buses, with a lost frame, another node reusing an identifier, an absent peer
+and an interface that goes down.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

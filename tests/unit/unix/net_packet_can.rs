@@ -88,3 +88,37 @@ fn can_addresses_select_typed_protocols_and_validate_j1939_pgns() {
     assert_eq!(J1939Pgn::new(0x3ffff).map(J1939Pgn::as_raw), Some(0x3ffff));
     assert_eq!(J1939Pgn::new(0x40000), None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn can_xl_frames_round_trip_and_validate_every_field() {
+    let mut frame = CanXlFrame::new(0x7ff, 0xc0, 0x0102_0304, &[1, 2, 3]).expect("valid frame");
+    frame.flags = CanXlFlags::SEC;
+    let mut buffer = [0; 15];
+    let wire = frame.encode_into(&mut buffer).expect("room").to_vec();
+    assert_eq!(wire.len(), CanXlFrame::HEADER_LEN + 3);
+    assert_eq!(wire.get(4..6), Some(&[0x81, 0xc0][..]));
+    let decoded = CanXlFrame::decode(&wire).expect("decoded frame");
+    assert_eq!(decoded, frame);
+    assert_eq!((decoded.priority(), decoded.data()), (0x7ff, &[1, 2, 3][..]));
+    assert_eq!(frame.encode_into(&mut [0; 14]), Err(CanFrameError::Truncated));
+
+    let limit = [0; CanXlFrame::PAYLOAD_LIMIT + 1];
+    assert!(CanXlFrame::new(0, 0, 0, &limit[1..]).is_ok());
+    assert_eq!(CanXlFrame::new(0, 0, 0, &limit), Err(CanFrameError::InvalidLength));
+    assert_eq!(CanXlFrame::new(0, 0, 0, &[]), Err(CanFrameError::InvalidLength));
+    assert_eq!(CanXlFrame::new(0x800, 0, 0, &[1]), Err(CanFrameError::InvalidIdentifier));
+
+    let with = |at: usize, byte| {
+        let mut bytes = wire.clone();
+        *bytes.get_mut(at).expect("header byte") = byte;
+        CanXlFrame::decode(&bytes).map(CanXlFrame::data).map(<[u8]>::len)
+    };
+    assert_eq!(with(4, 0x01), Err(CanFrameError::InvalidFlags), "not an XL frame");
+    assert_eq!(with(4, 0x84), Err(CanFrameError::InvalidFlags));
+    let network = if cfg!(target_endian = "little") { 2 } else { 1 };
+    assert_eq!(with(network, 1), Err(CanFrameError::InvalidIdentifier), "virtual network");
+    assert_eq!(CanXlFrame::decode(&wire[..11]), Err(CanFrameError::Truncated));
+    assert_eq!(CanXlFrame::decode(&wire[..14]), Err(CanFrameError::InvalidLength));
+    assert_eq!(CanXlFlags::from_bits(0x80), None);
+}

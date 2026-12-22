@@ -937,7 +937,9 @@ it supports (`docs/sockets.md`):
   bind has no hardware address. Linux `AF_CAN` supports typed raw, ISO-TP and J1939
   protocol/address layouts; `CanFrame::decode` rejects short, oversized and
   invalid-ID frames before exposing data. Its CAN FD codec describes the
-  native FD layout; this API does not enable `CAN_RAW_FD_FRAMES`. NetBSD's
+  native FD layout and `CanXlFrame` the XL one. Only `quic::CanLink::open`
+  enables `CAN_RAW_FD_FRAMES` or `CAN_RAW_XL_FRAMES`; elsewhere the caller
+  does. NetBSD's
   `AF_CAN` boundary is limited to raw classical frames; `socket(2)` probes
   support and may return `Unsupported`. NetBSD's family value and sockaddr
   layout follow [`sys/socket.h`](https://github.com/NetBSD/src/blob/trunk/sys/sys/socket.h)
@@ -945,6 +947,13 @@ it supports (`docs/sockets.md`):
   Linux follows [`packet(7)`](https://man7.org/linux/man-pages/man7/packet.7.html)
   and [`can(7)`](https://man7.org/linux/man-pages/man7/can.7.html).
   AF_XDP rings and AF_PACKET `PACKET_MMAP` remain unimplemented.
+- **CAN transports:** an ISO-TP or J1939 write succeeds once the kernel has
+  queued the PDU. If the peer never answers, the socket's next operation fails
+  instead: on Linux 6.18 with `ECOMM` for ISO-TP and `EHOSTUNREACH` for J1939.
+  The socket stays usable. The default receive queue held 222 raw frames of
+  either 16 or 72 bytes there. J1939 reports the connected parameter group in
+  both socket names, never the bound one. Tests:
+  `an_absent_can_peer_costs_a_packet`, `losing_the_can_interface_ends_the_path`.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux
