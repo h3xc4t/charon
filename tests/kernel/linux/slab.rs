@@ -1,16 +1,18 @@
 use super::*;
 
 /// Without reserved huge pages, asking for them fails instead of
-/// quietly mapping base pages.
+/// quietly mapping base pages. A kernel without hugetlb reports no pool;
+/// the test says so and returns.
 #[test]
+#[expect(clippy::print_stderr, reason = "a skipped fixture says so in the test log")]
 #[cfg(all(target_os = "linux", not(miri)))]
 fn huge_pages_fail_rather_than_fall_back() {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
-    let reserved = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("HugePages_Free:"))
-        .and_then(|count| count.trim().parse::<u64>().ok())
-        .unwrap();
+    let Some(free) = meminfo.lines().find_map(|line| line.strip_prefix("HugePages_Free:")) else {
+        eprintln!("huge_pages_fail_rather_than_fall_back: no hugetlb support, skipped");
+        return;
+    };
+    let reserved = free.trim().parse::<u64>().unwrap();
     let order = GranuleOrder::new(21).unwrap();
     let slab = Slab::new(order, 1, PageSize::Huge);
     if reserved == 0 {
@@ -53,8 +55,15 @@ fn hugetlb_positive_exact_sizes() {
     }
 }
 
+/// A kernel built without transparent huge pages refuses the advice; the
+/// test says so and returns.
 #[test]
+#[expect(clippy::print_stderr, reason = "a skipped fixture says so in the test log")]
 fn transparent_huge_pages_keep_base_page_contract() {
+    if !std::path::Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
+        eprintln!("transparent_huge_pages_keep_base_page_contract: no support, skipped");
+        return;
+    }
     let slab = Slab::new_transparent_huge(GranuleOrder::new(21).unwrap(), 1).expect("THP advice");
     let slice = slab.take().unwrap();
     assert_eq!(slice.page_size(), PageSize::Base);

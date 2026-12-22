@@ -3839,6 +3839,18 @@ fn force_fallback(engine: &mut Engine<'_, Heap>, kind: SyscallOpKind, emulated: 
 #[cfg(kqueue)]
 const fn force_fallback(_: &mut Engine<'_, Heap>, _: SyscallOpKind, _: bool) {}
 
+/// Whether `advice` is about transparent huge pages and the kernel was
+/// built without them, so it refuses the advice.
+#[expect(clippy::print_stderr, reason = "a skipped fixture says so in the test log")]
+fn lacks_huge_pages_for(advice: Advice) -> bool {
+    let lacks = matches!(advice, Advice::HugePage | Advice::NoHugePage)
+        && !std::path::Path::new("/sys/kernel/mm/transparent_hugepage").exists();
+    if lacks {
+        eprintln!("{advice:?}: no transparent huge pages, skipped");
+    }
+    lacks
+}
+
 /// Submits `MemAdvise` for `buf`, checks it ran on the expected
 /// backend, and returns the buffer.
 pub(super) fn advise<S: KernelSource + core::fmt::Debug>(
@@ -3870,6 +3882,9 @@ fn mem_advise_keeps_the_bytes_for_other_advice() {
                 Advice::NoHugePage,
             ], _ => [Advice::WillNeed], };
             for advice in supported {
+                if lacks_huge_pages_for(advice) {
+                    continue;
+                }
                 let mut buf = IoBuf::new(slab.take().expect("granule"));
                 buf.fill_from(b"mnemosyne");
                 let buf = advise(engine, buf, advice);
@@ -3945,6 +3960,9 @@ fn rounded_advice_keeps_both_halves_of_the_page() {
                 Advice::NoHugePage,
             ], _ => [Advice::WillNeed], };
             for advice in keeping {
+                if lacks_huge_pages_for(advice) {
+                    continue;
+                }
                 second = advise(engine, second, advice).reset();
                 second.fill_from(b"styx");
                 assert_eq!(first.as_slice(), b"charon", "{advice:?} kept the neighbour");
