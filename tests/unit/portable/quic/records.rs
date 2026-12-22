@@ -393,3 +393,20 @@ mod carrier {
         true
     }
 }
+
+/// Ten ID bits stay in step across a wrap and 960 lost records, and still
+/// name the 63 records before the highest one delivered.
+#[test]
+fn truncated_ids_widen_around_the_highest_delivered_id() {
+    let mut window = ReplayWindow::default();
+    assert_eq!(window.widen(0x3ff, 0x3ff), Some(1023));
+    window.mark(2000);
+    for id in [1937, 2000, 2001, 2048, 2960] {
+        assert_eq!(window.widen(id & 0x3ff, 0x3ff), Some(id));
+    }
+    let late: u32 = 2961;
+    assert_eq!(window.widen(late & 0x3ff, 0x3ff), Some(1937), "one loss too many");
+    window.mark(u32::MAX);
+    assert_eq!(window.widen(0x3ff, 0x3ff), Some(u32::MAX));
+    assert_eq!(window.widen(0, 0x3ff), None, "IDs do not wrap");
+}

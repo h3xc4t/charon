@@ -225,7 +225,7 @@ impl CanId {
     }
 
     /// The 11-bit value, or `None` for an extended identifier.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "quic", target_os = "linux"))]
     pub(crate) const fn as_standard(self) -> Option<u16> {
         match self.0 {
             CanIdKind::Standard(id) => Some(id),

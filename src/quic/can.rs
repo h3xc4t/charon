@@ -137,7 +137,8 @@ impl CanLink {
     /// # Errors
     /// `Unsupported` if the kernel lacks this frame format or the
     /// interface's MTU is too small for it. Otherwise the OS error, such as
-    /// that of a missing interface or one that is down.
+    /// that of a missing interface. A socket for an interface that is down
+    /// opens, and its first operation fails with `ENETDOWN`.
     pub fn open(&self) -> Result<OwnedFd, Error> {
         use rustix::net::{self, Protocol, SocketFlags, SocketType};
 
@@ -214,7 +215,9 @@ impl CanLink {
     fn header(&self, fragment: &DecodedSegment<'_>) -> Result<u32, Error> {
         let offset = usize::from(fragment.offset);
         let index = offset.checked_div(self.payload()).ok_or_else(invalid)?;
-        if fragment.payload.len() != self.expected(index, fragment.total)? {
+        if !offset.is_multiple_of(self.payload())
+            || fragment.payload.len() != self.expected(index, fragment.total)?
+        {
             return Err(invalid());
         }
         let index = u32::try_from(index).map_err(|_| invalid())?;
