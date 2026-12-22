@@ -121,43 +121,47 @@ fn a_hyperv_stream_connects_and_names_each_end() {
 #[test]
 #[ignore = "requires an active Hyper-V host"]
 fn quic_crosses_hyperv_streams() {
+    each(&IOCP_INLINE, |engine| {
+        let address = HyperVAddress::new(HyperVId::LOOPBACK, HyperVId::from_port(0x0c4a_0002));
+        quic_crosses_a_connection(engine, address);
+        quic_crosses_a_connection(engine, address);
+    });
+}
+
+#[cfg(feature = "quic")]
+#[expect(clippy::panic, reason = "test helper: another descriptor fails the test")]
+fn quic_crosses_a_connection(engine: &mut Engine<'_, Heap>, address: HyperVAddress) {
     use super::super::shared_tests::quic::{engine_transfer, exchange_between};
     use crate::quic::{AddressValidation, Carrier, Local, LocalMode};
     use core::num::NonZeroUsize;
 
-    each(&IOCP_INLINE, |engine| {
-        let address = HyperVAddress::new(HyperVId::LOOPBACK, HyperVId::from_port(0x0c4a_0002));
-        for _ in 0..2 {
-            let [client_socket, server_socket] =
-                pair(engine, address).map(|id| engine.unregister(id).expect("unregister"));
-            let peer = hyperv_name(engine.peer_address(server_socket.as_handle()));
-            for wrong in [
-                HyperVAddress::new(HyperVId::PARENT, address.service()),
-                HyperVAddress::new(address.vm(), HyperVId::from_port(1)),
-            ] {
-                let carrier =
-                    Carrier::new(wrong, None, NonZeroUsize::MIN, AddressValidation::Handshake)
-                        .expect("carrier");
-                let back = Local::hyperv(carrier, client_socket.as_handle());
-                assert_eq!(back.expect_err("wrong peer").peer(), &wrong);
-            }
-            let [client, server] = [&client_socket, &server_socket].map(|socket| {
-                let OwnedDescriptor::Socket(socket) = socket else { panic!("not a socket") };
-                let socket = OwnedDescriptor::Socket(socket.try_clone().expect("duplicate"));
-                engine.register(socket).expect("register again").id()
-            });
-            exchange_between(
-                (address, peer),
-                LocalMode::Exclusive,
-                |carrier| Local::hyperv(carrier, client_socket.as_handle()).expect("client's peer"),
-                |carrier| Local::hyperv(carrier, server_socket.as_handle()).expect("server's peer"),
-                |forward, packet, buffer| {
-                    let route = if forward { (client, server) } else { (server, client) };
-                    engine_transfer(engine, route, LocalMode::Exclusive, packet, buffer)
-                },
-            );
-        }
+    let [client_socket, server_socket] =
+        pair(engine, address).map(|id| engine.unregister(id).expect("unregister"));
+    let peer = hyperv_name(engine.peer_address(server_socket.as_handle()));
+    for wrong in [
+        HyperVAddress::new(HyperVId::PARENT, address.service()),
+        HyperVAddress::new(address.vm(), HyperVId::from_port(1)),
+    ] {
+        let carrier = Carrier::new(wrong, None, NonZeroUsize::MIN, AddressValidation::Handshake)
+            .expect("carrier");
+        let back = Local::hyperv(carrier, client_socket.as_handle());
+        assert_eq!(back.expect_err("wrong peer").peer(), &wrong);
+    }
+    let [client, server] = [&client_socket, &server_socket].map(|socket| {
+        let OwnedDescriptor::Socket(socket) = socket else { panic!("not a socket") };
+        let socket = OwnedDescriptor::Socket(socket.try_clone().expect("duplicate"));
+        engine.register(socket).expect("register again").id()
     });
+    exchange_between(
+        (address, peer),
+        LocalMode::Exclusive,
+        |carrier| Local::hyperv(carrier, client_socket.as_handle()).expect("client's peer"),
+        |carrier| Local::hyperv(carrier, server_socket.as_handle()).expect("server's peer"),
+        |forward, packet, buffer| {
+            let route = if forward { (client, server) } else { (server, client) };
+            engine_transfer(engine, route, LocalMode::Exclusive, packet, buffer)
+        },
+    );
 }
 
 fn send<'e>(engine: &mut Engine<'e, Heap>, id: ResourceId<'e>, bytes: &[u8]) {

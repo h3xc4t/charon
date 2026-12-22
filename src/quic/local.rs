@@ -89,7 +89,7 @@ impl Local<crate::net::HyperVAddress> {
     /// throughout. Drop this path on guest restart: a VM keeps its GUID.
     ///
     /// A FreeBSD socket that was accepted reports its peer as
-    /// [`PORT_UNKNOWN`](crate::net::HyperVAddress::PORT_UNKNOWN), which says
+    /// `HyperVAddress::PORT_UNKNOWN`, which says
     /// only that the peer runs on the host.
     ///
     /// # Errors

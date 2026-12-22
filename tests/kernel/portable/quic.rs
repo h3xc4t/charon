@@ -327,6 +327,7 @@ pub(crate) fn exchange_between<P: Clone + Eq>(
 /// Moves the start of `packet` with one engine `Send` and as many `Recv`s
 /// as it takes, whole for a record, and returns its length.
 #[cfg(any(target_os = "linux", windows))]
+#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
 pub(crate) fn engine_transfer<'e, 'fd>(
     engine: &mut Engine<'e, Heap>,
     (tx, rx): (impl Into<TargetDescriptor<'e, 'fd>>, impl Into<TargetDescriptor<'e, 'fd>> + Copy),
@@ -346,8 +347,9 @@ pub(crate) fn engine_transfer<'e, 'fd>(
         let Done::Recv(buf) = only(engine).done else { panic!("another completion") };
         let bytes = buf.as_slice();
         assert!(!bytes.is_empty(), "peer closed");
-        buffer[used..][..bytes.len()].copy_from_slice(bytes);
-        used += bytes.len();
+        let end = used.checked_add(bytes.len()).expect("length");
+        buffer.get_mut(used..end).expect("room for the packet").copy_from_slice(bytes);
+        used = end;
         assert!(mode != LocalMode::Record || used == len, "a record arrives whole");
     }
     len

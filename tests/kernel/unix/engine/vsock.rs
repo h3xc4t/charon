@@ -274,13 +274,14 @@ mod carrier {
 
     /// Binds a new socket to `port`. A port just closed stays taken until
     /// the transport has seen both ends go.
+    #[expect(clippy::panic, reason = "test helper: a port never released fails the test")]
     fn bound(engine: &mut Engine<'_, Heap>, kind: SocketType, port: u32) -> OwnedFd {
         let socket = created(vsock_socket(engine, kind));
         let address = VsockAddress::new(VsockAddress::CID_LOCAL, port);
         for _ in 0..1000 {
             match rustix::net::bind(&socket, &address) {
                 Err(rustix::io::Errno::ADDRINUSE) => {
-                    std::thread::sleep(core::time::Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 done => {
                     done.expect("bind");
@@ -293,6 +294,7 @@ mod carrier {
 
     /// A connected client and server on the given ports, and the address
     /// each reports for its peer.
+    #[expect(clippy::panic, reason = "test helper: another address family fails the test")]
     fn pair(
         engine: &mut Engine<'_, Heap>,
         kind: SocketType,
@@ -371,7 +373,7 @@ mod carrier {
                     let mut read = [0; 3];
                     let route = (client.as_fd(), server.as_fd());
                     assert_eq!(engine_transfer(engine, route, mode, &part, &mut read), 3);
-                    let now = std::time::Instant::now();
+                    let now = Instant::now();
                     let taken = retired.receive_from(now, &peer, &read, LocalRead::Bytes);
                     assert_eq!(taken.expect("a partial frame"), 3);
                     assert_eq!(retired.eof().map_err(|e| e.kind()), Err(ErrorKind::BrokenPipe));

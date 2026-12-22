@@ -1268,15 +1268,16 @@ impl<'env> Driver<'env> {
         address: crate::net::BluetoothAddress,
     ) -> Start {
         use crate::net::{BluetoothAddress, BluetoothDeviceAddress, BluetoothProtocol};
-        let Some(wildcard) = BluetoothAddress::rfcomm(BluetoothDeviceAddress::ANY, 0)
-            .filter(|_| address.is_connectable())
-        else {
+        let Some(wildcard) = BluetoothAddress::rfcomm(BluetoothDeviceAddress::ANY, 0) else {
             return Start::Rejected(Error::new(ErrorKind::InvalidInput));
         };
         self.start_connect_probed(
             cookie,
             target,
-            crate::op::SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm),
+            |domain| {
+                domain == crate::op::SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm)
+                    && address.is_connectable()
+            },
             |socket| super::windows::bind_bluetooth(socket, wildcard),
             |socket, room, entry| {
                 // SAFETY: the room, entry and socket remain live until the packet.
@@ -1297,7 +1298,7 @@ impl<'env> Driver<'env> {
         self.start_connect_probed(
             cookie,
             target,
-            crate::op::SocketDomain::HyperV,
+            |domain| domain == crate::op::SocketDomain::HyperV,
             |socket| super::windows::bind_hyperv(socket, wildcard),
             |socket, room, entry| {
                 // SAFETY: the room, entry and socket remain live until the packet.
@@ -1307,13 +1308,14 @@ impl<'env> Driver<'env> {
     }
 
     /// [`start_connect`](Self::start_connect) for a family whose provider
-    /// may lack `ConnectEx`. `connect` gets the slot's room and entry, which
+    /// may lack `ConnectEx`. `accepts` refuses an unsuitable socket or
+    /// address before any effect. `connect` gets the slot's room and entry, which
     /// stay untouched and live, as the socket does, until the packet.
     fn start_connect_probed(
         &mut self,
         cookie: CompletionCookie,
         target: super::Target<'_>,
-        family: crate::op::SocketDomain,
+        accepts: impl FnOnce(crate::op::SocketDomain) -> bool,
         bind: impl FnOnce(BorrowedHandle<'_>) -> Result<(), Error>,
         connect: impl FnOnce(BorrowedHandle<'_>, *mut AddressRoom, *mut OVERLAPPED) -> Result<(), Error>,
     ) -> Start {
@@ -1321,7 +1323,7 @@ impl<'env> Driver<'env> {
             Ok(found) => found,
             Err(start) => return start,
         };
-        if domain != family {
+        if !accepts(domain) {
             return Start::Rejected(Error::new(ErrorKind::InvalidInput));
         }
         match super::windows::has_connect_ex(target.descriptor) {
