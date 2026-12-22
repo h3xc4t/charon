@@ -4288,7 +4288,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// neither bound nor connected; [`ErrorKind::InvalidInput`] for a Unix-domain name too long
     /// for this system's `sun_path`; [`ErrorKind::Unsupported`] for a
     /// family other than IPv4, IPv6, Unix-domain, (on Linux and Apple)
-    /// `AF_VSOCK` and (on Linux) `AF_NETLINK`.
+    /// `AF_VSOCK`, (on Windows and FreeBSD) `AF_HYPERV` and (on Linux) `AF_NETLINK`.
     pub fn local_address<'fd>(
         &self,
         target: impl Into<TargetDescriptor<'env, 'fd>>,

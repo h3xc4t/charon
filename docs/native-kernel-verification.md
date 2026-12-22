@@ -261,10 +261,35 @@ separately on a NIC that supports launch time.
   SerCx2 controller with no communication port, so it cannot run them. At
   `72254dd` the suite passes in debug and release (338 library tests), with
   `SerialControl` declined.
-- [ ] #76 / #42: implement and verify Windows `AF_HYPERV` with a distinct
-  GUID-pair address on a Hyper-V host or guest with VMBus active (the local
-  Windows 11 ARM64 QEMU guest has no VMBus and fails socket creation with
-  `WSAENETDOWN`).
+- [x] #130: verify Windows `AF_HYPERV` on a Hyper-V host: loopback connect,
+  accept, names, refusals and two-way QUIC, and connections in both
+  directions with a FreeBSD guest. Windows 11 ARM64 without Hyper-V refuses
+  creation with `WSAENETDOWN`. See the [fixture](#hyper-v-socket-fixture).
+- [ ] #130 / #42: run the same tests on bare-metal Hyper-V, on ARM64 and
+  from inside a Windows guest (`HyperVId::PARENT`).
+
+### Hyper-V socket fixture
+
+Use a disposable Windows image with the Hyper-V role. Nested
+virtualization is enough. Run the loopback tests there:
+
+```sh
+cargo test --lib --features quic -- --include-ignored a_hyperv quic_crosses_hyperv
+```
+
+For the guest pair, register both services on the host, start a FreeBSD
+guest with `kldload hv_sock`, start the host's test, then the guest's within
+its wait:
+
+```powershell
+$base = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices'
+foreach ($port in '0c4a0003', '0c4a0004') { New-Item "$base\$port-facb-11e6-bd58-64006a7986d3" }
+cargo test --lib -- --include-ignored a_host_and_its_guest_connect_both_ways
+```
+
+```sh
+cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_connect_both_ways
+```
 
 ## XNU
 
@@ -368,8 +393,10 @@ separately on a NIC that supports launch time.
   clamp rollback and the refused hangup read (`ENXIO`). Done on FreeBSD
   15.2 arm64 at `72254dd` in debug and release (489 library tests; 502
   with `quic`).
-- [ ] #76 / #42: implement and verify FreeBSD `AF_HYPERV` (FreeBSD 15.2
-  provides `AF_HYPERV` rather than `AF_VSOCK`) on an amd64 Hyper-V guest.
+- [x] #130: verify FreeBSD `AF_HYPERV` on an amd64 Hyper-V guest: single
+  bind, names, refusals and connections in both directions with the
+  [Hyper-V host](#hyper-v-socket-fixture).
+- [ ] #130 / #42: repeat on an ARM64 Hyper-V guest.
 - [x] #77: verify FreeBSD `AF_ROUTE` (`SocketDomain::Route`, `RouteProtocol`,
   `SocketType::Raw`, `RouteRecords`, `RouteReplyTracker`) on FreeBSD 15.2
   ARM64 (UFS) across kqueue and pool-only in debug and release: loopback

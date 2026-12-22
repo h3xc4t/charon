@@ -9,7 +9,8 @@ configuration model, operations, resource kinds and quirks
 IPv4, IPv6, Unix-domain sockets (`SocketDomain::Ipv4`, `Ipv6`, `Unix`)
 with `SOCK_STREAM` and `SOCK_DGRAM` (`SocketType::Stream`, `Datagram`),
 and, on Linux and Apple, VM sockets (`SocketDomain::Vsock`) over stream
-transports (`AF_VSOCK`), plus Linux Netlink (`SocketDomain::Netlink`,
+transports (`AF_VSOCK`), on Windows and FreeBSD, Hyper-V stream sockets
+(`SocketDomain::HyperV`, `AF_HYPERV`), plus Linux Netlink (`SocketDomain::Netlink`,
 `AF_NETLINK` with `Datagram` and `Raw`), BSD/Apple/Solaris/illumos
 routing sockets (`SocketDomain::Route`, `AF_ROUTE` with `SocketType::Raw`),
 Linux packet sockets (`SocketDomain::Packet`, raw or cooked) and Linux/NetBSD
@@ -21,16 +22,18 @@ PSMs; Windows L2CAP is not implemented. `Send`, `Recv`, `Shutdown` and
 `SendZeroCopy` also run on connected or registered descriptors. `Bind` and
 `Connect` take a `net::SocketAddress`: an IP address, a
 `net::UnixAddress` path or Linux abstract name, (on Linux and Apple) a
-`net::VsockAddress`, a Linux `net::NetlinkAddress` or `net::PacketAddress`,
+`net::VsockAddress`, (on Windows and FreeBSD) a `net::HyperVAddress`,
+a Linux `net::NetlinkAddress` or `net::PacketAddress`,
 or a Linux/NetBSD `net::CanAddress`, or a `net::BluetoothAddress`. `Inline`
-binds and listens on IP, Unix-domain, Linux/Apple VM and supported Unix
-Bluetooth sockets, except a bind to a Unix-domain path, which creates
+binds and listens on IP, Unix-domain, Linux/Apple VM, Hyper-V and supported
+Unix Bluetooth sockets, except a bind to a Unix-domain path, which creates
 a file and runs on the pool, and a bind to `NetlinkAddress`, which declines
 `Inline` under P6 and runs on the pool. Packet and CAN binds likewise run
 on the pool. Linux CAN name decoding uses protocol-specific returned
 lengths and checks the socket type or ISO-TP option when `SO_PROTOCOL`
 reports zero. Windows `Inline` binds and listens on RFCOMM sockets; IOCP uses
-`AcceptEx` and `ConnectEx` only when Winsock exposes each extension.
+`AcceptEx` and `ConnectEx` only when Winsock exposes each extension, as it
+does for Hyper-V sockets.
 The primary connects to an abstract name, a `VsockAddress`, a
 `NetlinkAddress` or a Bluetooth address by default and to a Unix-domain path only with
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
@@ -68,12 +71,20 @@ bind; on a nonblocking socket it waits with `WSAPoll`. Windows has no abstract
 names. The tables below catalogue OS capabilities, not implementation status;
 see [coverage](coverage.md) for remaining routes.
 
+**Hyper-V sockets** connect a Hyper-V host with its guests. On Windows
+`HyperVAddress::new` takes a partition (`HyperVId::PARENT`, `CHILDREN`,
+`LOOPBACK`, `ANY` or a VM's GUID) and a service GUID. A guest reaches only
+services the host registers under `GuestCommunicationServices`. On FreeBSD
+`HyperVAddress::new` takes a port and the other end is always the host.
+`HyperVId::from_port` gives the service GUID that Linux and FreeBSD guests
+address by that port. See [names and limits](quirks.md#socket-families-and-privileges).
+
 `Engine::local_address` and `Engine::peer_address` read a socket's own
 and its peer's name (`getsockname`, `getpeername`) as a
 `net::SocketName`: an IP address and port, a `UnixAddress`,
 `Unnamed` for a Unix-domain socket never bound, (on Linux and Apple) a
 `VsockAddress` (a connected Linux VSOCK client reports `CID_ANY` for its
-local CID), a Linux `NetlinkAddress` or `PacketAddress`, or a Linux/NetBSD
+local CID), (on Windows and FreeBSD) a `HyperVAddress`, a Linux `NetlinkAddress` or `PacketAddress`, or a Linux/NetBSD
 `CanAddress`. They take a borrowed or
 registered target, never wait and change nothing. An accepted socket's
 peer is read the same way after `Accept`; the completion carries only
@@ -303,8 +314,9 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     Unix systems that lack the family; on Windows, `AF_BTH` and
     `AF_HYPERV`. `AF_VSOCK` uses `#[cfg(any(target_os = "linux", target_vendor = "apple"))]`
     with `SocketDomain::Vsock` and `VsockAddress` (CID and port).
-    `AF_HYPERV` (Windows and FreeBSD guests, planned) uses a distinct
-    GUID-pair address rather than a shared portable VM wrapper. Bluetooth
+    `AF_HYPERV` uses `#[cfg(any(windows, target_os = "freebsd"))]` with
+    `SocketDomain::HyperV` and `HyperVAddress`: a partition and service
+    GUID on Windows, a port on FreeBSD. Bluetooth
     has a typed address wrapper; Windows currently supports only RFCOMM,
     while L2CAP is absent.
   - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
@@ -356,7 +368,7 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
     Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
     so a registered socket closes with `closesocket`. Windows registers
-    IPv4 and IPv6 UDP and TCP sockets and `AF_UNIX` streams.
+    IPv4 and IPv6 UDP and TCP sockets, `AF_UNIX` and Hyper-V streams.
     Other socket families are refused with `Unsupported`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,

@@ -159,3 +159,58 @@ fn quic_crosses_hyperv_streams() {
         }
     });
 }
+
+fn send<'e>(engine: &mut Engine<'e, Heap>, id: ResourceId<'e>, bytes: &[u8]) {
+    let _ticket =
+        engine.submit(SyscallOp::Send { target: id.into(), buf: filled(bytes) }).expect("send");
+    assert_eq!(
+        only(engine).outcome,
+        TerminalOutcome::Completed(u32::try_from(bytes.len()).expect("length"))
+    );
+}
+
+fn recv<'e>(engine: &mut Engine<'e, Heap>, id: ResourceId<'e>) -> Vec<u8> {
+    let buf = IoBuf::try_heap(8).expect("heap");
+    let _ticket = engine.submit(SyscallOp::Recv { target: id.into(), buf }).expect("recv");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Recv(_));
+    if let Done::Recv(buf) = done.done { buf.as_slice().to_vec() } else { Vec::new() }
+}
+
+/// The host's half of the FreeBSD test `a_guest_and_its_host_connect_both_ways`.
+/// Start it first. It serves one guest, whose VM GUID the accepted socket
+/// names, then connects to that guest's own service.
+#[test]
+#[ignore = "requires a FreeBSD guest running its half"]
+fn a_host_and_its_guest_connect_both_ways() {
+    each(&IOCP_INLINE, |engine| {
+        let listener = hyperv_socket(engine);
+        let address = HyperVAddress::new(HyperVId::CHILDREN, HyperVId::from_port(0x0c4a_0003));
+        let bind = SyscallOp::Bind { target: listener.as_handle().into(), address: address.into() };
+        assert_eq!(run(engine, bind), TerminalOutcome::Completed(0));
+        let listen = SyscallOp::Listen { target: listener.as_handle().into(), backlog: 4 };
+        assert_eq!(run(engine, listen), TerminalOutcome::Completed(0));
+        let listener = engine.register_as::<Listener>(listener).expect("register the listener");
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{done:?}");
+        let Done::Accept(Some(server)) = done.done else { panic!("no socket") };
+        let guest = hyperv_name(engine.peer_address(server.as_handle()));
+        assert_ne!(guest.vm(), HyperVId::LOOPBACK);
+        assert!(guest.service().port().is_some(), "FreeBSD connects from a template port");
+        let server = engine.register(server).expect("register").id();
+        assert_eq!(recv(engine, server), b"styx");
+        send(engine, server, b"styx");
+
+        let client = hyperv_socket(engine);
+        let client = engine.register(client).expect("register").id();
+        let service = HyperVAddress::new(guest.vm(), HyperVId::from_port(0x0c4a_0004));
+        let connect = SyscallOp::Connect { target: client.into(), address: service.into() };
+        assert_eq!(run(engine, connect), TerminalOutcome::Completed(0));
+        assert_eq!(hyperv_name(engine.peer_address(client)), service);
+        send(engine, client, b"obol");
+        assert_eq!(recv(engine, client), b"obol");
+    });
+}

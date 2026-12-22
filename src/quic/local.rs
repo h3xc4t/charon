@@ -56,7 +56,8 @@ pub struct Local<P> {
 impl Local<crate::net::VsockAddress> {
     /// Pin a connected VM stream or sequenced socket to its CID and port.
     /// Keep the same socket throughout. Drop this path on guest restart,
-    /// even if the replacement guest receives the same CID.
+    /// even if the replacement guest receives the same CID. A Linux host's
+    /// socket shows no sign of a restart until it writes.
     ///
     /// # Errors
     /// Returns the intact carrier on probe failure, unsupported socket type
