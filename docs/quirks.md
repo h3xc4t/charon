@@ -1092,8 +1092,10 @@ it supports (`docs/sockets.md`):
   progress, a new one to the same address waits for it and one to another
   address fails with `EALREADY`. A kernel link cannot wait for the poll, so a
   linked chain or link timeout with such a connect is `Unsupported`;
-  `submit_graph` runs it in steps.
+  `submit_graph` and `submit_portable_chain` run it in steps. To bound one,
+  run a separate `Timeout` and cancel the one that loses.
   Tests: `a_vsock_connect_already_in_progress_is_polled_until_it_ends`,
+  `vsock::a_vsock_connect_is_ordered_but_not_linked`,
   `vsock::a_vsock_stream_binds_connects_and_names_each_end`.
   [`io_connect`](https://github.com/torvalds/linux/blob/v7.0/io_uring/net.c),
   [`vsock_connect`](https://github.com/torvalds/linux/blob/v7.0/net/vmw_vsock/af_vsock.c)

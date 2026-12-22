@@ -254,6 +254,68 @@ fn vsock_registrations_restore_the_mode_of_a_duplicate() {
     });
 }
 
+/// A kernel link cannot wait for the poll that may follow a VM-socket
+/// connect: a chain or link timeout with one comes back intact. The
+/// portable chain starts the send once the connect is complete.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the Linux vsock_loopback transport"]
+fn a_vsock_connect_is_ordered_but_not_linked() {
+    let pollers = POLLERS.map(|primary| primary | BackendMask::INLINE);
+    each(&pollers, |engine| {
+        let listener = created(vsock_socket(engine, SocketType::Stream));
+        let any = VsockAddress::new(VsockAddress::CID_LOCAL, VsockAddress::PORT_ANY);
+        assert_eq!(bind_vsock(engine, &listener, any), TerminalOutcome::Completed(0));
+        let SocketName::Vsock(address) = engine.local_address(listener.as_fd()).expect("local")
+        else {
+            panic!("expected a VM address");
+        };
+        assert_eq!(listen(engine, &listener), TerminalOutcome::Completed(0));
+        let client = created(vsock_socket(engine, SocketType::Stream));
+        let client = engine.register(client).expect("register");
+        let target = client.id();
+        let connect = || SyscallOp::Connect { target: target.into(), address: address.into() };
+        let send = || SyscallOp::Send { target: target.into(), buf: filled(b"obol") };
+
+        let bounded = [connect(), SyscallOp::LinkTimeout { duration: Duration::from_secs(5) }];
+        let rejected = engine.submit_chain(bounded).expect_err("no link timeout");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.ops,
+            [SyscallOp::Connect { .. }, SyscallOp::LinkTimeout { .. }],
+            "intact"
+        );
+        let rejected = engine.submit_chain([connect(), send()]).expect_err("not linked");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.ops,
+            [SyscallOp::Connect { .. }, SyscallOp::Send { ref buf, .. }] if buf.as_slice() == b"obol",
+            "intact"
+        );
+        assert!(engine.reap().is_none(), "nothing in flight");
+
+        let _tickets = engine.submit_portable_chain([connect(), send()]).expect("in steps");
+        let mut done = [None, None];
+        while done.iter().any(Option::is_none) {
+            let next = engine.wait().expect("wait").expect("in flight");
+            let slot = usize::from(matches!(next.done, Done::Send(_)));
+            assert!(done[slot].replace(next.outcome).is_none(), "one completion each");
+        }
+        assert_eq!(
+            done,
+            [Some(TerminalOutcome::Completed(0)), Some(TerminalOutcome::Completed(4))]
+        );
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
+            .expect("accept");
+        let server = created(only(engine));
+        let mut got = [0; 4];
+        assert_eq!(rustix::io::read(&server, &mut got), Ok(4));
+        assert_eq!(&got, b"obol");
+        drop(engine.unregister(client).expect("unregister"));
+    });
+}
+
 #[cfg(all(target_os = "linux", feature = "quic"))]
 mod carrier {
     use super::super::shared_tests::quic::{engine_transfer, exchange_between};

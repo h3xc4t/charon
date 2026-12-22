@@ -210,8 +210,9 @@ to its path if discovery fails.
 AWS-LC seeds its random generator from CPU timing jitter and aborts the
 process if that source fails its setup or health tests. Charon cannot
 catch the abort. On Windows Server 2025 x64 as a KVM guest running
-Hyper-V, 7 of at most 160 release test runs aborted in
-`tree_jitter_initialize` (aws-lc-sys 0.47.0). Built with
+Hyper-V, 7 of at most 160 release test runs aborted (aws-lc-sys 0.47.0).
+Return addresses on the stack of one crash dump point to
+`tree_jitter_initialize`. Built with
 `AWS_LC_SYS_NO_JITTER_ENTROPY=1`, which drops that source, 150 runs had no
 abort. Whether to build that way is the application's choice.
 
