@@ -37,7 +37,7 @@ require a QUIC provider port.
 | CAN XL | Linux SocketCAN. One packet per frame. Validates priority, SDT, acceptance field, flags and length, and probes the kernel option and interface MTU. |
 | CAN ISO-TP and J1939 | Linux. Kernel reassembly, one packet per PDU. Pins the ISO-TP identifier pair or the J1939 peer and refuses broadcast and one-way modes. |
 | Classical CAN and CAN FD | Linux. Compact fragments of 4 and 60 packet bytes in reserved identifiers. NetBSD raw CAN needs a QUIC provider and a kernel built with `options CAN`. Never infer identity from CAN ID alone. |
-| IEEE 802.15.4 | Linux. Require bounded lower-layer reassembly and stable PAN and peer addresses. Test simulated radios before hardware. Use standard UDP where an IP adaptation already supplies it. |
+| IEEE 802.15.4 | Linux. Segmented records between two short or extended addresses, checked on each frame. Verified on simulated radios. Use standard UDP where a 6LoWPAN interface already supplies it. |
 | TIPC | Linux. Test DGRAM, RDM and SEQPACKET records and framed STREAM. Pin the resolved peer rather than a load-balanced service name. Exclude topology notifications. |
 | Netlink | Linux NETLINK_USERSOCK unicast only. Validate sender port, namespace and lifetime, alignment and each message length. Exclude kernel protocol families, multicast and notification traffic. |
 | Ethernet and packet queues | Linux AF_PACKET raw/cooked, PACKET_MMAP and AF_XDP, Apple NDRV, bidirectional BPF on Apple/BSDs, netmap, illumos/Solaris DLPI and equivalent Windows device drivers where available. Require a private protocol discriminator, interface, VLAN, peer, exact payload length and transmit capability. Filter outgoing echoes. |

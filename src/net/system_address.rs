@@ -152,6 +152,47 @@ impl SystemAddress {
     pub fn radio_extended(pan: u16, address: [u8; 8]) -> Self {
         Self::radio(pan, 3, &address)
     }
+
+    /// The PAN and node of an IEEE 802.15.4 address. `None` for a TIPC name.
+    #[cfg(feature = "quic")]
+    pub(crate) const fn as_radio(&self) -> Option<(u16, RadioNode)> {
+        let record: Radio = bytemuck::must_cast(self.bytes);
+        if record.family != rustix::net::AddressFamily::IEEE802154.as_raw() {
+            return None;
+        }
+        let [a, b, ..] = record.address;
+        match record.kind {
+            2 => Some((record.pan, RadioNode::Short(u16::from_ne_bytes([a, b])))),
+            3 => Some((record.pan, RadioNode::Extended(record.address))),
+            _ => None,
+        }
+    }
+
+    /// The IEEE 802.15.4 source a receive reported, in the form the
+    /// constructors build. `None` for a frame without a source.
+    #[cfg(feature = "quic")]
+    pub(crate) fn from_radio_source(address: &rustix::net::SocketAddrAny) -> Option<Self> {
+        let len = usize::try_from(address.addr_len()).ok()?;
+        // SAFETY: the kernel initialized `addr_len` bytes of the storage that
+        // `address` owns, and the borrow outlives this slice.
+        #[expect(unsafe_code, reason = "rustix has no view of this family's address")]
+        let reported = unsafe { core::slice::from_raw_parts(address.as_ptr().cast::<u8>(), len) };
+        let mut bytes = [0; 32];
+        bytes.get_mut(..20)?.copy_from_slice(reported.get(..20)?);
+        let (pan, node) = Self { bytes, len: 20 }.as_radio()?;
+        Some(match node {
+            RadioNode::Short(address) => Self::radio_short(pan, address),
+            RadioNode::Extended(address) => Self::radio_extended(pan, address),
+        })
+    }
+}
+
+/// A node's IEEE 802.15.4 address within its PAN.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RadioNode {
+    Short(u16),
+    Extended([u8; 8]),
 }
 
 #[cfg(target_os = "macos")]

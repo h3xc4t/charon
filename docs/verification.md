@@ -294,7 +294,7 @@ The negative controls ignore one reserved byte, encode the record length
 as the offset and omit the highest ID from the shifted window.
 
 `truncated_ids_widen_to_the_senders_id` covers the ten-bit record IDs of
-[CAN fragments](quic.md#can-fragments). For every window and record ID, a
+[CAN fragments](quic.md#can-fragments) and [radio links](quic.md#ieee-802154). For every window and record ID, a
 widened ID keeps its low bits. It is the sender's ID whenever that lies in
 the 1024 IDs from the oldest one the window tracks. The negative control
 starts at the highest ID instead.

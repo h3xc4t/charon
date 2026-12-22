@@ -67,7 +67,12 @@ summary checklist in the PR body to record sign-off.
   nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
   Run both isolated fixtures with
   `cargo test --lib -- packet_can_kernel_tests --ignored`.
-- [ ] Verify radio traffic with physical peers (#133).
+- [ ] #133 / #42: IEEE 802.15.4 is verified on simulated radios only
+  ([native runs](native-runs.md), row #133). Run the ignored
+  `engine::shared_tests::quic::radio` tests as root over two physical radios,
+  with `CHARON_RADIO` naming both interfaces on PAN 0x4321 with short addresses
+  0x100 and 0x101. Add acknowledgement loss at the edge of range, link-layer
+  security and an unplugged adapter, which simulated radios cannot produce.
 - [x] Linux 6.8 ARM64 at `83f77d3` passed the six packet/CAN tests with
   and without `CAP_NET_RAW` in debug and release. Raw and cooked names
   on all interfaces contain just the 12-byte prefix.

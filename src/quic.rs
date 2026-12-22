@@ -22,6 +22,8 @@ mod crypto;
 mod endpoint;
 mod inet;
 mod local;
+#[cfg(target_os = "linux")]
+mod radio;
 mod records;
 #[cfg(target_os = "linux")]
 mod sctp;
@@ -35,6 +37,8 @@ pub use inet::RawIp;
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
+#[cfg(target_os = "linux")]
+pub use radio::RadioLink;
 pub use records::{
     DecodedSegment, REASSEMBLER_RECORD_LIMIT, Reassembled, Reassembler, Records,
     SEGMENT_HEADER_LEN, SEGMENT_PAYLOAD_LIMIT, Segment,

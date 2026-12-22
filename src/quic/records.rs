@@ -381,9 +381,22 @@ struct Outgoing {
 pub(super) enum Framing {
     /// [`Segment`]s.
     Segments,
+    /// [`Segment`]s on a medium where any node can send as the peer. Only the
+    /// low bits of a record ID count, so a forged one far ahead cannot make
+    /// the replay window refuse every later record.
+    #[cfg(target_os = "linux")]
+    OpenSegments,
     /// Native CAN frames.
     #[cfg(target_os = "linux")]
     Can(super::CanLink),
+}
+
+/// Write `fragment` as a [`Segment`] and return its length.
+fn write_segment(fragment: &DecodedSegment<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    let segment = Segment::new(fragment.id, fragment.offset, fragment.total, fragment.payload)?;
+    let bytes = segment.as_bytes();
+    out.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+    Ok(bytes.len())
 }
 
 /// A fixed-peer QUIC carrier over a link whose frames are smaller than one
@@ -502,16 +515,17 @@ impl<P> Records<P> {
         let segment = match &self.framing {
             Framing::Segments => Segment::decode(segment)?,
             #[cfg(target_os = "linux")]
-            Framing::Can(link) => {
-                let fragment = match link.decode(segment)? {
-                    super::can::Received::Packet(packet) => {
-                        return self.carrier.receive(now, packet);
-                    }
-                    super::can::Received::Fragment(fragment) => fragment,
-                };
-                let id = self.reassembler.delivered.widen(fragment.id, super::can::ID_MASK);
-                DecodedSegment { id: id.ok_or_else(invalid)?, ..fragment }
+            Framing::OpenSegments => {
+                let fragment = Segment::decode(segment)?;
+                DecodedSegment { id: self.widened(fragment.id)?, ..fragment }
             }
+            #[cfg(target_os = "linux")]
+            Framing::Can(link) => match link.decode(segment)? {
+                super::can::Received::Packet(packet) => return self.carrier.receive(now, packet),
+                super::can::Received::Fragment(fragment) => {
+                    DecodedSegment { id: self.widened(fragment.id)?, ..fragment }
+                }
+            },
         };
         if let Some(record) = self.reassembler.push(now, &segment)? {
             self.held = Some(record);
@@ -520,6 +534,12 @@ impl<P> Records<P> {
             self.retry_held(now)?;
         }
         Ok(())
+    }
+
+    /// The full record ID that the low bits of `id` stand for.
+    #[cfg(target_os = "linux")]
+    fn widened(&self, id: u32) -> Result<u32, Error> {
+        self.reassembler.delivered.widen(id, super::can::ID_MASK).ok_or_else(invalid)
     }
 
     /// Hand the held record to QUIC.
@@ -580,19 +600,13 @@ impl<P> Records<P> {
         let end = start.saturating_add(self.budget).min(usize::from(out.total));
         let payload = out.packet.get(start..end).ok_or_else(invalid)?;
         out.payload = u16::try_from(payload.len()).map_err(|_| invalid())?;
+        let fragment = DecodedSegment { id: out.id, offset: out.offset, total: out.total, payload };
         out.len = match &self.framing {
-            Framing::Segments => {
-                let segment = Segment::new(out.id, out.offset, out.total, payload)?;
-                let bytes = segment.as_bytes();
-                out.frame.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
-                bytes.len()
-            }
+            Framing::Segments => write_segment(&fragment, &mut out.frame)?,
             #[cfg(target_os = "linux")]
-            Framing::Can(link) => {
-                let fragment =
-                    DecodedSegment { id: out.id, offset: out.offset, total: out.total, payload };
-                link.encode(&fragment, &mut out.frame)?
-            }
+            Framing::OpenSegments => write_segment(&fragment, &mut out.frame)?,
+            #[cfg(target_os = "linux")]
+            Framing::Can(link) => link.encode(&fragment, &mut out.frame)?,
         };
         Ok(out)
     }

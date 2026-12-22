@@ -45,7 +45,7 @@ packet limit at 1200 and disables migration, segmentation and MTU discovery.
 | InfiniBand UD | Supply queue pair and address handle, verify completion status and source, remove transport headers before delivery. |
 
 The caller supplies device setup and demultiplexing. The generic API does
-not open radios, raw interfaces or verbs queues. Links whose frames hold
+not configure radios or open raw interfaces or verbs queues. Links whose frames hold
 fewer than 1200 bytes use [segmented records](#segmented-records). A byte
 stream with arbitrary byte loss needs resynchronization outside the
 ordered pipe codec.
@@ -150,6 +150,48 @@ delivered, so up to 959 consecutive lost records leave it in step. The
 use the same format.
 
 NetBSD has raw classical sockets but no QUIC provider, so it has no carrier.
+
+### IEEE 802.15.4
+
+Where the nodes have a 6LoWPAN interface, use `Endpoint` over UDP on it: the
+kernel compresses and fragments the IPv6 packets. Between nodes that share only
+the MAC layer, Linux carries [segmented records](#segmented-records) in data
+frames.
+
+1. Configure the interface's channel, PAN and address, then bring it up.
+2. Name both ends with `SystemAddress::radio_short` or `radio_extended` and
+   give them to `RadioLink::new`. The peer swaps the two addresses and keeps
+   the form of each. Broadcast, unassigned, group and equal addresses are
+   refused.
+3. Key a carrier by the link, wrap it with `Records::radio` and open the
+   socket with `RadioLink::open`.
+4. Write each segment `poll` returns in one call, through the engine if you
+   like. Wait for the socket to become readable, then pass each frame
+   `RadioLink::recv` returns to `receive`.
+
+`recv` is needed because a connected socket still receives
+[every node's frames](quirks.md#socket-families-and-privileges). An engine
+receive reports no source for this family. `recv` refuses another source, a
+missing one and a truncated frame with `InvalidInput`. Read on after it.
+
+| Addresses in one PAN | Frame payload | Packet bytes | Frames for 1200 bytes |
+|---|---|---|---|
+| Short and short | 116 | 100 | 12 |
+| Short and extended | 110 | 94 | 13 |
+| Extended and extended | 104 | 88 | 14 |
+
+Two PANs cost two more bytes in each frame. Link-layer security takes more, and
+a full segment then fails with `EMSGSIZE`: use `Records::new` with a smaller
+frame. It counts whole record IDs, so use it only with a security level that
+authenticates frames: otherwise one forged record can end the path. A full packet needs over 50 ms at 250 kbit/s, so allow several times
+that as its lifetime.
+
+Any node in range can send with the peer's address. Only TLS authenticates the
+peer, and such a node can still delay or deny traffic. Only the low ten bits of
+a record ID count here, widened as for [CAN fragments](#can-fragments), so a
+forged record far ahead does not end the path. The socket cannot report a wrong
+channel, a wrong PAN on an extended address or a lost interface. Each looks like
+a silent peer, so keep an idle timeout in `TransportConfig`.
 
 ### IP carriers
 
@@ -257,7 +299,7 @@ fields, truncation, trailing bytes and ranges outside the record.
 |---|---|---|
 | Incomplete incoming records | 4, each 1200 bytes plus a coverage bitmap | `Busy`; retry after `deadline` or drop |
 | Incomplete record lifetime | The caller's `ttl` | The record is discarded at `ttl` |
-| Delivered IDs remembered | The highest one and the 63 before it | Older IDs are refused with `AlreadyExists` |
+| Delivered IDs remembered | The highest one and the 63 before it | Older IDs are refused with `AlreadyExists`, except on [CAN](#can-fragments) and [radio](#ieee-802154) links, where they count as new |
 | Finished record awaiting QUIC | 1 | `Busy` until `poll` drains the carrier's queued reply |
 | Outgoing packet | 1, kept until its last segment is advanced | `poll` returns the same segment |
 | Outgoing record IDs | 2^32 per value, starting at zero | `LimitReached`; replace the carrier |
@@ -368,6 +410,9 @@ receive.
 CAN tests cross classical, FD and XL frames, ISO-TP and J1939 on virtual
 buses, with a lost frame, another node reusing an identifier, an absent peer
 and an interface that goes down.
+Radio tests cross short, extended and mixed IEEE 802.15.4 addresses between
+simulated radios, with a lost and a repeated frame, forged records, frames from
+other nodes and PANs, an expired packet and an interface that is removed.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.
