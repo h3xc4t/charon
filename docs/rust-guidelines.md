@@ -81,6 +81,17 @@ Rank conversions: infallible by reference, then fallible by reference or infalli
 
 Never copy a record out of a fallible borrow (`prefix(..).map(|r| *r)`). The 32-byte bound limits copies; it is not a measured speed claim.
 
+These stay outside the conversion helpers:
+
+| Site | Reason |
+|---|---|
+| Kernel-shared ring slots (`uring.rs`, `ioring.rs`, `pbuf.rs`) | Memory the kernel shares; read each published slot through a raw pointer after the index acquire, never through a Rust reference. |
+| Typed kernel out-buffers (`iocp.rs`, `rio.rs`, signal records) | The kernel fills a typed Rust value; no byte view exists to convert. |
+| `SocketAddrArg` encoders, `sock_filter` arrays | A stack record's address passes to one call; that is FFI lifetime, not decoding. |
+| Buffer and CPU-operation slices | Views over engine-owned memory for the length of one call. |
+| QUIC records, crypto inputs | Network-order wire formats, decoded field by field. |
+| Sparse VM guest copies | The guest can change the memory concurrently, so it is copied raw. |
+
 Use `bitflags::from_bits` for received flags unless the protocol specifies ignoring or forwarding unknown bits. Use width-checked bit fields for packed values.
 
 ## 12. Unsafe boundaries
