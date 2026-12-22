@@ -89,6 +89,9 @@ each segment to it, up to 1200 bytes. Both ends always segment, whatever the
 MTUs, so neither has to know the other's. Read into at least 1201 bytes.
 Bluetooth Low Energy channels are refused.
 
+Radio links are verified on Linux only. Elsewhere the constructors follow the
+documented or published socket interfaces and refuse what they cannot check.
+
 Pairing, encryption and discovery stay with the caller and the system's
 Bluetooth service. TLS authenticates the peer, not its device address.
 

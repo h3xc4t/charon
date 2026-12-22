@@ -31,6 +31,11 @@ fn a_bluetooth_socket_without_a_peer_is_refused() {
             }
             let socket = created(done);
             assert_socket_flags(&socket);
+            let name = engine.local_address(socket.as_fd()).expect("local");
+            core::assert_matches!(
+                name,
+                crate::net::SocketName::Bluetooth(name) if name.protocol() == protocol
+            );
             let error = engine.peer_address(socket.as_fd()).expect_err("no peer");
             assert_eq!(error.kind(), ErrorKind::NotConnected);
             #[cfg(feature = "quic")]

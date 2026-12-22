@@ -921,8 +921,8 @@ it supports (`docs/sockets.md`):
   (`Unsupported`), as its address would be read as RFCOMM's. Linux names the
   peer of a socket that is still connecting; the [carriers](quic.md#bluetooth)
   check that it is connected. When an adapter goes down, its own sockets fail
-  at once (`ECONNABORTED` on Linux 6.18), but a peer's receive was still
-  pending 200 seconds later. Tests:
+  at once (`ECONNABORTED` on Linux 6.18), but in one
+  RFCOMM run the peer's receive was still pending 200 seconds later. Tests:
   `an_l2cap_stream_is_not_named_as_rfcomm`, `a_bluetooth_link_carries_quic`,
   `losing_the_adapter_ends_the_path`. Radio links on Windows and the BSDs
   still need the [kernel checklist](native-kernel-verification.md).

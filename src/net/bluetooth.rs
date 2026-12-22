@@ -190,6 +190,7 @@ impl BluetoothAddress {
     /// accepts any.
     #[cfg(any(
         test,
+        kani,
         all(
             feature = "quic",
             any(
