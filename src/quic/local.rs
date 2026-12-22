@@ -82,6 +82,32 @@ impl Local<crate::net::VsockAddress> {
     }
 }
 
+#[cfg(any(windows, target_os = "freebsd"))]
+impl Local<crate::net::HyperVAddress> {
+    /// Pin a connected Hyper-V stream to its peer. Keep the same socket
+    /// throughout. Drop this path on guest restart: a VM keeps its GUID.
+    ///
+    /// A FreeBSD socket that was accepted reports its peer as
+    /// [`PORT_UNKNOWN`](crate::net::HyperVAddress::PORT_UNKNOWN), which says
+    /// only that the peer runs on the host.
+    ///
+    /// # Errors
+    /// Returns the intact carrier if the socket has no matching peer.
+    /// Leaves the socket and its blocking mode unchanged.
+    #[expect(clippy::result_large_err, reason = "preserve a pending Initial on rejection")]
+    pub fn hyperv(
+        carrier: Carrier<crate::net::HyperVAddress>,
+        socket: crate::op::BorrowedDescriptor<'_>,
+    ) -> Result<Self, Carrier<crate::net::HyperVAddress>> {
+        match crate::sys::os::socket_name(socket, crate::sys::NameSide::Peer) {
+            Ok(crate::net::SocketName::HyperV(peer)) if &peer == carrier.peer() => {
+                Self::new(carrier, LocalMode::Exclusive)
+            }
+            _ => Err(carrier),
+        }
+    }
+}
+
 impl<P> Local<P> {
     /// Bind an existing carrier, including any queued Initial.
     ///

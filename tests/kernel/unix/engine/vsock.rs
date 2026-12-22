@@ -136,7 +136,8 @@ fn a_vsock_stream_binds_connects_and_names_each_end() {
     });
 }
 
-/// Datagram VSOCK sockets are refused without effect (`ENODEV`), connecting
+/// Datagram VSOCK sockets need a provider that has them (VMCI, not virtio
+/// or loopback) and are otherwise refused without effect (`ENODEV`), connecting
 /// to an unbound port fails `Uncertain`, and mismatched IP/VSOCK bind
 /// addresses fail without effect.
 #[cfg(target_os = "linux")]
@@ -145,11 +146,17 @@ fn a_vsock_stream_binds_connects_and_names_each_end() {
 fn vsock_refusals() {
     each(&with_inline(), |engine| {
         let dgram = vsock_socket(engine, SocketType::Datagram);
-        core::assert_matches!(
-            dgram.outcome,
-            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                if error.os_code() == libc::ENODEV
-        );
+        if let TerminalOutcome::Failed { error, effect } = dgram.outcome {
+            assert_eq!((error.os_code(), effect), (libc::ENODEV, FailureEffect::NoEffect));
+        } else {
+            let dgram = created(dgram);
+            assert_eq!(
+                rustix::net::sockopt::socket_type(&dgram),
+                Ok(rustix::net::SocketType::DGRAM)
+            );
+            #[cfg(feature = "quic")]
+            carrier::refuses(&dgram);
+        }
 
         let ip = core::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let vsock = created(vsock_socket(engine, SocketType::Stream));
@@ -245,4 +252,137 @@ fn vsock_registrations_restore_the_mode_of_a_duplicate() {
         assert_eq!(rustix::io::read(&accepted, &mut got), Ok(4));
         assert_eq!(&got, b"obol");
     });
+}
+
+#[cfg(all(target_os = "linux", feature = "quic"))]
+mod carrier {
+    use super::super::shared_tests::quic::{engine_transfer, exchange_between};
+    use super::*;
+    use crate::quic::{AddressValidation, Carrier, Local, LocalMode, LocalRead};
+    use core::num::NonZeroUsize;
+
+    fn carrier(peer: VsockAddress) -> Carrier<VsockAddress> {
+        Carrier::new(peer, None, NonZeroUsize::MIN, AddressValidation::Handshake).expect("carrier")
+    }
+
+    /// A socket no carrier can use returns the carrier intact.
+    pub(super) fn refuses(socket: &OwnedFd) {
+        let peer = VsockAddress::new(VsockAddress::CID_HOST, 443);
+        let back = Local::vsock(carrier(peer), socket.as_fd()).expect_err("not a carrier");
+        assert_eq!(back.peer(), &peer);
+    }
+
+    /// Binds a new socket to `port`. A port just closed stays taken until
+    /// the transport has seen both ends go.
+    fn bound(engine: &mut Engine<'_, Heap>, kind: SocketType, port: u32) -> OwnedFd {
+        let socket = created(vsock_socket(engine, kind));
+        let address = VsockAddress::new(VsockAddress::CID_LOCAL, port);
+        for _ in 0..1000 {
+            match rustix::net::bind(&socket, &address) {
+                Err(rustix::io::Errno::ADDRINUSE) => {
+                    std::thread::sleep(core::time::Duration::from_millis(10));
+                }
+                done => {
+                    done.expect("bind");
+                    return socket;
+                }
+            }
+        }
+        panic!("port {port} was never released");
+    }
+
+    /// A connected client and server on the given ports, and the address
+    /// each reports for its peer.
+    fn pair(
+        engine: &mut Engine<'_, Heap>,
+        kind: SocketType,
+        ports: (u32, u32),
+    ) -> ([OwnedFd; 2], (VsockAddress, VsockAddress)) {
+        let listener = bound(engine, kind, ports.0);
+        assert_eq!(listen(engine, &listener), TerminalOutcome::Completed(0));
+        let SocketName::Vsock(address) = engine.local_address(listener.as_fd()).expect("listener")
+        else {
+            panic!("expected a VM address")
+        };
+        let client = bound(engine, kind, ports.1);
+        assert_eq!(connect_vsock(engine, &client, address), TerminalOutcome::Completed(0));
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
+            .expect("accept");
+        let server = created(only(engine));
+        let SocketName::Vsock(peer) = engine.peer_address(server.as_fd()).expect("peer") else {
+            panic!("expected a VM address")
+        };
+        ([client, server], (address, peer))
+    }
+
+    fn round(
+        engine: &mut Engine<'_, Heap>,
+        mode: LocalMode,
+        [client, server]: &[OwnedFd; 2],
+        keys: (VsockAddress, VsockAddress),
+    ) {
+        exchange_between(
+            keys,
+            mode,
+            |carrier| Local::vsock(carrier, client.as_fd()).expect("client's peer"),
+            |carrier| Local::vsock(carrier, server.as_fd()).expect("server's peer"),
+            |forward, packet, buffer| {
+                let (tx, rx) = if forward { (client, server) } else { (server, client) };
+                engine_transfer(engine, (tx.as_fd(), rx.as_fd()), mode, packet, buffer)
+            },
+        );
+    }
+
+    /// QUIC runs both ways through the engine, framed on a stream and one
+    /// packet per record on a sequenced-packet socket. A wrong CID or port
+    /// returns the carrier intact and leaves the socket's blocking mode. A
+    /// connection that recycles both ports reports the retired peer's
+    /// address; its fresh carrier sees none of the abandoned bytes.
+    #[test]
+    #[ignore = "requires the Linux vsock_loopback transport"]
+    fn quic_crosses_vsock_and_recycled_ports() {
+        let pollers = POLLERS.map(|primary| primary | BackendMask::INLINE);
+        for (kind, mode) in
+            [(SocketType::Stream, LocalMode::Exclusive), (SocketType::SeqPacket, LocalMode::Record)]
+        {
+            each(&pollers, |engine| {
+                let any = VsockAddress::PORT_ANY;
+                let (sockets, keys) = pair(engine, kind, (any, any));
+                let (address, peer) = keys;
+                let [client, server] = &sockets;
+                for blocking in [true, false] {
+                    rustix::io::ioctl_fionbio(client, !blocking).expect("mode");
+                    for wrong in [
+                        VsockAddress::new(VsockAddress::CID_HOST, address.port()),
+                        VsockAddress::new(address.cid(), address.port() ^ 1),
+                    ] {
+                        let back = Local::vsock(carrier(wrong), client.as_fd());
+                        assert_eq!(back.expect_err("wrong peer").peer(), &wrong);
+                    }
+                    assert_eq!(nonblocking(client), !blocking);
+                }
+                round(engine, mode, &sockets, keys);
+
+                // The client leaves inside a frame, with more bytes unread.
+                let part = [4, 0, 7];
+                if mode == LocalMode::Exclusive {
+                    let mut retired = Local::vsock(carrier(peer), server.as_fd()).expect("server");
+                    let mut read = [0; 3];
+                    let route = (client.as_fd(), server.as_fd());
+                    assert_eq!(engine_transfer(engine, route, mode, &part, &mut read), 3);
+                    let now = std::time::Instant::now();
+                    let taken = retired.receive_from(now, &peer, &read, LocalRead::Bytes);
+                    assert_eq!(taken.expect("a partial frame"), 3);
+                    assert_eq!(retired.eof().map_err(|e| e.kind()), Err(ErrorKind::BrokenPipe));
+                }
+                assert_eq!(rustix::io::write(client, &part), Ok(3));
+                drop(sockets);
+
+                let (sockets, recycled) = pair(engine, kind, (address.port(), peer.port()));
+                assert_eq!(recycled, keys, "the addresses do not tell the connections apart");
+                round(engine, mode, &sockets, keys);
+            });
+        }
+    }
 }

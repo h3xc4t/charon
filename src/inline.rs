@@ -196,7 +196,7 @@ impl Inline {
         Start::Accepted
     }
 
-    /// `bind` to an IP or RFCOMM address, or `listen`, run at once on a
+    /// `bind` to an IP, RFCOMM or Hyper-V address, or `listen`, run at once on a
     /// supported stream socket and declined on anything else.
     #[cfg(windows)]
     fn socket_call(
@@ -205,8 +205,8 @@ impl Inline {
         request: &Request<'_>,
         target: sys::Target<'_>,
     ) -> Start {
-        // `listen` never waits on a supported stream socket; a bind to an IP
-        // or RFCOMM address touches no file system.
+        // `listen` never waits on a supported stream socket; a bind to an IP,
+        // RFCOMM or Hyper-V address touches no file system.
         let ip = sys::os::ip_stream(target.descriptor);
         let domain = sys::os::stream_domain(target.descriptor);
         if !ip && domain.is_none() {
@@ -224,6 +224,12 @@ impl Inline {
                 && domain == Some(SocketDomain::Bluetooth(crate::net::BluetoothProtocol::Rfcomm))
             {
                 sys::os::bind_bluetooth(target.descriptor, address)
+            } else if let Request::Bind {
+                address: crate::net::SocketAddress::HyperV(address), ..
+            } = *request
+                && domain == Some(SocketDomain::HyperV)
+            {
+                sys::os::bind_hyperv(target.descriptor, address)
             } else if let Request::Listen { backlog, .. } = *request
             // As on Unix, a registered socket keeps its kind.
             && target.registered.is_none()

@@ -131,6 +131,8 @@ enum PeerAddress {
     Unix(crate::net::UnixAddress),
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock(crate::net::VsockAddress),
+    #[cfg(target_os = "freebsd")]
+    HyperV(crate::net::HyperVAddress),
     #[cfg(target_os = "linux")]
     Netlink(crate::net::NetlinkAddress),
     #[cfg(target_os = "linux")]
@@ -156,6 +158,8 @@ impl PeerAddress {
             Self::Unix(address) => crate::net::SocketAddress::Unix(address),
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(address) => crate::net::SocketAddress::Vsock(*address),
+            #[cfg(target_os = "freebsd")]
+            Self::HyperV(address) => crate::net::SocketAddress::HyperV(*address),
             #[cfg(target_os = "linux")]
             Self::Netlink(address) => crate::net::SocketAddress::Netlink(*address),
             #[cfg(target_os = "linux")]
@@ -1745,6 +1749,8 @@ impl Pool {
                 crate::net::SocketAddress::Unix(address) => PeerAddress::Unix(*address),
                 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
                 crate::net::SocketAddress::Vsock(address) => PeerAddress::Vsock(address),
+                #[cfg(target_os = "freebsd")]
+                crate::net::SocketAddress::HyperV(address) => PeerAddress::HyperV(address),
                 #[cfg(target_os = "linux")]
                 crate::net::SocketAddress::Netlink(address) => PeerAddress::Netlink(address),
                 #[cfg(target_os = "linux")]

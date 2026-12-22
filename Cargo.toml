@@ -315,8 +315,9 @@ rustls-platform-verifier = { version = "0.7.1", default-features = false, option
 # `Win32_System_LibraryLoader`: the IoRing driver resolves its entry points
 # at startup (`LoadLibraryExW`, `GetProcAddress`); a static import would stop
 # the binary loading on Windows releases without IoRing.
+# `Win32_System_Hypervisor`: `SOCKADDR_HV` and `HV_PROTOCOL_RAW`.
 # `Win32_System_SystemServices`: AWE and VirtualAlloc2 nonpaged attribute flags.
-windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock", "Win32_System_Ioctl", "Win32_System_WindowsProgramming", "Wdk_System_SystemServices", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_Devices_Bluetooth"] }
+windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock", "Win32_System_Ioctl", "Win32_System_WindowsProgramming", "Wdk_System_SystemServices", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_Devices_Bluetooth", "Win32_System_Hypervisor"] }
 
 # Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
 # eventfd, mmap, send/recv. `std` feature: descriptors are the standard library's

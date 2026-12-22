@@ -3816,8 +3816,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Anything with a route into [`OwnedDescriptor`] is accepted: `std`'s
     /// files, sockets and pipes, and through them socket2, mio and tokio
     /// (`into_std`). On Windows that is an `OwnedHandle` or an
-    /// `OwnedSocket`; a socket must be an overlapped IPv4 or IPv6 stream
-    /// socket, as `std`'s TCP sockets are, and closes with `closesocket`.
+    /// `OwnedSocket`; a socket must be overlapped, as `std`'s sockets are,
+    /// and closes with `closesocket`.
     /// macOS reads the listener
     /// flag from the socket's process metadata. Where that query is
     /// unavailable on Apple, a stream socket is classified as `Sequential`.
@@ -3846,7 +3846,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
     /// link opened with `O_PATH`, say), the system refuses to say what it
     /// is, or the backend refuses it. On Windows any socket other than an
-    /// IPv4 or IPv6 stream or UDP socket is [`ErrorKind::Unsupported`].
+    /// IPv4, IPv6, `AF_UNIX` or Hyper-V stream or a UDP socket is
+    /// [`ErrorKind::Unsupported`].
     pub fn register(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,

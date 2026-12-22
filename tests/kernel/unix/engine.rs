@@ -4323,6 +4323,9 @@ mod repeaters;
 #[path = "engine/serial.rs"]
 mod serial;
 
+#[cfg(target_os = "freebsd")]
+#[path = "../freebsd/engine/hyperv.rs"]
+mod hyperv;
 #[cfg(target_os = "linux")]
 #[path = "../linux/engine/i2c.rs"]
 mod i2c;

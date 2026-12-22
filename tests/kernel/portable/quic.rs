@@ -167,6 +167,11 @@ fn forward(
 }
 
 use crate::quic::{Carrier, Frame, Local, LocalMode, LocalRead, PACKET_LIMIT};
+#[cfg(any(target_os = "linux", windows))]
+use crate::{
+    buf::IoBuf,
+    op::{Done, TargetDescriptor, TerminalOutcome},
+};
 #[cfg(unix)]
 use crate::{quic::recv_unix, quirks::Quirks};
 #[cfg(unix)]
@@ -237,15 +242,30 @@ fn carrier_configs() -> (crate::quic::ClientConfig, crate::quic::ServerConfig) {
     (client_cfg, server_cfg)
 }
 
-pub(crate) fn carrier_exchange(
+pub(crate) fn carrier_exchange(mode: LocalMode, send: impl FnMut(bool, &[u8], &mut [u8]) -> usize) {
+    let server = |mut server: Carrier<&'static str>| {
+        assert!(server.receive_from(Instant::now(), &"stranger", &[1]).is_err());
+        Local::new(server, mode).expect("server mode")
+    };
+    let client = |client| Local::new(client, mode).expect("client mode");
+    exchange_between(("server", "client"), mode, client, server, send);
+}
+
+/// Two-way QUIC over carriers keyed by each end's peer. `client` and
+/// `server` bind them to their channel, the client's with an Initial pending.
+pub(crate) fn exchange_between<P: Clone + Eq>(
+    (server_key, client_key): (P, P),
     mode: LocalMode,
+    client_local: impl FnOnce(Carrier<P>) -> Local<P>,
+    server_local: impl FnOnce(Carrier<P>) -> Local<P>,
     mut send: impl FnMut(bool, &[u8], &mut [u8]) -> usize,
 ) {
     let (client_cfg, server_cfg) = carrier_configs();
-    let mut client = Carrier::new("server", None, NonZeroUsize::MIN, AddressValidation::Handshake)
-        .expect("client");
+    let mut client =
+        Carrier::new(server_key, None, NonZeroUsize::MIN, AddressValidation::Handshake)
+            .expect("client");
     let mut server =
-        Carrier::new("client", Some(server_cfg), NonZeroUsize::MIN, AddressValidation::Retry)
+        Carrier::new(client_key, Some(server_cfg), NonZeroUsize::MIN, AddressValidation::Retry)
             .expect("server");
     let mut now = Instant::now();
     let id =
@@ -254,9 +274,8 @@ pub(crate) fn carrier_exchange(
     assert!(client.poll(now).expect("initial").is_some());
     client.advance(); // Lose the first Initial and force retransmission.
     now = client.deadline().expect("PTO");
-    assert!(server.receive_from(now, &"stranger", &[1]).is_err());
-    let mut client = Local::new(client, mode).expect("client mode");
-    let mut server = Local::new(server, mode).expect("server mode");
+    let mut client = client_local(client);
+    let mut server = server_local(server);
     let boundary = if mode == LocalMode::Record { LocalRead::End } else { LocalRead::Bytes };
     let mut stream_received = false;
     let mut datagram_received = false;
@@ -305,15 +324,44 @@ pub(crate) fn carrier_exchange(
     }
 }
 
-fn relay(
+/// Moves the start of `packet` with one engine `Send` and as many `Recv`s
+/// as it takes, whole for a record, and returns its length.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn engine_transfer<'e, 'fd>(
+    engine: &mut Engine<'e, Heap>,
+    (tx, rx): (impl Into<TargetDescriptor<'e, 'fd>>, impl Into<TargetDescriptor<'e, 'fd>> + Copy),
+    mode: LocalMode,
+    packet: &[u8],
+    buffer: &mut [u8],
+) -> usize {
+    let len = if mode == LocalMode::Record { packet.len() } else { packet.len().min(173) };
+    let buf = super::filled(packet.split_at(len).0);
+    let _ticket = engine.submit(SyscallOp::Send { target: tx.into(), buf }).expect("send");
+    let sent = u32::try_from(len).expect("packet length");
+    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(sent));
+    let mut used = 0;
+    while used < len {
+        let buf = IoBuf::try_heap(PACKET_LIMIT + 1).expect("heap");
+        let _ticket = engine.submit(SyscallOp::Recv { target: rx.into(), buf }).expect("recv");
+        let Done::Recv(buf) = only(engine).done else { panic!("another completion") };
+        let bytes = buf.as_slice();
+        assert!(!bytes.is_empty(), "peer closed");
+        buffer[used..][..bytes.len()].copy_from_slice(bytes);
+        used += bytes.len();
+        assert!(mode != LocalMode::Record || used == len, "a record arrives whole");
+    }
+    len
+}
+
+fn relay<P: Clone + Eq>(
     now: Instant,
-    src: &mut Local<&str>,
-    dst: &mut Local<&str>,
+    src: &mut Local<P>,
+    dst: &mut Local<P>,
     forward: bool,
     boundary: LocalRead,
     send: &mut impl FnMut(bool, &[u8], &mut [u8]) -> usize,
 ) {
-    let source = if forward { "client" } else { "server" };
+    let source = dst.peer().clone();
     let Some(packet) = src.poll(now).expect("poll") else { return };
     let mut remaining = packet.len();
     let mut buffer = [0; PACKET_LIMIT + 2];

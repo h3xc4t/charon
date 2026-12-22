@@ -19,12 +19,18 @@ mod packet_can;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
 pub use bluetooth::*;
+#[cfg(any(windows, target_os = "freebsd", test, kani))]
+pub(crate) mod hyperv;
 #[cfg(any(unix, windows))]
 pub(crate) use handles::RawHandleBuf;
 #[cfg(windows)]
 pub use handles::WinHandleReceive;
 #[cfg(any(unix, windows))]
 pub use handles::{HandleBuf, HandleReceipt};
+#[cfg(any(windows, target_os = "freebsd"))]
+pub use hyperv::HyperVAddress;
+#[cfg(any(windows, target_os = "freebsd", test, kani))]
+pub use hyperv::HyperVId;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 pub use packet_can::*;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
@@ -345,6 +351,9 @@ pub enum SocketAddress<'a> {
     /// A VM socket (`AF_VSOCK`) CID and port.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock(VsockAddress),
+    /// A Hyper-V socket (`AF_HYPERV`).
+    #[cfg(any(windows, target_os = "freebsd"))]
+    HyperV(HyperVAddress),
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),
@@ -398,6 +407,13 @@ impl From<VsockAddress> for SocketAddress<'_> {
     }
 }
 
+#[cfg(any(windows, target_os = "freebsd"))]
+impl From<HyperVAddress> for SocketAddress<'_> {
+    fn from(address: HyperVAddress) -> Self {
+        Self::HyperV(address)
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl From<NetlinkAddress> for SocketAddress<'_> {
     fn from(address: NetlinkAddress) -> Self {
@@ -438,6 +454,8 @@ impl SocketAddress<'_> {
             Self::Bluetooth(_) => false,
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(_) => false,
+            #[cfg(any(windows, target_os = "freebsd"))]
+            Self::HyperV(_) => false,
             #[cfg(target_os = "linux")]
             Self::Netlink(_) => false,
             #[cfg(target_os = "linux")]
@@ -469,6 +487,11 @@ impl SocketAddress<'_> {
             }
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(ref vsock) => rustix::net::connect(fd, vsock),
+            #[cfg(target_os = "freebsd")]
+            Self::HyperV(ref address) => {
+                hyperv::require_unbound(fd)?;
+                rustix::net::connect(fd, address)
+            }
             #[cfg(target_os = "linux")]
             Self::Netlink(ref nl) => rustix::net::connect(fd, nl),
             #[cfg(target_os = "linux")]
@@ -495,6 +518,11 @@ impl SocketAddress<'_> {
             Self::Bluetooth(address) => rustix::net::bind(fd, &address),
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Vsock(ref vsock) => rustix::net::bind(fd, vsock),
+            #[cfg(target_os = "freebsd")]
+            Self::HyperV(ref address) => {
+                hyperv::require_unbound(fd)?;
+                rustix::net::bind(fd, address)
+            }
             #[cfg(target_os = "linux")]
             Self::Netlink(ref nl) => rustix::net::bind(fd, nl),
             #[cfg(target_os = "linux")]
@@ -532,6 +560,9 @@ pub enum SocketName {
     /// A VM socket (`AF_VSOCK`) CID and port.
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Vsock(VsockAddress),
+    /// A Hyper-V socket (`AF_HYPERV`).
+    #[cfg(any(windows, target_os = "freebsd"))]
+    HyperV(HyperVAddress),
     /// A Linux Netlink socket address (`AF_NETLINK`).
     #[cfg(target_os = "linux")]
     Netlink(NetlinkAddress),

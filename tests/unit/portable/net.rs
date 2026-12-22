@@ -115,3 +115,12 @@ fn bluetooth_native_addresses_round_trip_octet_order_and_l2cap_values() {
         "invalid PSM from the OS is rejected"
     );
 }
+
+#[test]
+fn hyperv_services_map_to_ports_only_through_the_template() {
+    let service = HyperVId::from_port(0x0000_1389);
+    assert_eq!(service, HyperVId::new(0x0000_1389_facb_11e6_bd58_6400_6a79_86d3));
+    assert_eq!(service.port(), Some(5001));
+    assert_eq!(HyperVId::PARENT.port(), None);
+    assert_eq!(format!("{service:?}"), "HyperVId(0x00001389facb11e6bd5864006a7986d3)");
+}

@@ -79,3 +79,25 @@ fn bluetooth_l2cap_constructor_enforces_psm_bits() {
         }
     }
 }
+
+/// Ports and template services correspond one to one, and no other GUID has
+/// a port.
+#[kani::proof]
+fn hyperv_ports_are_exactly_the_template_services() {
+    let port: u32 = kani::any();
+    let service = HyperVId::from_port(port);
+    assert_eq!(service.port(), Some(port));
+    assert_eq!(service.digits() >> 96, u128::from(port));
+    let id = HyperVId::new(kani::any());
+    match id.port() {
+        Some(port) => assert_eq!(HyperVId::from_port(port), id),
+        None => assert_ne!(id.digits() << 32, HyperVId::from_port(0).digits() << 32),
+    }
+}
+
+/// Negative control: some GUIDs have no port.
+#[kani::proof]
+#[kani::should_panic]
+fn hyperv_ids_do_not_all_have_ports() {
+    assert!(HyperVId::new(kani::any()).port().is_some());
+}
