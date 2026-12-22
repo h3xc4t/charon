@@ -10,11 +10,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod crypto;
 mod endpoint;
+mod inet;
 mod local;
 mod records;
+#[cfg(target_os = "linux")]
+mod sctp;
 
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
+pub use inet::RawIp;
 #[cfg(unix)]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
@@ -23,6 +27,8 @@ pub use records::{
     DecodedSegment, REASSEMBLER_RECORD_LIMIT, Reassembled, Reassembler, Records,
     SEGMENT_HEADER_LEN, SEGMENT_PAYLOAD_LIMIT, Segment,
 };
+#[cfg(target_os = "linux")]
+pub use sctp::{Sctp, SctpPeer};
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
 #[must_use = "the configuration is required to connect"]

@@ -24,13 +24,14 @@ Every other profile requires agreement at both ends.
   queues. Never repurpose a kernel control channel as a peer transport.
 
 [Local sockets and pipes](../quic.md#local-sockets-and-pipes) use `quic::Local`
-on the supported QUIC targets. Other systems require a QUIC provider port.
+on the supported QUIC targets. [IP carriers](../quic.md#ip-carriers)
+cover UDP, framed TCP, raw envelopes and Linux SCTP. Other systems
+require a QUIC provider port.
 
 ## Carrier checklist
 
 | Carrier | Targets and adaptation |
 |---|---|
-| IPv4, IPv6 | All networked targets. Keep UDP interoperable. Test TCP as a framed tunnel, SCTP message mode with complete-record checks, and raw IP only with an agreed protocol and validated IP envelope. |
 | VM sockets | Linux and Apple vsock, Windows and FreeBSD Hyper-V sockets. Frame streams. Probe actual datagram or sequenced-packet support per hypervisor. Include VM, service, port and incarnation in peer identity. |
 | Bluetooth | Linux, FreeBSD, NetBSD and DragonFlyBSD where supported. L2CAP sequenced packets use negotiated record size or segmentation. Frame RFCOMM, including Windows AF_BTH. Never assume a Windows L2CAP socket. |
 | CAN XL | Linux SocketCAN. Direct records only when the negotiated XL payload after encapsulation fits. Validate interface, addressing, SDT, acceptance field, length and peer mapping. Test XL independently of FD. |

@@ -19,8 +19,17 @@ const KEY: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.key.de
 
 #[test]
 fn quic_loopback_through_the_engine() {
+    udp_exchange("127.0.0.1");
+}
+
+#[test]
+fn quic_ipv6_loopback_through_the_engine() {
+    udp_exchange("::1");
+}
+
+fn udp_exchange(address: &str) {
     each(&POLLERS, |engine| {
-        let local = ("127.0.0.1", 0);
+        let local = (address, 0);
         let client_socket = UdpSocket::bind(local).expect("client UDP");
         let server_socket = UdpSocket::bind(local).expect("server UDP");
         let peer = server_socket.local_addr().expect("server address");
@@ -688,3 +697,37 @@ fn local_truncated_record_does_not_consume_its_successor() {
     let (size, _) = recv_unix(b.as_fd(), &mut buffer, flags).expect("receive");
     assert_eq!(buffer.get(..size), Some(b"next".as_slice()));
 }
+
+#[test]
+fn carrier_over_tcp() {
+    use std::net::{TcpListener, TcpStream};
+    for address in ["127.0.0.1", "::1"] {
+        let listener = TcpListener::bind((address, 0)).expect("bind TCP");
+        let peer = listener.local_addr().expect("address");
+        let client = TcpStream::connect(peer).expect("connect TCP");
+        let (server, _) = listener.accept().expect("accept TCP");
+        let carrier = Carrier::new(peer, None, NonZeroUsize::MIN, AddressValidation::Handshake)
+            .expect("route");
+        let carrier = Local::tcp(carrier, &server).expect_err("wrong endpoint");
+        let tunnel = Local::tcp(carrier, &client).expect("pinned");
+        assert_eq!(tunnel.peer(), &peer);
+        byte_exchange(&client, &server, &server, &client);
+    }
+}
+
+#[test]
+fn ipv6_scope_is_part_of_the_carrier_route() {
+    use core::net::{SocketAddr, SocketAddrV6};
+    let mut peer = SocketAddrV6::new("fe80::1".parse().expect("v6"), 443, 0, 7);
+    let mut carrier =
+        Carrier::new(SocketAddr::V6(peer), None, NonZeroUsize::MIN, AddressValidation::Handshake)
+            .expect("route");
+    peer.set_scope_id(8);
+    assert!(carrier.receive_from(Instant::now(), &SocketAddr::V6(peer), &[1]).is_err());
+    peer.set_scope_id(7);
+    assert!(carrier.receive_from(Instant::now(), &SocketAddr::V6(peer), &[1]).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[path = "../linux/quic/inet.rs"]
+mod inet;
