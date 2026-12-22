@@ -293,6 +293,20 @@ replay window, a marked ID and every ID rejected before stay rejected.
 The negative controls ignore one reserved byte, encode the record length
 as the offset and omit the highest ID from the shifted window.
 
+`truncated_ids_widen_to_the_senders_id` covers the ten-bit record IDs of
+[CAN fragments](quic.md#can-fragments). For every window and record ID, a
+widened ID keeps its low bits. It is the sender's ID whenever that lies in
+the 1024 IDs from the oldest one the window tracks. The negative control
+starts at the highest ID instead.
+
+`accepted_fragments_are_canonical_and_in_range` and
+`padding_picks_the_next_controller_length` cover `quic::can` on Linux with
+`quic`. For every classical or FD payload of up to 8 bytes, an accepted
+fragment lies in its record and encodes to the same header. For every used
+length, the padded length is the smallest one a controller can send. The
+negative controls skip the version and padding checks and pad 25 to 32
+bytes to 48.
+
 `message_chunks_fit_and_leave_room_for_continuation` covers
 [`quic::Local`](quic.md#local-sockets-and-pipes) with the `quic` feature.
 For every buffered length and incoming count, the checked sum must fit

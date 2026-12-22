@@ -102,8 +102,8 @@ so keep an idle timeout in `TransportConfig`.
 
 ### CAN
 
-Four Linux carriers cross a CAN bus. Each needs two identifiers or addresses
-reserved for one pair of nodes.
+Linux carriers cross a CAN bus in five formats. Each needs two identifiers or
+addresses reserved for one pair of nodes.
 
 | Bus traffic | Carrier key | Constructor | Encapsulation |
 |---|---|---|---|
@@ -145,7 +145,7 @@ fragment are full. Padding an FD frame to a length controllers can send is
 zero. Any other form is refused.
 
 The receiver widens the ID to the first match from 63 before the highest one
-delivered, so up to 960 consecutive lost records leave it in step. The
+delivered, so up to 959 consecutive lost records leave it in step. The
 [segmented record](#segmented-records) bounds apply otherwise. Both ends must
 use the same format.
 

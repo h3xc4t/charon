@@ -394,7 +394,7 @@ mod carrier {
     }
 }
 
-/// Ten ID bits stay in step across a wrap and 960 lost records, and still
+/// Ten ID bits stay in step across a wrap and 959 lost records, and still
 /// name the 63 records before the highest one delivered.
 #[test]
 fn truncated_ids_widen_around_the_highest_delivered_id() {
