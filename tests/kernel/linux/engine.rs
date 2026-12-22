@@ -1298,7 +1298,7 @@ fn mem_advise_rejects_parts_of_huge_pages() {
                 let buf = IoBuf::new(ClaimsHuge(slab.take().expect("granule")));
                 let rejected = engine
                     .submit(SyscallOp::MemAdvise { buf, advice, vouch: None })
-                    .expect_err("a 4 KiB part of a huge page");
+                    .expect_err("a base page of a huge page");
                 assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput, "{advice:?}");
             }
             assert_eq!(engine.in_flight(), 0);

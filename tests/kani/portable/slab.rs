@@ -6,14 +6,12 @@ fn any_order() -> GranuleOrder {
     GranuleOrder(order)
 }
 
-fn any_pages() -> PageSize {
-    if kani::any() {
-        PageSize::Base
-    } else if kani::any() {
-        PageSize::Huge
-    } else {
-        PageSize::Giant
-    }
+/// Every power of two from 4 KiB to 1 GiB: any base page a kernel may
+/// use, and both huge sizes.
+fn any_page() -> usize {
+    let order: u8 = kani::any();
+    kani::assume((12..=GranuleOrder::MAX).contains(&order));
+    GranuleOrder(order).bytes()
 }
 
 /// Granules are whole powers of two, never zero.
@@ -27,9 +25,9 @@ fn granules_are_powers_of_two() {
 /// mapping `Slab::new` made, and two granules never overlap.
 #[kani::proof]
 fn granules_fit_the_mapping() {
-    let (order, count, pages) = (any_order(), kani::any::<u32>(), any_pages());
-    let Some(mapped) = mapped_len(order, count, pages) else { return };
-    assert_eq!(mapped % pages.bytes(), 0, "the mapping is whole pages");
+    let (order, count, page) = (any_order(), kani::any::<u32>(), any_page());
+    let Some(mapped) = mapped_len(order, count, page) else { return };
+    assert_eq!(mapped % page, 0, "the mapping is whole pages");
     let (first, second): (u32, u32) = (kani::any(), kani::any());
     kani::assume(first < second && second < count);
     let start = granule_offset(order, first);
