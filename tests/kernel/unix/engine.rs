@@ -3061,9 +3061,9 @@ fn a_cancelled_close_hands_the_descriptor_back() {
     }
 }
 
+/// Four granules of one system page each.
 pub(super) fn slab() -> Slab {
-    use crate::slab::{GranuleOrder, PageSize};
-    Slab::new(GranuleOrder::new(12).expect("order"), 4, PageSize::Base).expect("slab")
+    page_slab(rustix::param::page_size(), 4)
 }
 
 #[test]
@@ -3968,10 +3968,14 @@ fn rounded_advice_keeps_both_halves_of_the_page() {
 }
 
 pub(super) fn advice_slab(bytes: usize) -> Slab {
+    page_slab(bytes, 2)
+}
+
+fn page_slab(bytes: usize, count: u32) -> Slab {
     use crate::slab::{GranuleOrder, PageSize};
     let order = GranuleOrder::new(u8::try_from(bytes.trailing_zeros()).expect("page order"))
         .expect("granule order");
-    Slab::new(order, 2, PageSize::Base).expect("advice slab")
+    Slab::new(order, count, PageSize::Base).expect("slab")
 }
 
 #[cfg(target_os = "openbsd")]
