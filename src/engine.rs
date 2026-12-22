@@ -4898,8 +4898,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// last operation in the chain. A kernel link cannot delay a
     /// successor until the send's release notification. Nor can it wait for
     /// a [`Connect`](SyscallOp::Connect) to a
-    /// [`VsockAddress`](crate::net::VsockAddress), which the driver may
-    /// have to finish itself, so a chain with one is
+    /// `VsockAddress`, which the driver may have to finish itself, so a
+    /// chain with one is
     /// [`ErrorKind::Unsupported`]. To bound such a connect, run a separate
     /// [`Timeout`](SyscallOp::Timeout) and cancel the one that loses.
     /// A registered file cannot be unregistered until its link completes:

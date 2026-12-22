@@ -4268,34 +4268,104 @@ pub(crate) fn socket_name(
     target_os = "dragonfly"
 ))]
 fn bluetooth_socket_protocol(fd: BorrowedFd<'_>) -> Result<crate::net::BluetoothProtocol, Error> {
-    use std::os::fd::AsRawFd as _;
+    use crate::net::BluetoothProtocol;
+    use rustix::net::{SocketType, sockopt};
 
-    let mut kind = 0_i32;
-    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>())
-        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    // SAFETY: the live descriptor is borrowed for this call and both output
-    // pointers name initialized, writable storage of the lengths passed.
-    let result = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&raw mut kind).cast(),
-            &raw mut len,
-        )
+    let protocol = match sockopt::socket_type(fd)? {
+        SocketType::STREAM => BluetoothProtocol::Rfcomm,
+        SocketType::SEQPACKET => BluetoothProtocol::L2cap,
+        _ => return Err(Error::new(ErrorKind::Unsupported)),
     };
-    if result != 0 {
-        let code = std::io::Error::last_os_error().raw_os_error();
-        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
-    }
-    if usize::try_from(len).ok() != Some(size_of::<libc::c_int>()) {
+    // Linux also has L2CAP streams, and SCO uses sequenced packets.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if sockopt::socket_protocol(fd)?.map_or(0, |raw| raw.as_raw().get()) != protocol.as_raw() {
         return Err(Error::new(ErrorKind::Unsupported));
     }
-    match kind {
-        libc::SOCK_STREAM => Ok(crate::net::BluetoothProtocol::Rfcomm),
-        libc::SOCK_SEQPACKET => Ok(crate::net::BluetoothProtocol::L2cap),
-        _ => Err(Error::new(ErrorKind::Unsupported)),
+    Ok(protocol)
+}
+
+/// Reads one fixed-size option of a Bluetooth protocol.
+#[cfg(all(
+    feature = "quic",
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")
+))]
+fn bluetooth_option<T: bytemuck::Pod>(
+    fd: BorrowedFd<'_>,
+    level: libc::c_int,
+    name: libc::c_int,
+) -> Result<T, Error> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut value = T::zeroed();
+    let mut len = crate::num::size_u32::<T>();
+    // SAFETY: the live descriptor is borrowed for this call, and both output
+    // pointers name initialized, writable storage of the lengths passed. Any
+    // bytes the kernel writes are a valid `T`.
+    let result = unsafe {
+        libc::getsockopt(fd.as_raw_fd(), level, name, (&raw mut value).cast(), &raw mut len)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
+    if len != crate::num::size_u32::<T>() {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(value)
+}
+
+/// `SOL_L2CAP` in `<bluetooth/bluetooth.h>`.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+const SOL_L2CAP: libc::c_int = 6;
+
+/// Succeeds once a Bluetooth socket is connected.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub(crate) fn bluetooth_connected(
+    fd: BorrowedFd<'_>,
+    protocol: crate::net::BluetoothProtocol,
+) -> Result<(), Error> {
+    const SOL_RFCOMM: libc::c_int = 18;
+    // `L2CAP_CONNINFO` and `RFCOMM_CONNINFO`: a u16 handle and three class
+    // bytes, padded to six.
+    const CONNINFO: libc::c_int = 2;
+    let level = match protocol {
+        crate::net::BluetoothProtocol::Rfcomm => SOL_RFCOMM,
+        crate::net::BluetoothProtocol::L2cap => SOL_L2CAP,
+    };
+    bluetooth_option::<[u16; 3]>(fd, level, CONNINFO).map(|_| ())
+}
+
+/// The largest record a connected L2CAP socket's peer accepts.
+#[cfg(all(feature = "quic", target_os = "linux"))]
+pub(crate) fn l2cap_outgoing_mtu(fd: BorrowedFd<'_>) -> Result<u16, Error> {
+    /// `struct l2cap_options` in `include/net/bluetooth/l2cap.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+    struct Options {
+        outgoing_mtu: u16,
+        incoming_mtu: u16,
+        flush_timeout: u16,
+        mode: u8,
+        fcs: u8,
+        max_transmit: u8,
+        pad: u8,
+        window: u16,
+    }
+    const _: () = assert!(size_of::<Options>() == 12);
+    const _: () = assert!(core::mem::offset_of!(Options, window) == 10);
+    const L2CAP_OPTIONS: libc::c_int = 1;
+    bluetooth_option::<Options>(fd, SOL_L2CAP, L2CAP_OPTIONS).map(|options| options.outgoing_mtu)
+}
+
+/// The largest record a connected L2CAP socket's peer accepts.
+#[cfg(all(
+    feature = "quic",
+    any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")
+))]
+pub(crate) fn l2cap_outgoing_mtu(fd: BorrowedFd<'_>) -> Result<u16, Error> {
+    // `SOL_L2CAP` in FreeBSD's `ng_btsocket.h`, `BTPROTO_L2CAP` elsewhere.
+    const LEVEL: libc::c_int = if cfg!(target_os = "freebsd") { 0x1609 } else { 2 };
+    const SO_L2CAP_OMTU: libc::c_int = 2;
+    bluetooth_option(fd, LEVEL, SO_L2CAP_OMTU)
 }
 
 /// The name in `bytes`, the reported part of a `sockaddr`.

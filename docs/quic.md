@@ -39,8 +39,8 @@ packet limit at 1200 and disables migration, segmentation and MTU discovery.
 
 | Channel | Adapter contract |
 |---|---|
-| Connected Unix datagram or L2CAP record | One packet per record. Verify negotiated payload capacity and source. |
-| Pipes or RFCOMM | One ordered channel per direction. Write `Frame::new(packet).as_bytes()` completely. Retain the unread suffix across `Frame::decode` calls. Close on malformed length or truncated EOF. |
+| Connected Unix datagram | One packet per record. Verify payload capacity and source. |
+| Pipes | One ordered channel per direction. Write `Frame::new(packet).as_bytes()` completely. Retain the unread suffix across `Frame::decode` calls. Close on malformed length or truncated EOF. |
 | Raw Ethernet | Supply and validate link headers, peer, protocol identifier and payload length. Strip padding before delivery. |
 | InfiniBand UD | Supply queue pair and address handle, verify completion status and source, remove transport headers before delivery. |
 
@@ -69,6 +69,36 @@ pending I/O and discard the path. A reused CID and port, or a VM's GUID, do
 not identify the previous guest. Establish a fresh authenticated connection.
 A Linux host gets [no signal of a guest restart](quirks.md#socket-families-and-privileges)
 until it writes, so set an idle timeout or a keep-alive in `TransportConfig`.
+
+### Bluetooth
+
+Pass a connected descriptor, a carrier keyed by `BluetoothAddress` and the
+address of the local adapter. A socket with another adapter, device, channel
+or PSM returns the carrier intact, and so do the wildcard adapter and a
+socket that is not connected. Key an accepted socket's carrier by its
+`peer_address`.
+
+| Protocol | Constructor | Encapsulation |
+|---|---|---|
+| RFCOMM: Linux, FreeBSD, NetBSD, DragonFlyBSD, Windows | `Local::rfcomm` | Two-byte framing |
+| L2CAP: the same except Windows | `Records::l2cap` | [Segmented records](#segmented-records), one per L2CAP record |
+
+L2CAP starts at an MTU of 672 bytes, below one QUIC packet, and each direction
+negotiates its own. `Records::l2cap` reads the outgoing MTU once and fits
+each segment to it, up to 1200 bytes. Both ends always segment, whatever the
+MTUs, so neither has to know the other's. Read into at least 1201 bytes.
+Bluetooth Low Energy channels are refused.
+
+Radio links are verified on Linux only. Elsewhere the constructors follow the
+documented or published socket interfaces and refuse what they cannot check.
+
+Pairing, encryption and discovery stay with the caller and the system's
+Bluetooth service. TLS authenticates the peer, not its device address.
+
+A lost link, a removed adapter or a revoked bond ends pending I/O with the
+system's error. Reap it, discard the path and bind a new carrier to a new
+socket. The other end may [notice nothing](quirks.md#socket-families-and-privileges),
+so keep an idle timeout in `TransportConfig`.
 
 ### IP carriers
 
@@ -281,6 +311,9 @@ after losing the first Initial. Unix tests include descriptor disposal,
 peer replacement, FIFO pairs and cancellation with a partial write.
 VM tests cross vsock streams and sequenced packets, reuse both ports after
 an abandoned frame, and cross Hyper-V loopback streams.
+Bluetooth tests cross RFCOMM and L2CAP between two machines, with a
+different MTU in each direction, and lose an adapter or the bond during a
+receive.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

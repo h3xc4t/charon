@@ -185,6 +185,37 @@ impl BluetoothAddress {
         }
     }
 
+    /// Whether this address selects the endpoint a socket reports as
+    /// `name`. A channel or PSM must be set. An address without a CID
+    /// accepts any.
+    #[cfg(any(
+        test,
+        kani,
+        all(
+            feature = "quic",
+            any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+                windows
+            )
+        )
+    ))]
+    pub(crate) fn is_named_by(self, name: Self) -> bool {
+        self.device() == name.device()
+            && match (self, name) {
+                (Self::Rfcomm { channel, .. }, Self::Rfcomm { channel: named, .. }) => {
+                    channel.is_some() && channel == named
+                }
+                (Self::L2cap { psm, cid, .. }, Self::L2cap { psm: named, cid: actual, .. }) => {
+                    psm.is_some() && psm == named && (cid.is_none() || cid == actual)
+                }
+                (Self::Rfcomm { .. }, Self::L2cap { .. })
+                | (Self::L2cap { .. }, Self::Rfcomm { .. }) => false,
+            }
+    }
+
     #[cfg(any(
         target_os = "linux",
         target_os = "freebsd",

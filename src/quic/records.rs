@@ -390,13 +390,28 @@ impl<P> Records<P> {
     /// # Errors
     /// Rejects a frame of 16 bytes or fewer and a zero expiry duration.
     pub fn new(carrier: Carrier<P>, frame: NonZeroU16, ttl: Duration) -> Result<Self, Error> {
-        let budget = usize::from(frame.get())
-            .min(PACKET_LIMIT)
-            .checked_sub(SEGMENT_HEADER_LEN)
-            .filter(|budget| *budget > 0)
-            .ok_or_else(invalid)?;
-        let reassembler = Reassembler::try_new(ttl)?;
-        Ok(Self { carrier, reassembler, budget, next_id: Some(0), outgoing: None, held: None })
+        Self::segmented(carrier, frame.get(), ttl).map_err(|_| invalid())
+    }
+
+    /// [`Self::new`], returning the carrier if `frame` or `ttl` is refused.
+    #[expect(clippy::result_large_err, reason = "preserve a pending Initial on rejection")]
+    pub(super) fn segmented(
+        carrier: Carrier<P>,
+        frame: u16,
+        ttl: Duration,
+    ) -> Result<Self, Carrier<P>> {
+        let budget = usize::from(frame).min(PACKET_LIMIT).saturating_sub(SEGMENT_HEADER_LEN);
+        match Reassembler::try_new(ttl) {
+            Ok(reassembler) if budget > 0 => Ok(Self {
+                carrier,
+                reassembler,
+                budget,
+                next_id: Some(0),
+                outgoing: None,
+                held: None,
+            }),
+            _ => Err(carrier),
+        }
     }
 
     /// The caller's actual route, including any peer incarnation.

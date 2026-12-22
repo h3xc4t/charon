@@ -4323,6 +4323,14 @@ mod repeaters;
 #[path = "engine/serial.rs"]
 mod serial;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[path = "engine/bluetooth.rs"]
+mod bluetooth;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/hyperv.rs"]
 mod hyperv;

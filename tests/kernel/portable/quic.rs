@@ -228,7 +228,7 @@ fn carrier_frame_boundaries() {
     assert_eq!(Frame::decode(&[0, 1, 7, 0, 1, 8]).expect("two"), Some((&[7][..], &[0, 1, 8][..])));
 }
 
-fn carrier_configs() -> (crate::quic::ClientConfig, crate::quic::ServerConfig) {
+pub(crate) fn carrier_configs() -> (crate::quic::ClientConfig, crate::quic::ServerConfig) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA)).expect("fixture CA");
     let alpn = || vec![b"charon-carrier".to_vec()];

@@ -2311,6 +2311,8 @@ fn graph_accept_handoff_is_refused_on_windows() {
     });
 }
 
+#[path = "engine/bluetooth.rs"]
+mod bluetooth;
 #[path = "engine/coexistence.rs"]
 mod coexistence;
 #[path = "engine/device_controls.rs"]

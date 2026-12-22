@@ -80,6 +80,37 @@ fn bluetooth_l2cap_constructor_enforces_psm_bits() {
     }
 }
 
+fn any_bluetooth_address() -> BluetoothAddress {
+    let device = BluetoothDeviceAddress::new(kani::any());
+    if kani::any() {
+        BluetoothAddress::Rfcomm { device, channel: kani::any() }
+    } else {
+        BluetoothAddress::L2cap { device, psm: kani::any(), cid: kani::any() }
+    }
+}
+
+/// A key matches exactly the names with its device and its channel or PSM,
+/// and its CID if it has one.
+#[kani::proof]
+fn bluetooth_keys_match_only_their_own_endpoint() {
+    let (key, name) = (any_bluetooth_address(), any_bluetooth_address());
+    let specific = key.channel().is_some() || key.psm().is_some();
+    let same = key.protocol() == name.protocol()
+        && key.device() == name.device()
+        && key.channel() == name.channel()
+        && key.psm() == name.psm();
+    let cid = key.cid().is_none() || key.cid() == name.cid();
+    assert_eq!(key.is_named_by(name), specific && same && cid);
+}
+
+/// Negative control: a match does not make the two addresses equal.
+#[kani::proof]
+#[kani::should_panic]
+fn bluetooth_keys_do_not_match_only_equal_addresses() {
+    let (key, name) = (any_bluetooth_address(), any_bluetooth_address());
+    assert!(!key.is_named_by(name) || key == name);
+}
+
 /// Ports and template services correspond one to one, and no other GUID has
 /// a port.
 #[kani::proof]
