@@ -179,6 +179,12 @@ summary checklist in the PR body to record sign-off.
   `ConnectEx`/`AcceptEx` capability refusal with a radio; Windows L2CAP and
   Bluetooth datagram sockets are intentionally unsupported. Record
   cross-target checks separately from native adapter evidence.
+- [ ] #132 / #42: Linux is verified on virtual buses only
+  ([native runs](native-runs.md), row #132). Run the ignored
+  `engine::shared_tests::quic::can` tests as root over two CAN controllers,
+  with `CHARON_CAN` naming both interfaces: at least one classical and FD
+  pair, and an XL pair when available. Add bus-off with automatic restart
+  and an unplugged bus, which a virtual bus cannot produce.
 
 ### Software ETF fixture
 

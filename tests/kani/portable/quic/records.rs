@@ -57,3 +57,20 @@ fn replay_window_rejects_marked_ids_forever() {
     assert!(window.rejects(id));
     assert!(!rejected || window.rejects(other));
 }
+
+/// A truncated ID widens to one with the same low bits. It is the sender's
+/// ID whenever that lies in the 1024 IDs from the window's oldest on.
+#[kani::proof]
+fn truncated_ids_widen_to_the_senders_id() {
+    const MASK: u32 = 0x3ff;
+    let window = ReplayWindow { highest: kani::any(), seen: kani::any() };
+    let low: u32 = kani::any();
+    kani::assume(low <= MASK);
+    if let Some(id) = window.widen(low, MASK) {
+        assert_eq!(id & MASK, low);
+    }
+    let sent: u32 = kani::any();
+    let oldest = window.highest.map_or(0, |highest| highest.saturating_sub(REPLAY_WINDOW - 1));
+    kani::assume(sent.checked_sub(oldest).is_some_and(|ahead| ahead <= MASK));
+    assert_eq!(window.widen(sent & MASK, MASK), Some(sent));
+}

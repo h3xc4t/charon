@@ -224,6 +224,15 @@ impl CanId {
         }
     }
 
+    /// The 11-bit value, or `None` for an extended identifier.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn as_standard(self) -> Option<u16> {
+        match self.0 {
+            CanIdKind::Standard(id) => Some(id),
+            CanIdKind::Extended(_) => None,
+        }
+    }
+
     fn from_raw(raw: u32) -> Option<Self> {
         if raw & 0x6000_0000 != 0 {
             return None;
@@ -691,6 +700,163 @@ impl EncodedCanFrame {
     }
 }
 
+/// CAN XL flags other than the mandatory frame marker.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CanXlFlags(u8);
+
+#[cfg(target_os = "linux")]
+impl CanXlFlags {
+    /// Simple extended content (`CANXL_SEC`).
+    pub const SEC: Self = Self(0x01);
+    /// Remote request substitution (`CANXL_RRS`).
+    pub const RRS: Self = Self(0x02);
+
+    /// Builds flags, or returns `None` for unknown bits.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !0x03 == 0 { Some(Self(bits)) } else { None }
+    }
+
+    /// The raw flag bits, without `CANXL_XLF`.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// A validated CAN XL data frame (`struct canxl_frame`).
+///
+/// The kernel moves only the header and the used payload. Virtual CAN
+/// network identifiers are not represented; decoding rejects them.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CanXlFrame<'a> {
+    /// Service data unit type (`CiA` 611-1).
+    pub sdt: u8,
+    /// Acceptance field, for receivers to filter on.
+    pub acceptance: u32,
+    /// Flags other than the mandatory frame marker.
+    pub flags: CanXlFlags,
+    priority: u16,
+    len: u16,
+    data: &'a [u8],
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> CanXlFrame<'a> {
+    /// Header bytes before the payload (`CANXL_HDR_SIZE`).
+    pub const HEADER_LEN: usize = size_of::<CanXlHead>();
+    /// Largest payload (`CANXL_MAX_DLEN`).
+    pub const PAYLOAD_LIMIT: usize = 2048;
+    /// `CANXL_XLF`, set in every XL frame.
+    const XLF: u8 = 0x80;
+
+    /// Builds a frame with no flags from an 11-bit priority, a service data
+    /// unit type, an acceptance field and 1 to 2048 payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CanFrameError::InvalidIdentifier`] for a priority above 11 bits and
+    /// [`CanFrameError::InvalidLength`] for a payload outside the limits.
+    pub fn new(
+        priority: u16,
+        sdt: u8,
+        acceptance: u32,
+        data: &'a [u8],
+    ) -> Result<Self, CanFrameError> {
+        if priority > 0x07ff {
+            return Err(CanFrameError::InvalidIdentifier);
+        }
+        if !(1..=Self::PAYLOAD_LIMIT).contains(&data.len()) {
+            return Err(CanFrameError::InvalidLength);
+        }
+        let len = u16::try_from(data.len()).map_err(|_| CanFrameError::InvalidLength)?;
+        Ok(Self { sdt, acceptance, flags: CanXlFlags::default(), priority, len, data })
+    }
+
+    /// Decodes one complete frame as read from a socket, without assuming
+    /// alignment.
+    ///
+    /// # Errors
+    ///
+    /// [`CanFrameError::Truncated`] for less than a header,
+    /// [`CanFrameError::InvalidFlags`] for unknown flags or a frame of
+    /// another format, [`CanFrameError::InvalidIdentifier`] for a virtual
+    /// network or other bits above the priority, and
+    /// [`CanFrameError::InvalidLength`] unless the length field is in range
+    /// and matches `bytes`.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, CanFrameError> {
+        let head = crate::abi::prefix::<CanXlHead>(bytes).ok_or(CanFrameError::Truncated)?;
+        let data = bytes.get(Self::HEADER_LEN..).ok_or(CanFrameError::Truncated)?;
+        if head.flags & Self::XLF == 0 {
+            return Err(CanFrameError::InvalidFlags);
+        }
+        let flags =
+            CanXlFlags::from_bits(head.flags & !Self::XLF).ok_or(CanFrameError::InvalidFlags)?;
+        let priority =
+            u16::try_from(head.priority).map_err(|_| CanFrameError::InvalidIdentifier)?;
+        if usize::from(head.len) != data.len() {
+            return Err(CanFrameError::InvalidLength);
+        }
+        Ok(Self { flags, ..Self::new(priority, head.sdt, head.acceptance, data)? })
+    }
+
+    /// The 11-bit arbitration priority.
+    #[must_use]
+    pub const fn priority(self) -> u16 {
+        self.priority
+    }
+
+    /// Payload bytes.
+    #[must_use]
+    pub const fn data(self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Writes the frame in the native layout and returns the bytes to send.
+    ///
+    /// # Errors
+    ///
+    /// [`CanFrameError::Truncated`] if `buffer` cannot hold the header and
+    /// payload.
+    pub fn encode_into(self, buffer: &mut [u8]) -> Result<&[u8], CanFrameError> {
+        let head = CanXlHead {
+            priority: u32::from(self.priority),
+            flags: self.flags.bits() | Self::XLF,
+            sdt: self.sdt,
+            len: self.len,
+            acceptance: self.acceptance,
+        };
+        let end = Self::HEADER_LEN.saturating_add(self.data.len());
+        let wire = buffer.get_mut(..end).ok_or(CanFrameError::Truncated)?;
+        let (header, payload) = wire.split_at_mut(Self::HEADER_LEN);
+        header.copy_from_slice(bytemuck::bytes_of(&head));
+        payload.copy_from_slice(self.data);
+        Ok(wire)
+    }
+}
+
+/// The `struct canxl_frame` header before its payload (`linux/can.h`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod, zerocopy::FromBytes)]
+struct CanXlHead {
+    priority: u32,
+    flags: u8,
+    sdt: u8,
+    len: u16,
+    acceptance: u32,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<CanXlHead>() == 12);
+    assert!(offset_of!(CanXlHead, flags) == 4 && offset_of!(CanXlHead, sdt) == 5);
+    assert!(offset_of!(CanXlHead, len) == 6 && offset_of!(CanXlHead, acceptance) == 8);
+};
+
 /// Errors while validating a native CAN frame.
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -701,7 +867,8 @@ pub enum CanFrameError {
     InvalidLength,
     /// The identifier has an unsupported flag or identifier value.
     InvalidIdentifier,
-    /// The CAN FD frame contains an unknown flag.
+    /// The CAN FD or XL frame contains an unknown flag or, for XL, lacks the
+    /// frame marker.
     InvalidFlags,
 }
 

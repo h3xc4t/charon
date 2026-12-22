@@ -34,9 +34,9 @@ require a QUIC provider port.
 |---|---|
 | VM sockets | Linux and Apple vsock, Windows and FreeBSD Hyper-V sockets. Frame streams. Probe actual datagram or sequenced-packet support per hypervisor. Include VM, service and port in peer identity. No system reports a guest restart in it, so the caller drops the path on one. |
 | Bluetooth | Linux, FreeBSD, NetBSD and DragonFlyBSD where supported. L2CAP sequenced packets carry segmented records sized to the negotiated MTU. Frame RFCOMM, including Windows AF_BTH. Never assume a Windows L2CAP socket. |
-| CAN XL | Linux SocketCAN. Direct records only when the negotiated XL payload after encapsulation fits. Validate interface, addressing, SDT, acceptance field, length and peer mapping. Test XL independently of FD. |
-| CAN ISO-TP and J1939 | Linux. Prefer kernel reassembly. Verify PDU limits, paired addresses, PGN and session semantics, flow control, timeouts and peer loss. Require unicast and a bidirectional path. |
-| Classical CAN and CAN FD | Linux and supported NetBSD raw CAN variants. Segment explicitly or use a native transport above. Test 8-byte and 64-byte limits separately, arbitration ID reuse, loopback echoes, bus-off and missing fragments. Never infer identity from CAN ID alone. |
+| CAN XL | Linux SocketCAN. One packet per frame. Validates priority, SDT, acceptance field, flags and length, and probes the kernel option and interface MTU. |
+| CAN ISO-TP and J1939 | Linux. Kernel reassembly, one packet per PDU. Pins the ISO-TP identifier pair or the J1939 peer and refuses broadcast and one-way modes. |
+| Classical CAN and CAN FD | Linux. Compact fragments of 4 and 60 packet bytes in reserved identifiers. NetBSD raw CAN needs a QUIC provider and a kernel built with `options CAN`. Never infer identity from CAN ID alone. |
 | IEEE 802.15.4 | Linux. Require bounded lower-layer reassembly and stable PAN and peer addresses. Test simulated radios before hardware. Use standard UDP where an IP adaptation already supplies it. |
 | TIPC | Linux. Test DGRAM, RDM and SEQPACKET records and framed STREAM. Pin the resolved peer rather than a load-balanced service name. Exclude topology notifications. |
 | Netlink | Linux NETLINK_USERSOCK unicast only. Validate sender port, namespace and lifetime, alignment and each message length. Exclude kernel protocol families, multicast and notification traffic. |

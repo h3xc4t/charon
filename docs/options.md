@@ -211,7 +211,8 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_VERSION`, `PACKET_QDISC_BYPASS`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | *unverified* |
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
-| `AF_CAN` Linux extensions | `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES`, `CAN_RAW_JOIN_FILTERS`, `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
+| `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
+| `AF_CAN` Linux extensions | `CAN_RAW_JOIN_FILTERS`, `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
 | `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_PKTINFO`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK`, `NETLINK_NO_ENOBUFS` | *unverified* |
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | *unverified* |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified*, except that `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS` |

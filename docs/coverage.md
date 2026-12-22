@@ -670,12 +670,13 @@ above:
   macOS and Linux arm64 (remaining BSD and System V targets tracked in #42).
 - **Linux packet and CAN sockets:** `AF_PACKET` raw and cooked sockets with
   typed `PacketAddress`/`PacketProtocol`, and `AF_CAN` raw, ISO-TP and J1939
-  domains with typed `CanAddress`/`CanProtocol` plus classical and FD frame
-  codecs. `Inline` declines packet and CAN binds, so they run on the
+  domains with typed `CanAddress`/`CanProtocol` plus classical, FD and XL
+  frame codecs. `Inline` declines packet and CAN binds, so they run on the
   pool; connects use the existing platform route. Kernel tests exercise the
   packet privilege boundary and probe CAN support.
   NetBSD exposes only the raw classical CAN boundary and probes the family at
-  socket creation; native NetBSD results remain unverified.
+  socket creation. The NetBSD 11.1 GENERIC kernel leaves `options CAN` out and
+  refuses the socket; a kernel built with it remains unverified.
 - **Linux packet rings:** AF_XDP UMEM/rings remain deferred in the
   [AF_XDP plan](roadmap/af-xdp.md); AF_PACKET `PACKET_MMAP`/`TPACKET_V3`
   remains unimplemented.

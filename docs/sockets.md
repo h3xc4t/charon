@@ -55,7 +55,7 @@ link-layer headers; `SocketType::Datagram` is cooked and omits them. Opening
 either packet socket requires `CAP_NET_RAW`. `CanProtocol` selects raw CAN,
 ISO-TP or J1939; `CanAddress` carries the interface and protocol-specific
 IDs or J1939 fields. `CanFrame` validates classical CAN frames on Linux and
-NetBSD and CAN FD frames on Linux. NetBSD exposes only raw classical CAN;
+NetBSD and CAN FD frames on Linux; `CanXlFrame` validates CAN XL frames there. NetBSD exposes only raw classical CAN;
 socket creation probes the kernel and may return `Unsupported`. AF_XDP rings
 remain deferred in the [AF_XDP plan](roadmap/af-xdp.md); AF_PACKET
 `PACKET_MMAP` remains unimplemented.

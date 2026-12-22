@@ -796,5 +796,8 @@ fn ipv6_scope_is_part_of_the_carrier_route() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../linux/quic/can.rs"]
+mod can;
+#[cfg(target_os = "linux")]
 #[path = "../linux/quic/inet.rs"]
 mod inet;

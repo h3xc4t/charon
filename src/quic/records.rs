@@ -23,6 +23,8 @@ const MAGIC: u8 = 0x43;
 const VERSION: u8 = 1;
 /// Delivered record IDs remembered behind the highest delivered ID.
 const REPLAY_WINDOW: u32 = 64;
+/// Largest frame: a CAN XL header and one packet.
+const FRAME_LIMIT: usize = PACKET_LIMIT + 12;
 const COVERAGE_WORDS: usize = PACKET_LIMIT.div_ceil(64);
 
 const _: () = assert!(SEGMENT_HEADER_LEN + SEGMENT_PAYLOAD_LIMIT == PACKET_LIMIT);
@@ -211,6 +213,19 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
+    /// The ID whose low bits are `low`, taken from the `mask + 1` IDs that
+    /// start with the oldest one the window can still tell. IDs ahead of the
+    /// highest delivered one get all the room, so a sender whose records
+    /// were lost is not mistaken for an old one.
+    #[cfg(any(test, kani, target_os = "linux"))]
+    const fn widen(&self, low: u32, mask: u32) -> Option<u32> {
+        let base = match self.highest {
+            Some(highest) => highest.saturating_sub(REPLAY_WINDOW - 1),
+            None => 0,
+        };
+        base.checked_add(low.wrapping_sub(base) & mask)
+    }
+
     /// True if `id` was delivered or is too old to tell.
     const fn rejects(&self, id: u32) -> bool {
         let Some(highest) = self.highest else { return false };
@@ -355,7 +370,20 @@ struct Outgoing {
     packet: [u8; PACKET_LIMIT],
     total: u16,
     offset: u16,
-    segment: Segment,
+    /// Packet bytes in `frame`.
+    payload: u16,
+    frame: [u8; FRAME_LIMIT],
+    len: usize,
+}
+
+/// How the link carries one fragment.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Framing {
+    /// [`Segment`]s.
+    Segments,
+    /// Native CAN frames.
+    #[cfg(target_os = "linux")]
+    Can(super::CanLink),
 }
 
 /// A fixed-peer QUIC carrier over a link whose frames are smaller than one
@@ -374,6 +402,7 @@ struct Outgoing {
 #[derive(Debug)]
 pub struct Records<P> {
     carrier: Carrier<P>,
+    framing: Framing,
     reassembler: Reassembler,
     /// Payload bytes per segment.
     budget: usize,
@@ -401,9 +430,21 @@ impl<P> Records<P> {
         ttl: Duration,
     ) -> Result<Self, Carrier<P>> {
         let budget = usize::from(frame).min(PACKET_LIMIT).saturating_sub(SEGMENT_HEADER_LEN);
+        Self::framed(carrier, Framing::Segments, budget, ttl)
+    }
+
+    /// Bind a carrier to `framing` with `budget` packet bytes per frame.
+    #[expect(clippy::result_large_err, reason = "preserve a pending Initial on rejection")]
+    pub(super) fn framed(
+        carrier: Carrier<P>,
+        framing: Framing,
+        budget: usize,
+        ttl: Duration,
+    ) -> Result<Self, Carrier<P>> {
         match Reassembler::try_new(ttl) {
             Ok(reassembler) if budget > 0 => Ok(Self {
                 carrier,
+                framing,
                 reassembler,
                 budget,
                 next_id: Some(0),
@@ -458,7 +499,20 @@ impl<P> Records<P> {
     /// No error consumes the segment. Drop it unless the error is `Busy`.
     pub fn receive(&mut self, now: Instant, segment: &[u8]) -> Result<(), Error> {
         self.deliver_held(now)?;
-        let segment = Segment::decode(segment)?;
+        let segment = match &self.framing {
+            Framing::Segments => Segment::decode(segment)?,
+            #[cfg(target_os = "linux")]
+            Framing::Can(link) => {
+                let fragment = match link.decode(segment)? {
+                    super::can::Received::Packet(packet) => {
+                        return self.carrier.receive(now, packet);
+                    }
+                    super::can::Received::Fragment(fragment) => fragment,
+                };
+                let id = self.reassembler.delivered.widen(fragment.id, super::can::ID_MASK);
+                DecodedSegment { id: id.ok_or_else(invalid)?, ..fragment }
+            }
+        };
         if let Some(record) = self.reassembler.push(now, &segment)? {
             self.held = Some(record);
             // A stateless reply queued while handling the previous record
@@ -500,10 +554,11 @@ impl<P> Records<P> {
             self.carrier.advance();
             self.retry_held(now)?;
             self.next_id = id.checked_add(1);
-            let segment = self.segment(id, &packet, total, 0)?;
-            self.outgoing = Some(Outgoing { id, packet, total, offset: 0, segment });
+            let frame = [0; FRAME_LIMIT];
+            let first = Outgoing { id, packet, total, offset: 0, payload: 0, frame, len: 0 };
+            self.outgoing = Some(self.frame(first)?);
         }
-        Ok(self.outgoing.as_ref().map(|out| out.segment.as_bytes()))
+        Ok(self.outgoing.as_ref().and_then(|out| out.frame.get(..out.len)))
     }
 
     /// Release the queued segment after sending, copying or deliberate loss.
@@ -512,20 +567,34 @@ impl<P> Records<P> {
     /// Cannot fail for a segment produced by [`Self::poll`].
     pub fn advance(&mut self) -> Result<(), Error> {
         let Some(out) = self.outgoing.take() else { return Ok(()) };
-        let sent = out.segment.as_bytes().len().saturating_sub(SEGMENT_HEADER_LEN);
-        let offset =
-            u16::try_from(usize::from(out.offset).saturating_add(sent)).map_err(|_| invalid())?;
+        let offset = out.offset.saturating_add(out.payload);
         if offset < out.total {
-            let segment = self.segment(out.id, &out.packet, out.total, offset)?;
-            self.outgoing = Some(Outgoing { offset, segment, ..out });
+            self.outgoing = Some(self.frame(Outgoing { offset, ..out })?);
         }
         Ok(())
     }
 
-    fn segment(&self, id: u32, packet: &[u8], total: u16, offset: u16) -> Result<Segment, Error> {
-        let start = usize::from(offset);
-        let end = start.saturating_add(self.budget).min(usize::from(total));
-        Segment::new(id, offset, total, packet.get(start..end).ok_or_else(invalid)?)
+    /// Encode the fragment at `out.offset`.
+    fn frame(&self, mut out: Outgoing) -> Result<Outgoing, Error> {
+        let start = usize::from(out.offset);
+        let end = start.saturating_add(self.budget).min(usize::from(out.total));
+        let payload = out.packet.get(start..end).ok_or_else(invalid)?;
+        out.payload = u16::try_from(payload.len()).map_err(|_| invalid())?;
+        out.len = match &self.framing {
+            Framing::Segments => {
+                let segment = Segment::new(out.id, out.offset, out.total, payload)?;
+                let bytes = segment.as_bytes();
+                out.frame.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+                bytes.len()
+            }
+            #[cfg(target_os = "linux")]
+            Framing::Can(link) => {
+                let fragment =
+                    DecodedSegment { id: out.id, offset: out.offset, total: out.total, payload };
+                link.encode(&fragment, &mut out.frame)?
+            }
+        };
+        Ok(out)
     }
 
     /// Next wakeup: the QUIC timer or the earliest reassembly expiry.
