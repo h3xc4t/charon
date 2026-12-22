@@ -8,6 +8,14 @@ use alloc::vec::Vec;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    windows
+))]
+mod bluetooth;
 mod crypto;
 mod endpoint;
 mod inet;

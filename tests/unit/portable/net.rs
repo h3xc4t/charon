@@ -117,6 +117,36 @@ fn bluetooth_native_addresses_round_trip_octet_order_and_l2cap_values() {
 }
 
 #[test]
+fn a_bluetooth_address_is_named_only_by_its_own_endpoint() {
+    let device = BluetoothDeviceAddress::new([1, 2, 3, 4, 5, 6]);
+    let other = BluetoothDeviceAddress::new([1, 2, 3, 4, 5, 7]);
+    let rfcomm = |device, channel| BluetoothAddress::rfcomm(device, channel).expect("RFCOMM");
+    let l2cap = |device: BluetoothDeviceAddress, psm: u16, cid: u16| {
+        BluetoothAddress::from_l2cap_raw(device.to_native(), native(psm), native(cid)).expect("PSM")
+    };
+
+    assert!(rfcomm(device, 3).is_named_by(rfcomm(device, 3)));
+    for name in [rfcomm(device, 4), rfcomm(other, 3), rfcomm(device, 0), l2cap(device, 3, 0)] {
+        assert!(!rfcomm(device, 3).is_named_by(name), "{name:?}");
+    }
+    assert!(!rfcomm(device, 0).is_named_by(rfcomm(device, 0)), "an automatic channel names none");
+
+    assert!(l2cap(device, 0x1001, 0).is_named_by(l2cap(device, 0x1001, 0x40)));
+    assert!(l2cap(device, 0x1001, 0x40).is_named_by(l2cap(device, 0x1001, 0x40)));
+    for name in [l2cap(device, 0x1001, 0x41), l2cap(device, 0x1001, 0), l2cap(other, 0x1001, 0x40)]
+    {
+        assert!(!l2cap(device, 0x1001, 0x40).is_named_by(name), "{name:?}");
+    }
+    assert!(!l2cap(device, 0x1001, 0).is_named_by(l2cap(device, 0x1003, 0)));
+    assert!(!l2cap(device, 0, 0).is_named_by(l2cap(device, 0, 0)), "an automatic PSM names none");
+}
+
+/// An L2CAP field in the byte order of its `sockaddr`.
+const fn native(value: u16) -> u16 {
+    if cfg!(any(target_os = "netbsd", target_os = "dragonfly")) { value } else { value.to_le() }
+}
+
+#[test]
 fn hyperv_services_map_to_ports_only_through_the_template() {
     let service = HyperVId::from_port(0x0000_1389);
     assert_eq!(service, HyperVId::new(0x0000_1389_facb_11e6_bd58_6400_6a79_86d3));

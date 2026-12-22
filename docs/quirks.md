@@ -916,9 +916,16 @@ it supports (`docs/sockets.md`):
   order, while NetBSD and DragonFlyBSD use host order. Windows uses
   `SOCKADDR_BTH`'s `port` for the
   RFCOMM channel. Kernel calls remain the capability probe, and Winsock
-  checks `ConnectEx` and `AcceptEx` independently. Adapter availability,
-  permissions, peer loss and cancellation still need native fixture
-  evidence in the [kernel checklist](native-kernel-verification.md).
+  checks `ConnectEx` and `AcceptEx` independently. Linux also creates
+  L2CAP stream sockets. Charon does not, and refuses to name one
+  (`Unsupported`), as its address would be read as RFCOMM's. Linux names the
+  peer of a socket that is still connecting; the [carriers](quic.md#bluetooth)
+  check that it is connected. When an adapter goes down, its own sockets fail
+  at once (`ECONNABORTED` on Linux 6.18), but a peer's receive was still
+  pending 200 seconds later. Tests:
+  `an_l2cap_stream_is_not_named_as_rfcomm`, `a_bluetooth_link_carries_quic`,
+  `losing_the_adapter_ends_the_path`. Radio links on Windows and the BSDs
+  still need the [kernel checklist](native-kernel-verification.md).
   [Linux Bluetooth sockets](https://man7.org/linux/man-pages/man7/bluetooth.7.html) ·
   [Windows Bluetooth and Winsock](https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-winsock)
 - **Packet and CAN addresses:** Linux `AF_PACKET` accepts `SOCK_RAW` for
