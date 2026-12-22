@@ -26,6 +26,10 @@ memory reaches CPU-accessible states through the documented T2 vouch.
 | `MetalBuffer`, `MetalNoCopy` | macOS | Retained Metal object or owned page-aligned no-copy allocation. Shared storage supports kernel-address mapping and T2 CPU access. [MTLBuffer](https://developer.apple.com/documentation/metal/mtlbuffer) |
 | `DeviceMemory<T>`, `ExternalHostMemory<T>` | All | T2 adoption of an external allocation owner or host pointer with a tracked initialized prefix, including imported Vulkan memory. |
 
+`PageSize::Base` is the running kernel's page, read at runtime because one
+ARM64 Linux binary can meet 4, 16 or 64 KiB pages. A slab's mapping is
+rounded up to whole pages of that size.
+
 Slabs request `PageSize::Huge` (2 MiB) or `Giant` (1 GiB) explicitly when
 the platform supports that size. Linux uses hugetlb, FreeBSD uses large-page
 shared objects, Intel macOS uses the XNU 2 MiB superpage flag, and Windows

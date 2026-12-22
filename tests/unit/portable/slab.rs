@@ -30,6 +30,15 @@ fn slices_are_disjoint_granules() {
     assert_eq!(slab.available(), 3);
 }
 
+/// A slab smaller than a page still maps whole pages of the running
+/// system, whose size differs between kernels.
+#[test]
+fn the_mapping_is_whole_system_pages() {
+    let page = sys::os::page_size();
+    let slab = Slab::new(GranuleOrder::new(6).unwrap(), 3, PageSize::Base).unwrap();
+    assert_eq!(slab.range().1, page);
+}
+
 #[test]
 fn stale_regions_miss() {
     let slab = slab(1);

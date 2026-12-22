@@ -45,10 +45,11 @@ pub enum PageSize {
 }
 
 impl PageSize {
-    /// Granularity the mapping's length is rounded up to.
-    pub(crate) const fn bytes(self) -> usize {
+    /// Bytes in one page. The running kernel picks the base page: one
+    /// ARM64 Linux binary meets 4, 16 and 64 KiB pages.
+    pub(crate) fn bytes(self) -> usize {
         match self {
-            Self::Base => 4096,
+            Self::Base => sys::os::page_size(),
             Self::Huge => 2 << 20,
             Self::Giant => 1 << 30,
         }
@@ -212,7 +213,7 @@ impl Slab {
     ) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         (count != 0).ok_or(invalid())?;
-        let mapped = mapped_len(order, count, pages).ok_or_else(invalid)?;
+        let mapped = mapped_len(order, count, pages.bytes()).ok_or_else(invalid)?;
         let base = map(mapped)?;
         let regions = match Slots::new(count) {
             Ok(regions) => RefCell::new(regions),
@@ -287,12 +288,12 @@ impl Slab {
 }
 
 /// Bytes to map for `count` granules of `order`: the granules, rounded up
-/// to whole pages, or `None` if that overflows.
-fn mapped_len(order: GranuleOrder, count: u32, pages: PageSize) -> Option<usize> {
+/// to whole pages of `page` bytes, or `None` if that overflows.
+fn mapped_len(order: GranuleOrder, count: u32, page: usize) -> Option<usize> {
     usize::try_from(count)
         .ok()
         .and_then(|count| order.bytes().checked_mul(count))
-        .and_then(|bytes| bytes.checked_next_multiple_of(pages.bytes()))
+        .and_then(|bytes| bytes.checked_next_multiple_of(page))
 }
 
 /// Where granule `index` starts, from the slab's base.

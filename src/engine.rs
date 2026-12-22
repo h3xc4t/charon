@@ -12618,10 +12618,7 @@ fn advised<S: KernelSource>(
     advice_routed(advice, quirks).ok_or(Error::new(ErrorKind::Unsupported))?;
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let (address, capacity, _) = buf.raw_parts();
-    let page = match buf.page_size() {
-        crate::slab::PageSize::Base => crate::sys::os::page_size(),
-        huge @ (crate::slab::PageSize::Huge | crate::slab::PageSize::Giant) => huge.bytes(),
-    };
+    let page = buf.page_size().bytes();
     let round_out = match advice {
         Advice::DontNeed => assurance == Assurance::Vouched,
         Advice::WillNeed

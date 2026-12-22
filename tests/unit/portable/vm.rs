@@ -77,7 +77,8 @@ fn outcomes_say_how_granules_were_left() {
 
 #[test]
 fn construction_rejects_empty_and_sub_page_granules() {
-    let page = GranuleOrder::new(12).expect("order");
+    let page = u8::try_from(sys::os::page_size().trailing_zeros()).expect("page order");
+    let page = GranuleOrder::new(page).expect("order");
     let small = GranuleOrder::new(4).expect("order");
     let empty = Reservation::new(page, 0).expect_err("no granules");
     assert_eq!(empty.kind(), ErrorKind::InvalidInput);

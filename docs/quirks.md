@@ -576,7 +576,7 @@ Pinned by
 check the half-page buffer is accepted),
 `mem_advise_rejects_parts_of_huge_pages` (a source claiming huge pages; no
 real hugetlb slab without a reserved pool; control: with the base page
-size the 4 KiB granule is accepted),
+size the one-page granule is accepted),
 `mem_advise_refuses_dont_need_on_pinned_slabs` (control: without the check
 it is accepted) and `dont_need_splits_a_pinned_page_from_its_mapping`, the
 kernel's side (control: with `Cold` in place of `DontNeed` the page keeps
