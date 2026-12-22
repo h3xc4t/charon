@@ -196,6 +196,9 @@ with caller-driven packet I/O and deadlines through `quic::Carrier`.
 [`quic::Local`](quic.md#local-sockets-and-pipes) binds that peer to a
 record or framed byte channel. It retains one input packet and the current
 write suffix. The caller owns descriptors, cancellation and I/O buffers.
+[IP tunnels](quic.md#ip-carriers) reuse this framing for TCP and record
+delivery for SCTP and raw IP. Linux `quic::Sctp` owns its connected
+descriptor and performs nonblocking message I/O outside engine dispatch.
 `quic::Records` carries QUIC over links with smaller frames through
 versioned `quic::Segment`s and a bounded per-peer `quic::Reassembler`.
 Retry integrity, stateless reset and address-validation tokens reuse the

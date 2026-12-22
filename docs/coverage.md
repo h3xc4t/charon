@@ -82,6 +82,9 @@ for native availability, individual implementation boundaries and privilege cons
 The optional [QUIC adapter](quic.md) shares AES-GCM, HKDF-SHA256 and
 HMAC-SHA256 endpoint primitives through `crypto`. The rustls AWS-LC provider supplies TLS and QUIC packet keys.
 Per-descriptor TCP kTLS capability is independent.
+[IP carriers](quic.md#ip-carriers) support UDP, framed TCP and complete
+raw IP envelope decoding on all QUIC targets. Native SCTP record I/O
+and raw IPv4 socket setup are Linux-only and probed at use.
 
 ## Compatibility backends
 

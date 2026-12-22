@@ -50,6 +50,53 @@ fewer than 1200 bytes use [segmented records](#segmented-records). A byte
 stream with arbitrary byte loss needs resynchronization outside the
 ordered pipe codec.
 
+### IP carriers
+
+Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
+IPv6 scope ID when identifying a peer. The following tunnels require
+agreement at both ends. Drive them with the same polling, retention
+and shutdown rules as [local channels](#local-sockets-and-pipes).
+
+**TCP.** Give `Local::tcp` a `Carrier<SocketAddr>` and the connected
+stream. It checks the peer and returns the carrier intact on mismatch.
+Use that stream exclusively, with one writer per direction. Pass
+`LocalRead::Bytes` and retain any unread suffix. Two bytes in network
+order precede each packet. TCP head-of-line blocking applies even to
+QUIC DATAGRAMs. A replacement connection needs a fresh carrier.
+
+**Linux SCTP.** Pass a new, dedicated, connected one-to-one
+`SOCK_STREAM` SCTP socket and a stream number to `Sctp::new`.
+It probes `SCTP_STATUS`, checks both negotiated stream limits and
+subscribes to record metadata and notifications. It returns the socket
+on refusal. Each end uses its own `Sctp::peer()` as the carrier key.
+Association IDs are local to the socket. Agree on the same ordered
+stream and PPID zero. Do not mix other streams, ancillary options or
+readers on this socket.
+
+Use `LocalMode::Record`. Wait for readiness through `AsFd`. Call
+`Sctp::send` once per packet and report the full length to `written`
+on success. Pass at least 1200 bytes to `Sctp::recv` and deliver the
+returned slice with `LocalRead::End`. Retry on `WouldBlock` or
+`Interrupted`. Close on other I/O errors, notifications, missing
+`MSG_EOR`, truncation or metadata mismatch. The path retires before
+another read can mistake a partial record's suffix for a packet.
+See the [Linux SCTP ABI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/sctp.h).
+
+**Raw IP.** Reserve [experimental protocol 253](https://www.rfc-editor.org/rfc/rfc4727.html)
+for one cooperating pair on an isolated network. Pin distinct unicast
+endpoints with `RawIp::new`. On Linux, `open_v4` opens a connected
+nonblocking socket subject to raw socket privileges. Send the packet
+alone. Receive the entire IP packet, check for truncation and pass it
+to `decode` before delivering one record. Other paths must supply the
+complete network-order IPv4 or IPv6 header themselves. Linux raw IPv6
+sockets strip that header.
+
+The decoder checks both endpoints, protocol, exact length, packet bound
+and IPv4 header checksum. It rejects IPv4 options, visible fragments,
+IPv6 extensions and link-local IPv6 addresses without a zone. Kernel
+reassembly can precede delivery. A path requiring proof that no fragments
+crossed the wire needs filtering before reassembly.
+
 ### Local sockets and pipes
 
 Wrap a fixed-peer `Carrier` in `Local::new` before connecting or with an
