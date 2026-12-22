@@ -271,9 +271,10 @@ TIPC names, publications and resolved peers. Use `TipcScope` to choose node
 or cluster visibility. Service types below 64 are reserved.
 `radio_short` and `radio_extended` pair a PAN with a short or extended
 IEEE 802.15.4 address. Configure the interface separately. These addresses
-support bind and connect input. Native address readback and packet adapters
-remain separate work in [#133](https://github.com/h3xc4t/charon/pull/133)
-and [#134](https://github.com/h3xc4t/charon/pull/134). AF_ALG has no creation route.
+support bind and connect input. Linux has no name readback for radio sockets;
+`quic::RadioLink` [opens one and checks each frame's source](quic.md#ieee-802154).
+TIPC readback and packet adapters remain separate work in
+[#134](https://github.com/h3xc4t/charon/pull/134). AF_ALG has no creation route.
 
 | Family | Use and native contract | Implementation boundary |
 |---|---|---|

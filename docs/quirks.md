@@ -954,6 +954,16 @@ it supports (`docs/sockets.md`):
   either 16 or 72 bytes there. J1939 reports the connected parameter group in
   both socket names, never the bound one. Tests:
   `an_absent_can_peer_costs_a_packet`, `losing_the_can_interface_ends_the_path`.
+- **IEEE 802.15.4 sockets:** on Linux 6.8 `getsockname` and `getpeername` fail
+  with `EOPNOTSUPP`. A bound datagram socket gets every data frame its interface
+  accepts, broadcasts included, and connecting does not limit the source. Bind
+  checks the PAN of a short address but not of an extended one, which then goes
+  out as given. A write while the interface is down can succeed and lose the
+  frame. After the interface is removed a write fails with `ENXIO`, while a
+  waiting read and `SO_ERROR` report nothing. `quic::RadioLink::recv` checks
+  each source. Tests: `frames_from_other_nodes_are_refused`,
+  `only_a_short_address_needs_the_interface_pan`, `full_segments_fill_the_frame`,
+  `losing_the_radio_interface_is_silent_to_a_reader`.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux
