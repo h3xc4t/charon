@@ -1298,6 +1298,45 @@ See the [socket catalogue](sockets.md) for the current routes.
   obligations (T2). IOVA mappings retain their IOAS. Stop device use before
   release, and retain backing memory when unmapping cannot be established.
 
+### Message queues
+
+[`quic` carriers](quic.md#message-queues) use these queues in pairs. Each system has
+limits of its own, which show when a queue is made.
+
+- **POSIX queues:** Linux refuses unprivileged queues above `fs.mqueue.msg_max`
+  messages (10) or `fs.mqueue.msgsize_max` bytes with `EINVAL`. FreeBSD defaults
+  to 1024-byte messages. `PosixQueues` asks for 8 of 1200 bytes. Without
+  `mqueuefs` FreeBSD ends a process that calls a queue function with `SIGSYS`,
+  while `sysconf(_SC_MESSAGE_PASSING)` still reports support. `PosixQueues`
+  reads `p1003_1b.message_passing` first and returns `Unsupported`. An unlinked
+  queue works on for those who have it open, so nothing reports a dead peer.
+  Tests: `queues_are_unsupported_without_the_module`,
+  `a_low_system_limit_is_refused_at_creation`,
+  `stale_names_are_refused_until_removed`, `a_killed_peer_leaves_a_full_queue`.
+- **System V queues:** macOS and FreeBSD let a queue hold 2048 bytes by
+  default. All queues of the system together hold 40 messages, or 13 of 1200
+  bytes. A send to a full system fails with
+  `EAGAIN` as one to a full queue does. A message above `msgmax` fails with
+  `EINVAL`, and so does a call on a removed queue. `SystemVQueues::create`
+  therefore sends itself one packet, and takes a later `EINVAL` for a removed
+  queue. A read without `MSG_NOERROR` leaves a message that is too long at
+  the head of the queue for good. `SystemVQueues` cuts and refuses it. The
+  queues have no descriptor and outlive their processes. Tests:
+  `foreign_messages_are_refused_one_by_one`, `a_removed_queue_ends_the_path`.
+- **Mach ports:** a send that times out hands the message back with one more
+  reference to the destination. A plain message can carry a reply right, and a
+  complex one rights and memory, which the receiver owns once it has read
+  it. `MachPorts` releases all of them. Tests: `no_right_is_leaked`,
+  `unexpected_rights_are_released`.
+- **Mailslots:** Windows sets no limit on waiting messages. 200,000 of 1200 bytes
+  were accepted without an error. `Mailslots::send` reads the count with
+  `GetMailslotInfo`, which works on the writer's handle although only the
+  owner's is documented, and stops at 16. A failure there refuses the send.
+  Windows ignores share modes here, so a slot can have several writers. The limit
+  of 424 bytes applies to messages to other computers and domains, which the
+  fixed `\\.\mailslot\` prefix rules out. Tests: `quic_and_limits`,
+  `another_writer_neither_breaks_the_path_nor_lifts_the_limit`.
+
 ### Zero-byte receives on receive streams
 
 A receive that returns zero bytes means different things by socket type.

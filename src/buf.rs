@@ -109,7 +109,7 @@ pub use windows::{
     AweMapping, AwePages, DeviceMemoryHandle, MemorySection, SectionCpuMapping, SectionMapping,
 };
 #[cfg(target_os = "macos")]
-mod apple;
+pub(crate) mod apple;
 #[cfg(target_os = "macos")]
 pub use apple::{
     AppleCpuMapping, IoSurface, IoSurfaceMapping, MachMemoryEntry, MachMemoryMapping,

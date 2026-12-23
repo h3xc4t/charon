@@ -350,6 +350,47 @@ directions fail with `EBADFD`: drop the path.
 Windows needs a driver such as Wintun, which Charon does not load. OmniOS
 names `/dev/tun` and `/dev/tap` but has no driver behind them.
 
+### Message queues
+
+Two processes of one system exchange packets over a pair of message queues, one
+for each direction. No kind needs privileges. Wrap a carrier with `Local::new`
+and `LocalMode::Record`. The channel is the route, so `()` can be the peer key.
+
+| Type | Systems | Setup | Full after | Wait for input | Peer closed or killed |
+|---|---|---|---|---|---|
+| `PosixQueues` | Linux, FreeBSD with `mqueuefs` | One end `create`s a name, the other `open`s it | 8 packets | `receiver()`, and `sender()` for room | No sign |
+| `SystemVQueues` | Linux, macOS, FreeBSD | One end `create`s two IDs, the other `open`s them | The system's `msgmnb`, 1 packet on macOS and FreeBSD by default | Timer | Close: `ConnectionReset`. Kill: no sign |
+| `MachPorts` | macOS | Each end makes a `MachInbox` and `connect`s it to the other's send right | 5 packets | `receiver()` with `EVFILT_MACHPORT` | `ConnectionReset` on send |
+| `Mailslots` | Windows | Each end `open`s its own name and the peer's | 16 packets | Timer | `ConnectionReset` on send |
+
+1. Pass the name, IDs or send right to the one peer over a channel you trust.
+   Other processes of the same user can open the first two kinds and take
+   packets from them, and can add packets to a mailslot. Only TLS protects
+   against that.
+2. Send what `poll` returns with `send` and report the full length to `written`
+   on success. On `WouldBlock` retry on a timer, or on `PosixQueues::sender()`.
+   `Mailslots::send` reports `NotFound` until the peer has opened its slot.
+3. Pass what `recv` returns to `receive_from` with `LocalRead::End`. After
+   `InvalidInput` read on: the refused message is gone, with any port rights
+   and memory it carried.
+4. Drop the path on `ConnectionReset`. Later sends fail with `NotConnected`.
+   Where nothing reports a dead peer, set an idle timeout in
+   `TransportConfig`.
+
+Opening checks that each queue takes 1200 bytes, whatever the
+[system's limits](quirks.md#message-queues). It leaves nothing behind when it
+fails. Dropping an end removes the names, IDs, ports and slots it is responsible
+for: `PosixQueues` those it created, `SystemVQueues` both queues from either end.
+After a crash, POSIX names and System V queues stay until `remove`.
+
+There is no carrier over these channels:
+
+- **Windows ALPC** has no documented interface.
+- **Message-mode named pipes** need no pair. Use them with
+  [`Local`](#local-sockets-and-pipes).
+- **illumos STREAMS pipes, POSIX and System V queues** hold 1200-byte messages,
+  but the `quic` feature has no illumos target.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the

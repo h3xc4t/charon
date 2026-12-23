@@ -735,12 +735,12 @@ fn checked_pages(capacity: usize) -> Result<(), Error> {
 }
 
 #[expect(deprecated, reason = "libc's Mach binding matches mach_init.h")]
-fn task() -> u32 {
+pub(crate) fn task() -> u32 {
     // SAFETY: the current task port is initialized by libSystem.
     unsafe { libc::mach_task_self() }
 }
 
-const fn check_mach(code: i32) -> Result<(), Error> {
+pub(crate) const fn check_mach(code: i32) -> Result<(), Error> {
     let kind = match code {
         libc::KERN_SUCCESS => return Ok(()),
         libc::KERN_INVALID_ARGUMENT => ErrorKind::InvalidInput,
