@@ -562,7 +562,8 @@ kqueue uses `EVFILT_PROC` with `NOTE_EXIT`, and IOCP uses a registered
 wait on the process handle. kqueue reports the end shortly before the
 kernel lets the parent reap the child, so the driver waits for that last
 step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
-heap-pinned `FutexWord`; the engine keeps a clone until terminal
+heap-pinned `FutexWord` (a wait runs on io_uring, or on the Linux pool behind
+`Quirks::POOL_MAY_WAIT`); the engine keeps a clone until terminal
 completion, so the address outlives a cancelled wait. Wakers store with
 `Release` and waiters load with `Acquire` after completion.
 

@@ -2405,7 +2405,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`], its bytes left in the pipe, or may end
     /// the process with `SIGXFSZ`, as for [`Write`](Self::Write). Waits
     /// while the input is empty or
-    /// the output full. Linux only so far.
+    /// the output full. Into a pipe or socket nobody reads it fails with
+    /// [`ErrorKind::BrokenPipe`], and the kernel may also raise
+    /// `SIGPIPE`. Linux only: io_uring takes every pair; epoll two pipes, or
+    /// a pipe and a non-blocking socket; the pool every pair, behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT).
     Splice {
         /// The input.
         from: TargetDescriptor<'e, 'fd>,
@@ -2420,7 +2424,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Copy up to `len` bytes from the pipe `from` to the pipe `to`
     /// without consuming them (`tee(2)`). Completes with the bytes copied.
-    /// Linux only so far.
+    /// Waits and fails as [`Splice`](Self::Splice) does, on the same backends.
     Tee {
         /// The pipe to copy from; its bytes stay there.
         from: TargetDescriptor<'e, 'fd>,
@@ -2852,7 +2856,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion.
+    /// loads after completion. Linux only: io_uring, or the pool behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT), where
+    /// a wait nobody wakes holds the engine's teardown for ever.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

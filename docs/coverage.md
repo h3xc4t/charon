@@ -57,7 +57,11 @@ descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
 also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
-Unix peer descriptors and synchronous Windows pipes. Windows Winsock
+Unix peer descriptors and synchronous Windows pipes. On Linux it also
+supplies the pool's `Splice`, `Tee` and `FutexWait`. Epoll runs `Splice` and
+`Tee` between pipes, and between a pipe and a non-blocking socket; it
+declines a regular file, whose side of a splice can wait for its disk.
+Transfers and fused graph pairs lower to `Splice` on io_uring only. Windows Winsock
 pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
 and retain native priority; a copying pool send also requires
 `POOL_MAY_WAIT`.
@@ -188,8 +192,8 @@ operation's admission and routing as shown in the matrix.
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
-| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
+| `Splice` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `Tee` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
@@ -204,8 +208,8 @@ operation's admission and routing as shown in the matrix.
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
+| `FutexWait` | – | – | N | – | – | R T1 | – | – | P | P | – | P | – | – | P | – | P |
+| `FutexWake` | N | P | N | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |

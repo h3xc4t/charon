@@ -20,7 +20,8 @@
 //! sockets and terminals are declined: a worker blocked on one forever
 //! would keep the engine's scope from ever ending. The exceptions are
 //! socket calls that never wait (Unix only): creating a socket and
-//! shutting one down. Path operations that create, remove or rename an
+//! shutting one down. Behind `Quirks::POOL_MAY_WAIT` an engine's own
+//! workers also take work that waits for a peer. Path operations that create, remove or rename an
 //! entry (Unix only) touch no file's contents and end in bounded time.
 //!
 //! Cancellation withdraws a job no worker has started. A job already
@@ -106,21 +107,22 @@ impl Route {
 }
 
 /// Kinds whose only pool route is behind the waiting opt-in.
-pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
+pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
     use SyscallOpKind as K;
-    matches!(
-        kind,
-        K::Timeout
-            | K::LockFile
-            | K::Recv
-            | K::Send
-            | K::SendMsg
-            | K::RecvMsg
-            | K::SendHandles
-            | K::RecvHandles
-            | K::Accept
-            | K::Connect
-    )
+    (matches!(os, Os::Linux) && matches!(kind, K::Splice | K::Tee | K::FutexWait))
+        || matches!(
+            kind,
+            K::Timeout
+                | K::LockFile
+                | K::Recv
+                | K::Send
+                | K::SendMsg
+                | K::RecvMsg
+                | K::SendHandles
+                | K::RecvHandles
+                | K::Accept
+                | K::Connect
+        )
 }
 
 /// The address of a connect must outlive the submission's borrow.
@@ -459,6 +461,22 @@ enum Work {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
     },
+    /// `splice(2)` or `tee(2)`, which wait for either pipe's peer, behind
+    /// `Quirks::POOL_MAY_WAIT`.
+    #[cfg(target_os = "linux")]
+    PipeMove(sys::os::PipeMove),
+    /// Sleeps until a waker comes, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(target_os = "linux")]
+    FutexWait {
+        word: crate::process::FutexWord,
+        expected: u32,
+    },
+    /// Never waits.
+    #[cfg(target_os = "linux")]
+    FutexWake {
+        word: crate::process::FutexWord,
+        max_waiters: u32,
+    },
     /// The path belongs to the engine's slot, like a buffer. Opening is
     /// non-blocking, so it never waits for a FIFO's other end.
     #[cfg(unix)]
@@ -585,6 +603,8 @@ impl Work {
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) | Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
             | Self::Readv { may_wait, .. }
@@ -654,6 +674,12 @@ impl Work {
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
             }
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(ref pipes) => pipes.wait(),
+            #[cfg(target_os = "linux")]
+            Self::FutexWait { ref word, expected } => sys::os::futex_wait(word, expected),
+            #[cfg(target_os = "linux")]
+            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
             #[cfg(unix)]
@@ -1032,6 +1058,10 @@ impl Work {
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) | Self::FutexWait { .. } | Self::FutexWake { .. } => {
+                return Err(invalid());
+            }
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
@@ -1160,6 +1190,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Spawn { command } => Ok(Work::Spawn { command }),
         #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
         Request::Spawn { .. } => return None,
+        #[cfg(target_os = "linux")]
+        Request::FutexWake { word, max_waiters } => {
+            Ok(Work::FutexWake { word: word.clone(), max_waiters })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Request::FutexWake { .. } => return None,
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -1306,7 +1342,6 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SignalWait { .. }
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
-        | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
@@ -1696,6 +1731,7 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
+            || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee | K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1734,6 +1770,14 @@ impl Pool {
             }
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Request::FutexWait { word, expected } = *request {
+            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pipes) = sys::os::PipeMove::of(request, Target::persist)? {
+            return Ok(Some(Work::PipeMove(pipes)));
         }
         #[cfg(any(target_os = "linux", kqueue))]
         if !matches!(request.kind(), SyscallOpKind::LockFile) {
@@ -2126,7 +2170,7 @@ impl Driver for Pool {
         reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        if waiting_kind(request.kind()) {
+        if waiting_kind(request.kind(), Os::CURRENT) {
             return self.offer(cookie, self.waiting_work(request).transpose());
         }
         let (target, offset) = match *request {
@@ -2192,7 +2236,7 @@ impl Driver for Pool {
                 windows
             )))]
             Request::Fallocate { .. } => return Start::Declined,
-            // A pipe end can wait forever for its peer.
+            // Only Linux has them, as waiting work (`waiting_kind`).
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
@@ -2299,7 +2343,8 @@ impl Driver for Pool {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::Pipe { .. }
-            | Request::Spawn { .. } => return self.offer(cookie, bounded_work(request)),
+            | Request::Spawn { .. }
+            | Request::FutexWake { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
@@ -2313,7 +2358,6 @@ impl Driver for Pool {
             | Request::SignalWait { .. }
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
-            | Request::FutexWake { .. }
             | Request::PipeConnect { .. }
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
