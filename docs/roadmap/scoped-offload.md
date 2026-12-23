@@ -46,7 +46,7 @@ their results, so none reaches the completion queue.
 
 ## Where a closure runs
 
-The user chooses twice. Configuration enables places, and each call names the ones it
+The user chooses twice. Configuration enables places, and each call flags the ones it
 accepts. charon cannot tell whether a closure waits or computes, so only the caller can
 choose well. Threads that already exist come before new ones, to avoid oversubscription.
 
@@ -60,21 +60,27 @@ choose well. Threads that already exist come before new ones, to avoid oversubsc
 Each setting is its own T1 opt-in and all are off by default. One engine's closures can
 delay every engine that shares the workers, so an engine enables only its own by itself.
 
-Rayon suits closures that compute. One that waits holds a thread that the program's other
-rayon work needs, and rayon does not replace it. A call must therefore name Rayon.
+Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `LOCAL`,
+`SHARED`, `RAYON` and `ELASTIC`. It is a required argument without a default, so the caller
+always decides where a closure can run:
 
-A call passes a set of places, or takes the default: every enabled place but Rayon. Naming a place that is not
-enabled is `Unsupported`: the call never moves to a place the caller left out. Among the
-accepted places the order is fixed. charon's own bounded work keeps the opposite order,
-shared workers first.
+- A closure runs only in a place whose flag is set.
+- A flag for a place that is not enabled is `Unsupported`, never ignored.
+- An empty set is `InvalidInput`.
+
+`RAYON` suits closures that compute. One that waits holds a thread that the program's other
+rayon work needs, and rayon does not replace it.
+
+Among the flagged places the order is fixed. charon's own bounded work keeps the opposite
+order, shared workers first.
 
 1. An idle local worker.
 2. An idle shared worker. Closures may use all but one, so charon's own work always has a
    worker. With one shared worker, closures never use it.
-3. Rayon, if the call names it. rayon does not report idle threads, so charon counts its own
+3. Rayon. It does not report idle threads, so charon counts its own
    closures there and leaves one thread free. A pool of one thread takes none.
 4. A new elastic thread, below the limit.
-5. The local queue, if the call accepts local workers.
+5. The local queue, if `LOCAL` is set.
 
 If none applies, the call is `Busy`. Every refusal returns the closure. The local queue has
 room for a job per slot and never fills, so step 2 needs a count of idle workers.
@@ -99,7 +105,7 @@ joins the rest. The proposed default idle time is 10 seconds, and the rustdoc st
 - [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
 - [ ] Decide whether closures may take every local worker. They would then delay name
   lookups, raw controls and `POOL_MAY_WAIT` work.
-- [ ] Test every set of places with each opt-in on and off, cancellation, panic, exhaustion, failed
-  thread creation, idle exit and teardown on every primary.
+- [ ] Test every combination of flags with each opt-in on and off, cancellation, panic,
+  exhaustion, failed thread creation, idle exit and teardown on every primary.
 - [ ] Add the opt-ins to the [quirks catalogue](../quirks.md) and the routing order to the
   [architecture](../architecture.md), then remove this plan.

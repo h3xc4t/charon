@@ -94,7 +94,8 @@ callback in that language, which runs on a charon worker:
 - Keep the callback and its captures alive until it returns, even after cancellation.
 
 `scoped_offload` is a blocking call. Only Rust checks its borrows, so the other languages
-state the rule in their documentation. Both forms take the set of accepted places.
+state the rule in their documentation. Both forms take the
+place flags, as a flag set where the language has one.
 
 Choose minimum runtime versions and supported OS/architecture pairs after
 the native verification phase. Publish that matrix per binding. A working C
