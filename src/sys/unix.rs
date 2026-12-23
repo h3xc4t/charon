@@ -22,8 +22,8 @@ use rustix::fs::FileType;
 use rustix::io::Errno;
 
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
-use super::{Attempt, Ready, Target};
-use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
+use super::{Attempt, Ready};
+use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
@@ -1289,7 +1289,7 @@ pub(crate) fn perform_blocking(
             shutdown(fd, how)?;
             0
         }
-        // Run by `Inline` (`inline_socket`), or for a Unix-domain path by
+        // Run by `Inline` (`bounded_socket_call`), or for a Unix-domain path by
         // the pool.
         Request::Bind { address, .. } => {
             address.bind(fd)?;
@@ -2480,12 +2480,22 @@ pub(crate) fn new_socket(
     Ok(fd)
 }
 
+/// Whether `request`, a `Bind` or a `Listen` on `target`, never waits: the
+/// target is an [`inline_socket`], and no socket file is created. A
+/// registered socket does not listen: it keeps the kind it was registered
+/// as, and would be a listener typed as something else.
+pub(crate) fn bounded_socket_call(request: &Request<'_>, target: Target<'_>) -> bool {
+    let waits = matches!(request, Request::Bind { address, .. } if address.names_a_path());
+    let mistyped = matches!(request, Request::Listen { .. }) && target.registered.is_some();
+    !waits && !mistyped && inline_socket(target.descriptor)
+}
+
 /// Whether `fd` is an IP, Unix-domain, Bluetooth or VM socket (`AF_VSOCK`
 /// on Linux and Apple, `AF_HYPERV` on FreeBSD), on which `listen`, and `bind` to anything but a
 /// Unix-domain path, never wait: they take the socket's lock, which no
 /// holder keeps across a sleep, and touch no file system. Anything that is
 /// not a socket, or whose address cannot be read, is not.
-pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
+fn inline_socket(fd: BorrowedFd<'_>) -> bool {
     use rustix::net::AddressFamily;
     rustix::net::getsockname(fd).is_ok_and(|address| {
         let family = address.address_family();

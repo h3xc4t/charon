@@ -7,6 +7,29 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    pub(crate) fn forget_setup_opcodes_on_uring(&mut self) {
+        if let Primary::Uring(driver) = self.drivers.primary_mut() {
+            driver.forget_setup_opcodes();
+        }
+    }
+
+    /// Whether the ring is the primary and its kernel has the opcode of `kind`.
+    pub(crate) fn uring_runs(&self, kind: SyscallOpKind) -> bool {
+        matches!(self.drivers.primary(), Primary::Uring(driver) if driver.supports(kind))
+    }
+
+    /// The descriptors the kernel stored for the `Pipe` in flight as `cookie`.
+    pub(crate) fn uring_pipe_fds(
+        &self,
+        cookie: CompletionCookie,
+    ) -> Option<[std::os::fd::RawFd; 2]> {
+        if let Primary::Uring(driver) = self.drivers.primary() {
+            driver.pipe_fds_of(cookie)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn decline_on_linux_primary(&mut self, kind: SyscallOpKind) {
         let mask = crate::coverage::KindSet::of(&[kind]);
         match self.drivers.primary_mut() {

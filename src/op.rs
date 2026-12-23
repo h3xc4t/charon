@@ -1784,7 +1784,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Options to apply after connect. Copied into the engine at submission.
         setup: &'fd ConnectSetup,
     },
-    /// Give a socket its local address (`bind(2)`). Runs during `submit`
+    /// Give a socket its local address (`bind(2)`). Runs during `submit`,
+    /// or on io_uring (Linux 6.11) where `Inline` is off,
     /// on an IP, Unix-domain (abstract name) or VM socket unless the
     /// address is a Unix-domain path (whose socket file the blocking pool
     /// creates) or a Linux `NetlinkAddress` (bound on the blocking pool under
@@ -1805,7 +1806,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Make a stream socket accept connections (`listen(2)`), queueing up
     /// to `backlog` of them; the system lowers a larger backlog to its own
-    /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
+    /// limit (`net.core.somaxconn` on Linux). Runs during `submit`, or on
+    /// io_uring (Linux 6.11) where `Inline` is off, on an
     /// IP or Unix-domain socket. A listening socket can then
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
@@ -2812,6 +2814,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Create a pipe with two owned endpoints (read end, write end) and an
     /// explicit inheritance policy (`O_CLOEXEC` / `bInheritHandle`).
+    /// A linked chain does not take it on io_uring.
     Pipe {
         /// Whether the created endpoints may be inherited by child processes.
         setup: crate::process::PipeSetup,
