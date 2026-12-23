@@ -338,6 +338,7 @@ impl DriverTrait for Driver {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::SerialDrain { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => Start::Declined,
             #[cfg(charon_hazmat)]

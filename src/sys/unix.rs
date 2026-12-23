@@ -1347,6 +1347,7 @@ pub(crate) fn perform_blocking(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::SerialDrain { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -3761,6 +3762,7 @@ pub(crate) fn perform_ready(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::SerialDrain { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }
@@ -4579,6 +4581,13 @@ fn i2c_control(fd: BorrowedFd<'_>, control: crate::op::I2cControl) -> Result<u32
         }
         _ => 0,
     })
+}
+
+/// Waits until terminal device `fd` has sent what was written to it.
+#[cfg(not(target_os = "redox"))]
+pub(crate) fn drain_serial(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    rustix::io::retry_on_intr(|| rustix::termios::tcdrain(fd))?;
+    Ok(0)
 }
 
 /// Runs a `SerialControl` on terminal device `fd` at once. A configuration

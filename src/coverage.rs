@@ -650,6 +650,10 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && matches!(os, Os::Apple))
         // `sync_file` is a Linux object.
         || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
+        // Windows would drain a port with `FlushFileBuffers`: planned with a
+        // physical line. relibc is untested.
+        || (matches!(kind, SyscallOpKind::SerialDrain)
+            && !matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -860,6 +864,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
+        (K::SerialDrain, B::BlockingPool)
+            if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) =>
+        {
+            Some(built(OptInTier::T1))
+        }
         // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
         // positional user-space copy after Linux EXDEV (P10).
         (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)

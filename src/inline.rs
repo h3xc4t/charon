@@ -111,6 +111,7 @@ impl Inline {
             | Request::ResolveDns { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             | Request::FsSync { .. }
             | Request::RawIoctl { .. }
@@ -499,6 +500,7 @@ impl Driver for Inline {
             | Request::ResolveDns { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             // One that can wait goes to the pool, behind Q11.
             | Request::RawFcntl { .. }
