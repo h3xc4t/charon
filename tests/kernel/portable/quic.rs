@@ -825,6 +825,9 @@ mod ethernet;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/inet.rs"]
 mod inet;
+#[cfg(all(unix, not(target_os = "redox")))]
+#[path = "../unix/quic/line.rs"]
+mod line;
 #[path = "quic/messages.rs"]
 mod messages;
 #[cfg(target_os = "linux")]

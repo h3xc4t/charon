@@ -46,7 +46,7 @@ require a QUIC provider port.
 | Process message channels | Paired POSIX queues on Linux and FreeBSD, System V queues on Linux, FreeBSD and macOS, Mach ports on macOS and mailslots on Windows. One packet per message. Refuses other messages and releases unexpected rights. STREAMS pipes need a QUIC target on illumos or Solaris. ALPC has no documented interface. |
 | Shared memory | `SharedQueue` puts two bounded packet queues in a descriptor-backed object, a Windows section or other memory both ends map. System V segments cannot be passed on. No test crosses a hypervisor boundary. |
 | Redox schemes | Framed packets over nonblocking pipes, Unix streams and IPv4 TCP, driven by the event scheme. Shared memory between processes, UDP and records over other schemes are open. |
-| UART, USB, SPI and I²C | Only cooperating peers with bidirectional transport. Frame ordered streams, add resynchronization for byte loss, segment small transfers, and provide polling or credits for host-initiated buses. Exclude arbitrary device commands. |
+| UART, USB, SPI and I²C | [Serial lines](../quic.md#serial-lines) have a framing that recovers from noise, tested on pseudoterminals. Open: a physical UART and unplug, USB bulk endpoints, and paired SPI and I²C transactions with polling or credits, which need cooperating hardware. Exclude arbitrary device commands. |
 
 No generic peer route exists through AF_ROUTE, kernel Netlink services,
 AF_ALG, kernel-event sockets, controller lookup, readiness descriptors,
