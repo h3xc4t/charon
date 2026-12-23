@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `Reservation<KernelOnly>::with_read_only_files` maps files opened for reading,
+  and `Reservation::lend` lends mapped granules to a device.
 - `PollReady` waits until a descriptor is readable, writable or has priority
   data, on every Unix primary. The pool runs it behind `Quirks::POOL_MAY_WAIT`.
 - Linux: `FenceWait` waits for the GPU work behind a `sync_file` and fails with

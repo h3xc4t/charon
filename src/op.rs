@@ -2751,7 +2751,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     ///
     /// On Linux, the file is mapped where the system chooses, then moved onto the
     /// granules, so a file the system refuses to map
-    /// (`EACCES` for one opened read-only) fails with no effect and leaves
+    /// (`EACCES` for one opened read-only, unless the reservation maps
+    /// [read-only](crate::vm::Reservation::with_read_only_files)) fails with no effect and leaves
     /// them reserved. A map that meets a system limit (the limit of
     /// mappings, `vm.max_map_count`, or of address space) fails with
     /// [`ErrorKind::LimitReached`] and no effect, the granules reserved
@@ -2772,7 +2773,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// mapping of a regular file into a `KernelOnly` reservation, or, on
     /// the caller's word, into a `ReadWrite` one, whose pages are then
     /// wired (`mlock(2)`) until unmap. The pool checks that the file is
-    /// open for reading and writing before replacing the reservation. A
+    /// open for reading and, unless the reservation maps read-only, writing
+    /// before replacing the reservation. A
     /// refused wiring (`RLIMIT_MEMLOCK`, `vm.max_user_wired`) reserves the
     /// granules again and fails with [`ErrorKind::LimitReached`]. A
     /// `ReadOnly` reservation and the default configuration refuse the
