@@ -6,9 +6,29 @@ completion queue and data pool. RamFS and NVMed have demonstrated the
 interface. The filesystem containing a descriptor can differ from the
 underlying block-device scheme, so eligibility is per scheme and descriptor.
 Use the [Redox ring project summary](https://www.redox-os.org/news/nlnet-rb-summary/)
-and the matching SDK and scheme source to establish the actual ABI. The
-December 19 Redox SDK exports `redox_ring_queue_init_with_path` from
-`libc.a`; runtime scheme availability still needs verification.
+and the matching SDK and scheme source to establish the actual ABI.
+
+## Status
+
+No backend is possible yet. Checked against the server image of 2026-12-18 (build
+620), the December 19 SDK, and the relibc, `redox-rings` and `base` sources of
+2026-12-22:
+
+- **No scheme serves rings.** `redox_ring_queue_init_with_path` returns
+  `EOPNOTSUPP` for files on RedoxFS and for the `memory`, `shm`, `null`, `rand` and
+  `tcp` schemes, and `EINVAL` for `pipe` and `uds_stream`. Upstream RamFS and the
+  block drivers link `redox-rings`, but the image has no `ramfs` program and its
+  disk scheme is not visible to the test user.
+- **The C API can only block.** `redox_ring_wait_cqe` waits on a futex with no
+  deadline. There is no call that polls, no descriptor to register with the event
+  scheme and no cancel. An engine could not poll the ring, and teardown could wait
+  forever for a scheme that stopped answering.
+- **The polling API is not on crates.io.** The `redox-rings` crate is a git
+  dependency, which a published crate cannot have.
+
+Start when an image has a scheme with rings and either the C API can poll or report
+completions through a descriptor, or `redox-rings` is published. The protocol has
+only positioned reads and writes, through a pool buffer.
 
 ## Implementation
 

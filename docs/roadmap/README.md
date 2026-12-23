@@ -15,12 +15,19 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
-| 2 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| 1 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
+| 2 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
 | 3 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-| 4 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 5 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 6 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+
+## Blocked work
+
+[Redox scheme rings](redox-rings.md) wait for a Redox image that serves them. These
+pull requests need hardware and form a stack of their own.
+
+| Work | Pull requests |
+|---|---|
+| Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| Typed SPI transactions | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack
 
