@@ -102,7 +102,9 @@ fn waiting_pool_locks_a_registered_file_after_the_holder_releases_it() {
         drop(engine.unregister(id).expect("unregister"));
     })
     .expect("engine");
-    flock(&first, FlockOperation::NonBlockingLockExclusive).expect("lock released on close");
+    // Waits: a child that another test forks holds a copy of the closed
+    // descriptor, and so the lock, until it calls `exec`.
+    flock(&first, FlockOperation::LockExclusive).expect("lock released on close");
 }
 
 const fn bytes(offset: u64, len: u64) -> LockRange {
