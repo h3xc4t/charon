@@ -17,7 +17,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 - [ ] The option families that the [option catalogue](../options.md) lists as
   planned.
-- [ ] io_uring setup flags listed there, each probed by attempt.
 - [ ] `SerialDrain` on Windows with `FlushFileBuffers`. It needs a serial line.
 - [ ] Modem-line waits on the pool, behind `Quirks::POOL_MAY_WAIT`. They need a
   serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).

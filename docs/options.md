@@ -386,10 +386,25 @@ The file system checks alignment and keeps the file's logical length.
 
 ### Engine and backends (`Config`)
 
-Planned: io_uring setup flags (`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`,
-`DEFER_TASKRUN`, `SINGLE_ISSUER`), each a `Config` field under
-`cfg(target_os = "linux")`, once a bare-metal benchmark measures each
-independently. A virtual machine's timing does not stand in for one.
+The io_uring setup flags have no `Config` field:
+
+- **`SQPOLL` breaks a promise.** `submit` returns ownership when the kernel refuses
+  an entry, so it must know that the kernel consumed the entry. A polling kernel
+  thread consumes it later.
+- **`SINGLE_ISSUER`, `COOP_TASKRUN` and `DEFER_TASKRUN` gain nothing measurable on
+  sockets.** `DEFER_TASKRUN` saves about 40 ns on an operation that does nothing.
+  Median, lowest and highest of seven interleaved release runs on Linux 7.3.9,
+  x86_64 bare metal with 36 CPUs, otherwise idle:
+
+  | Flags | TCP echo, 64 bytes (µs) | 16 socket pairs, per operation (ns) | 16 TCP streams, per receive (ns) |
+  | --- | --- | --- | --- |
+  | none | 15.0 (14.7 to 15.8) | 1256 (1235 to 1320) | 2122 (2047 to 2180) |
+  | `SINGLE_ISSUER` | 15.4 (15.2 to 17.5) | 1255 (1203 to 1348) | 2078 (2021 to 2147) |
+  | `COOP_TASKRUN` | 15.0 (14.8 to 15.7) | 1228 (1218 to 1455) | 2078 (2018 to 2209) |
+  | `SINGLE_ISSUER`, `DEFER_TASKRUN` | 15.1 (14.5 to 15.8) | 1251 (1144 to 1335) | 2108 (2017 to 2199) |
+
+  The last two also set `TASKRUN_FLAG`. The benchmark is not in the repository.
+
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
 ### Processes
