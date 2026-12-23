@@ -2,8 +2,8 @@
 
 `Engine::scoped_offload` runs a caller's blocking closures on the engine's own workers
 ([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the asynchronous
-`offload`, the shared and rayon places for both, and an elastic local pool. Names of planned items are
-provisional.
+`offload`, rayon as a second place for both forms, and an elastic local pool. Names of planned
+items are provisional.
 
 ## Forms
 
@@ -52,17 +52,21 @@ The user chooses twice. Configuration enables places, and each call flags the on
 accepts. charon cannot tell whether a closure waits or computes, so only the caller can
 choose well. Threads that already exist come before new ones, to avoid oversubscription.
 
+A pool that engines share through `ProcessControlBlock::with_shared_pool` runs only work that
+charon itself bounds, so it is not a place for closures. One engine's closure can therefore
+never delay another engine's pool work.
+
 | Place | Enabled by | Scope of the setting |
 |---|---|---|
-| Shared: the process's workers | `ProcessControlBlock` | Every engine on the block |
 | Rayon: its global pool, with the `rayon` feature | `ProcessControlBlock` | Every engine on the block |
 | Local: the engine's own workers | `Quirks::OFFLOAD_MAY_BLOCK` | One engine |
 
-Each setting is its own T1 opt-in and all are off by default. One engine's closures can
-delay every engine that shares the workers, so an engine enables only its own by itself.
+Each setting is its own T1 opt-in and both are off by default. Rayon's pool belongs to the
+whole program: a closure there can delay the `CpuBound` work of every engine and the
+program's own, so the block enables it, not one engine.
 
-Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `SHARED`,
-`RAYON` and `LOCAL`. It is a required argument without a default, so the caller always
+Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `RAYON` and
+`LOCAL`. It is a required argument without a default, so the caller always
 decides where a closure can run:
 
 - A closure runs only in a place whose flag is set.
@@ -74,34 +78,33 @@ rayon work needs, and rayon does not replace it.
 
 ## Order
 
-The engine's own pool work and closures follow the same order, and both may take every
-shared and every local worker. No worker of these pools is kept free for either.
+Threads are taken in this order. No static worker is kept free for either kind of work.
 
-1. An idle shared worker.
-2. Rayon, for closures only. It does not report idle threads, so charon counts its own
-   closures there and leaves one thread free for the program. A pool of one thread takes
-   none.
-3. An idle local worker.
-4. A new elastic thread, below the limit.
-5. The shared queue, then the local queue.
-6. `Busy`. The refusal returns the operation or the closure.
+| Step | The engine's bounded work | Its work that may wait without bound | Closures |
+|---|---|---|---|
+| 1 | An idle shared worker | | Rayon, below its limit |
+| 2 | An idle local worker | An idle local worker | An idle local worker |
+| 3 | A new elastic thread | A new elastic thread | A new elastic thread |
+| 4 | The shared queue, then the local queue | The local queue | The local queue |
+| 5 | `Busy` | `Busy` | `Busy` |
 
-A closure skips the places that its flags leave out. Engine work that may wait without
-bound (`POOL_MAY_WAIT`, name lookups, raw controls) skips the shared steps. The local queue
-keeps room for a job per slot, so closures cannot fill it for the engine's work.
+`Busy` returns the operation or the closure. A closure skips the places that its flags leave
+out. Work that may wait without bound is `POOL_MAY_WAIT`, name lookups and raw controls.
 
-Closures can hold every shared worker for as long as they run. Work of any engine on the
-block that is already in the shared queue then waits for one to end. Elastic threads take
-work submitted later, on engines that enable them, but not what is already queued there.
-The documentation of the shared opt-in must say so.
+Rayon does not report idle threads, so charon counts its own closures there and leaves one
+thread free for the program. A pool of one thread takes none.
+
+The local queue keeps room for a job per slot, so closures cannot fill it for the engine's
+work.
 
 ## Elastic local pool
 
-An opt-in in `Config`, off by default, lets the local pool grow. It then has a fixed base,
-the workers it has today, and an elastic part with a limit and an idle time.
+A limit above zero in `Config` lets the local pool grow; there is no other switch, and the
+default is zero. The pool then has a fixed base, the workers it has today, and an elastic
+part with that limit and an idle time.
 
 - The base starts with the engine and stays until its scope ends.
-- An elastic thread starts when work arrives, no allowed static worker is idle and the
+- An elastic thread starts when work arrives, no static worker it may use is idle and the
   limit is not reached. It takes the engine's work and closures alike, so it absorbs a
   spike of either.
 - It exits after the idle time. The proposed default is 10 seconds, and the rustdoc states
