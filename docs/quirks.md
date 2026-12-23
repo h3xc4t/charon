@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames), `FutexWait` on NetBSD and OpenBSD. Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` on Linux, Redox, NetBSD and OpenBSD (a wait nobody wakes holds teardown for ever), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -40,7 +40,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages of the size mapping it (base or huge), the range rounded out to the pages it touches | T1 | P10 (advice reaches the memory beside the buffer in its first and last page) | `Quirks::MEM_ADVISE_ROUNDS_OUT`; tested on Linux io_uring, epoll and pool, macOS kqueue and pool (`rounded_advice_keeps_both_halves_of_the_page`), on a hugetlb slab on every Linux primary (`rounded_advice_covers_the_whole_huge_page`, with the vouched `DontNeed`; needs `vm.nr_hugepages`) and Windows (`windows_discard_and_populate_take_their_opt_ins`) |
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
-| `VmDecommit` by fixed replacement on kqueue systems and illumos (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
+| `VmDecommit` by fixed replacement on kqueue systems, illumos and Redox (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems and illumos, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD, DragonFly and illumos; a refused wiring reports `LimitReached`, or `PermissionDenied` without the privilege, and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
@@ -379,17 +379,17 @@ without (`work_that_may_wait_needs_local_workers`).
 ## Q6: a commit may give access without memory
 
 Linux can populate writable pages and report allocation failure. On
-macOS, FreeBSD and DragonFly the pool can grant access only. Windows charges
+macOS, FreeBSD, DragonFly and Redox the pool can grant access only. Windows charges
 the commit through `MEM_COMMIT`.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD, DragonFly and Redox have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
 | `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
 
 Linux decommit first removes access, then discards pages. Partial ranges
 can increase the mapping count. Strict overcommit may retain charge until
-unmap. Kqueue systems refuse decommit by default because their discard
+unmap. Kqueue systems and Redox refuse decommit by default because their discard
 hint can retain data. Q15 covers decommit by replacement. Tests cover Linux
 residency and advice probing, lazy commitment, and buffer transfers. Memory exhaustion
 and strict-overcommit accounting remain unverified.
@@ -455,8 +455,8 @@ it, or a `Fallocate` reaching past it, fails with `EFBIG`
 and its default action ends the process.
 
 - **Default:** charon leaves `SIGXFSZ` alone. Where the kernel raises it
-  the process ends. Observed on Linux 7.3: every such transfer on the
-  epoll and pool primaries, and `CopyFileRange` behind io_uring (it runs
+  the process ends. Observed on Linux 7.3: every such `Write`, `Fallocate`
+  and `CopyFileRange` on the epoll and pool primaries, and `CopyFileRange` behind io_uring (it runs
   on the pool); io_uring's own `Write`, `Fallocate` and `Splice` fail with
   `LimitReached` and nothing ends the process. That split is the kernel's,
   not a promise.
@@ -980,9 +980,14 @@ cancellation. See `locks_conflict_wait_and_cancel_on_the_port`.
 
 Redox relibc currently returns success from `flock` without acquiring a
 lock, so the engine refuses both lock and unlock requests. Its vectored
-I/O also reads destination memory before transferring. Charon declines
-that route to preserve P1 and P10 for uninitialized and kernel-only
-buffers. Scalar transfers bypass relibc's Rust byte references. A Redox
+I/O also reads destination memory before transferring, which uninitialized
+and kernel-only buffers forbid (P1, P10). The pool therefore moves each
+segment of a `Readv` or `Writev` with its own system call, as on Windows: it
+ends at the first short segment, other work can act on the file between
+two segments, and an error after some bytes moved completes with their count.
+It takes regular files only, since a pipe could make a later segment wait
+while the first already holds bytes. Scalar transfers bypass relibc's Rust
+byte references. A Redox
 `SymlinkAt` failure reports uncertain effects because relibc creates the
 inode before writing its target. Redox's pipe `F_GETFL` does not identify the access
 end. The readiness driver first performs a nonblocking raw transfer so an
@@ -993,6 +998,43 @@ primary declines connect until descriptor identity and cancellation can be
 preserved. Accept additionally needs atomic close-on-exec admission.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
+
+Redox's `SYS_FUTEX` has no event-scheme source, so `FutexWait` blocks a
+worker and needs `Quirks::POOL_MAY_WAIT`; `FutexWake` never waits and runs
+inline or on the pool. The kernel returns `EINTR` for a signal even when a
+wake has already counted the waiter, so an interrupted wait fails with that
+code instead of sleeping again. It finds waiters by the word's physical
+address: while a forked child still shares the page, a store that copies the
+page also moves the word, and a wake can then miss the waiter. Tests:
+`futex_wake_counts_waiters_inline_and_on_the_pool`,
+`futex_wait_needs_the_waiting_opt_in` and
+`futex_wait_cancels_only_while_queued_and_teardown_waits`.
+
+### Calls Redox does not carry out
+
+The engine refuses these with `Unsupported`; no opt-in enables them. The
+results come from a guest of image build 615 (kernel `85743b65`) with the
+paired relibc.
+
+| Operation | What Redox offers |
+|---|---|
+| `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect` | No flag bypasses the cache |
+| `FileAdvise`, `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `CopyFileRange` | relibc exports no such function |
+| `Fallocate` | `posix_fallocate` only sets the length: 64 MiB changed neither the block count nor the free space, and 1 TiB succeeded on a disk of less than 1 GiB |
+| `MemAdvise` | `madvise` returns 0 and does nothing; memory kept its bytes after `MADV_DONTNEED` |
+| `SetOption` | `setsockopt` returns 0 without effect: afterwards TCP and UDP buffer sizes are unchanged, and `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, `IP_TTL` and `IP_TOS` cannot be read back |
+| `PipeDisconnect` | A Windows named-pipe call |
+
+`mlock` also returns 0 for any range, a range of 1 TiB included. A mapped
+file view cannot be wired, so `MemMap` and `MemUnmap` stay planned. The
+kernel still reads a page after `mprotect(PROT_NONE)`: `write` from one
+succeeds where other systems report `EFAULT`. The reservation API hands out
+no such range.
+
+A nonblocking Unix-domain `connect` returns `EAGAIN` until the listener
+accepts, the socket polls writable at once, and a path whose listener is gone
+returns `EAGAIN` too. A driver cannot tell a pending connection from a
+refused one, so `Connect` is declined for Unix-domain peers as well.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never
@@ -1006,11 +1048,46 @@ there (`Unsupported`); see the planned opt-in for operations that wait on
 another party in [opt-ins](#opt-ins). Windows waits on the completion port;
 cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
 a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
-packet. Native tests cover conflicts, shared holders, cancellation, a
-granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
+packet. `Inline` makes that call for a registered overlapped handle to a
+file on a local disk or to a character device, on every primary. It declines
+a synchronous handle, whose calls the kernel queues behind each other, and a
+remote file, whose server the call waits for. Should a try pend all the same,
+`Inline` cancels it and reports a conflict, or the lock if it was granted
+first; no test has seen one pend. Native tests cover conflicts, shared
+holders, cancellation, a granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
 io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
+
+### File data hints and extended attributes on Windows
+
+Windows has no call with the shape of these Unix ones. The pool takes the
+part each native call keeps exactly and refuses the rest intact.
+
+| Operation | Native call | What differs |
+| --- | --- | --- |
+| `SyncFileRange` | `NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_ONLY` | No range: every step writes the whole file's dirty data back and waits, without metadata or a device flush. A write error outside the range is reported too. The handle needs write or append access. NTFS, FAT and exFAT only |
+| `FileAdvise` | Cached reads into a scratch buffer | `WillNeed` only, up to the first 64 MiB of the range, so that one hint does not hold a worker for a whole large file. A synchronous handle (its file pointer would move) and an unbuffered one (nothing would be cached) are declined. A range another handle locked ends the hint |
+| `GetXattr`, `FGetXattr` | `NtQueryEaFile` | A missing attribute is `NotFound`. The value passes through a buffer of this process, so memory only the kernel reaches is refused |
+| `SetXattr`, `FSetXattr` | `NtSetEaFile` | Always replaces or creates: `Create` and `Replace` have no atomic form and are `Unsupported`. An empty value would delete the attribute and is `Unsupported` |
+
+`FsSync` runs on the pool too: `NtFlushBuffersFileEx` returns only once the
+flush is done and takes no event or completion context, so the completion
+port has no route for it.
+
+A mapping with `PrefetchVirtualMemory` would read ahead without a copy, but
+while it exists other users cannot truncate the file
+(`ERROR_USER_MAPPED_FILE`). Attribute names are 1 to 254 printable ASCII
+characters without `\ / : * ? " < > | , + = [ ] ;`, and NTFS ignores their
+case. `GetXattr` and `SetXattr` take a plain path without a directory
+handle, as on Unix. Here it starts with a drive letter: any other form names a server, a
+device or the process's current directory. The pool opens the rest relative
+to the drive's root without following a reparse point, and refuses a remote
+drive. `write_back_covers_every_step`, `read_ahead_takes_will_need_only` and
+`extended_attributes_round_trip` cover IOCP and pool-only engines on
+Windows 11 arm64 and Windows Server 2025 x64 (NTFS).
+[`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex) ·
+[MS-FSCC extended attributes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0eb94f48-6aac-41df-a878-79f4dcfd8989).
 
 ### Serial devices
 
@@ -1045,16 +1122,28 @@ last close as the driver keeps them; charon does not restore them.
 belong to the planned opt-in for operations that wait on another party in
 [opt-ins](#opt-ins). Break, parity and framing errors arrive in-band on
 Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
-planned with a physical fixture. Windows communication ports
-(`SetCommState`, `WaitCommEvent`) are planned; the local Windows 11 arm64
-guest binds its PL011 UART as a SerCx2 controller without a
-communication port. The error a pending transfer and later controls see
+planned with a physical fixture. The error a pending transfer and later controls see
 when a USB serial adapter is unplugged is planned with such an adapter.
 Native tests cover configuration, rollback,
 discarding, exclusive access, transfers, short writes, hangup, stale ids
 and refusals on pseudoterminals.
 [POSIX `tcsetattr`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tcsetattr.html) ·
 [Linux `tty_ioctl(4)`](https://man7.org/linux/man-pages/man4/tty_ioctl.4.html).
+
+On Windows, `Inline` controls a communication port through a registered
+overlapped handle; a synchronous one is declined, since a pending read on it
+would hold the control up. `SetCommState` sends several device requests, so
+`Configure` puts the previous settings and timeouts back after any failure.
+It also sets the timeouts so that a read ends with the first bytes to
+arrive, as on Unix. A port left with its default timeouts completes a read
+only once the whole buffer is full. `COMMTIMEOUTS` has no endless wait of
+this kind: a read that gets nothing for 49 days completes with 0 bytes. A
+port opens for one handle at a time, so exclusive access always holds and
+shared access is refused. `serial_ports_are_configured_and_transfer` covers
+the inbox driver on an emulated 16550 in Windows Server 2025 x64; USB
+adapters are not tested. Port events (`WaitCommEvent`) are planned.
+[`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
+[`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 
 ### Socket families and privileges
 
@@ -1805,7 +1894,7 @@ cancelled with `CancelEffect::NoEffect` instead of corrupting record framing.
 
 ## Q15: fixed decommit may lose its granules
 
-On kqueue systems and illumos `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
+On kqueue systems, illumos and Redox `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
 with a private anonymous no-access mapping. Recommit restores access at
 the same address with fresh zeroed pages. A failed fixed replacement may
 have removed the old mapping. The engine reports `Uncertain`, poisons the

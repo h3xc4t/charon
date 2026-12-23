@@ -385,7 +385,11 @@ const fn settle(change: Change, ended: Ended) -> Granule {
         (Change::Commit | Change::Map, Ended::Undone)
         | (Change::Unmap | Change::Decommit, Ended::Done)
         | (Change::Commit, Ended::Unknown) => Granule::Reserved,
-        (Change::Decommit, Ended::Unknown) if !cfg!(any(kqueue, event_ports)) => Granule::Reserved,
+        (Change::Decommit, Ended::Unknown)
+            if !cfg!(any(kqueue, target_os = "redox", event_ports)) =>
+        {
+            Granule::Reserved
+        }
         (Change::Decommit | Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
     }
 }

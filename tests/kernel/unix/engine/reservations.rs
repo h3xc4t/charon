@@ -172,6 +172,18 @@ fn file_mapping_round_trip() {
             let _ticket = engine.submit(op).expect("map");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
             let mut buf = IoBuf::new(reservation.take(0).expect("mapped"));
+            // An attribute read may store through the CPU, which would fault.
+            #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+            {
+                let name = path("user.charon");
+                let op = SyscallOp::FGetXattr { target: file.as_fd().into(), name, buf };
+                let refused = engine.submit(op).expect_err("the CPU cannot store to it");
+                assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+                let SyscallOp::FGetXattr { buf: back, .. } = refused.op else {
+                    panic!("the read comes back")
+                };
+                buf = back;
+            }
             buf.set_len(3);
             let _ticket = engine
                 .submit(SyscallOp::Write { target: sink.as_fd().into(), buf, offset: Some(0) })

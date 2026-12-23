@@ -132,11 +132,11 @@ impl RawPath {
 /// Native metadata returned by the platform.
 #[cfg(target_os = "linux")]
 pub(crate) type StatStorage = rustix::fs::Statx;
-#[cfg(any(kqueue, event_ports))]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 pub(crate) type StatStorage = rustix::fs::Stat;
 #[cfg(windows)]
 pub(crate) type StatStorage = crate::sys::windows::WinStat;
-#[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
+#[cfg(not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)))]
 pub(crate) type StatStorage = u8;
 
 /// Room for the metadata [`SyscallOp::Statx`](crate::op::SyscallOp::Statx)
@@ -181,7 +181,7 @@ impl MetadataBuf {
     ///
     /// An operation that fills the buffer completed successfully, and
     /// nothing writes it any more.
-    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
     pub(crate) const unsafe fn read(&self) -> StatStorage {
         // SAFETY: the allocation is live and aligned, and nothing writes it
         // meanwhile (the caller's contract).
@@ -212,7 +212,7 @@ pub(crate) struct RawMetadata(NonNull<core::mem::MaybeUninit<StatStorage>>);
 
 impl RawMetadata {
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, event_ports, windows, test)),
+        not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows, test)),
         expect(dead_code, reason = "no metadata route on this target")
     )]
     pub(crate) const fn as_ptr(self) -> *mut StatStorage {
@@ -225,7 +225,7 @@ impl RawMetadata {
     ///
     /// The operation must be in flight, and nothing else may access the
     /// buffer meanwhile.
-    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
     pub(crate) const unsafe fn write(self, value: StatStorage) {
         // SAFETY: the buffer is allocated, aligned and exclusively the
         // operation's while it is in flight.

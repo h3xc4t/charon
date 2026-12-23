@@ -207,19 +207,14 @@ fn redox_refuses_unavailable_or_unsafe_transfer_mechanisms() {
     use SyscallOpKind as K;
     let pool = native(Backend::BlockingPool, Os::Redox);
     let inline = native(Backend::Inline, Os::Redox);
-    for kind in [K::Read, K::Write, K::OpenAt, K::MkdirAt, K::UnlinkAt, K::FsSync] {
+    for kind in
+        [K::Read, K::Write, K::Readv, K::Writev, K::OpenAt, K::MkdirAt, K::UnlinkAt, K::FsSync]
+    {
         assert!(pool.contains(kind), "{kind:?}");
     }
-    for kind in [
-        K::Readv,
-        K::Writev,
-        K::ReadDirect,
-        K::WriteDirect,
-        K::ReadvDirect,
-        K::WritevDirect,
-        K::LockFile,
-        K::UnlockFile,
-    ] {
+    for kind in
+        [K::ReadDirect, K::WriteDirect, K::ReadvDirect, K::WritevDirect, K::LockFile, K::UnlockFile]
+    {
         assert!(!pool.contains(kind), "{kind:?}");
         assert!(!inline.contains(kind), "{kind:?}");
     }

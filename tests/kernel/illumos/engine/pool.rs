@@ -57,6 +57,12 @@ fn attributes_are_read_whole_or_refused() {
         set(&file, "empty", b"");
         let file_path = file_path.to_str().expect("UTF-8");
 
+        // No room asks for the length alone.
+        for (name, len) in [("user.charon", 5), ("empty", 0)] {
+            let buf = IoBuf::try_heap(0).expect("heap");
+            let op = SyscallOp::FGetXattr { target: file.as_fd().into(), name: path(name), buf };
+            assert_eq!(read(engine, op), (TerminalOutcome::Completed(len), Vec::new()));
+        }
         for (name, capacity, expected) in cases {
             let buf = || IoBuf::try_heap(capacity).expect("heap");
             let ops = [

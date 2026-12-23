@@ -7,7 +7,7 @@
 
 #[cfg(event_ports)]
 mod attributes;
-#[cfg(any(bsd_futex, all(xattr, not(any(target_os = "linux", target_vendor = "apple")))))]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
 mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
@@ -15,14 +15,16 @@ pub(crate) mod message;
 use attributes::fgetxattr;
 #[cfg(event_ports)]
 pub(crate) use attributes::getxattr;
-#[cfg(all(xattr, not(any(target_os = "linux", target_vendor = "apple"))))]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 use bsd::{fgetxattr, fsetxattr};
-#[cfg(bsd_futex)]
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
 pub(crate) use bsd::{futex_wait, futex_wake};
-#[cfg(all(xattr, not(any(target_os = "linux", target_vendor = "apple"))))]
-pub(crate) use bsd::{getxattr, setxattr};
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+pub(crate) use bsd::{getxattr, setxattr, validate_get};
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
+#[cfg(target_os = "redox")]
+pub(crate) use redox::{futex_wait, futex_wake};
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -36,14 +38,14 @@ use rustix::fs::FileType;
 use rustix::io::Errno;
 
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
-use super::{Attempt, Ready, Target};
-use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
+use super::{Attempt, Ready};
+use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
 use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
-#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
 use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
@@ -504,7 +506,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 ///
 /// The caller owns the entire range, and its granules are marked
 /// changing. No references into the old mapping exist.
-#[cfg(any(kqueue, event_ports))]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     // SAFETY: the caller owns the changing range exclusively.
     unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
@@ -522,7 +524,7 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     unsafe { replace_with_reservation(range) }
 }
 
-#[cfg(any(kqueue, event_ports))]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
     use rustix::mm::MapFlags;
 
@@ -1280,8 +1282,7 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(xattr))]
         Request::FSetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        // Pipes can wait forever; the pool takes neither. It copies file
-        // ranges with `copy_file_range`, which takes two descriptors.
+        // Two descriptors: the pool runs each through its own call.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
             return Err(Errno::INVAL.into());
         }
@@ -1309,7 +1310,7 @@ pub(crate) fn perform_blocking(
             shutdown(fd, how)?;
             0
         }
-        // Run by `Inline` (`inline_socket`), or for a Unix-domain path by
+        // Run by `Inline` (`bounded_socket_call`), or for a Unix-domain path by
         // the pool.
         Request::Bind { address, .. } => {
             address.bind(fd)?;
@@ -1398,6 +1399,101 @@ pub(crate) fn copy_file_range(
     }
     // At most `len`, which is a `u32`.
     Ok(u32::try_from(copied?).unwrap_or(u32::MAX))
+}
+
+/// A `Splice` or `Tee` and the two descriptors it holds.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct PipeMove {
+    from: super::HeldDescriptor,
+    to: super::HeldDescriptor,
+    len: u32,
+    /// Where a splice reads and writes; `None` for a tee.
+    offsets: Option<(Option<u64>, Option<u64>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl PipeMove {
+    /// The move `request` asks for, its descriptors kept with `keep`, or
+    /// `None` if it asks for something else.
+    ///
+    /// # Errors
+    ///
+    /// If `keep` fails.
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only two requests move through a pipe")]
+    pub(crate) fn of<'a>(
+        request: &Request<'a>,
+        keep: fn(&Target<'a>) -> Result<super::HeldDescriptor, Error>,
+    ) -> Result<Option<Self>, Error> {
+        let (from, to, len, offsets) = match request {
+            Request::Splice { from, from_offset, to, to_offset, len } => {
+                (from, to, *len, Some((*from_offset, *to_offset)))
+            }
+            Request::Tee { from, to, len } => (from, to, *len, None),
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { from: keep(from)?, to: keep(to)?, len, offsets }))
+    }
+
+    /// The input for [`Direction::Read`], the output for
+    /// [`Direction::Write`].
+    pub(crate) fn end(&self, direction: Direction) -> BorrowedFd<'_> {
+        match direction {
+            Direction::Read => self.from.borrow(),
+            Direction::Write => self.to.borrow(),
+        }
+    }
+
+    /// One `splice(2)` or `tee(2)`. The flag keeps pipes from waiting, not
+    /// sockets: those follow their own `O_NONBLOCK`.
+    pub(crate) fn attempt(&self, flags: rustix::pipe::SpliceFlags) -> Result<u32, Errno> {
+        let (from, to) = (self.from.borrow(), self.to.borrow());
+        let len = crate::num::usize_from(self.len);
+        let moved = rustix::io::retry_on_intr(|| match self.offsets {
+            Some((mut input, mut output)) => {
+                rustix::pipe::splice(from, input.as_mut(), to, output.as_mut(), len, flags)
+            }
+            None => rustix::pipe::tee(from, to, len, flags),
+        })?;
+        u32::try_from(moved).map_err(|_| Errno::IO)
+    }
+
+    /// Runs the move on a local worker, waiting as long as it takes.
+    ///
+    /// # Errors
+    ///
+    /// The system's, never `EAGAIN`.
+    pub(crate) fn wait(&self) -> Result<u32, Error> {
+        loop {
+            match self.attempt(rustix::pipe::SpliceFlags::empty()) {
+                // An end is in non-blocking mode: wait for one, then the other.
+                Err(Errno::AGAIN) => {
+                    self.ready(Direction::Read, None)?;
+                    self.ready(Direction::Write, None)?;
+                }
+                result => return result.map_err(Error::from),
+            }
+        }
+    }
+
+    /// Whether that end is ready, waiting for it up to `timeout`.
+    pub(crate) fn ready(
+        &self,
+        direction: Direction,
+        timeout: Option<&rustix::event::Timespec>,
+    ) -> Result<bool, Errno> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let events = match direction {
+            Direction::Read => PollFlags::IN,
+            Direction::Write => PollFlags::OUT,
+        };
+        let end = self.end(direction);
+        match poll(&mut [PollFd::new(&end, events)], timeout) {
+            Ok(ready) => Ok(ready > 0),
+            Err(Errno::INTR) => Ok(false),
+            Err(errno) => Err(errno),
+        }
+    }
 }
 
 /// One bounded positional read and write. A short result is valid for
@@ -1839,7 +1935,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
-#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
 const fn file_kind(ty: FileType) -> FileKind {
     match ty {
         FileType::RegularFile => FileKind::File,
@@ -1874,10 +1970,33 @@ pub(crate) fn statx_at(
     Ok(statat(base(dir), path, flags)?)
 }
 
+/// Reports the same basic metadata through a path descriptor, as relibc's
+/// `fstatat` does; the `libc` crate binds no `fstatat` on Redox.
+#[cfg(target_os = "redox")]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Stat, Error> {
+    use rustix::fs::{Mode, OFlags, fstat};
+    let path = match (path.is_empty(), dir) {
+        (true, Some(fd)) => return Ok(fstat(fd)?),
+        (true, None) => c".",
+        (false, _) => path,
+    };
+    let link = match symlinks {
+        Symlinks::Follow => 0,
+        Symlinks::DoNotFollow => libc::O_NOFOLLOW,
+    };
+    let flags = libc::O_PATH | libc::O_CLOEXEC | link;
+    let flags = OFlags::from_bits_retain(flags.cast_unsigned());
+    Ok(fstat(redox::open_at(base(dir), path, flags, Mode::empty())?)?)
+}
+
 /// # Safety
 ///
 /// As for [`MetadataBuf::read`].
-#[cfg(any(kqueue, event_ports))]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 #[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
 pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     // SAFETY: the worker wrote a complete stat before reporting success.
@@ -1886,14 +2005,14 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
         permissions: core::cfg_select! {
             // `mode_t` is 32 bits here.
-            any(target_os = "netbsd", target_os = "openbsd", event_ports) => {
+            any(target_os = "netbsd", target_os = "openbsd", target_os = "redox", event_ports) => {
                 u16::try_from(stat.st_mode & 0o7777).ok()
             }
             _ => Some(stat.st_mode & 0o7777),
         },
         size: u64::try_from(stat.st_size).ok(),
         links: core::cfg_select! {
-            target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
+            any(target_os = "freebsd", target_os = "redox") => u32::try_from(stat.st_nlink).ok(),
             target_vendor = "apple" => Some(u32::from(stat.st_nlink)),
             _ => Some(stat.st_nlink),
         },
@@ -1910,7 +2029,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
+#[cfg(not(any(target_os = "linux", kqueue, target_os = "redox", event_ports)))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }
@@ -2446,12 +2565,22 @@ pub(crate) fn new_socket(
     Ok(fd)
 }
 
+/// Whether `request`, a `Bind` or a `Listen` on `target`, never waits: the
+/// target is an [`inline_socket`], and no socket file is created. A
+/// registered socket does not listen: it keeps the kind it was registered
+/// as, and would be a listener typed as something else.
+pub(crate) fn bounded_socket_call(request: &Request<'_>, target: Target<'_>) -> bool {
+    let waits = matches!(request, Request::Bind { address, .. } if address.names_a_path());
+    let mistyped = matches!(request, Request::Listen { .. }) && target.registered.is_some();
+    !waits && !mistyped && inline_socket(target.descriptor)
+}
+
 /// Whether `fd` is an IP, Unix-domain, Bluetooth or VM socket (`AF_VSOCK`
 /// on Linux and Apple, `AF_HYPERV` on FreeBSD), on which `listen`, and `bind` to anything but a
 /// Unix-domain path, never wait: they take the socket's lock, which no
 /// holder keeps across a sleep, and touch no file system. Anything that is
 /// not a socket, or whose address cannot be read, is not.
-pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
+fn inline_socket(fd: BorrowedFd<'_>) -> bool {
     use rustix::net::AddressFamily;
     rustix::net::getsockname(fd).is_ok_and(|address| {
         let family = address.address_family();
@@ -2599,7 +2728,7 @@ impl Hold<'_> {
 /// Checks that `fd` is non-blocking, under the lock of `modes`, and
 /// counts a hold if a registration made it so.
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
-fn hold_nonblocking<'m>(
+pub(super) fn hold_nonblocking<'m>(
     fd: BorrowedFd<'_>,
     modes: &'m super::modes::Lock,
 ) -> Result<Option<Hold<'m>>, Error> {
@@ -3295,17 +3424,34 @@ fn vectored_transfer_once(
     counted(result)
 }
 
-// relibc gathers the destination iovecs before reading and scatters them
-// afterwards. Kernel-only or uninitialized destinations cannot be read.
+/// One transfer per segment: relibc's vectored calls read the destinations,
+/// which kernel-only or uninitialized memory forbids. Ends at the first short
+/// segment; an error after some bytes moved reports those bytes.
 #[cfg(target_os = "redox")]
-const fn vectored_transfer_once(
-    _fd: BorrowedFd<'_>,
-    _bufs: &RawBufs,
-    _offset: Option<u64>,
-    _direction: Direction,
-    _limit: Option<usize>,
+fn vectored_transfer_once(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    limit: Option<usize>,
 ) -> Result<usize, Errno> {
-    Err(Errno::OPNOTSUPP)
+    let mut total = 0_usize;
+    for &buf in bufs.iter() {
+        let buf = buf.prefix(limit.map(|limit| limit.saturating_sub(total)));
+        let moved = crate::num::u64_from_usize(total);
+        let offset = offset.map(|base| base.checked_add(moved).ok_or(Errno::INVAL)).transpose()?;
+        match redox::transfer(fd, buf, offset, direction) {
+            Ok(count) => {
+                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
+                if count < crate::num::usize_from(buf.len) {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 /// Repeats `call` while a signal interrupts it.
@@ -3545,6 +3691,32 @@ pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> 
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(u32::try_from(woken).unwrap_or(u32::MAX))
+}
+
+/// Waits on `word`, for the process's own wakers, while it holds
+/// `expected`; [`ErrorKind::WouldBlock`] if it holds something else.
+#[cfg(target_os = "linux")]
+pub(crate) fn futex_wait(word: &crate::process::FutexWord, expected: u32) -> Result<u32, Error> {
+    loop {
+        // SAFETY: `word.as_ptr()` points to a live heap-pinned `AtomicU32`;
+        // a null timeout waits without a deadline.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word.as_ptr(),
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                expected,
+                core::ptr::null::<libc::timespec>(),
+            )
+        };
+        if result == 0 {
+            return Ok(0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
 }
 
 /// Non-blocking `waitid(P_PIDFD, ...)` on Linux, observing (`WNOWAIT`) or

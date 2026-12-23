@@ -14,6 +14,17 @@ fn result(raw: libc::ssize_t) -> Result<usize, Error> {
     usize::try_from(raw).map_err(|_| std::io::Error::last_os_error().into())
 }
 
+/// Checks an attribute read before a worker runs it. [`read_whole`] may copy
+/// the value, so the buffer must be one the CPU may store to.
+#[cfg(xattr)]
+pub(crate) const fn validate_get(view: crate::buf::CpuView) -> Result<(), Error> {
+    use crate::buf::CpuView;
+    match view {
+        CpuView::ReadWrite => Ok(()),
+        CpuView::Read | CpuView::Kernel => Err(Error::new(ErrorKind::Unsupported)),
+    }
+}
+
 /// Reads a whole attribute into `buf` with `get`, which fills the memory it
 /// is given and cuts a longer value short without saying so. A full buffer
 /// is therefore read again with a byte to spare, which a longer value fills:
@@ -28,6 +39,10 @@ unsafe fn read_whole(
     get: impl Fn(*mut libc::c_void, usize) -> Result<usize, Error>,
 ) -> Result<usize, Error> {
     let len = crate::num::usize_from(buf.len);
+    if len == 0 {
+        // No memory asks for the length alone.
+        return get(core::ptr::null_mut(), 0);
+    }
     let read = get(buf.ptr.as_ptr().cast(), len)?;
     if read < len {
         return Ok(read);
@@ -237,7 +252,7 @@ pub(super) fn sync_file_range(fd: BorrowedFd<'_>, offset: u64, len: u64) -> Resu
 }
 
 /// The futex call on `word`, private to this process, without a timeout.
-#[cfg(bsd_futex)]
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
 fn futex(
     word: &crate::process::FutexWord,
     op: libc::c_int,
@@ -266,22 +281,22 @@ fn futex(
 /// # Errors
 ///
 /// [`ErrorKind::WouldBlock`] if it already differs.
-#[cfg(bsd_futex)]
-pub(crate) fn futex_wait(word: &crate::process::FutexWord, expected: u32) -> Result<(), Error> {
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+pub(crate) fn futex_wait(word: &crate::process::FutexWord, expected: u32) -> Result<u32, Error> {
     let mut slept = false;
     loop {
         match futex(word, libc::FUTEX_WAIT, expected.cast_signed()) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(0),
             // A signal ended the sleep: sleep on unless the word changed.
             Err(error) if error.os_code() == libc::EINTR => slept = true,
-            Err(error) if slept && error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if slept && error.kind() == ErrorKind::WouldBlock => return Ok(0),
             Err(error) => return Err(error),
         }
     }
 }
 
 /// Wakes up to `max_waiters` waiters on `word` and returns how many.
-#[cfg(bsd_futex)]
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
 pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> Result<u32, Error> {
     let most = i32::try_from(max_waiters).unwrap_or(i32::MAX);
     let woken = futex(word, libc::FUTEX_WAKE, most)?;

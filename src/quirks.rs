@@ -117,7 +117,7 @@ bitflags! {
         /// promises memory: by default it maps every page before it
         /// completes, so a shortage fails the commit. Linux does so with
         /// `MADV_POPULATE_WRITE`, Windows by charging the memory
-        /// (`MEM_COMMIT`); macOS, the BSDs and illumos have no call that
+        /// (`MEM_COMMIT`); macOS, the BSDs, illumos and Redox have no call that
         /// reports the failure, so there a commit is refused with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
         ///
@@ -236,7 +236,8 @@ bitflags! {
         /// No effect on ordinary handles or other systems.
         const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
 
-        /// Q15: a decommit on kqueue systems and illumos can lose its granules if replacing
+        /// Q15: a decommit on kqueue systems, illumos and Redox can lose its granules if
+        /// replacing
         /// the mapping fails. By default such a decommit is refused.
         ///
         /// With this flag a failed replacement reports an uncertain effect.
@@ -261,7 +262,9 @@ bitflags! {
 
         /// Allow selected peer-dependent operations on engine-local pool
         /// workers (P8). Running work cannot be interrupted and scope
-        /// teardown waits for it; queued work can still be canceled.
+        /// teardown waits for it; queued work can still be canceled. On
+        /// Linux that includes `Splice`, `Tee` and `FutexWait`: a futex
+        /// wait nobody wakes holds teardown for ever.
         const POOL_MAY_WAIT = 1 << 17;
 
         /// Allow [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)

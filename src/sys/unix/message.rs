@@ -587,7 +587,8 @@ const TTL_KIND: libc::c_int = core::cfg_select! {
     _ => libc::IP_RECVTTL,
 };
 /// The IPv4 TOS record, where the system reports one: Linux `IP_TOS`,
-/// FreeBSD, macOS and illumos `IP_RECVTOS` (12 there, not in libc). NetBSD and OpenBSD have none.
+/// FreeBSD, macOS and illumos `IP_RECVTOS` (12 there, not in libc). NetBSD
+/// and OpenBSD have none.
 const TOS_KIND: Option<libc::c_int> = core::cfg_select! {
     target_os = "linux" => Some(libc::IP_TOS),
     any(target_os = "freebsd", target_os = "macos") => Some(libc::IP_RECVTOS),

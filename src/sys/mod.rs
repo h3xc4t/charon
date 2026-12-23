@@ -418,6 +418,12 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// Whether `Inline` may try a lock on it or control it: an overlapped
+    /// handle to a file on a local disk or to a character device. Found at
+    /// registration, before any transfer through a synchronous handle could
+    /// hold up the probe.
+    #[cfg(windows)]
+    pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -955,10 +961,6 @@ pub(crate) enum Request<'a> {
     },
     SerialControl {
         target: Target<'a>,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "Windows communication ports are not routed yet")
-        )]
         control: crate::op::SerialControl,
     },
     I2cControl {
@@ -987,22 +989,22 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, event_ports, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,
@@ -1035,31 +1037,41 @@ pub(crate) enum Request<'a> {
         link: RawPath,
     },
     LinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         symlinks: Symlinks,
     },
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
             expect(dead_code, reason = "no range advice here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
             expect(dead_code, reason = "no range advice here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
             expect(dead_code, reason = "no range advice here")
         )]
         advice: crate::op::FileAdvice,
@@ -1067,17 +1079,17 @@ pub(crate) enum Request<'a> {
     SyncFileRange {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "netbsd")),
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
             expect(dead_code, reason = "no range writeback here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "netbsd")),
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
             expect(dead_code, reason = "no range writeback here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "netbsd")),
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
             expect(dead_code, reason = "no range writeback here")
         )]
         flags: crate::op::SyncRangeFlags,
@@ -1342,28 +1354,16 @@ pub(crate) enum Request<'a> {
     },
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
-        #[cfg_attr(
-            not(any(target_os = "linux", bsd_futex)),
-            expect(dead_code, reason = "no driver here waits on a futex")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(any(target_os = "linux", bsd_futex)),
-            expect(dead_code, reason = "no driver here waits on a futex")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
-        #[cfg_attr(
-            not(any(target_os = "linux", bsd_futex)),
-            expect(dead_code, reason = "no driver here wakes a futex")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(any(target_os = "linux", bsd_futex)),
-            expect(dead_code, reason = "no driver here wakes a futex")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         max_waiters: u32,
     },
 }

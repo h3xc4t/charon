@@ -20,7 +20,8 @@
 //! sockets and terminals are declined: a worker blocked on one forever
 //! would keep the engine's scope from ever ending. The exceptions are
 //! socket calls that never wait (Unix only): creating a socket and
-//! shutting one down. Path operations that create, remove or rename an
+//! shutting one down. Behind `Quirks::POOL_MAY_WAIT` an engine's own
+//! workers also take work that waits for a peer. Path operations that create, remove or rename an
 //! entry (Unix only) touch no file's contents and end in bounded time.
 //!
 //! Cancellation withdraws a job no worker has started. A job already
@@ -53,11 +54,11 @@ use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(any(unix, windows))]
 use crate::op::{Disposition, FileAccess, UnlinkKind};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
 use crate::sys::RawMetadata;
 #[cfg(any(unix, windows))]
 use crate::sys::RawPath;
@@ -106,26 +107,23 @@ impl Route {
 }
 
 /// Kinds whose only pool route is behind the waiting opt-in.
-pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
+pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
     use SyscallOpKind as K;
-    matches!(
-        kind,
-        K::Timeout
-            | K::LockFile
-            | K::Recv
-            | K::Send
-            | K::SendMsg
-            | K::RecvMsg
-            | K::SendHandles
-            | K::RecvHandles
-            | K::Accept
-            | K::Connect
-    )
-}
-
-/// [`waiting_kind`]s, and the ones only this system's pool runs so.
-pub(crate) const fn waits_here(kind: SyscallOpKind) -> bool {
-    waiting_kind(kind) || (cfg!(bsd_futex) && matches!(kind, SyscallOpKind::FutexWait))
+    (matches!(os, Os::Linux) && matches!(kind, K::Splice | K::Tee))
+        || (matches!(os, Os::Linux | Os::Bsd | Os::Redox) && matches!(kind, K::FutexWait))
+        || matches!(
+            kind,
+            K::Timeout
+                | K::LockFile
+                | K::Recv
+                | K::Send
+                | K::SendMsg
+                | K::RecvMsg
+                | K::SendHandles
+                | K::RecvHandles
+                | K::Accept
+                | K::Connect
+        )
 }
 
 /// The address of a connect must outlive the submission's borrow.
@@ -302,14 +300,14 @@ enum Work {
         descriptor: HeldDescriptor,
         len: u64,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", windows))]
     FileAdvise {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         advice: crate::op::FileAdvice,
     },
-    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
     SyncFileRange {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -407,7 +405,7 @@ enum Work {
         commit: crate::vm::Commit,
     },
     /// Returns committed pages while keeping the virtual range reserved.
-    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
     VmDecommit {
         range: sys::RawRange,
     },
@@ -429,8 +427,8 @@ enum Work {
     MemUnmap {
         range: sys::RawRange,
     },
-    /// `socket(2)` returns at once.
-    #[cfg(unix)]
+    /// `socket(2)` and `WSASocketW` return at once.
+    #[cfg(any(unix, windows))]
     Socket {
         domain: SocketDomain,
         kind: SocketType,
@@ -438,17 +436,6 @@ enum Work {
     Pipe {
         setup: crate::process::PipeSetup,
         out: sys::RawPipeOut,
-    },
-    /// Sleeps until a wake, behind `Quirks::POOL_MAY_WAIT`.
-    #[cfg(bsd_futex)]
-    FutexWait {
-        word: crate::process::FutexWord,
-        expected: u32,
-    },
-    #[cfg(bsd_futex)]
-    FutexWake {
-        word: crate::process::FutexWord,
-        max_waiters: u32,
     },
     /// The command belongs to the engine's slot. Starting a program reads
     /// its file, as opening one does, and never waits for the child to end.
@@ -470,10 +457,34 @@ enum Work {
         control: crate::op::I2cControl,
     },
     /// `shutdown(2)` returns at once; lingering applies to `close`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Shutdown {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
+    },
+    #[cfg(windows)]
+    LinkAt {
+        old_dir: HeldDescriptor,
+        old_path: RawPath,
+        new_dir: HeldDescriptor,
+        new_path: RawPath,
+        symlinks: Symlinks,
+    },
+    /// `splice(2)` or `tee(2)`, which wait for either pipe's peer, behind
+    /// `Quirks::POOL_MAY_WAIT`.
+    #[cfg(target_os = "linux")]
+    PipeMove(sys::os::PipeMove),
+    /// Sleeps until a waker comes, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(futex)]
+    FutexWait {
+        word: crate::process::FutexWord,
+        expected: u32,
+    },
+    /// Never waits.
+    #[cfg(futex)]
+    FutexWake {
+        word: crate::process::FutexWord,
+        max_waiters: u32,
     },
     /// The path belongs to the engine's slot, like a buffer. Opening is
     /// non-blocking, so it never waits for a FIFO's other end.
@@ -500,7 +511,7 @@ enum Work {
         descriptor: sys::RawDescriptor,
     },
     /// The buffer belongs to the engine's slot, like a read buffer.
-    #[cfg(any(target_os = "linux", kqueue, event_ports))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
     Statx {
         dir: Option<HeldDescriptor>,
         path: RawPath,
@@ -601,7 +612,9 @@ impl Work {
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
-            #[cfg(bsd_futex)]
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) => true,
+            #[cfg(futex)]
             Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
@@ -629,7 +642,7 @@ impl Work {
         if let Self::VmCommit { range, commit } = *self {
             return commit_granules(range, commit);
         }
-        #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+        #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
@@ -672,16 +685,20 @@ impl Work {
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
             }
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(ref pipes) => pipes.wait(),
+            #[cfg(futex)]
+            Self::FutexWait { ref word, expected } => sys::os::futex_wait(word, expected),
+            #[cfg(futex)]
+            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
-            #[cfg(bsd_futex)]
-            Self::FutexWait { ref word, expected } => {
-                sys::os::futex_wait(word, expected).map(|()| 0)
-            }
-            #[cfg(bsd_futex)]
-            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
+            #[cfg(windows)]
+            Self::Socket { domain, kind } => sys::os::new_socket(domain, kind)
+                .ok_or(Error::new(ErrorKind::Unsupported))?
+                .and_then(sys::os::release),
             Self::Pipe { setup, out } => {
                 let pair = sys::os::create_pipe(setup)?;
                 // SAFETY: `out` belongs exclusively to this in-flight `Pipe` job.
@@ -712,7 +729,7 @@ impl Work {
                 // It relinquishes ownership when the platform releases it.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
             Self::Statx { ref dir, path, symlinks, out } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
@@ -806,7 +823,7 @@ impl Work {
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
-            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
@@ -855,6 +872,15 @@ impl Work {
                 )
                 .map(|()| 0)
             }
+            #[cfg(windows)]
+            Self::LinkAt { ref old_dir, old_path, ref new_dir, new_path, symlinks } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let old_path = unsafe { old_path.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let new_path = unsafe { new_path.as_c_str() };
+                let (old_dir, new_dir) = (old_dir.borrow(), new_dir.borrow());
+                sys::os::link_at(old_dir, old_path, new_dir, new_path, symlinks).map(|()| 0)
+            }
             #[cfg(xattr_read)]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
@@ -862,8 +888,14 @@ impl Work {
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `buf` exclusively until this job reports its result.
+                #[cfg(unix)]
                 let n = unsafe { sys::os::getxattr(path, name, buf)? };
-                Ok(u32::try_from(n).unwrap_or(u32::MAX))
+                #[cfg(unix)]
+                let n = u32::try_from(n).unwrap_or(u32::MAX);
+                // SAFETY: as above; the engine admitted memory the CPU may store to.
+                #[cfg(windows)]
+                let n = unsafe { sys::os::files::getxattr(path, name, buf)? };
+                Ok(n)
             }
             #[cfg(xattr)]
             Self::SetXattr { path, name, value, flags } => {
@@ -872,7 +904,17 @@ impl Work {
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `value` exclusively until this job reports its result.
-                unsafe { sys::os::setxattr(path, name, value, flags)? };
+                #[cfg(unix)]
+                unsafe {
+                    sys::os::setxattr(path, name, value, flags)?;
+                };
+                #[cfg(windows)]
+                debug_assert!(matches!(flags, crate::op::XattrFlags::ReplaceOrCreate));
+                // SAFETY: as above; the engine admitted memory the CPU may load.
+                #[cfg(windows)]
+                unsafe {
+                    sys::os::files::setxattr(path, name, value)?;
+                };
                 Ok(0)
             }
             #[cfg(any(target_os = "linux", kqueue, windows))]
@@ -897,9 +939,14 @@ impl Work {
             | Self::WritevDirect { .. }
             | Self::FsSync { .. }
             | Self::Truncate { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
             #[cfg(xattr_read)]
             Self::FGetXattr { .. } => self.run_on_descriptor(local),
@@ -914,7 +961,7 @@ impl Work {
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
             Self::Bind { .. } => self.run_on_descriptor(local),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::I2cControl { .. } => self.run_on_descriptor(local),
@@ -934,8 +981,6 @@ impl Work {
             Self::Lock { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => return Err(invalid()),
-            #[cfg(bsd_futex)]
-            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
             Self::Read { ref descriptor, buf, offset, .. } => {
                 (descriptor, Request::Read { target: target(descriptor), buf, offset })
             }
@@ -968,12 +1013,17 @@ impl Work {
             Self::Truncate { ref descriptor, len } => {
                 (descriptor, Request::Truncate { target: target(descriptor), len })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::FileAdvise { ref descriptor, offset, len, advice } => (
                 descriptor,
                 Request::FileAdvise { target: target(descriptor), offset, len, advice },
             ),
-            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
             Self::SyncFileRange { ref descriptor, offset, len, flags } => (
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
@@ -999,7 +1049,7 @@ impl Work {
                 descriptor,
                 Request::Bind { target: target(descriptor), address: address.borrow() },
             ),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
             }
@@ -1023,15 +1073,17 @@ impl Work {
             }
             #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::Spawn { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::Socket { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::LinkAt { .. } => return Err(invalid()),
             #[cfg(unix)]
-            Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
-                return Err(invalid());
-            }
+            Self::SymlinkAt { .. } => return Err(invalid()),
             #[cfg(xattr_read)]
             Self::GetXattr { .. } => return Err(invalid()),
             #[cfg(xattr)]
             Self::SetXattr { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
             Self::Statx { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::MemAdvise { .. } => return Err(invalid()),
@@ -1058,10 +1110,14 @@ impl Work {
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) => return Err(invalid()),
+            #[cfg(futex)]
+            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
@@ -1163,7 +1219,7 @@ fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u
 }
 
 /// Decommits granules, saying whether a failure left them as they were.
-#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
 fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`.
     match unsafe { sys::os::decommit(range) } {
@@ -1190,6 +1246,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Spawn { command } => Ok(Work::Spawn { command }),
         #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
         Request::Spawn { .. } => return None,
+        #[cfg(futex)]
+        Request::FutexWake { word, max_waiters } => {
+            Ok(Work::FutexWake { word: word.clone(), max_waiters })
+        }
+        #[cfg(not(futex))]
+        Request::FutexWake { .. } => return None,
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -1242,11 +1304,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
-        #[cfg(any(target_os = "linux", kqueue, event_ports))]
+        #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
         Request::Statx { dir, path, symlinks, out } => {
             persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
         }
-        #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
+        #[cfg(not(any(target_os = "linux", kqueue, target_os = "redox", event_ports)))]
         Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {
@@ -1338,7 +1400,6 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SignalWait { .. }
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
-        | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
@@ -1377,6 +1438,14 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(Ok(Work::Spawn { command }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
+    } else if let Request::Socket { domain, kind, setup: None } = *request {
+        sys::os::creatable(domain, kind).map(|_| Ok(Work::Socket { domain, kind }))
+    } else if let Request::Shutdown { target, how } = *request {
+        // The same sockets as the completion port.
+        if target.registered.is_none() || sys::os::stream_domain(target.descriptor).is_none() {
+            return None;
+        }
+        Some(target.persist().map(|descriptor| Work::Shutdown { descriptor, how }))
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
         *request
     {
@@ -1399,6 +1468,22 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(from_dir.persist().and_then(|from_dir| {
             to_dir.persist().map(|to_dir| Work::RenameAt { from_dir, from, to_dir, to })
         }))
+    } else if let Request::LinkAt {
+        old_dir: Some(old_dir),
+        old_path,
+        new_dir: Some(new_dir),
+        new_path,
+        symlinks,
+    } = *request
+    {
+        Some(old_dir.persist().and_then(|old_dir| {
+            let new_dir = new_dir.persist()?;
+            Ok(Work::LinkAt { old_dir, old_path, new_dir, new_path, symlinks })
+        }))
+    } else if let Request::GetXattr { path, name, buf } = *request {
+        Some(Ok(Work::GetXattr { path, name, buf }))
+    } else if let Request::SetXattr { path, name, value, flags } = *request {
+        Some(Ok(Work::SetXattr { path, name, value, flags }))
     } else {
         None
     }
@@ -1672,7 +1757,7 @@ impl Pool {
     /// Whether the pool can release pages while keeping the reservation.
     const fn decommits(&self) -> bool {
         cfg!(any(target_os = "linux", windows))
-            || (cfg!(any(kqueue, event_ports))
+            || (cfg!(any(kqueue, target_os = "redox", event_ports))
                 && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
     }
 
@@ -1690,7 +1775,7 @@ impl Pool {
         match change {
             #[cfg(any(unix, windows))]
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
-            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
             Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
@@ -1698,7 +1783,13 @@ impl Pool {
             Change::Unmap => self.maps().then_some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
-            #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
+            #[cfg(not(any(
+                target_os = "linux",
+                kqueue,
+                target_os = "redox",
+                event_ports,
+                windows
+            )))]
             Change::Decommit => None,
             #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
             Change::Unmap => None,
@@ -1729,7 +1820,8 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
-            || (cfg!(bsd_futex) && matches!(kind, K::FutexWait))
+            || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee))
+            || (cfg!(futex) && matches!(kind, K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1760,10 +1852,6 @@ impl Pool {
                 .ok_or(Error::new(ErrorKind::InvalidInput))?;
             return Ok(Some(Work::Sleep(deadline)));
         }
-        #[cfg(bsd_futex)]
-        if let Request::FutexWait { word, expected } = *request {
-            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
-        }
         #[cfg(unix)]
         if let Request::LockFile { target, mode, range, wait: crate::op::LockWait::Wait } = *request
         {
@@ -1772,6 +1860,14 @@ impl Pool {
             }
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
+        }
+        #[cfg(futex)]
+        if let Request::FutexWait { word, expected } = *request {
+            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pipes) = sys::os::PipeMove::of(request, Target::persist)? {
+            return Ok(Some(Work::PipeMove(pipes)));
         }
         #[cfg(any(target_os = "linux", kqueue))]
         if !matches!(request.kind(), SyscallOpKind::LockFile) {
@@ -2153,9 +2249,9 @@ impl Driver for Pool {
             ) || cfg!(xattr_read))
             && (!matches!(kind, SyscallOpKind::SetXattr | SyscallOpKind::FSetXattr)
                 || cfg!(xattr))
-            && (kind != SyscallOpKind::FutexWake || cfg!(any(target_os = "linux", bsd_futex)))
+            && (kind != SyscallOpKind::FutexWake || cfg!(futex))
             && (kind != SyscallOpKind::FileAdvise
-                || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))))
+                || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", windows))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
@@ -2173,11 +2269,7 @@ impl Driver for Pool {
         reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        #[cfg(bsd_futex)]
-        if let Request::FutexWake { word, max_waiters } = *request {
-            return self.enqueue(cookie, Work::FutexWake { word: word.clone(), max_waiters });
-        }
-        if waits_here(request.kind()) {
+        if waiting_kind(request.kind(), Os::CURRENT) {
             return self.offer(cookie, self.waiting_work(request).transpose());
         }
         let (target, offset) = match *request {
@@ -2187,10 +2279,7 @@ impl Driver for Pool {
                 (target, offset)
             }
             #[cfg(target_os = "redox")]
-            Request::Readv { .. }
-            | Request::Writev { .. }
-            | Request::ReadvDirect { .. }
-            | Request::WritevDirect { .. } => return Start::Declined,
+            Request::ReadvDirect { .. } | Request::WritevDirect { .. } => return Start::Declined,
             #[cfg(target_os = "solaris")]
             Request::Readv { offset: Some(_), .. }
             | Request::Writev { offset: Some(_), .. }
@@ -2201,19 +2290,28 @@ impl Driver for Pool {
             #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
             Request::ReadvDirect { target, offset, .. }
             | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
-            #[cfg(not(target_os = "redox"))]
             Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
                 (target, offset)
             }
             // No position involved.
             Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Request::FileAdvise { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
             Request::SyncFileRange { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "netbsd", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
             #[cfg(xattr_read)]
             Request::FGetXattr { target, .. } => (target, Some(0)),
@@ -2245,7 +2343,7 @@ impl Driver for Pool {
                 windows
             )))]
             Request::Fallocate { .. } => return Start::Declined,
-            // A pipe end can wait forever for its peer.
+            // Only Linux has them, as waiting work (`waiting_kind`).
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
@@ -2352,7 +2450,8 @@ impl Driver for Pool {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::Pipe { .. }
-            | Request::Spawn { .. } => return self.offer(cookie, bounded_work(request)),
+            | Request::Spawn { .. }
+            | Request::FutexWake { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
@@ -2366,7 +2465,6 @@ impl Driver for Pool {
             | Request::SignalWait { .. }
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
-            | Request::FutexWake { .. }
             | Request::PipeConnect { .. }
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
@@ -2399,7 +2497,13 @@ impl Driver for Pool {
                             | SyscallOpKind::Write
                             | SyscallOpKind::Readv
                             | SyscallOpKind::Writev
-                    ) =>
+                    )
+                    // A later segment could wait after the first got bytes.
+                    && !(cfg!(target_os = "redox")
+                        && matches!(
+                            request.kind(),
+                            SyscallOpKind::Readv | SyscallOpKind::Writev
+                        )) =>
             {
                 #[cfg(windows)]
                 if target.registered.is_some_and(|file| file.attachment != sys::Attachment::Plain) {
@@ -2446,17 +2550,31 @@ impl Driver for Pool {
             }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+            #[cfg(windows)]
+            Request::FileAdvise { .. } if !sys::os::files::reads_ahead(target.descriptor) => {
+                return Start::Declined;
+            }
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            ))]
             Request::FileAdvise { offset, len, advice, .. } => {
                 Work::FileAdvise { descriptor, offset, len, advice }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
             Request::SyncFileRange { offset, len, flags, .. } => {
                 Work::SyncFileRange { descriptor, offset, len, flags }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "netbsd", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
             #[cfg(xattr_read)]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },

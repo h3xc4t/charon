@@ -3095,12 +3095,14 @@ fn a_taken_or_foreign_address_fails_the_bind() {
     });
 }
 
-/// Only `Inline` binds and listens, and only on an IP or Unix-domain
-/// socket (the pool binds Unix-domain paths only): anything else is
-/// rejected, the operation intact.
+/// Only `Inline` and io_uring bind and listen, and only on an IP or
+/// Unix-domain socket (the pool binds Unix-domain paths only): anything
+/// else is rejected, the operation intact.
 #[test]
 fn bind_and_listen_have_no_other_route() {
     each(&ALL, |engine| {
+        #[cfg(target_os = "linux")]
+        engine.decline_on_uring(SyscallOpKind::Bind);
         let fd = rustix::net::socket(
             rustix::net::AddressFamily::INET,
             rustix::net::SocketType::STREAM,
@@ -5034,6 +5036,21 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
                 core::assert_matches!(
                     done.done,
                     Done::FGetXattr { ref buf, .. } if buf.as_slice() == b"obol"
+                );
+
+                // No room asks for the length alone.
+                let _ticket = engine
+                    .submit(SyscallOp::FGetXattr {
+                        target: file.as_fd().into(),
+                        name: kpath(attr_name),
+                        buf: IoBuf::try_heap(0).expect("heap"),
+                    })
+                    .expect("submit FGetXattr");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                core::assert_matches!(
+                    done.done,
+                    Done::FGetXattr { ref buf, .. } if buf.as_slice().is_empty()
                 );
             }
         }

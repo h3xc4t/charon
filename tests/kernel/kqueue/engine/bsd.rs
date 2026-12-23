@@ -12,7 +12,7 @@ fn bsd_pool_kinds_follow_the_system() {
             assert_eq!(engine.supports(kind), cfg!(xattr), "{kind:?}");
         }
         assert_eq!(engine.supports(K::SyncFileRange), cfg!(target_os = "netbsd"));
-        assert_eq!(engine.supports(K::FutexWake), cfg!(bsd_futex));
+        assert_eq!(engine.supports(K::FutexWake), cfg!(futex));
         assert!(!engine.supports(K::FutexWait));
 
         let file = scratch_file();
@@ -94,6 +94,10 @@ mod attributes {
                     assert_eq!(outcome, TerminalOutcome::Completed(5));
                     assert_eq!(bytes, b"ferry");
                 }
+                // No room asks for the length alone.
+                let (outcome, bytes) = read(engine, file_name, file, "user.charon", 0);
+                assert_eq!(outcome, TerminalOutcome::Completed(5));
+                assert_eq!(bytes, b"");
                 let (outcome, bytes) = read(engine, file_name, file, "user.charon", 4);
                 core::assert_matches!(
                     outcome,
@@ -178,7 +182,7 @@ fn a_range_is_written_back_and_waited_for() {
     });
 }
 
-#[cfg(bsd_futex)]
+#[cfg(futex)]
 mod futex {
     use super::*;
     use crate::process::FutexWord;

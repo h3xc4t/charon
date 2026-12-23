@@ -35,7 +35,8 @@ pub(crate) unsafe fn getxattr(path: &CStr, name: &CStr, buf: RawBuf) -> Result<u
 }
 
 /// Reads extended attribute `name` on open `fd` into `buf`: `ENODATA` if
-/// there is none, `ERANGE` if it is longer than the buffer.
+/// there is none, `ERANGE` if it is longer than the buffer. An empty `buf`
+/// asks for the length alone.
 ///
 /// # Safety
 ///
@@ -54,6 +55,10 @@ pub(super) unsafe fn fgetxattr(
     let value = rustix::fs::openat(fd, name, flags, Mode::empty())
         .map_err(|errno| if errno == Errno::NOENT { Errno::NODATA } else { errno })?;
     let len = crate::num::usize_from(buf.len);
+    if len == 0 {
+        let size = rustix::fs::fstat(&value)?.st_size;
+        return usize::try_from(size).map_err(|_| Errno::OVERFLOW.into());
+    }
     // One call, so a writer cannot come between the value and its length;
     // the byte to spare is what a longer value fills.
     let mut spare = 0_u8;
