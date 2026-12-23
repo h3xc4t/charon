@@ -102,6 +102,9 @@ silicon, which Miri cannot run. ML-KEM 0.3.8 mandates AArch64 NEON; its
 isolated round-trip test is ignored under AArch64 Miri and runs natively
 and under x86_64 Miri.
 
+With `rdma` run strict Clippy, docs and MSRV on Linux, and the ignored
+`net::rdma` tests over `rdma_rxe` (see `tests/kernel/linux/rdma.rs`).
+
 With `quic` run strict Clippy, both library profiles, docs and MSRV
 on Linux, FreeBSD, macOS and Windows. AWS-LC needs a native C toolchain
 (`clang-cl` on Windows ARM64). Check signatures, Retry and packet vectors.

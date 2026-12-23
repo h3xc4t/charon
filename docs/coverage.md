@@ -684,6 +684,9 @@ above:
 - **Linux packet rings:** `AF_XDP` is [`XdpSocket`](sockets.md#af_xdp-sockets-linux). AF_PACKET
   `PACKET_MMAP`/`TPACKET_V3` is [`PacketReceiveRing` and
   `PacketTransmitRing`](sockets.md#packet-rings-linux), outside the engine.
+- **Linux RDMA:** reliable two-sided messages are
+  [`RdmaConnection`](sockets.md#rdma-connections-linux), outside the engine, with the
+  `rdma` feature. One-sided access and datagrams are absent.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.

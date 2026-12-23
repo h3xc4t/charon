@@ -93,6 +93,25 @@ needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
   most 4096 bytes to send and 3840 to receive. Longer frames are dropped, since
   charon does not use multi-buffer frames.
 
+#### RDMA connections (Linux)
+
+With the `rdma` feature, `RdmaEndpoint` and `RdmaConnection` exchange messages over a
+reliable connection of `libibverbs`. The library is loaded at run time, and without it
+`open` returns `Unsupported`. It needs 64-bit Linux.
+
+- **Connect:** `open` the device on both ends, exchange each `RdmaAddress` by other
+  means, then `connect`. Nothing here proves who the peer is or encrypts a message.
+- **Only messages.** The peer gets no right to read or write memory by itself. Its
+  messages land in the ones this end offers.
+- **Receive:** `arm`, call `next_received` until it returns `None`, then wait until the
+  descriptor is readable. Dropping a message offers its memory again.
+- **Send:** `next_message`, write in place, `send`. When no message is free, retry on a
+  timer.
+- **The first error ends the connection**, and every later call returns it. Only a send
+  finds out that the peer is gone: `TimedOut` if it does not answer, `Busy` if it offers
+  no message for too long.
+- The memory is pinned and counts against `RLIMIT_MEMLOCK`.
+
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
 listens on an unregistered one, since a registered socket keeps its
