@@ -2242,7 +2242,7 @@ impl Driver for Pool {
             && (kind != SyscallOpKind::CopyFileRange
                 || cfg!(any(target_os = "linux", target_os = "freebsd")))
             && (kind != SyscallOpKind::SyncFileRange
-                || cfg!(any(target_os = "linux", target_os = "netbsd")))
+                || cfg!(any(target_os = "linux", target_os = "netbsd", windows)))
             && (!matches!(
                 kind,
                 SyscallOpKind::GetXattr | SyscallOpKind::FGetXattr
