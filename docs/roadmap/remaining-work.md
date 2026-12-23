@@ -57,8 +57,7 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
 - [ ] Start a child in a cgroup with `CLONE_INTO_CGROUP`.
 - [ ] Start a child in a Windows job object.
-- [ ] Run the final `spawn` test target on illumos. An earlier version passed there. Then
-  run it on Solaris.
+- [ ] Run the `spawn` test target on Solaris.
 
 ## Devices and Redox
 
