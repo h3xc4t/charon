@@ -600,13 +600,14 @@ command names a directory.
 | System | Route | Handle |
 |---|---|---|
 | Linux 5.9 and later | `clone(2)` with `CLONE_VM`, `CLONE_VFORK` and `CLONE_PIDFD` | pidfd, made with the child |
+| Linux, with a control group | `clone3(2)` with `CLONE_INTO_CGROUP` and `CLONE_PIDFD` | as above |
 | FreeBSD | `pdfork(2)` | process descriptor, made with the child |
 | NetBSD, OpenBSD, DragonFly, illumos, Solaris | `fork(2)` | PID |
 | macOS | `posix_spawn(2)` with `POSIX_SPAWN_CLOEXEC_DEFAULT` | PID |
 | Windows | `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | process handle |
 | Redox | none: `Unsupported` | – |
 
-The Linux child shares this process's memory until it runs the program,
+Without a control group, the Linux child shares this process's memory until it runs the program,
 as in the C libraries' `posix_spawn`, so nothing is copied or
 write-protected however much memory the engines hold. It has its own
 stack, and the worker is suspended with every signal blocked. `posix_spawn`

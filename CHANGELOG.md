@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `ChildCommand::cgroup` starts a child in a Linux control group and
+  `ChildCommand::job` in a Windows job object.
 - Windows 11 and Windows Server 2022: IOCP runs `PollReady` on registered
   sockets.
 - `Reservation<KernelOnly>::with_read_only_files` maps files opened for reading,
