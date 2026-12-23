@@ -16,14 +16,23 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     windows
 ))]
 mod bluetooth;
+#[cfg(all(unix, not(target_os = "linux")))]
+mod bpf;
 #[cfg(target_os = "linux")]
 mod can;
 mod crypto;
 mod endpoint;
+mod ethernet;
 mod inet;
 mod local;
+#[cfg(target_os = "macos")]
+mod ndrv;
 #[cfg(target_os = "linux")]
 mod netlink;
+#[cfg(target_os = "freebsd")]
+mod netmap;
+#[cfg(target_os = "linux")]
+mod packet;
 #[cfg(target_os = "linux")]
 mod radio;
 mod records;
@@ -32,16 +41,25 @@ mod sctp;
 #[cfg(target_os = "linux")]
 mod tipc;
 
+#[cfg(all(unix, not(target_os = "linux")))]
+pub use bpf::Bpf;
 #[cfg(target_os = "linux")]
 pub use can::CanLink;
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
+pub use ethernet::{EthernetFrame, EthernetLink};
 pub use inet::RawIp;
 #[cfg(unix)]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
+#[cfg(target_os = "macos")]
+pub use ndrv::Ndrv;
 #[cfg(target_os = "linux")]
 pub use netlink::Netlink;
+#[cfg(target_os = "freebsd")]
+pub use netmap::Netmap;
+#[cfg(target_os = "linux")]
+pub use packet::PacketSocket;
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
 #[cfg(target_os = "linux")]
 pub use radio::RadioLink;

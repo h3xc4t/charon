@@ -99,7 +99,7 @@ mod iommu;
 #[cfg(target_os = "linux")]
 pub use iommu::{IoAddressSpace, IovaAccess, IovaAddress, IovaCpuMemory, IovaFile, IovaMemory};
 #[cfg(target_os = "freebsd")]
-mod netmap;
+pub(crate) mod netmap;
 #[cfg(target_os = "freebsd")]
 pub use netmap::{NetmapBuffer, NetmapCpuBuffer, NetmapPool};
 #[cfg(windows)]

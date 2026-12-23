@@ -299,6 +299,12 @@ widened ID keeps its low bits. It is the sender's ID whenever that lies in
 the 1024 IDs from the oldest one the window tracks. The negative control
 starts at the highest ID instead.
 
+`accepted_frames_belong_to_the_link` covers `quic::ethernet` for every link and
+every frame of up to 66 bytes, with the VLAN tag in the frame or taken off by the
+kernel. An accepted frame has the link's addresses, VLAN and protocol, its packet
+is the range its length names, and bytes follow it only where padding explains
+them. The negative control assumes that no frame has padding.
+
 `accepted_messages_are_canonical` covers `quic::netlink` on Linux with packets
 of up to 8 bytes: an accepted datagram is one message that re-encodes to the
 same bytes, with nothing after its zero padding. The negative control assumes

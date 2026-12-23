@@ -413,7 +413,14 @@ mod net_ops;
 
 #[cfg(all(
     feature = "quic",
-    any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        darwin_msg_nosignal,
+        windows
+    )
 ))]
 #[path = "quic.rs"]
 pub(super) mod quic;

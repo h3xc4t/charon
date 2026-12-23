@@ -351,10 +351,9 @@ pub fn recv_unix(
     buffer: &mut [u8],
     quirks: crate::quirks::Quirks,
 ) -> Result<(usize, Option<crate::net::UnixAddress>), Error> {
-    use crate::net::UnixAddress;
+    use crate::net::SocketName;
     use crate::quirks::Quirks;
-    use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SocketAddrUnix};
-    use std::os::unix::ffi::OsStrExt as _;
+    use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags};
 
     if cfg!(target_os = "macos") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC) {
         return Err(Error::new(ErrorKind::Unsupported));
@@ -378,16 +377,10 @@ pub fn recv_unix(
     if unexpected || result.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) {
         return Err(invalid());
     }
-    let Some(address) = result.address else { return Ok((result.bytes, None)) };
-    let unix = SocketAddrUnix::try_from(address)?;
-    #[cfg(target_os = "linux")]
-    if let Some(name) = unix.abstract_name() {
-        return Ok((result.bytes, Some(UnixAddress::abstract_name(name)?)));
-    }
-    let source = unix
-        .path_bytes()
-        .filter(|name| !name.is_empty())
-        .map(|bytes| UnixAddress::path(std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))))
-        .transpose()?;
+    let source = match result.address.as_ref().map(crate::sys::unix::source_name).transpose()? {
+        None | Some(SocketName::Unnamed) => None,
+        Some(SocketName::Unix(source)) => Some(source),
+        Some(_) => return Err(invalid()),
+    };
     Ok((result.bytes, source))
 }

@@ -298,7 +298,7 @@ strip = "none"
 # GetSystemInfo), the console control handler (SignalWait),
 # GetAddrInfoExW (ResolveDns), and buffered DeviceIoControl with a check
 # of the handle's completion notification flags. No default features.
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "netbsd", target_os = "openbsd", windows))'.dependencies]
 # QUIC state machine without I/O; no default features, so no ring, no
 # rustls-ring glue and no runtime (`quic`, AGENTS.md §12).
 quinn-proto = { version = "0.11.19", default-features = false, optional = true }

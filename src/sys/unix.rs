@@ -4596,6 +4596,19 @@ const _: () = {
     assert!(offset_of!(PeerNetlink, groups) == offset_of!(libc::sockaddr_nl, nl_groups));
 };
 
+/// The source of a received message. rustix's own conversion panics on the
+/// padded paths that OpenBSD reports.
+#[cfg(feature = "quic")]
+pub(crate) fn source_name(
+    address: &rustix::net::SocketAddrAny,
+) -> Result<crate::net::SocketName, Error> {
+    let len = crate::num::usize_from(address.addr_len());
+    // SAFETY: rustix keeps `addr_len` initialized bytes at this pointer for as
+    // long as the borrowed address lives.
+    let bytes = unsafe { core::slice::from_raw_parts(address.as_ptr().cast::<u8>(), len) };
+    decode_name(bytes)
+}
+
 fn decode_name_with_can_protocol(
     bytes: &[u8],
     can_protocol: Option<u32>,

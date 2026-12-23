@@ -174,6 +174,11 @@ mod netlink {
 mod route_socket {
     use super::*;
 
+    // The same on every system. libc does not name them on illumos.
+    const ADD: i32 = 1;
+    const GET: i32 = 4;
+    const IFINFO: u8 = 14;
+
     fn encode_rt_msg(pid: i32, seq: i32, errno: i32, kind: i32) -> Vec<u8> {
         let len = RouteMessageHeader::MIN_LEN;
         let mut msg = vec![0_u8; len];
@@ -209,16 +214,16 @@ mod route_socket {
             ifinfo_len[0],
             ifinfo_len[1],
             RouteHeader::VERSION,
-            u8::try_from(libc::RTM_IFINFO).expect("fits"),
+            IFINFO,
             0,
             0,
             0,
             0,
         ]);
         // Unmatched rt_msghdr notification (different pid/seq).
-        wire.extend_from_slice(&encode_rt_msg(999, 1, 0, libc::RTM_ADD));
+        wire.extend_from_slice(&encode_rt_msg(999, 1, 0, ADD));
         // Matching solicited RTM_GET reply.
-        wire.extend_from_slice(&encode_rt_msg(123, 7, 0, libc::RTM_GET));
+        wire.extend_from_slice(&encode_rt_msg(123, 7, 0, GET));
 
         let mut tracker = RouteReplyTracker::new(123, 7, 8);
         let mut recs = RouteRecords::new(&wire);
@@ -260,12 +265,12 @@ mod route_socket {
         );
 
         let short_rtmsg =
-            [8, 0, RouteHeader::VERSION, u8::try_from(libc::RTM_GET).expect("fits"), 0, 0, 0, 0];
+            [8, 0, RouteHeader::VERSION, u8::try_from(GET).expect("fits"), 0, 0, 0, 0];
         let mut recs = RouteRecords::new(&short_rtmsg);
         let rec = recs.next().expect("rec").expect("prefix ok");
         core::assert_matches!(rec.route_message(), Err(RouteFrameError::TruncatedMessage { .. }));
 
-        let err_msg = encode_rt_msg(123, 7, libc::ESRCH, libc::RTM_GET);
+        let err_msg = encode_rt_msg(123, 7, libc::ESRCH, GET);
         let mut tracker = RouteReplyTracker::new(123, 7, 1);
         let mut recs = RouteRecords::new(&err_msg);
         let rec = recs.next().expect("rec").expect("ok");

@@ -683,25 +683,9 @@ fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
 
 #[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
 const fn is_rt_msg_kind(kind: u8) -> bool {
-    const fn to_u8(val: i32) -> u8 {
-        assert!(val >= 0 && val <= 255);
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "asserted")]
-        #[allow(clippy::as_conversions, reason = "const validation of libc RTM_* tag")]
-        {
-            val as u8
-        }
-    }
-    matches!(
-        kind,
-        k if k == to_u8(libc::RTM_ADD)
-            || k == to_u8(libc::RTM_DELETE)
-            || k == to_u8(libc::RTM_CHANGE)
-            || k == to_u8(libc::RTM_GET)
-            || k == to_u8(libc::RTM_LOSING)
-            || k == to_u8(libc::RTM_REDIRECT)
-            || k == to_u8(libc::RTM_MISS)
-            || k == to_u8(libc::RTM_LOCK)
-    )
+    // `RTM_ADD` to `RTM_MISS`, and `RTM_LOCK`, which OpenBSD removed. Every
+    // system numbers them alike, but libc does not name them on illumos.
+    matches!(kind, 1..=7) || (kind == 8 && !cfg!(target_os = "openbsd"))
 }
 
 /// Errors encountered while framing or validating raw `AF_ROUTE` records.

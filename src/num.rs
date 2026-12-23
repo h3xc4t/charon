@@ -242,7 +242,7 @@ pub(crate) const fn route_address_family() -> rustix::net::AddressFamily {
 }
 
 /// Returns `RTM_VERSION` as `u8`.
-#[cfg(any(kqueue, target_os = "illumos", target_os = "solaris"))]
+#[cfg(kqueue)]
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -251,6 +251,12 @@ pub(crate) const fn route_address_family() -> rustix::net::AddressFamily {
 pub(crate) const fn rtm_version() -> u8 {
     const _: () = assert!(libc::RTM_VERSION >= 0 && libc::RTM_VERSION <= 0xff);
     libc::RTM_VERSION as u8
+}
+
+/// `RTM_VERSION`, which libc lacks here.
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub(crate) const fn rtm_version() -> u8 {
+    3
 }
 
 /// Returns `AF_INET` and `AF_INET6` as `u32` for typed protocol selection.
