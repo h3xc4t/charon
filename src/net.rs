@@ -20,6 +20,8 @@ mod packet_can;
 mod packet_ring;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
+#[cfg(target_os = "linux")]
+mod xdp;
 pub use bluetooth::*;
 #[cfg(any(windows, target_os = "freebsd", test, kani))]
 pub(crate) mod hyperv;
@@ -42,6 +44,8 @@ pub use packet_ring::{
 };
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;
+#[cfg(target_os = "linux")]
+pub use xdp::{XdpConfig, XdpMode, XdpReceived, XdpSocket, XdpStatistics, XdpTransmit};
 
 use crate::buf::{IoBuf, KernelSource};
 use crate::error::Error;

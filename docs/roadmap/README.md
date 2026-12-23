@@ -15,8 +15,7 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 2 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 1 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
 
 ## Blocked work
 
@@ -45,9 +44,7 @@ opcodes and queue management internal. Land descriptor and buffer ownership
 before dependent graph, registered I/O and packet routes. Probe host and
 device capabilities before enabling a backend.
 
-Typed packet and CAN addresses are shipped. AF_XDP ring execution remains
-deferred to its [dedicated plan](af-xdp.md); verify remote memory permissions
-before one-sided RDMA.
+Verify remote memory permissions before one-sided RDMA.
 
 Collect [native evidence](../native-kernel-verification.md) with each
 implementation. Complete native sign-off before freezing the C ABI.

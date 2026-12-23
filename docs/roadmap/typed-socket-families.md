@@ -8,7 +8,7 @@ the rejection of Windows Unix datagrams.
 
 - [ ] Define sealed family, type and protocol combinations where a family
   restricts its types or protocols.
-- [ ] After Unix-domain coverage, stage platform families from the [socket catalogue](../sockets.md), one slice per group below. Each slice adds the family's typed address, its valid types and protocols, capability probes and intact refusal where the target lacks it. AF_XDP ring execution has its own [plan](af-xdp.md).
+- [ ] After Unix-domain coverage, stage platform families from the [socket catalogue](../sockets.md), one slice per group below. Each slice adds the family's typed address, its valid types and protocols, capability probes and intact refusal where the target lacks it.
   - [x] VM sockets (Linux and Apple `AF_VSOCK`): typed `VsockAddress` (CID and port), distinct from `HyperVAddress`; creation, `Inline` bind and listen, connect and accept, local/peer decoding, refusals and duplicate mode restoration.
   - [x] Hyper-V sockets: Windows `AF_HYPERV` with a partition and service GUID, FreeBSD `AF_HYPERV` with a port; creation, `Inline` bind and listen, connect and accept, local/peer decoding and refusals.
   - [x] Netlink and route: Linux `AF_NETLINK` (raw and datagram) and BSD and macOS `AF_ROUTE` (raw).

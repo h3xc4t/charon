@@ -56,8 +56,8 @@ either packet socket requires `CAP_NET_RAW`. `CanProtocol` selects raw CAN,
 ISO-TP or J1939; `CanAddress` carries the interface and protocol-specific
 IDs or J1939 fields. `CanFrame` validates classical CAN frames on Linux and
 NetBSD and CAN FD frames on Linux; `CanXlFrame` validates CAN XL frames there. NetBSD exposes only raw classical CAN;
-socket creation probes the kernel and may return `Unsupported`. AF_XDP rings
-remain deferred in the [AF_XDP plan](roadmap/af-xdp.md).
+socket creation probes the kernel and may return `Unsupported`. `XdpSocket` creates
+`AF_XDP` sockets.
 
 #### Packet rings (Linux)
 
@@ -74,6 +74,24 @@ engine operations.
   call `send` once for all of them. The interface reads the frames from the ring.
   Nothing tells when a frame is free again, so retry on a timer
   ([quirks](quirks.md#packet-rings-linux)).
+
+#### AF_XDP sockets (Linux)
+
+`XdpSocket` takes one queue of one interface and has frame memory of its own. It
+needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
+
+- **It takes the queue away from the host.** It attaches an XDP program that sends
+  the queue's frames to the socket and passes those of other queues on. Dropping the
+  socket detaches it. An interface that has an XDP program is refused with `EBUSY`.
+- **`XdpMode` is what you get.** `ZeroCopy` fails with `EOPNOTSUPP` if the driver has
+  no support. It never turns into `Copy`.
+- **Receive:** wait until the socket is readable, then call `next_received` until it
+  returns `None`. Dropping a frame frees its memory.
+- **Transmit:** `next_frame`, write in place, `commit`, then `send` once for all.
+  When no frame is free, call `send` and retry on a timer.
+- Each direction has its own frames, so neither can starve the other. A frame is at
+  most 4096 bytes to send and 3840 to receive. Longer frames are dropped, since
+  charon does not use multi-buffer frames.
 
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
@@ -377,10 +395,9 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline` under P6
     (`AGENTS.md` §8). Transfers and connects never run on
     `BlockingPool` without the planned P8 T1 opt-in (`AGENTS.md` §11).
-  - Zero-copy L2 packet rings (`AF_XDP` UMEM/fill/completion/RX/TX rings
-    and `AF_PACKET` `PACKET_MMAP`/`TPACKET_V3`) integrate with
-    `Slab`/`Reservation`/`KernelSource` with host-side ring metadata,
-    staying engine-owned until terminal release (`AGENTS.md` §8).
+  - Packet rings (`XdpSocket`, `PacketReceiveRing`, `PacketTransmitRing`)
+    work outside the engine. Each lends its frames through borrows, and the
+    kernel gets a frame back only when the borrow ends.
 - **Registration and non-emulation boundary (P10):**
   - `ResourceKind` classifies `Stream` sockets as `Sequential` (or
     `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
