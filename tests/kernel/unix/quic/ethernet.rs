@@ -10,25 +10,28 @@ use rustix::event::{PollFd, PollFlags, poll};
 use super::{LocalMode, PACKET_LIMIT, exchange_between};
 use crate::error::{Error, ErrorKind};
 #[cfg(not(target_os = "linux"))]
-use crate::quic::Bpf;
+pub(super) use crate::quic::Bpf;
 #[cfg(target_os = "linux")]
-use crate::quic::PacketSocket as Bpf;
+pub(super) use crate::quic::PacketSocket as Bpf;
 use crate::quic::{EthernetLink, Local};
 
 const PAIR: &str = "requires CHARON_ETHERNET=<interface>=<address>,<interface>=<address>";
-const TAG: NonZeroU16 = NonZeroU16::new(5).expect("VLAN");
+pub(super) const TAG: NonZeroU16 = NonZeroU16::new(5).expect("VLAN");
 
-trait Device: AsFd {
-    fn link(&self) -> EthernetLink;
+/// A device for one route.
+pub(super) trait Device: AsFd {
+    type Route: Clone + Eq + core::fmt::Debug;
+    fn route(&self) -> Self::Route;
     fn send(&mut self, packet: &[u8]) -> Result<(), Error>;
     fn recv<'a>(&mut self, buffer: &'a mut [u8]) -> Result<&'a [u8], Error>;
 }
 
 macro_rules! device {
-    ($name:ty) => {
+    ($name:ty, $route:ty, $get:ident) => {
         impl Device for $name {
-            fn link(&self) -> EthernetLink {
-                self.link()
+            type Route = $route;
+            fn route(&self) -> $route {
+                self.$get()
             }
             fn send(&mut self, packet: &[u8]) -> Result<(), Error> {
                 self.send(packet)
@@ -39,11 +42,14 @@ macro_rules! device {
         }
     };
 }
-device!(Bpf);
+device!(Bpf, EthernetLink, link);
 #[cfg(target_os = "macos")]
-device!(crate::quic::Ndrv);
+device!(crate::quic::Ndrv, EthernetLink, link);
 #[cfg(target_os = "freebsd")]
-device!(crate::quic::Netmap);
+device!(crate::quic::Netmap, EthernetLink, link);
+#[cfg(not(target_os = "macos"))]
+device!(crate::quic::Tap, EthernetLink, link);
+device!(crate::quic::Tunnel, crate::quic::RawIp, route);
 
 fn stations() -> [(String, [u8; 6]); 2] {
     let pair = std::env::var("CHARON_ETHERNET").expect(PAIR);
@@ -66,7 +72,7 @@ fn devices(vlan: Option<NonZeroU16>) -> [Bpf; 2] {
     ends(vlan).map(|(name, link)| Bpf::open(&name, link).expect("device"))
 }
 
-fn kind<T: core::fmt::Debug>(result: Result<T, Error>) -> ErrorKind {
+pub(super) fn kind<T: core::fmt::Debug>(result: Result<T, Error>) -> ErrorKind {
     result.expect_err("refusal").kind()
 }
 
@@ -77,8 +83,8 @@ fn readable(device: &impl AsFd, millis: u64) -> bool {
 }
 
 /// The next packet or refusal, or `None` once the device stays quiet.
-fn next(device: &mut impl Device, millis: u64) -> Option<Result<Vec<u8>, Error>> {
-    let mut buffer = [0; EthernetLink::FRAME_LIMIT];
+pub(super) fn next(device: &mut impl Device, millis: u64) -> Option<Result<Vec<u8>, Error>> {
+    let mut buffer = [0; 2048];
     loop {
         match device.recv(&mut buffer) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -91,9 +97,12 @@ fn next(device: &mut impl Device, millis: u64) -> Option<Result<Vec<u8>, Error>>
     }
 }
 
-fn cross(a: &mut impl Device, b: &mut impl Device) {
+pub(super) fn cross<R: Clone + Eq + core::fmt::Debug>(
+    a: &mut impl Device<Route = R>,
+    b: &mut impl Device<Route = R>,
+) {
     let pin = |carrier| Local::new(carrier, LocalMode::Record).expect("record");
-    let links = (a.link(), b.link());
+    let links = (a.route(), b.route());
     exchange_between(links, LocalMode::Record, pin, pin, |forward, packet, out| {
         let got = if forward {
             a.send(packet).expect("send");

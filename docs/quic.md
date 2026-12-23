@@ -312,6 +312,44 @@ includes loopback and interfaces that only capture. Windows has no driver that
 lets a program send frames. illumos takes the VLAN tag off before BPF sees a frame
 and does not say so.
 
+### Tunnels
+
+A TUN or TAP device is the program's end of a virtual interface. What the program
+writes arrives at the host as if from the network behind the interface. Use one
+where a QUIC peer lives inside a program that has no sockets of its own, such as a
+VPN or a virtual machine monitor. Otherwise use `Endpoint` over UDP, which the host
+routes through any tunnel.
+
+| Type | Carries | Systems | `open` takes |
+|---|---|---|---|
+| `Tunnel` | IP packets of a `RawIp` route | Linux, macOS, FreeBSD, NetBSD, OpenBSD | `tun0`, or `utun7` on macOS |
+| `Tap` | Frames of an [`EthernetLink`](#ethernet) | Linux, FreeBSD, NetBSD, OpenBSD | `tap0` |
+
+Any Linux interface name works. Opening one takes `CAP_NET_ADMIN` on Linux, root on
+macOS and access to the device file on the BSDs, where the interface must exist.
+Linux and macOS create a missing interface and remove it with the last descriptor.
+
+1. Open the device. Then set the interface's address, MTU and routes, and bring it
+   up. FreeBSD removes the addresses and takes the interface down when the device
+   closes, so do this after every `open`.
+2. Give the program an address behind the interface, not the interface's own. The
+   peer is any address the host routes to and from the interface. Both ends use the
+   raw IP carrier below, with protocol 253.
+3. Key a carrier by `route()` or `link()` and wrap it with `Local::new` and
+   `LocalMode::Record`. Drive it as [Ethernet](#ethernet) describes.
+
+A tunnel's MTU must be at least `IpPacket::LIMIT`, or the host drops full packets
+without telling the program. `RawIp::encode` forbids fragments. An MTU below 1280
+also makes Linux remove the interface's IPv6 addresses.
+
+`recv` refuses the host's other traffic, such as router solicitations, with
+`InvalidInput`. Read on after one. While the interface is down, sends fail with
+`EIO` on Linux and `EHOSTDOWN` on the BSDs. Once a Linux interface is deleted, both
+directions fail with `EBADFD`: drop the path.
+
+Windows needs a driver such as Wintun, which Charon does not load. OmniOS
+names `/dev/tun` and `/dev/tap` but has no driver behind them.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -349,9 +387,9 @@ for one cooperating pair on an isolated network. Pin distinct unicast
 endpoints with `RawIp::new`. On Linux, `open_v4` opens a connected
 nonblocking socket subject to raw socket privileges. Send the packet
 alone. Receive the entire IP packet, check for truncation and pass it
-to `decode` before delivering one record. Other paths must supply the
-complete network-order IPv4 or IPv6 header themselves. Linux raw IPv6
-sockets strip that header.
+to `decode` before delivering one record. Paths that take complete IP packets,
+such as a [tunnel](#tunnels), send what `encode` returns. Linux raw IPv6
+sockets strip the header.
 
 The decoder checks both endpoints, protocol, exact length, packet bound
 and IPv4 header checksum. It rejects IPv4 options, visible fragments,
@@ -540,7 +578,9 @@ records and group events. Netlink tests cover malformed messages and batches, a
 full and a closed peer, a reused port, multicast and another namespace.
 Ethernet tests cross virtual pairs and VALE ports with and without a VLAN, with
 foreign, malformed and overlong frames, a full queue and an interface that goes
-down and away.
+down and away. Tunnel tests cross two TUN interfaces through the host's IPv4 and
+IPv6 routing, and a TAP interface and its host. They change the MTU and delete an
+interface.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.
