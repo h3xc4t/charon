@@ -30,9 +30,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, `Spawn` into a Linux control group (a frozen group holds the worker until it thaws), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). `SerialDrain` on Unix terminal devices. Modem-line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
-| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
+| `RecvHandles` on Solaris, and on an illumos kernel without `MSG_CMSG_CLOEXEC` (Q13) | T1 | P10 (as macOS) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`. Compiled for Solaris and not run there |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
 | Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
 | Rings over 32768 entries, clamped at the io_uring limit | T1 | P10 (a parameter substituted) | `Quirks::CLAMP_RING_ENTRIES` |
@@ -279,8 +279,7 @@ require a registered socket without a port attachment: stream calls block in
 the call or in `WSAPoll`, datagram messages wait on the worker's event, and
 handle frames check the `AF_UNIX` peer at submission, keep Q14 for sockets and
 the ownership vouch for a receive (T2). The pool continues to refuse
-multishot streams, linked deadlines and unexposed terminal drain or modem
-waits.
+multishot streams, linked deadlines and unexposed modem waits.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -896,6 +895,16 @@ start what follows a failed fence, so a graph starts it in userspace, and
   duplicates it passes are inheritable while `CreateProcessW` runs, so a
   thread that starts a process without such a list at that moment leaks
   them into its child. [CreateProcessW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+- `ChildCommand::cgroup` on Linux gives up the shared memory of the plain
+  route: a `clone3` child that shares memory needs a stack switch only
+  assembly can make. The kernel copies the page tables instead, so the spawn
+  takes longer the more memory the process uses.
+- A child that starts in a frozen control group stops before it runs its
+  program. The `Spawn` completes when the group thaws and holds its worker
+  until then, so it needs `Quirks::POOL_MAY_WAIT` (T1, P8). Pinned by
+  `a_control_group_needs_the_opt_in` and
+  `a_child_starts_in_its_control_group`, which needs a delegated group.
+  [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - When `posix_spawn` fails on macOS, the kernel reaps the child itself just
   after the call returns; until then `waitpid(-1)` reports a running child.
 - macOS delivers `NOTE_EXIT`, or refuses the watch with `ESRCH`, before
@@ -1211,10 +1220,13 @@ open the descriptor non-blocking to avoid it. The
 superuser can still open an exclusive device. Settings stay after the
 last close as the driver keeps them; charon does not restore them.
 
-`Configure` and `Discard` never wait. Output drain (`tcdrain`,
-`TCSADRAIN`) and modem-line waits (`TIOCMIWAIT`) wait on the line and
-belong to the planned opt-in for operations that wait on another party in
-[opt-ins](#opt-ins). Break, parity and framing errors arrive in-band on
+`Configure` and `Discard` never wait. `SerialDrain` (`tcdrain`) waits until the
+line has taken every byte written, which flow control can put off for ever, so
+it needs `Quirks::POOL_MAY_WAIT` and engine-local workers. On a pseudoterminal
+it waits for the controller to read on macOS and the BSDs, and ends at once on
+Linux, whose pseudoterminals pass bytes on without an output queue
+(`a_drain_waits_for_the_output`). Modem-line waits (`TIOCMIWAIT`) are planned
+with a physical line. Break, parity and framing errors arrive in-band on
 Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
 planned with a physical fixture. The error a pending transfer and later controls see
 when a USB serial adapter is unplugged is planned with such an adapter.
@@ -1473,9 +1485,12 @@ it supports (`docs/sockets.md`):
   Seen without charon on Windows 11 ARM64 and Windows Server 2025 x64, about
   once in 300 to 8,000 closes timed to race. `WSAPoll` missed none of 58,000.
   The pool therefore waits in `WSAPoll` before it receives on such a socket.
-  IOCP receives keep the kernel's behaviour: cancel them after a `Timeout`, or
-  let the peer end the exchange with a message. Pinned for the pool by
-  `a_waiting_pool_receive_sees_a_racing_close`.
+  IOCP looks once with `WSAPoll` after a receive starts to wait: the socket
+  shows a lost close by then (50 of 50 on Windows 11 ARM64). If the peer is
+  gone, the driver cancels the receive and starts it again, which ends at
+  once. A caller's cancel in between ends the operation. Pinned by
+  `a_waiting_pool_receive_sees_a_racing_close` and
+  `an_overlapped_receive_sees_a_racing_close`, which covers handle messages.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).
@@ -1587,10 +1602,9 @@ See the [socket catalogue](sockets.md) for the current routes.
   epoll). The process descriptor `SO_PASSPIDFD` allocates at receipt
   is unverified at that limit. Both Linux
   routes close process descriptors attached by `SO_PASSPIDFD`.
-- **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
+- **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, older illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
-  races a concurrent `fork`+`exec`. See Q13 for macOS; the Solaris and
-  illumos event-port route for handles is planned.
+  races a concurrent `fork`+`exec`. See Q13.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
@@ -1960,7 +1974,7 @@ close them.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Refuse (default) | macOS kqueue declines `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
+| Refuse (default) | kqueue and `poll` on macOS decline `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
 | `Quirks::RECV_HANDLES_LATE_CLOEXEC` | `recvmsg` without `MSG_CMSG_CLOEXEC`, then `FD_CLOEXEC` on every delivered descriptor; a failed mark turns the receipt into `Truncated` and closes all of them | The inheritance window above, and possible excess descriptors on control truncation |
 
 `quic::recv_unix` applies Q13 before reading on macOS. A plain datagram
@@ -1974,6 +1988,14 @@ The `RecvHandles` gate is in the engine, before any primary sees the request, an
 covers linked submissions. `EMFILE` and `ENFILE` report an unknown
 effect, as on FreeBSD. Other systems receive atomically and ignore the
 flag; the Linux and FreeBSD receive tests run with it set.
+
+Solaris has no `MSG_CMSG_CLOEXEC` in the `libc` crate and takes the same gate.
+illumos has it. An older illumos kernel ignores flags it does not know, so each
+engine sends itself one descriptor when it starts and checks its
+`FD_CLOEXEC`. If it is missing, or the probe fails, the gate applies.
+`receive_needs_no_q13_where_the_kernel_closes_on_exec` covers a current kernel;
+no older one was tested.
+
 `receive_without_q13_refuses_before_reading` and the receive tests under
 `each_q13` cover both sides on macOS arm64 kqueue in debug and release.
 `q13_truncation_closes_every_reported_descriptor` compares the engine's

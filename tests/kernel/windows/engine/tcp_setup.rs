@@ -3,6 +3,7 @@
 #![expect(clippy::result_large_err, reason = "graph builders propagate rejected operations intact")]
 
 use super::*;
+use crate::options::windows::{KeepAliveVals, WindowsOption};
 use crate::options::{
     CommonConnectSetup, ConnectFlags, ConnectSetup, KeepAlive, Linger, SocketOption,
 };
@@ -282,6 +283,18 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
             assert_eq!(retained.nodelay().expect("nodelay"), enabled);
         }
         for enabled in [true, false] {
+            let timing = KeepAliveVals {
+                enabled,
+                time: Duration::from_secs(60),
+                interval: Duration::from_secs(5),
+            };
+            let option = SocketOption::Windows(WindowsOption::KeepAliveVals(timing));
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(socket_option::<i32>(&retained, WinSock::SO_KEEPALIVE) != 0, enabled);
+        }
+        for enabled in [true, false] {
             let option = SocketOption::KeepAlive(enabled);
             let _ticket =
                 engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
@@ -307,6 +320,11 @@ fn set_option_changes_registered_tcp_and_refuses_other_targets() {
         let hops: i32 = option_at(&retained, WinSock::IPPROTO_IPV6, WinSock::IPV6_UNICAST_HOPS);
         assert_eq!(hops, 17);
         core::assert_matches!(set(SocketOption::Ttl(17)), TerminalOutcome::Failed { .. });
+        let once = core::num::NonZeroU32::MIN;
+        assert_eq!(
+            set(SocketOption::Windows(WindowsOption::AckFrequency(once))),
+            TerminalOutcome::Completed(0)
+        );
         // Windows Server can retain the old buffer sizes on a duplicate.
         let original = stream(engine.unregister(id).expect("unregister"));
         assert_eq!(socket_option::<i32>(&original, WinSock::SO_RCVBUF), 65_536);

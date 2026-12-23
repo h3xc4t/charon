@@ -1549,6 +1549,7 @@ pub(crate) fn perform_blocking(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::SerialDrain { .. }
         | Request::I2cControl { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -1818,6 +1819,24 @@ pub(crate) fn stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::Soc
     ip_stream_domain(handle)
 }
 
+/// Whether `handle` is a Unix-domain stream socket.
+pub(crate) fn unix_stream(handle: BorrowedHandle<'_>) -> bool {
+    stream_domain(handle) == Some(crate::op::SocketDomain::Unix)
+}
+
+/// Whether the peer of the socket `handle` has closed or shut down its
+/// sending side. Does not wait.
+pub(crate) fn hung_up(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{POLLHUP, POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut poll = WSAPOLLFD {
+        fd: handle.as_raw_handle().expose_provenance(),
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one live record, and the borrow keeps the socket open.
+    unsafe { WSAPoll(&raw mut poll, 1, 0) > 0 && poll.revents & POLLHUP != 0 }
+}
+
 /// Whether `handle` is an IPv4 or IPv6 TCP stream, read from
 /// `SO_PROTOCOL_INFOW` without changing the socket.
 pub(crate) fn ip_tcp_stream(handle: BorrowedHandle<'_>) -> bool {
@@ -1940,7 +1959,7 @@ pub(crate) unsafe fn wait_peer(handle: BorrowedHandle<'_>, call: PeerCall) -> Re
         }
         // A receive that starts to wait while the peer of a Unix-domain socket
         // closes never ends; `WSAPoll` sees the close.
-        PeerCall::Recv(_) if stream_domain(handle) == Some(crate::op::SocketDomain::Unix) => {
+        PeerCall::Recv(_) if unix_stream(handle) => {
             wait(POLLRDNORM)?;
         }
         PeerCall::Recv(_) | PeerCall::Send(_) | PeerCall::Accept => {}
