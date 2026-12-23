@@ -1523,7 +1523,10 @@ fn linux_options(
             continue;
         }
         assert_eq!(outcome, TerminalOutcome::Completed(0), "{option:?}");
-        assert_eq!(int_option(kernel, level, name), value, "{option:?}");
+        // The kernel cannot read the budget back (`ENOPROTOOPT`).
+        if name != libc::SO_BUSY_POLL_BUDGET {
+            assert_eq!(int_option(kernel, level, name), value, "{option:?}");
+        }
     }
 }
 
