@@ -148,6 +148,33 @@ fn a_panic_is_an_error_and_the_worker_goes_on() {
     });
 }
 
+/// The room is for closures that have not ended, however the caller learns
+/// of the end: from a result that was there before the join, or not at all.
+#[test]
+fn an_ended_closure_frees_its_room() {
+    fn done<R>(handle: &OffloadHandle<'_, R>) {
+        while !matches!(*handle.packet.lock(), Progress::Done(_)) {
+            thread::yield_now();
+        }
+    }
+    fn dropped(scope: &mut OffloadScope<'_, '_>) {
+        while let Err(rejected) = scope.spawn(LOCAL, || ()) {
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            thread::yield_now();
+        }
+    }
+    each(|host| {
+        scoped(host, |scope| {
+            for round in 0..10 {
+                let handle = scope.spawn(LOCAL, move || round).expect("room after a join");
+                done(&handle);
+                assert_eq!(scope.join(handle), Ok(round));
+            }
+            (0..10).for_each(|_| dropped(scope));
+        });
+    });
+}
+
 /// A result and a panic's payload whose own drops panic leave the worker and
 /// the count of closures intact.
 #[test]
@@ -366,7 +393,13 @@ fn a_refused_thread_queues_or_returns_the_closure() {
 fn rayon_takes_closures_up_to_its_limit() {
     use crate::cpu::{Closures, CpuSpawner};
     const RAYON: OffloadPlaces = OffloadPlaces::RAYON;
-    let on_rayon = || rayon::current_thread_index().is_some();
+    fn on_rayon() -> bool {
+        rayon::current_thread_index().is_some()
+    }
+    fn again(scope: &mut OffloadScope<'_, '_>) {
+        let handle = scope.spawn(RAYON, on_rayon).expect("free again");
+        assert_eq!(scope.join(handle), Ok(true));
+    }
     let unfinished = AtomicUsize::new(0);
     let (done, results) = crossbeam_channel::bounded(1);
     let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
@@ -388,8 +421,7 @@ fn rayon_takes_closures_up_to_its_limit() {
                 assert_eq!((rejected.closure)(), 5);
                 go.send(()).expect("the closure waits");
                 assert_eq!(scope.join(first.expect("rayon")), Ok((true, true)));
-                let again = scope.spawn(RAYON, on_rayon).expect("free again");
-                assert_eq!(scope.join(again), Ok(true));
+                (0..20).for_each(|_| again(scope));
             });
             assert_eq!(unfinished.load(Ordering::Relaxed), 0);
         });
