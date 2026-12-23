@@ -57,8 +57,23 @@ ISO-TP or J1939; `CanAddress` carries the interface and protocol-specific
 IDs or J1939 fields. `CanFrame` validates classical CAN frames on Linux and
 NetBSD and CAN FD frames on Linux; `CanXlFrame` validates CAN XL frames there. NetBSD exposes only raw classical CAN;
 socket creation probes the kernel and may return `Unsupported`. AF_XDP rings
-remain deferred in the [AF_XDP plan](roadmap/af-xdp.md); AF_PACKET
-`PACKET_MMAP` remains unimplemented.
+remain deferred in the [AF_XDP plan](roadmap/af-xdp.md).
+
+#### Packet rings (Linux)
+
+`PacketReceiveRing` and `PacketTransmitRing` in `charon::net` move link-layer
+frames of one interface through memory shared with the kernel (`PACKET_MMAP`,
+`TPACKET_V3`). Both need `CAP_NET_RAW`. Each has a socket of its own and makes no
+engine operations.
+
+- **Receive:** wait until the ring is readable, then call `next_block` until it
+  returns `None`. The frames of a block stay valid until the next call to
+  `next_packet`; dropping the block gives it back. The kernel copies each frame into the
+  ring. When every block is full it drops frames, and `statistics` counts them.
+- **Transmit:** write each frame in place with `next_frame` and `commit`, then
+  call `send` once for all of them. The interface reads the frames from the ring.
+  Nothing tells when a frame is free again, so retry on a timer
+  ([quirks](quirks.md#packet-rings-linux)).
 
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`

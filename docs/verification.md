@@ -309,6 +309,11 @@ them. The negative control assumes that no frame has padding.
 byte. No byte overruns the packet, only a zero ends one, and after a zero the decoder
 is ready for a fresh frame. The negative control allows any other byte instead.
 
+`placed_frames_stay_inside_their_block` and `the_walk_never_turns_back` cover
+`net::packet_ring` on Linux for every header a block can hold. A frame lies inside
+its block and after its header, and the walk always moves on. The negative control
+assumes that a block that holds a header also holds its frame.
+
 The loom models in `shared_queue::model` cover `quic::SharedQueue` with one-word
 packets and one or two slots, over every interleaving of up to three preemptions. Each
 packet arrives once, whole and in order, and no end sleeps through a wakeup or the

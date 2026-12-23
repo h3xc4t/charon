@@ -16,6 +16,8 @@ pub use system_address::*;
 mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 mod packet_can;
+#[cfg(target_os = "linux")]
+mod packet_ring;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
 pub use bluetooth::*;
@@ -33,6 +35,11 @@ pub use hyperv::HyperVAddress;
 pub use hyperv::HyperVId;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 pub use packet_can::*;
+#[cfg(target_os = "linux")]
+pub use packet_ring::{
+    PacketBlock, PacketReceiveConfig, PacketReceiveRing, PacketRingStatistics, PacketTransmitRing,
+    RingPacket, TransmitFrame,
+};
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;
 

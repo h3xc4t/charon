@@ -15,9 +15,8 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 2 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 3 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 1 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
+| 2 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
 
 ## Blocked work
 
