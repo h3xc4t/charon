@@ -12562,7 +12562,9 @@ fn map_request<'a>(
     let view = match (granules.backs(), assurance) {
         #[cfg(target_os = "linux")]
         (Backs::AnyFile, _) if granules.dax() => View::Dax,
-        (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => View::Kernel,
+        (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => {
+            View::Kernel(granules.protection())
+        }
         (Backs::SealedFile, Assurance::Checked) => {
             crate::sys::os::sealed_for_reading(fd, end)?;
             View::Cpu(Protection::ReadOnly)
