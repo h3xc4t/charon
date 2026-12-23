@@ -408,7 +408,7 @@ fn rayon_takes_closures_up_to_its_limit() {
     let threads = Some(Closures::with_most(&unfinished, 1));
     thread::scope(|workers| {
         rayon::in_place_scope(|scope| {
-            let spawner = CpuSpawner::new(scope, &done, &remote, threads);
+            let spawner = CpuSpawner::new(scope, &done, &remote, threads, &[]);
             let mut host = bare(&workers, &process, ONE, Quirks::OFFLOAD_MAY_BLOCK);
             host.cpu = Some(CpuPool::new(&spawner, results));
             let (go, wait) = mpsc::channel::<()>();
@@ -426,4 +426,65 @@ fn rayon_takes_closures_up_to_its_limit() {
             assert_eq!(unfinished.load(Ordering::Relaxed), 0);
         });
     });
+}
+
+/// With rayon's one thread held, a queued closure that is an operation can be withdrawn.
+/// It is dropped unrun, and every place is free after the events.
+#[cfg(feature = "rayon")]
+#[expect(unsafe_code, reason = "the engine that erases the closures' borrows is not there")]
+#[test]
+fn rayon_drops_a_withdrawn_operation() {
+    use crate::{
+        cpu::{Closures, CpuSpawner},
+        op::SyscallOpKind,
+        sys::Driver as _,
+    };
+    use arbitrary_int::u24;
+    let cookie = |slot| CompletionCookie::for_slot(SyscallOpKind::Offload, u24::new(slot), 0);
+    let states = [const { portable_atomic::AtomicU8::new(0) }; 2];
+    let (unfinished, dropped, ran) =
+        (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (done, results) = crossbeam_channel::bounded(2);
+    let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+    let remote = RemoteShared::new(sys::Notifier::None, wake);
+    let (go, wait) = crossbeam_channel::bounded::<()>(0);
+    let (hold, never) = (Counted(&dropped), Counted(&dropped));
+    let threads = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("rayon");
+    threads.in_place_scope(|scope| {
+        let most = Some(Closures::with_most(&unfinished, 2));
+        let spawner = CpuSpawner::new(scope, &done, &remote, most, &states);
+        let mut cpu = CpuPool::new(&spawner, results);
+        let first = move || {
+            let _hold = hold;
+            wait.recv().ok();
+        };
+        let second = || {
+            drop(never);
+            ran.fetch_add(1, Ordering::Relaxed);
+        };
+        let rooms = (fallible::uninit_box().expect("room"), fallible::uninit_box().expect("room"));
+        // SAFETY: rayon's scope joins it before anything it borrows ends.
+        let first = unsafe { erase(rooms.0, first) };
+        // SAFETY: as above.
+        let second = unsafe { erase(rooms.1, second) };
+        let both = [first, second];
+        for (slot, closure) in (0..).zip(both) {
+            assert!(cpu.claim_closure());
+            assert!(cpu.offload_operation(cookie(slot), closure));
+        }
+        cpu.cancel(cookie(1));
+        drop(go);
+        let events = [(); 2].map(|()| cpu.results().recv().expect("event"));
+        assert_eq!(events.map(|event| event.cookie), [cookie(0), cookie(1)]);
+        assert_eq!(
+            events.map(|event| event.result.map_err(|error| error.kind())),
+            [Ok(0), Err(ErrorKind::Canceled)]
+        );
+        let mut out = alloc::collections::VecDeque::new();
+        for event in events {
+            cpu.received(event, &mut out);
+        }
+    });
+    let counts = [&unfinished, &dropped, &ran].map(|count| count.load(Ordering::Relaxed));
+    assert_eq!(counts, [0, 2, 0]);
 }

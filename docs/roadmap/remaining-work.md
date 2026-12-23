@@ -22,8 +22,8 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).
 - [ ] Graph ports that produce descriptors
   ([engine contracts](engine-contracts.md)).
-- [ ] The asynchronous `offload`, behind the T1 opt-ins of `scoped_offload`
-  ([scoped offload](scoped-offload.md)).
+- [ ] Compare the count of closures on rayon's threads with the load that `CpuBound`
+  operations add, and decide whether a caller's own `rayon::ThreadPool` can be a place.
 
 ## Sockets and packets
 
