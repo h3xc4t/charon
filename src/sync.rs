@@ -14,3 +14,8 @@ pub(crate) use std::sync::RwLock;
 pub(crate) use loom::sync::RwLock;
 #[cfg(loom)]
 pub(crate) use loom::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+#[cfg(all(not(loom), feature = "quic"))]
+pub(crate) use core::sync::atomic::fence;
+#[cfg(loom)]
+pub(crate) use loom::sync::atomic::fence;

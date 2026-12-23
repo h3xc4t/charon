@@ -7,7 +7,7 @@ and synchronize the stack after each merge.
 
 ## Feature stack
 
-[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC, Netlink, Ethernet, tunnel and message queue carriers and segmented records.
+[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC, Netlink, Ethernet, tunnel, message queue and shared memory carriers and segmented records.
 The [transport inventory](quic-datagram-transports.md)
 separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
@@ -15,16 +15,15 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Shared-memory packet queues | [#138](https://github.com/h3xc4t/charon/pull/138) |
-| 2 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
-| 3 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
-| 4 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
-| 5 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
-| 6 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
-| 7 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-| 8 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 9 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 10 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+| 1 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
+| 2 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
+| 3 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
+| 4 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
+| 5 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| 6 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 7 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
+| 8 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
+| 9 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack
 

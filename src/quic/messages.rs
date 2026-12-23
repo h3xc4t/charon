@@ -10,7 +10,7 @@ pub(super) mod mach;
 pub(super) mod mailslot;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(super) mod posix;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub(super) mod system_v;
 
 const fn invalid() -> Error {

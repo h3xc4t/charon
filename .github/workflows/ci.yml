@@ -266,7 +266,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']"
-          test --locked --release --lib -- console::model secondary::model
+          test --locked --release --lib -- console::model secondary::model shared_queue::model
 
   # The declared floor, on every target with a driver. Warnings are allowed:
   # older toolchains differ in which lint expectations they fulfil.

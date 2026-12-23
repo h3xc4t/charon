@@ -125,6 +125,28 @@ pub use apple::{
     target_os = "illumos",
     target_os = "solaris"
 ))]
+mod shared;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+pub use shared::SharedMemory;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
 mod sysv;
 #[cfg(any(
     target_os = "linux",

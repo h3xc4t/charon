@@ -1,5 +1,9 @@
 //! QUIC over message queues between two real processes, and what each kind
 //! does when it is full, misused or left alone.
+#![cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    expect(dead_code, unused_macros, reason = "shared memory needs only some of the helpers")
+)]
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
@@ -19,7 +23,9 @@ mod mailslots;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[path = "../../unix/quic/posix_queues.rs"]
 mod posix_queues;
-#[cfg(unix)]
+#[path = "shared_queues.rs"]
+mod shared_queues;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[path = "../../unix/quic/system_v_queues.rs"]
 mod system_v_queues;
 
@@ -51,7 +57,7 @@ channel!(crate::quic::MachPorts);
 channel!(crate::quic::Mailslots);
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 channel!(crate::quic::PosixQueues);
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 channel!(crate::quic::SystemVQueues);
 
 /// A name no other test has.
@@ -149,13 +155,14 @@ impl Drop for Peer {
 
 /// Run `test` of this binary in a process of its own as the peer.
 fn spawn_peer(test: &str, argument: &str) -> Peer {
+    Peer(peer_command(test, argument).spawn().expect("start the peer"))
+}
+
+fn peer_command(test: &str, argument: &str) -> Command {
     let (_, module) = module_path!().split_once("::").expect("a crate path");
-    let child = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
-        .env(PEER, argument)
-        .spawn()
-        .expect("start the peer");
-    Peer(child)
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command.args(["--exact", &format!("{module}::{test}"), "--nocapture"]).env(PEER, argument);
+    command
 }
 
 /// Finish an exchange with a peer that runs [`serve`].
