@@ -169,9 +169,8 @@ impl Inline {
         Start::Accepted
     }
 
-    /// `bind` or `listen`, run at once on an IP, Unix-domain, Bluetooth or
-    /// VM socket and declined on anything else ([`sys::os::inline_socket`]), and for a
-    /// bind that would create a socket file. Borrowed sockets are asked
+    /// `bind` or `listen`, run at once where it cannot wait and declined
+    /// elsewhere ([`sys::os::bounded_socket_call`]). Borrowed sockets are asked
     /// too: one `getsockname` costs little beside the call itself, which
     /// a socket makes once.
     #[cfg(unix)]
@@ -181,15 +180,7 @@ impl Inline {
         request: &Request<'_>,
         target: sys::Target<'_>,
     ) -> Start {
-        if matches!(request, Request::Bind { address, .. } if address.names_a_path())
-            || !sys::os::inline_socket(target.descriptor)
-        {
-            return Start::Declined;
-        }
-        // A registered socket keeps the kind it was registered as; one
-        // that starts listening would be a listener typed as something
-        // else.
-        if matches!(request, Request::Listen { .. }) && target.registered.is_some() {
+        if !sys::os::bounded_socket_call(request, target) {
             return Start::Declined;
         }
         let result = sys::os::perform_blocking(request, target.descriptor, &self.local);

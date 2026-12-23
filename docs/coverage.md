@@ -65,6 +65,10 @@ and retain native priority; a copying pool send also requires
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
+The io_uring `Bind` and `Listen` need Linux 6.11 and `Pipe` needs 6.16;
+each opcode is probed. `Inline` comes first and takes the same sockets and
+every pipe, so io_uring runs them only where `Inline` is off.
+
 Bluetooth sockets use the existing socket-operation routes. Unix creation
 requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
 listen are bounded inline calls, while connect uses the selected primary.
@@ -172,8 +176,8 @@ operation's admission and routing as shown in the matrix.
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
@@ -201,7 +205,7 @@ operation's admission and routing as shown in the matrix.
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
-| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
 | `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
