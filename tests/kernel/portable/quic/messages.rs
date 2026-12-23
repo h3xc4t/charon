@@ -1,5 +1,9 @@
 //! QUIC over message queues between two real processes, and what each kind
 //! does when it is full, misused or left alone.
+#![cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    expect(dead_code, unused_macros, reason = "shared memory needs only some of the helpers")
+)]
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
@@ -21,7 +25,7 @@ mod mailslots;
 mod posix_queues;
 #[path = "shared_queues.rs"]
 mod shared_queues;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[path = "../../unix/quic/system_v_queues.rs"]
 mod system_v_queues;
 
@@ -53,7 +57,7 @@ channel!(crate::quic::MachPorts);
 channel!(crate::quic::Mailslots);
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 channel!(crate::quic::PosixQueues);
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 channel!(crate::quic::SystemVQueues);
 
 /// A name no other test has.

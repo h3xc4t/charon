@@ -25,6 +25,7 @@ mod endpoint;
 mod ethernet;
 mod inet;
 mod local;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 mod messages;
 #[cfg(target_os = "macos")]
 mod ndrv;
@@ -62,7 +63,7 @@ pub use messages::mach::{MachInbox, MachPorts};
 pub use messages::mailslot::Mailslots;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use messages::posix::PosixQueues;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub use messages::system_v::SystemVQueues;
 #[cfg(target_os = "macos")]
 pub use ndrv::Ndrv;
