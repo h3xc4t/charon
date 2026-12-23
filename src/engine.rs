@@ -3348,6 +3348,8 @@ pub struct Engine<'env, S: KernelSource> {
     pool: Option<Pool<'env>>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool<'env>>,
+    /// Present if closures have a place to run.
+    ends: Option<crate::offload::Ends>,
     /// Scratch staging queue populated by driver polls and sorted by
     /// [`sort_incoming`](Self::sort_incoming).
     incoming: VecDeque<Event>,
@@ -3640,8 +3642,10 @@ impl<'env> Parts<'env> {
         if self.cpu {
             let (done, results) = crossbeam_channel::bounded(cap_usize);
             let cpu_remote = Arc::clone(&remote);
+            let closures = self.pcb.rayon_closures().and_then(crate::cpu::Closures::new);
             return rayon::in_place_scope(|rayon_scope| {
-                let cpu_spawner = crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote);
+                let cpu_spawner =
+                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures);
                 let cpu = Some(CpuPool::new(&cpu_spawner, results));
                 let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
                 self.finish(active, inline, drivers, pool, cpu, remote, wake, task_scope, f)
@@ -3672,6 +3676,13 @@ impl<'env> Parts<'env> {
         if cpu.is_some() {
             active |= BackendMask::CPU_BOUND;
         }
+        #[cfg_attr(not(feature = "rayon"), expect(unused_mut, reason = "rayon is a place too"))]
+        let mut offloads = pool.as_ref().is_some_and(Pool::takes_closures);
+        #[cfg(feature = "rayon")]
+        {
+            offloads |= cpu.as_ref().is_some_and(CpuPool::takes_closures);
+        }
+        let ends = offloads.then(|| crate::offload::Ends::new(cap_usize, Arc::clone(&remote)));
         let mut engine = Engine {
             slots: Slots::new(self.capacity)?,
             files: Slots::new(self.files)?,
@@ -3692,6 +3703,7 @@ impl<'env> Parts<'env> {
             drivers,
             pool,
             cpu,
+            ends,
             incoming: crate::fallible::deque(cap_usize)?,
             ready: crate::fallible::deque(cap_usize)?,
             stream_ready: crate::fallible::deque(cap_usize)?,
@@ -7299,13 +7311,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
-    /// Runs `body`, which can hand blocking closures to the engine's own
-    /// pool workers, and waits for all of them before it returns, as
+    /// Runs `body`, which can hand blocking closures to other threads, and
+    /// waits for all of them before it returns, as
     /// [`std::thread::scope`] does for threads. A closure can so borrow
     /// anything that outlives this call.
     ///
-    /// The workers take closures only with
-    /// [`Quirks::OFFLOAD_MAY_BLOCK`]. While it waits, the engine's
+    /// Each call names the [places](crate::offload::OffloadPlaces) a closure
+    /// may run in, and each place needs its own opt-in: the engine's own
+    /// pool workers [`Quirks::OFFLOAD_MAY_BLOCK`], and rayon's threads
+    /// `ProcessControlBlock::with_rayon_offload`. While it waits, the engine's
     /// operations go on and their completions are kept for
     /// [`reap`](Self::reap); a [`Remote`] wakeup is kept too. Once multishot
     /// streams have as many events waiting as the engine has slots, it only
@@ -9207,8 +9221,17 @@ impl<S: KernelSource> Engine<'_, S> {
 }
 
 impl<S: KernelSource> crate::offload::Host for Engine<'_, S> {
+    fn ends(&self) -> Option<&crate::offload::Ends> {
+        self.ends.as_ref()
+    }
+
     fn pool(&self) -> Option<&Pool<'_>> {
         self.pool.as_ref()
+    }
+
+    #[cfg(feature = "rayon")]
+    fn cpu(&self) -> Option<&CpuPool<'_>> {
+        self.cpu.as_ref()
     }
 
     fn drive(&mut self) -> bool {

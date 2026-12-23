@@ -99,22 +99,7 @@ struct Route {
     /// One result per slot, so it is never full: a worker never waits on
     /// an engine that is not reaping.
     done: Sender<Event>,
-    /// The end of each closure of an offload scope: room for as many as the
-    /// pool admits, so it is never full either.
-    offloaded: Sender<()>,
     remote: Arc<RemoteShared>,
-}
-
-/// A closure's way back to its engine's scope.
-pub(crate) struct OffloadRoute(Arc<Route>);
-
-impl OffloadRoute {
-    /// Post, then notify.
-    pub(crate) fn ended(&self) {
-        if self.0.offloaded.try_send(()).is_ok() {
-            self.0.remote.notify();
-        }
-    }
 }
 
 impl Route {
@@ -1826,11 +1811,6 @@ pub(crate) struct Pool<'run> {
     local: Option<Queue>,
     /// Starts more workers for `local`, if the engine may.
     elastic: Option<Elastic<'run>>,
-    /// The ends of an offload scope's closures.
-    offload_ends: Receiver<()>,
-    /// How many closures can be on the way at once, beside a job per slot:
-    /// none without [`Quirks::OFFLOAD_MAY_BLOCK`].
-    offload_limit: usize,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
     /// Whether a commit can map its pages so that a shortage fails it:
@@ -1859,7 +1839,7 @@ impl<'run> Pool<'run> {
         remote: Arc<RemoteShared>,
         quirks: Quirks,
     ) -> Result<Self, Error> {
-        let offload_limit = if quirks.contains(Quirks::OFFLOAD_MAY_BLOCK) { capacity } else { 0 };
+        let closures = if quirks.contains(Quirks::OFFLOAD_MAY_BLOCK) { capacity } else { 0 };
         let shared = process.queue().transpose()?;
         let fixed = if shared.is_some() { threads.local } else { threads.workers };
         if shared.is_none() && fixed == 0 {
@@ -1870,13 +1850,11 @@ impl<'run> Pool<'run> {
             (None, None)
         } else {
             // Room for the closures besides, so a job still always fits.
-            let room =
-                capacity.checked_add(offload_limit).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let room = capacity.checked_add(closures).ok_or(Error::new(ErrorKind::InvalidInput))?;
             let (queue, elastic) = own_workers(spawner, fixed, threads, room)?;
             (Some(queue), elastic)
         };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
-        let (offloaded, offload_ends) = crossbeam_channel::bounded::<()>(offload_limit);
         let states = crate::fallible::boxed_slice(capacity, |_| AtomicU8::new(QUEUED))?;
         let (populates, names) = core::cfg_select! {
             all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
@@ -1889,12 +1867,10 @@ impl<'run> Pool<'run> {
         Ok(Self {
             shared,
             results,
-            route: Arc::new(Route { states, done, offloaded, remote }),
+            route: Arc::new(Route { states, done, remote }),
             outstanding: 0,
             local,
             elastic,
-            offload_ends,
-            offload_limit,
             quirks,
             populates,
             names,
@@ -2192,39 +2168,27 @@ impl<'run> Pool<'run> {
         }
     }
 
-    /// The way back for one more closure beside the `running` ones, and a
-    /// worker's claim for it: the caller must [`offload`](Self::offload) it.
-    pub(crate) fn offload_route(&self, running: usize) -> Result<OffloadRoute, Error> {
-        let Some(local) = self.local.as_ref().filter(|_| self.offload_limit > 0) else {
-            return Err(Error::new(ErrorKind::Unsupported));
-        };
-        // Without fixed workers there may be none, and no thread for one.
-        if running >= self.offload_limit
-            || ![Need::Idle, Need::New, Need::Any].into_iter().any(|need| self.claim(local, need))
-        {
-            return Err(Error::new(ErrorKind::Busy));
-        }
-        Ok(OffloadRoute(Arc::clone(&self.route)))
+    /// Whether the engine's own workers take closures.
+    pub(crate) const fn takes_closures(&self) -> bool {
+        self.quirks.contains(Quirks::OFFLOAD_MAY_BLOCK) && self.local.is_some()
     }
 
-    /// Queues a closure admitted by [`offload_route`](Self::offload_route)
-    /// for the engine's own workers. There is room for it unless they are
-    /// all gone; it is then dropped, which reports its end.
+    /// Counts a closure for the engine's own workers, which the caller must
+    /// then [`offload`](Self::offload). `false` if there is none, which is
+    /// possible without fixed ones, and no thread for one.
+    pub(crate) fn claim_closure(&self) -> bool {
+        self.local.as_ref().is_some_and(|local| {
+            [Need::Idle, Need::New, Need::Any].into_iter().any(|need| self.claim(local, need))
+        })
+    }
+
+    /// Queues a closure [claimed](Self::claim_closure) for the engine's own
+    /// workers. The queue has room for one per slot beside the jobs, and
+    /// the scope admits no more.
     pub(crate) fn offload(&self, closure: crate::offload::Closure) {
         if let Some(local) = &self.local {
             local.send(Task::Closure(closure)).ok();
         }
-    }
-
-    /// Takes the end of one closure, if there is one.
-    pub(crate) fn try_offload_ended(&self) -> bool {
-        self.offload_ends.try_recv().is_ok()
-    }
-
-    /// Waits for the end of one closure. The pool's own route keeps the
-    /// channel connected.
-    pub(crate) fn offload_ended(&self) {
-        self.offload_ends.recv().ok();
     }
 
     /// The channel the workers' results arrive on, for an engine that

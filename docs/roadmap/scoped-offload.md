@@ -1,8 +1,8 @@
 # Scoped offload
 
-`Engine::scoped_offload` runs a caller's blocking closures on the engine's own workers
-([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the asynchronous
-`offload`, and rayon as a second place for both forms. Names of planned items are provisional.
+`Engine::scoped_offload` runs a caller's blocking closures on rayon's threads or the engine's
+own workers ([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the
+asynchronous `offload`. Names of planned items are provisional.
 
 ## Forms
 
@@ -47,54 +47,9 @@ their results, so none reaches the completion queue.
 
 ## Where a closure runs
 
-The user chooses twice. Configuration enables places, and each call flags the ones it
-accepts. charon cannot tell whether a closure waits or computes, so only the caller can
-choose well. Threads that already exist come before new ones, to avoid oversubscription.
-
-A pool that engines share through `ProcessControlBlock::with_shared_pool` runs only work that
-charon itself bounds, so it is not a place for closures. One engine's closure can therefore
-never delay another engine's pool work.
-
-| Place | Enabled by | Scope of the setting |
-|---|---|---|
-| Rayon: its global pool, with the `rayon` feature | `ProcessControlBlock` | Every engine on the block |
-| Local: the engine's own workers | `Quirks::OFFLOAD_MAY_BLOCK` | One engine |
-
-Each setting is its own T1 opt-in and both are off by default. Rayon's pool belongs to the
-whole program: a closure there can delay the `CpuBound` work of every engine and the
-program's own, so the block enables it, not one engine.
-
-Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `RAYON` and
-`LOCAL`. It is a required argument without a default, so the caller always
-decides where a closure can run:
-
-- A closure runs only in a place whose flag is set.
-- A flag for a place that is not enabled is `Unsupported`, never ignored.
-- An empty set is `InvalidInput`.
-
-`RAYON` suits closures that compute. One that waits holds a thread that the program's other
-rayon work needs, and rayon does not replace it.
-
-## Order
-
-Threads are taken in this order. No static worker is kept free for either kind of work.
-
-| Step | The engine's bounded work | Its work that may wait without bound | Closures |
-|---|---|---|---|
-| 1 | An idle shared worker | | Rayon, below its limit |
-| 2 | An idle local worker | An idle local worker | An idle local worker |
-| 3 | A new elastic thread, if [enabled](../architecture.md) | The same | The same |
-| 4 | The shared queue, then the local queue | The local queue | The local queue |
-| 5 | `Busy` | `Busy` | `Busy` |
-
-`Busy` returns the operation or the closure. A closure skips the places that its flags leave
-out. Work that may wait without bound is `POOL_MAY_WAIT`, name lookups and raw controls.
-
-Rayon does not report idle threads, so charon counts its own closures there and leaves one
-thread free for the program. A pool of one thread takes none.
-
-The local queue keeps room for a job per slot, so closures cannot fill it for the engine's
-work.
+`offload` takes the same `OffloadPlaces`, needs the same opt-ins and follows the same order
+as `scoped_offload`. Shared workers stay closed to both: they run only work that charon
+itself bounds.
 
 ## Open work
 
@@ -103,8 +58,8 @@ work.
   chains and graphs accept it.
 - [ ] Add the `async fn` form of `offload` to the task adapters. Test a dropped future with
   the closure queued and running.
-- [ ] Submit to Rayon through its scoped fork and join only, so that both forms join there.
-  Compare the count of charon's closures with the load that `CpuBound` operations add.
+- [ ] Compare the count of closures on rayon's threads with the load that `CpuBound`
+  operations add.
 - [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
 - [ ] Test every combination of flags with each opt-in on and off, cancellation, panic,
   exhaustion and teardown on every primary.

@@ -324,6 +324,37 @@ fn an_elastic_limit_adds_local_workers() {
     }
 }
 
+/// Rayon takes closures only with the block's opt-in, `CpuBound` allowed and
+/// the engine on a thread of its own, also without a pool.
+#[cfg(feature = "rayon")]
+#[test]
+fn rayon_offload_needs_its_opt_in() {
+    fn attempt(pcb: &ProcessControlBlock, backends: BackendMask) -> Result<bool, ErrorKind> {
+        Engine::<Heap>::scope(pcb, &config(backends), |engine| {
+            engine.scoped_offload(|scope| {
+                let on_rayon = || rayon::current_thread_index().is_some();
+                let handle = scope
+                    .spawn(OffloadPlaces::RAYON, on_rayon)
+                    .map_err(|refused| refused.error.kind())?;
+                scope.join(handle).map_err(|error| error.kind())
+            })
+        })
+        .expect("engine")
+    }
+    let pcb = ProcessControlBlock::new().with_rayon_offload();
+    let taken = if rayon::current_num_threads() > 1 { Ok(true) } else { Err(ErrorKind::Busy) };
+    for backends in ALL {
+        let cpu = backends | BackendMask::CPU_BOUND;
+        assert_eq!(attempt(&pcb, cpu), taken);
+        assert_eq!(attempt(&PCB, cpu), Err(ErrorKind::Unsupported));
+        let without = backends.difference(BackendMask::CPU_BOUND);
+        assert_eq!(attempt(&pcb, without), Err(ErrorKind::Unsupported));
+    }
+    assert_eq!(attempt(&pcb, BackendMask::CPU_BOUND), taken);
+    let (nested, ()) = rayon::join(|| attempt(&pcb, BackendMask::CPU_BOUND), || {});
+    assert_eq!(nested, Err(ErrorKind::Unsupported), "on a rayon thread");
+}
+
 #[test]
 fn timeout_completes_without_a_descriptor() {
     each(&POLLERS, |engine| {

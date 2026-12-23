@@ -1,7 +1,8 @@
-//! A caller's blocking closures on the engine's own pool workers.
+//! A caller's blocking closures on the engine's own pool workers, or on
+//! rayon's threads.
 //!
 //! [`Engine::scoped_offload`](crate::engine::Engine::scoped_offload) runs a
-//! function that hands closures to the workers and joins every one of them
+//! function that hands closures to those threads and joins every one of them
 //! before it returns, so a closure can borrow whatever outlives the call.
 
 use alloc::{boxed::Box, sync::Arc};
@@ -16,7 +17,12 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+use crossbeam_channel::{Receiver, Sender};
+
+#[cfg(feature = "rayon")]
+use crate::cpu::CpuPool;
 use crate::{
+    engine::RemoteShared,
     error::{Error, ErrorKind},
     fallible,
     pool::Pool,
@@ -34,6 +40,14 @@ bitflags::bitflags! {
         /// or
         /// [`Config::elastic_workers`](crate::engine::Config::elastic_workers).
         const LOCAL = 1 << 0;
+        /// The threads of rayon's global pool, for closures that compute.
+        /// Needs [`ProcessControlBlock::with_rayon_offload`](crate::process::ProcessControlBlock::with_rayon_offload)
+        /// and [`BackendMask::CPU_BOUND`](crate::backend::BackendMask::CPU_BOUND),
+        /// and an engine that does not itself run on a rayon thread.
+        ///
+        /// One thread stays free of closures, so a pool of one takes none.
+        #[cfg(feature = "rayon")]
+        const RAYON = 1 << 1;
     }
 }
 
@@ -122,12 +136,48 @@ impl fmt::Debug for Closure {
 /// Reports one closure's end when dropped. It owns its way to the engine:
 /// the scope, and what the closure borrowed, may be gone once it reports.
 #[must_use = "dropping it reports the end"]
-pub(crate) struct Ended(crate::pool::OffloadRoute);
+pub(crate) struct Ended {
+    post: Sender<()>,
+    remote: Arc<RemoteShared>,
+}
 
 impl Drop for Ended {
+    /// Post, then notify.
     fn drop(&mut self) {
-        self.0.ended();
+        if self.post.try_send(()).is_ok() {
+            self.remote.notify();
+        }
     }
+}
+
+/// Where the ends of an engine's closures arrive.
+#[derive(Debug)]
+pub(crate) struct Ends {
+    post: Sender<()>,
+    posted: Receiver<()>,
+    /// Most closures that have not ended. The channel has room for as many,
+    /// so it is never full.
+    room: usize,
+    remote: Arc<RemoteShared>,
+}
+
+impl Ends {
+    pub(crate) fn new(room: usize, remote: Arc<RemoteShared>) -> Self {
+        let (post, posted) = crossbeam_channel::bounded(room);
+        Self { post, posted, room, remote }
+    }
+
+    fn one(&self) -> Ended {
+        Ended { post: self.post.clone(), remote: Arc::clone(&self.remote) }
+    }
+}
+
+/// Where a closure was claimed for.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    Local,
+    #[cfg(feature = "rayon")]
+    Rayon,
 }
 
 impl Closure {
@@ -147,10 +197,16 @@ impl Closure {
     }
 }
 
-/// What a scope needs of its engine. The pool is the same one for as long as
-/// the scope exists.
+/// What a scope needs of its engine. Each is the same one for as long as the
+/// scope exists.
 pub(crate) trait Host {
+    /// `None` if no place is enabled.
+    fn ends(&self) -> Option<&Ends>;
+
     fn pool(&self) -> Option<&Pool<'_>>;
+
+    #[cfg(feature = "rayon")]
+    fn cpu(&self) -> Option<&CpuPool<'_>>;
 
     /// Waits until a backend has an event or a worker has notified the
     /// engine, and keeps what finished for the caller to reap. `false` if
@@ -158,7 +214,7 @@ pub(crate) trait Host {
     fn drive(&mut self) -> bool;
 }
 
-/// Hands closures to the engine's workers, inside
+/// Hands closures to other threads, inside
 /// [`Engine::scoped_offload`](crate::engine::Engine::scoped_offload).
 ///
 /// `'data` is what the closures may borrow.
@@ -192,9 +248,10 @@ pub(crate) fn scoped<'data, T>(
 }
 
 impl<'scope, 'data> OffloadScope<'scope, 'data> {
-    /// Queues `closure` for a worker in one of `places`.
+    /// Queues `closure` for a thread in one of `places`: rayon while it may
+    /// take one more, else the engine's own workers.
     ///
-    /// Work the engine queued earlier runs first. A closure may take every
+    /// On those, work the engine queued earlier runs first. A closure may take every
     /// local worker, elastic ones included, for as long as it likes, which
     /// delays the engine's other work there.
     ///
@@ -205,7 +262,9 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     /// - [`ErrorKind::InvalidInput`]: `places` is empty.
     /// - [`ErrorKind::Unsupported`]: a place in `places` is not available.
     /// - [`ErrorKind::Busy`]: as many closures as the engine has slots have
-    ///   not ended, or it has only elastic workers and no thread for one.
+    ///   not ended, or every place is full: rayon with a closure on all but
+    ///   one of its threads, or an engine with only elastic workers and no
+    ///   thread for one.
     /// - [`ErrorKind::OutOfMemory`]: no memory for the closure.
     pub fn spawn<F, R>(
         &mut self,
@@ -216,12 +275,11 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         F: FnOnce() -> R + Send + 'data,
         R: Send + 'data,
     {
-        let running = self.running;
         // Before the closure moves, so that a refusal can return it. The
-        // route comes last: it holds a worker's claim for the closure.
+        // place comes last: the closure is counted there.
         let admitted = fallible::uninit_box()
-            .and_then(|room| self.admit(places, running).map(|route| (room, route)));
-        let (room, route) = match admitted {
+            .and_then(|room| self.admit(places).map(|(ended, place)| (room, ended, place)));
+        let (room, ended, place) = match admitted {
             Ok(admitted) => admitted,
             Err(error) => return Err(OffloadRejected { error, closure }),
         };
@@ -230,26 +288,53 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         let run = erase(room, move || shared.run(closure));
         // From here its end is reported, even if no worker takes it.
         self.running = self.running.saturating_add(1);
-        if let Some(pool) = self.host.pool() {
-            pool.offload(Closure { run, ended: Ended(route) });
+        let closure = Closure { run, ended };
+        match place {
+            Place::Local => {
+                if let Some(pool) = self.host.pool() {
+                    pool.offload(closure);
+                }
+            }
+            #[cfg(feature = "rayon")]
+            Place::Rayon => {
+                if let Some(cpu) = self.host.cpu() {
+                    cpu.offload(closure);
+                }
+            }
         }
         Ok(OffloadHandle { packet, scope: PhantomData })
     }
 
-    fn admit(
-        &self,
-        places: OffloadPlaces,
-        running: usize,
-    ) -> Result<crate::pool::OffloadRoute, Error> {
+    /// The first of `places` that takes one more closure, which is counted
+    /// there, and its way back.
+    fn admit(&self, places: OffloadPlaces) -> Result<(Ended, Place), Error> {
         if places.is_empty() {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        let local = self.host.pool().filter(|pool| pool.takes_closures());
+        let mut enabled = OffloadPlaces::empty();
+        enabled.set(OffloadPlaces::LOCAL, local.is_some());
+        #[cfg(feature = "rayon")]
+        let rayon = self.host.cpu().filter(|cpu| cpu.takes_closures());
+        #[cfg(feature = "rayon")]
+        enabled.set(OffloadPlaces::RAYON, rayon.is_some());
         // `from_bits_retain` can name places that do not exist.
-        if places != OffloadPlaces::LOCAL {
-            return Err(Error::new(ErrorKind::Unsupported));
+        let ends = self
+            .host
+            .ends()
+            .filter(|_| enabled.contains(places))
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
+        if self.running >= ends.room {
+            return Err(Error::new(ErrorKind::Busy));
         }
-        let pool = self.host.pool().ok_or(Error::new(ErrorKind::Unsupported))?;
-        pool.offload_route(running)
+        #[cfg(feature = "rayon")]
+        if places.contains(OffloadPlaces::RAYON) && rayon.is_some_and(CpuPool::claim_closure) {
+            return Ok((ends.one(), Place::Rayon));
+        }
+        if places.contains(OffloadPlaces::LOCAL) && local.is_some_and(Pool::claim_closure) {
+            return Ok((ends.one(), Place::Local));
+        }
+        Err(Error::new(ErrorKind::Busy))
     }
 
     /// Withdraws a closure that no worker has started: it never runs, and
@@ -298,7 +383,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
 
     /// Waits for a closure to end or for the engine to have an event.
     fn next_end(&mut self) {
-        if self.host.pool().is_some_and(Pool::try_offload_ended) {
+        if self.host.ends().is_some_and(|ends| ends.posted.try_recv().is_ok()) {
             self.running = self.running.saturating_sub(1);
         } else if !self.host.drive() {
             self.next_end_alone();
@@ -307,8 +392,9 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
 
     /// Waits for a closure to end, whatever state the engine is in.
     fn next_end_alone(&mut self) {
-        if let Some(pool) = self.host.pool() {
-            pool.offload_ended();
+        // `Ends` holds a sender, so the channel stays connected.
+        if let Some(ends) = self.host.ends() {
+            ends.posted.recv().ok();
         }
         self.running = self.running.saturating_sub(1);
     }
