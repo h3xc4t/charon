@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `ChildCommand::cgroup` starts a child in a Linux control group and
+  `ChildCommand::job` in a Windows job object.
 - Windows 11 and Windows Server 2022: IOCP runs `PollReady` on registered
   sockets.
 - `Reservation<KernelOnly>::with_read_only_files` maps files opened for reading,
@@ -208,6 +210,6 @@ pushed (docs/releasing.md).
 
 ### Fixed
 
-- Windows: a pool receive on a Unix-domain socket no longer waits forever when
-  the peer closes as it starts.
+- Windows: a receive on a Unix-domain socket no longer waits forever when the
+  peer closes as it starts, on IOCP and on the pool.
 - Linux: `FutexWake` with `max_waiters` 0 no longer wakes a waiter.
