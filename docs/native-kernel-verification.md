@@ -199,6 +199,10 @@ summary checklist in the PR body to record sign-off.
   pair, and an XL pair when available. Add bus-off with automatic restart
   and an unplugged bus, which a virtual bus cannot produce.
 
+- [x] #92: SPI loopback on a Raspberry Pi 5, Linux 6.18, debug and release: clock
+  modes, transfer lengths, segment order and refusal of a transaction that is too long.
+- [ ] #92: SPI with a known peripheral and a logic analyzer, then contention and removal.
+
 ### Software ETF fixture
 
 On a disposable Linux guest, use a veth pair across namespaces to exercise
