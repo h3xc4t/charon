@@ -1008,7 +1008,9 @@ invalid end fails with `EBADF` even if it would never provide readiness.
 Relibc's IPv4 `connect` replaces the descriptor through `dup2`, so connecting
 an engine duplicate would leave the original unconnected. The readiness
 primary declines connect until descriptor identity and cancellation can be
-preserved. Accept additionally needs atomic close-on-exec admission.
+preserved. Redox's `accept` takes no flags, as on Apple systems: the driver sets
+close-on-exec right after, and an `exec` on another thread in between passes the
+socket on.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
 

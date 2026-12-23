@@ -182,8 +182,8 @@ operation's admission and routing as shown in the matrix.
 | `I2cControl` | N | – | – | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
 | `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |

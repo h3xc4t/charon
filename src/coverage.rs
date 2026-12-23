@@ -343,6 +343,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvMultishot,
             K::ReadMultishot,
             K::Send,
+            K::Accept,
+            K::AcceptMultishot,
             K::Timeout,
         ]),
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),

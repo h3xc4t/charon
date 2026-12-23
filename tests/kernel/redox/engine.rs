@@ -251,6 +251,61 @@ fn readiness_tcp_stream_send_receive_and_peer_close() {
     });
 }
 
+/// An accept takes a waiting connection, waits for one, and leaves the listener
+/// usable after a cancel. The socket is nonblocking and close-on-exec.
+#[test]
+fn listeners_accept_through_the_event_scheme() {
+    use core::net::Ipv4Addr;
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    let config = Config::default().with_capacity(4).with_backends(BackendMask::REDOX_EVENT);
+    Engine::scope(&PCB, &config, |engine: &mut Engine<'_, Heap>| {
+        assert!(engine.supports(SyscallOpKind::Accept));
+        assert!(engine.supports(SyscallOpKind::AcceptMultishot));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address");
+        let accept = || SyscallOp::Accept { target: listener.as_fd().into(), setup: None };
+
+        let ticket = engine.submit(accept()).expect("accept");
+        let _canceling = engine.cancel(ticket);
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+
+        for already_there in [true, false] {
+            let early = already_there.then(|| TcpStream::connect(address).expect("connect"));
+            let _ticket = engine.submit(accept()).expect("accept");
+            let mut peer = early.unwrap_or_else(|| TcpStream::connect(address).expect("connect"));
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Accept(Some(accepted)) = done.done else {
+                panic!("no socket: {:?}", done.outcome)
+            };
+            let flags = rustix::io::fcntl_getfd(&accepted).expect("flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+            assert!(crate::sys::unix::is_nonblocking(accepted.as_fd()).expect("mode"));
+            peer.write_all(b"obol").expect("write");
+            let accepted = TcpStream::from(accepted);
+            accepted.set_nonblocking(false).expect("blocking");
+            let mut bytes = [0; 4];
+            std::io::Read::read_exact(&mut &accepted, &mut bytes).expect("read");
+            assert_eq!(&bytes, b"obol");
+        }
+
+        // The engine re-arms single accepts for a stream.
+        let stream = engine.submit_accept_stream(listener.as_fd().into(), None).expect("stream");
+        for _ in 0..3 {
+            let _client = TcpStream::connect(address).expect("connect");
+            let event = engine.wait_stream_event().expect("wait").expect("event");
+            assert!(event.more);
+            core::assert_matches!(event.item, StreamItem::Accept(_));
+        }
+        let _canceling = engine.cancel_stream(stream);
+        let end = engine.wait_stream_event().expect("wait").expect("event");
+        core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+    })
+    .expect("engine");
+}
+
 #[expect(clippy::expect_used, reason = "test helper fails by panicking")]
 fn exercise_stream<P: std::io::Read>(socket: impl AsFd, mut peer: P, close_peer: impl FnOnce(P)) {
     let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);

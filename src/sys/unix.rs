@@ -2398,11 +2398,14 @@ pub(crate) const fn socket_flags() -> rustix::net::SocketFlags {
 }
 
 /// Sets what [`socket_flags`] sets elsewhere: Apple's `socket` and
-/// `accept` take no flags. Another thread may `exec` before this runs and
-/// leak the descriptor into the child.
-#[cfg(target_vendor = "apple")]
+/// `accept` take no flags, nor does Redox's `accept`. Another thread may
+/// `exec` before this runs and leak the descriptor into the child.
+#[cfg(any(target_vendor = "apple", target_os = "redox"))]
 fn set_socket_flags(fd: &std::os::fd::OwnedFd) -> Result<(), Errno> {
+    #[cfg(target_vendor = "apple")]
     rustix::io::ioctl_fionbio(fd, true)?;
+    #[cfg(target_os = "redox")]
+    rustix::fs::fcntl_setfl(fd, rustix::fs::fcntl_getfl(fd)? | rustix::fs::OFlags::NONBLOCK)?;
     rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)
 }
 
@@ -3287,13 +3290,13 @@ pub(crate) fn attempt_ready(
 /// Accepts one connection on a non-blocking listener, as a result the
 /// engine [`adopt`]s.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports)),
+    not(any(target_os = "linux", kqueue, event_ports, target_os = "redox")),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+pub(crate) fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     loop {
         let accepted = core::cfg_select! {
-            target_vendor = "apple" => {
+            any(target_vendor = "apple", target_os = "redox") => {
                 rustix::net::accept(fd)
                     .and_then(|accepted| set_socket_flags(&accepted).map(|()| accepted))
             }
