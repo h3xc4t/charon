@@ -859,7 +859,6 @@ bound.
 | `epoll_ctl` refuses a character device without poll support (`EPERM`), which `poll` and io_uring call readable and writable | It is ready at once. `PRI` alone, which would never end, is `InvalidInput` on io_uring and epoll |
 | FreeBSD and NetBSD refuse a write filter on a pipe whose reader is gone | The operation completes with what `poll` reports |
 | A missing reader is `POLLERR` on Linux and `POLLHUP` elsewhere | Passed on as `ERR` or `HUP` |
-
 | Windows keeps one readiness registration per socket ([`ProcessSocketNotifications`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications)), shared by duplicated handles, and a second on the same port replaces the first without an error | A second `PollReady` on a socket or its duplicate is `Busy` while one waits. Only sockets opened without overlapped I/O can be registered twice: Windows associates the others with one port, once |
 | A Windows registration outlives its port while a duplicate of the socket is open, and every other port is refused (`WSAEINVAL`) until it is removed | A wait in another engine is `InvalidInput`. Teardown removes each registration before it closes the port |
 | A Windows registration for reading alone never reports the peer's close | The driver asks for the hang-up too, and reports it as `HUP` and `IN` |
@@ -1466,6 +1465,15 @@ it supports (`docs/sockets.md`):
   capacity. Tests: `message::tests::only_complete_packet_info_is_published`
   and `windows_tests::iocp_reports_control_truncation_and_ignores_unrequested_control`.
 - **Unix-domain path lookup during `submit`:** see Q12.
+- **Lost close on Windows `AF_UNIX` streams:** a `recv` or overlapped
+  `WSARecv` that starts to wait just as the peer closes or shuts down can wait
+  until it is cancelled, while the next receive reports end of stream at once.
+  Seen without charon on Windows 11 ARM64 and Windows Server 2025 x64, about
+  once in 300 to 8,000 closes timed to race. `WSAPoll` missed none of 58,000.
+  The pool therefore waits in `WSAPoll` before it receives on such a socket.
+  IOCP receives keep the kernel's behaviour: cancel them after a `Timeout`, or
+  let the peer end the exchange with a message. Pinned for the pool by
+  `a_waiting_pool_receive_sees_a_racing_close`.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).

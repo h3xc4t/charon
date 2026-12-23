@@ -1892,7 +1892,8 @@ pub(crate) enum PeerCall {
 
 /// Runs `call` on `handle`, a registered socket no completion port holds,
 /// waiting for the peer without bound: a blocking socket waits in the
-/// call, a non-blocking one in `WSAPoll` between attempts. Changes no
+/// call, a non-blocking one in `WSAPoll` between attempts, and a receive on
+/// a Unix-domain socket in `WSAPoll` first. Changes no
 /// socket mode.
 ///
 /// # Safety
@@ -1936,6 +1937,11 @@ pub(crate) unsafe fn wait_peer(handle: BorrowedHandle<'_>, call: PeerCall) -> Re
                 0 => Ok(0),
                 code => Err(Error::from_win32(code.cast_unsigned())),
             };
+        }
+        // A receive that starts to wait while the peer of a Unix-domain socket
+        // closes never ends; `WSAPoll` sees the close.
+        PeerCall::Recv(_) if stream_domain(handle) == Some(crate::op::SocketDomain::Unix) => {
+            wait(POLLRDNORM)?;
         }
         PeerCall::Recv(_) | PeerCall::Send(_) | PeerCall::Accept => {}
     }

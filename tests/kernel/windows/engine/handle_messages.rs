@@ -554,6 +554,32 @@ fn waiting_pool_passes_handle_frames_when_enabled() {
     .expect("waiting engine");
 }
 
+/// Windows can lose a close that races the start of a receive, about once in
+/// thousands, so the receive waits in `WSAPoll` first.
+#[test]
+fn a_waiting_pool_receive_sees_a_racing_close() {
+    let path = SocketPath(ntfs().join(format!("charon-pool-close-{}.sock", std::process::id())));
+    let address = unix_address(&path.0);
+    let listener = bind_listener(&address);
+    let waiting = config(POOL).with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &waiting, |engine| {
+        for round in 0..6000_u32 {
+            let client = connect_client(&address);
+            let peer = engine.register(accept_client(&listener)).expect("register");
+            let op =
+                SyscallOp::Recv { target: peer.into(), buf: IoBuf::try_heap(8).expect("heap") };
+            let _ticket = engine.submit(op).expect("receive");
+            for _ in 0..(round % 256) * 40 {
+                core::hint::spin_loop();
+            }
+            drop(client);
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            drop(engine.unregister(peer).expect("idle"));
+        }
+    })
+    .expect("engine");
+}
+
 /// With `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` as well, the waiting
 /// pool passes a socket, in order beside an ordinary handle; the socket
 /// received is not inheritable and works.
