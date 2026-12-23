@@ -998,6 +998,11 @@ it supports (`docs/sockets.md`):
   FreeBSD and NetBSD to 8. NetBSD's `struct ifreq` is 144 bytes, and 32 elsewhere,
   so its `BIOCSETIF` differs. Tests: `other_frames_are_not_packets`,
   `a_vlan_interface_meets_a_tagged_link`, `requests_match_the_headers`.
+- **Redox sockets and shared memory:** a Unix stream `connect` returns only once the
+  listener accepts, so one thread cannot do both. The network stack has no IPv6. An
+  object from `shm_open` maps twice in one process, but a child that inherits its
+  descriptor sees too small a size, and `SharedMemory::from_fd` refuses it. Tests:
+  `carrier_over_unix_streams`, `carrier_over_tcp`, `quic_through_two_mappings`.
 - **Tunnel devices:** NetBSD ignores `O_NONBLOCK` when a program opens `/dev/tun*`,
   so `quic::Tunnel` and `quic::Tap` also set `FIONBIO`. FreeBSD removes an
   interface's addresses when its device closes. NetBSD shows a BPF device every frame

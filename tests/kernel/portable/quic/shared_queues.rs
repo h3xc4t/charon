@@ -162,6 +162,7 @@ fn quic_through_two_mappings() {
 }
 
 #[test]
+#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
 fn quic_between_processes() {
     if peer_argument().is_some() {
         let object = inherited();
@@ -185,6 +186,7 @@ fn quic_between_processes() {
 /// Both processes sleep on their doorbells whenever a queue is full or empty, so a
 /// lost wakeup hangs the test.
 #[test]
+#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
 fn doorbells_wake_the_other_process() {
     if peer_argument().is_some() {
         let object = inherited();
@@ -224,6 +226,7 @@ fn doorbells_wake_the_other_process() {
 
 /// The memory does not tell that a peer died. Its doorbell does.
 #[test]
+#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
 fn a_killed_peer_hangs_up_its_doorbell() {
     if peer_argument().is_some() {
         let object = inherited();

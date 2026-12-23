@@ -16,7 +16,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     windows
 ))]
 mod bluetooth;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "redox"))))]
 mod bpf;
 #[cfg(target_os = "linux")]
 mod can;
@@ -43,10 +43,10 @@ mod sctp;
 mod shared;
 #[cfg(target_os = "linux")]
 mod tipc;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 mod tunnel;
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "redox"))))]
 pub use bpf::Bpf;
 #[cfg(target_os = "linux")]
 pub use can::CanLink;
@@ -54,7 +54,7 @@ pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use ethernet::{EthernetFrame, EthernetLink};
 pub use inet::{IpPacket, RawIp};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
 #[cfg(target_os = "macos")]
@@ -85,9 +85,9 @@ pub use sctp::{Sctp, SctpPeer};
 pub use shared::{SharedQueue, Wake};
 #[cfg(target_os = "linux")]
 pub use tipc::{TipcRead, recv_tipc, resolve_tipc};
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
 pub use tunnel::Tap;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 pub use tunnel::Tunnel;
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.

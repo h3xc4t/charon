@@ -1,7 +1,7 @@
 //! QUIC over message queues between two real processes, and what each kind
 //! does when it is full, misused or left alone.
 #![cfg_attr(
-    any(target_os = "netbsd", target_os = "openbsd"),
+    any(target_os = "netbsd", target_os = "openbsd", target_os = "redox"),
     expect(dead_code, unused_macros, reason = "shared memory needs only some of the helpers")
 )]
 

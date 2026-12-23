@@ -628,6 +628,14 @@ primitives and packet/header protection uses the selected TLS suite:
   requires a deployment target of 11.0 or later.
 - **NetBSD and OpenBSD:** the carriers work. `Endpoint` does not, because the
   engine cannot register a typed UDP socket there.
+- **Redox:** `Local` works over nonblocking pipes, Unix streams and IPv4 TCP, always
+  with framed packets, and `SharedQueue` between mappings in one process. `Endpoint`
+  does not work, for the reason above. Schemes other than pipes and sockets promise
+  no packet boundaries: treat one as a byte stream, with `LocalRead::Bytes`, and only
+  if it has a reply direction. Completions come from the event scheme.
+
+AWS-LC cross-compiles for Redox with Clang and relibc's headers. Clang must define
+`__redox__`, and its own `stdatomic.h` must replace relibc's.
 
 ### Tests
 

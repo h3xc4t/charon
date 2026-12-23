@@ -18,7 +18,7 @@ const LEAF: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.der")
 const KEY: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.key.der");
 
 #[cfg_attr(
-    any(target_os = "netbsd", target_os = "openbsd"),
+    any(target_os = "netbsd", target_os = "openbsd", target_os = "redox"),
     ignore = "typed UDP sockets cannot be registered here"
 )]
 #[test]
@@ -27,7 +27,7 @@ fn quic_loopback_through_the_engine() {
 }
 
 #[cfg_attr(
-    any(target_os = "netbsd", target_os = "openbsd"),
+    any(target_os = "netbsd", target_os = "openbsd", target_os = "redox"),
     ignore = "typed UDP sockets cannot be registered here"
 )]
 #[test]
@@ -180,7 +180,7 @@ use crate::{
     buf::IoBuf,
     op::{Done, TargetDescriptor, TerminalOutcome},
 };
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 use crate::{quic::recv_unix, quirks::Quirks};
 #[cfg(unix)]
 use std::os::fd::AsFd as _;
@@ -213,7 +213,7 @@ pub(crate) fn byte_exchange(
     });
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[test]
 fn carrier_over_unix_datagrams() {
     let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
@@ -495,7 +495,7 @@ fn stream_turn(
     true
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[test]
 fn carrier_over_named_unix_datagrams() {
     use std::os::unix::net::SocketAddr;
@@ -515,7 +515,7 @@ fn carrier_over_abstract_unix_datagrams() {
     named_exchange(&addr("a"), &addr("b"));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 fn named_exchange(a: &std::os::unix::net::SocketAddr, b: &std::os::unix::net::SocketAddr) {
     use crate::net::UnixAddress;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -548,11 +548,18 @@ fn carrier_over_unix_streams() {
     use std::os::unix::net::{UnixListener, UnixStream};
     let exchange = |(a, b): (UnixStream, UnixStream)| byte_exchange(&a, &b, &b, &a);
     exchange(UnixStream::pair().expect("socket pair"));
-    let scratch = crate::engine::unix_tests::Scratch::new("quic-stream");
-    let path = scratch.path.join("peer");
+    let path = std::env::temp_dir().join(format!("charon-quic-stream-{}", std::process::id()));
     let listener = UnixListener::bind(&path).expect("listen");
-    let a = UnixStream::connect(&path).expect("connect");
-    exchange((a, listener.accept().expect("accept").0));
+    // On Redox a connection waits for the listener to accept it.
+    let ends = std::thread::scope(|scope| {
+        let connect = std::thread::Builder::new()
+            .spawn_scoped(scope, || UnixStream::connect(&path).expect("connect"))
+            .expect("thread");
+        let server = listener.accept().expect("accept").0;
+        (connect.join().expect("connection"), server)
+    });
+    std::fs::remove_file(&path).expect("remove");
+    exchange(ends);
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -568,7 +575,7 @@ fn carrier_over_unix_seqpacket() {
     });
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[test]
 fn carrier_over_fifos() {
     use std::fs::{File, OpenOptions};
@@ -661,7 +668,7 @@ fn local_atomic_admission_and_concurrent_cancellation() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[test]
 fn local_receive_discards_unwanted_rights() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
@@ -713,6 +720,9 @@ fn local_cancel_read_while_writing_preserves_frame() {
     use std::io::{Read as _, Write as _};
     each(&POLLERS, |engine| {
         let (reader, _writer) = std::io::pipe().expect("inbound");
+        // The Redox driver takes nonblocking descriptors only.
+        #[cfg(target_os = "redox")]
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking");
         let (mut peer, mut tx) = std::io::pipe().expect("outbound");
         let mut link = local_peer(LocalMode::Exclusive);
         let now = Instant::now();
@@ -740,7 +750,7 @@ fn local_cancel_read_while_writing_preserves_frame() {
     });
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[test]
 fn local_truncated_record_does_not_consume_its_successor() {
     let (a, b) = std::os::unix::net::UnixDatagram::pair().expect("pair");
@@ -776,7 +786,10 @@ fn vsock_refuses_other_families_and_datagrams_intact() {
 #[test]
 fn carrier_over_tcp() {
     use std::net::{TcpListener, TcpStream};
-    for address in ["127.0.0.1", "::1"] {
+    // Redox has no IPv6.
+    let addresses =
+        if cfg!(target_os = "redox") { &["127.0.0.1"][..] } else { &["127.0.0.1", "::1"] };
+    for &address in addresses {
         let listener = TcpListener::bind((address, 0)).expect("bind TCP");
         let peer = listener.local_addr().expect("address");
         let client = TcpStream::connect(peer).expect("connect TCP");
@@ -806,7 +819,7 @@ fn ipv6_scope_is_part_of_the_carrier_route() {
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/can.rs"]
 mod can;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[path = "../unix/quic/ethernet.rs"]
 mod ethernet;
 #[cfg(target_os = "linux")]
@@ -823,6 +836,6 @@ mod radio;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/tipc.rs"]
 mod tipc;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 #[path = "../unix/quic/tunnel.rs"]
 mod tunnel;

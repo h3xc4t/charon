@@ -45,7 +45,7 @@ require a QUIC provider port.
 | InfiniBand and RDMA | UD messages with explicit path, QP, payload capacity and completion validation. Account for receive headers. RC/UC SEND or shared rings need explicit record ownership and credits. One-sided memory access alone supplies no packet queue. Test IPoIB separately as UDP. |
 | Process message channels | Paired POSIX queues on Linux and FreeBSD, System V queues on Linux, FreeBSD and macOS, Mach ports on macOS and mailslots on Windows. One packet per message. Refuses other messages and releases unexpected rights. STREAMS pipes need a QUIC target on illumos or Solaris. ALPC has no documented interface. |
 | Shared memory | `SharedQueue` puts two bounded packet queues in a descriptor-backed object, a Windows section or other memory both ends map. System V segments cannot be passed on. No test crosses a hypervisor boundary. |
-| Redox schemes | Probe network and IPC descriptors independently. Use records only with documented boundaries. Frame pipes and ordered scheme streams. Check cancellation through the event scheme. |
+| Redox schemes | Framed packets over nonblocking pipes, Unix streams and IPv4 TCP, driven by the event scheme. Shared memory between processes, UDP and records over other schemes are open. |
 | UART, USB, SPI and I²C | Only cooperating peers with bidirectional transport. Frame ordered streams, add resynchronization for byte loss, segment small transfers, and provide polling or credits for host-initiated buses. Exclude arbitrary device commands. |
 
 No generic peer route exists through AF_ROUTE, kernel Netlink services,

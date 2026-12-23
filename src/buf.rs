@@ -119,6 +119,7 @@ pub use apple::{
     target_os = "linux",
     target_os = "freebsd",
     target_os = "openbsd",
+    target_os = "redox",
     target_os = "netbsd",
     target_os = "dragonfly",
     target_os = "macos",
@@ -130,6 +131,7 @@ mod shared;
     target_os = "linux",
     target_os = "freebsd",
     target_os = "openbsd",
+    target_os = "redox",
     target_os = "netbsd",
     target_os = "dragonfly",
     target_os = "macos",
@@ -1626,6 +1628,7 @@ mod proofs;
     target_os = "solaris",
     target_os = "netbsd",
     target_os = "openbsd",
+    target_os = "redox",
     target_os = "dragonfly"
 ))]
 fn checked_size(capacity: usize) -> Result<(), crate::error::Error> {
