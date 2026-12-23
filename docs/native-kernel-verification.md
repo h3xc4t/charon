@@ -54,6 +54,15 @@ summary checklist in the PR body to record sign-off.
   exposed the existing SocketCAN name failure on main. The fix branch passed
   native Clippy and 770 QUIC-feature library tests in each profile, including
   protocol-specific name length and raw/ISO-TP protocol probes.
+- [x] Linux 7.3.9 x86_64 at `e440e64` passed 15 consecutive Rayon release
+  runs during a combined-feature build. The earlier failure did not recur.
+- [x] Two Linux 6.18.65 ARM64 peers exchanged Ethernet payloads from 46
+  through 1500 bytes. A temporary AF_PACKET relay on each peer carried
+  Retry, TLS and a QUIC DATAGRAM round trip at `5ddc709`. The built-in
+  carrier remains in [#135](https://github.com/h3xc4t/charon/pull/135).
+- [ ] Verify physical serial, SPI, I²C, CAN and radio peers under
+  [#145](https://github.com/h3xc4t/charon/issues/145). Confirm the Pi 5
+  SPI controller routing before any transfer.
 - [x] #121 raw CAN and ISO-TP probes passed on Linux 7.3.9 x86_64 in
   debug and release. A missing protocol can produce a supported refusal.
 - [x] Linux 6.8 ARM64 passed `bound_can_transport_names` on an isolated
@@ -67,7 +76,7 @@ summary checklist in the PR body to record sign-off.
   nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
   Run both isolated fixtures with
   `cargo test --lib -- packet_can_kernel_tests --ignored`.
-- [ ] #133 / #42: IEEE 802.15.4 is verified on simulated radios only
+- [ ] #133 / #147: IEEE 802.15.4 is verified on simulated radios only
   ([native runs](native-runs.md), row #133). Run the ignored
   `engine::shared_tests::quic::radio` tests as root over two physical radios,
   with `CHARON_RADIO` naming both interfaces on PAN 0x4321 with short addresses
@@ -112,6 +121,12 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
+  Linux 6.8 ARM64 passed the three-primary default suites in both profiles.
+  The system file-table test passed on io_uring and epoll in both profiles,
+  with and without `SO_PASSPIDFD`. The guest file-table limit was restored.
+  Linux 7.3.9 x86_64 passed the default library suites in both profiles.
+  The system-wide descriptor-limit fixture still needs an isolated x86_64
+  kernel. Hosted runs remain open.
   Give a 4 GiB Linux guest temporary swap for
   `mem_advise_rejects_more_than_u32_bytes`.
 - [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
@@ -130,7 +145,8 @@ summary checklist in the PR body to record sign-off.
   Done: every hosted Ubuntu x64 and arm64 image passed both profiles in
   [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
-  hosted images, then `XdpSocket` in zero-copy mode on a spare interface whose
+  hosted images. All five libaio fixtures passed on Linux 6.8 ARM64 in
+  both profiles. Then verify `XdpSocket` in zero-copy mode on a spare interface whose
   driver supports it, and `RdmaConnection` between two adapters or against another
   host. Record each probe and run independently.
   [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/124)
@@ -241,7 +257,9 @@ separately on a NIC that supports launch time.
   on graphics hardware. [#111](https://github.com/h3xc4t/charon/pull/111)
 - [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
-  signal delivery, cancellation and teardown. Record the native Rust host.
+  signal delivery, cancellation and teardown. Windows 11 Pro build 26200,
+  NTFS and native Rust 1.100.0 ARM64 passed the full suites in both profiles
+  and Clippy. Server and hosted reruns remain open.
 - [ ] On Windows, run IOCP DNS cancellation tests:
   `pending_lookup_cancellation_discards_only_its_own_result`,
   `canceled_lookup_cannot_discard_another_slots_result`,
@@ -249,10 +267,16 @@ separately on a NIC that supports launch time.
   `provider_abort_fails_as_a_timeout` (confirm the exact Winsock error code
   returned on an expired provider wait; test assumes `WSA_E_CANCELLED`), and
   `teardown_leaves_a_pending_lookup_its_record_and_port`. Also observe a
-  synchronous `GetAddrInfoExW` return natively.
+  synchronous `GetAddrInfoExW` return natively. Windows 11 ARM64 passed
+  all five callback fixtures. An instrumented run observed synchronous
+  success for `127.0.0.1` and `::1`, and `WSA_IO_PENDING` for `localhost`.
+  With an unresponsive guest resolver, Winsock returned
+  `WSAHOST_NOT_FOUND` after about 12 seconds in both profiles. The expired
+  provider-wait callback code still needs a native fixture.
 - [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
   on unsupported handles, native socket setup and both Windows handle-transfer
-  routes across hosted Windows images (x64 and ARM64).
+  routes across hosted Windows images (x64 and ARM64). The Windows 11 ARM64
+  guest passed its device-control and both handle-transfer fixtures.
 - [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
   completion coexistence, registration lifetime and refusal when absent.
   Windows 11 Pro 25H2 arm64 (10.0.26200, NTFS, IoRing v4, virtualised QEMU
@@ -269,7 +293,10 @@ separately on a NIC that supports launch time.
   isolation (including parked `Readiness` waiter, coalescing, late control
   packets, cancellation and shutdown stress); Windows Server x64,
   bare-metal NVMe latency/throughput re-check, and absence-probe builds
-  remain open.
+  remain open, as do hosted reruns.
+  Verify that an in-flight RIO send excludes disjoint slices of its own
+  registration until terminal completion. Staged-packet readiness also
+  passed on Windows 11 ARM64 in both profiles.
   [IoRing](https://github.com/h3xc4t/charon/pull/33) · [RIO](https://github.com/h3xc4t/charon/pull/35)
 - [x] Verify `LockFileEx` waits, cancellation, fail-immediately conflicts
   without a stray packet and whole-file locks; `ConnectNamedPipe` before and
@@ -314,12 +341,19 @@ cargo test --lib -- --include-ignored a_host_and_its_guest_connect_both_ways
 cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_connect_both_ways
 ```
 
+## QUIC provider
+
+- [x] #119 ARM64 macOS, Linux, FreeBSD and Windows passed the QUIC feature
+  gates with AWS-LC, including 1-RTT rollover, delayed packets and retirement
+  of old keys. Linux and FreeBSD exercised independent kTLS directions.
+  Linux x86-64 also exchanged QUIC DATAGRAM payloads with aioquic 1.10.0
+  over UDP after Retry and fixture certificate validation.
+- [ ] #148 covers remaining hosted profiles and hardware TX/RX evidence.
+  All ten Linux worker machines reported fixed-off TLS hardware offload.
+  Separate NIC counters from kernel software TLS results.
+
 ## XNU
 
-- [ ] [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
-  shared TLS provider, header protection and protocol routing with native
-  cross-provider interoperability on Apple, Linux, FreeBSD and NT; record
-  per-direction kTLS capability separately where present.
 - [ ] [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
   connected and addressed Unix datagrams on applicable primaries, including
   native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
@@ -328,19 +362,23 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] #118 Darwin arm64 passed event filtering, header validation,
   cancellation, pending teardown, controller lookup and the attach or
   permission-refusal fixture. Raw NDRV creation returned `EPERM`.
-- [ ] Verify controlled event delivery and privileged NDRV attach, traffic
-  and detach on an isolated interface.
+- [ ] #147 requires controlled event delivery, positive control attachment
+  and release, and privileged NDRV traffic and teardown on a spare interface.
 
+- [x] On Apple silicon, `cargo test --lib -- metal --ignored` passed all
+  three shared, no-copy and GPU-write fixtures in debug and release.
 - [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
   Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and
-  Metal shared and no-copy storage on both architectures, including
-  synchronized GPU access and ownership through teardown.
+  repeat the Metal fixtures on Intel, including GPU access and teardown.
   [#111](https://github.com/h3xc4t/charon/pull/111)
 - [ ] Run kqueue and pool-only on the MacBook and a hosted Intel image.
   Close the existing `RawFcntl` support assertion, run the raw-control,
   signal and limit tests and verify fallback, wakeup and teardown.
-- [ ] Verify vnode rename, delete and content changes. Pin duplicate key
-  refusal, cancellation isolation and reuse after terminal cleanup.
+  macOS 27.3 ARM64 passed the kqueue and pool-only suites and all six
+  `raw_fcntl hazmat` cases in both profiles. The hosted Intel rerun remains open.
+- [x] macOS 27.3 ARM64 passed all eight vnode fixtures in both profiles.
+  The tests cover rename, delete and content changes, independent watches
+  on one descriptor, cancellation isolation and slot reuse.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
 - [x] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
@@ -467,7 +505,9 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 - [x] Run the NetBSD checks on a guest, in both profiles, with packaged
   Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
-  `raw_fcntl` and the resolver codes pass.
+  `raw_fcntl` and the resolver codes pass. The OpenBSD 8.0 ARM64 guest
+  also passed both profiles at `5eef543` with Rust 1.98.1 using the
+  compatibility settings in [native runs](native-runs.md#dragonfly-bsd-vm).
 - [ ] Repeat at the MSRV once OpenBSD packages it.
 - [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
   Done on OpenBSD 8.0 arm64 at `0bf7fb4` with Rust 1.98.1
@@ -552,6 +592,10 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   (`engine::illumos_tests`). The `/dev/poll` TCG measurement is recorded
   separately ([coverage](coverage.md#event-ports)); a hardware or KVM
   measurement stays open.
+- [ ] Measure one-shot `/dev/poll` against event ports on hardware or KVM
+  (QEMU TCG distorts syscall cost, leaving the 0.76x/0.96x result
+  inconclusive; see [coverage](coverage.md#event-ports)).
+  [#38](https://github.com/h3xc4t/charon/pull/38)
 - [ ] Run the Unix engine suite (`tests/kernel/unix`), which is not built
   for illumos. In a trial run after fixing `send_nowait`, 136 passed, 44
   failed and two hung (`locks::waiting_pool_locks_a_registered_file_after_the_holder_releases_it`
@@ -574,11 +618,11 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## Oracle Solaris
 
-- [ ] Provision a distinct Solaris guest or host. Record the release,
-  toolchain and native build and probe event ports and `/dev/poll`.
+- [ ] Deferred until an Oracle account or external Solaris host is available.
+  Record the release, toolchain and native build and probe event ports and `/dev/poll`.
 - [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
+  [Event ports](https://github.com/h3xc4t/charon/pull/38)
 - [ ] #77 / #42: run `AF_ROUTE` unit and kernel tests natively on Oracle Solaris.
 
 ## Redox
@@ -591,9 +635,10 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   errors, symlink failure effects and scoped teardown.
 - [x] #54: Probe `/scheme/event` for pipe and socket readability and
   registration removal. A dedicated readiness primary is feasible.
-- [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
-  The serial runs passed on TCG; one parallel debug run missed an already
-  due timer. Investigate monotonic-clock behavior if it recurs.
+- [x] #54: Redox 0.5.12 build 620 on x86_64 KVM with two vCPUs passed
+  ten focused timer-order runs and three parallel 246/246 library runs
+  per profile. Use a virtual NIC even for loopback. A guest without a NIC
+  failed the TCP readiness test. The e1000 fixture used restricted networking.
 - [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
   task adapters, cancellation, stale events, exhaustion and stream EOF.
 - [x] QUIC on Redox: run the `quic` tests in debug and release on the guest.
@@ -601,11 +646,23 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## CI and sign-off
 
-- [ ] Validate the workflow locally with `actionlint` and confirm
-  the dispatch-only CI trigger and release check. Verify that PR merge
-  rules do not require CI, which never starts by itself.
+- [x] `actionlint` 1.7.12 passed. CI has only a manual dispatch trigger, and
+  main has no required status checks. A local test of the release workflow's
+  shell guard accepted a successful main run for the tagged SHA and refused
+  an empty result. The hosted release check remains open below.
 - [ ] After hosted quota returns, link a successful run of every configured
   image, dispatched on the PR branch.
 - [ ] Verify the release guard accepts a tag whose commit has a
   successful CI run dispatched on main and refuses a commit without one.
   Link the evidence and confirm every kernel above has completed native sign-off.
+
+## Integration sign-off
+
+- [ ] Reconcile the recorded runs against the final integration commit.
+  Repeat changed routes on each applicable primary and record any missing
+  fixtures, skipped tests or compiler limitations separately.
+- [ ] Verify every public operation has a tested route or an explicit
+  refusal on each target. Check that internal opcodes stay inaccessible
+  through public submission and binding APIs.
+- [ ] Verify the hosted workflow policy and release checks on main.
+  Record the supported kernel and architecture matrix for the C ABI.
