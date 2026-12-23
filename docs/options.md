@@ -380,10 +380,14 @@ IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
 ### Processes
 
-[`Spawn`](architecture.md#processes-pipes-and-locks) sets no process
-attribute beyond the standard handles, environment and directory. Linux
-cgroup placement (`CLONE_INTO_CGROUP`, which needs `clone3`) and Windows
-job objects (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) have no option.
+[`Spawn`](architecture.md#processes-pipes-and-locks) sets the standard
+handles, environment and directory everywhere. Two options exist on one
+system each and place the child as the kernel creates it:
+
+| Option | System | Mechanism |
+|---|---|---|
+| `ChildCommand::cgroup` | Linux 5.9 and later, version 2 control groups | `clone3(2)` with `CLONE_INTO_CGROUP` |
+| `ChildCommand::job` | Windows | `PROC_THREAD_ATTRIBUTE_JOB_LIST` |
 
 ## Raw controls
 

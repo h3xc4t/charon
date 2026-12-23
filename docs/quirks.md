@@ -894,6 +894,14 @@ start what follows a failed fence, so a graph starts it in userspace, and
   duplicates it passes are inheritable while `CreateProcessW` runs, so a
   thread that starts a process without such a list at that moment leaks
   them into its child. [CreateProcessW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+- `ChildCommand::cgroup` on Linux gives up the shared memory of the plain
+  route: a `clone3` child that shares memory needs a stack switch only
+  assembly can make. The kernel copies the page tables instead, so the spawn
+  takes longer the more memory the process uses.
+- A child that starts in a frozen control group stops before it runs its
+  program. The `Spawn` completes when the group thaws and holds its worker
+  until then. Pinned by `a_child_starts_in_its_control_group`, which needs a
+  delegated group. [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - When `posix_spawn` fails on macOS, the kernel reaps the child itself just
   after the call returns; until then `waitpid(-1)` reports a running child.
 - macOS delivers `NOTE_EXIT`, or refuses the watch with `ESRCH`, before

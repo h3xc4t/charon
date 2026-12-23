@@ -167,6 +167,11 @@ fn child_role() {
             thread::sleep(Duration::from_secs(120));
         }
         "crash" => std::process::exit(CRASH),
+        #[cfg(target_os = "linux")]
+        "group" => {
+            let group = std::fs::read("/proc/self/cgroup").expect("own control group");
+            report.write_all(&group).expect("report");
+        }
         "parent" => parent(),
         role => panic!("unknown role {role}"),
     }
@@ -387,6 +392,108 @@ fn dropped_and_failed_spawns_leave_no_child() {
         let mut report = String::new();
         output.read_to_string(&mut report).expect("read");
         assert_eq!(reap(engine, child), ExitStatus::Exited(0), "{report}");
+    });
+}
+
+/// This process's version 2 control group, as `/proc` names it.
+#[cfg(target_os = "linux")]
+fn own_group() -> String {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").expect("own control group");
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::"));
+    group.expect("a version 2 control group").to_owned()
+}
+
+/// The child runs in the group from its first instruction, and a program
+/// that cannot run leaves no process there: a group in use cannot be removed.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a delegated control group: systemd-run --user --scope -p Delegate=yes"]
+fn a_child_starts_in_its_control_group() {
+    let name = format!("{}/charon-spawn-{}", own_group(), std::process::id());
+    let directory = format!("/sys/fs/cgroup{name}");
+    std::fs::create_dir(&directory).expect("a delegated control group");
+    each(&ALL, |engine| {
+        let group = || std::fs::File::open(&directory).expect("control group");
+        let (mut output, stderr) = std::io::pipe().expect("pipe");
+        let mut command = role("group");
+        command.stderr(owned(stderr));
+        command.cgroup(group());
+        let child = start(engine, command);
+        let mut report = String::new();
+        output.read_to_string(&mut report).expect("read");
+        assert!(report.lines().any(|line| line == format!("0::{name}")), "{report}");
+        assert_eq!(reap(engine, child), ExitStatus::Exited(0));
+
+        let mut command = self::command("/charon-no-such-program");
+        command.cgroup(group());
+        let _ticket = engine.submit(SyscallOp::Spawn { command }).expect("submit");
+        let done = only(engine);
+        let TerminalOutcome::Failed { error, .. } = done.outcome else {
+            panic!("a failure, got {done:?}");
+        };
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(take(done).0.is_none());
+
+        // A frozen group holds the spawn until it thaws.
+        let freeze = |state| std::fs::write(format!("{directory}/cgroup.freeze"), state);
+        let pause = Duration::from_millis(200);
+        freeze("1").expect("freeze");
+        let mut command = role("crash");
+        command.cgroup(group());
+        let begin = Instant::now();
+        let child = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(pause);
+                freeze("0").expect("thaw");
+            });
+            start(engine, command)
+        });
+        assert!(begin.elapsed() >= pause);
+        assert_eq!(reap(engine, child), ExitStatus::Exited(5));
+    });
+    std::fs::remove_dir(&directory).expect("no process is left in the group");
+}
+
+/// A descriptor that is no control group starts nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_is_not_a_control_group() {
+    each(&ALL, |engine| {
+        let mut command = role("sleep");
+        command.cgroup(std::fs::File::open("/").expect("directory"));
+        let _ticket = engine.submit(SyscallOp::Spawn { command }).expect("submit");
+        let done = only(engine);
+        let TerminalOutcome::Failed { error, effect } = done.outcome else {
+            panic!("a failure, got {done:?}");
+        };
+        assert_eq!((error.os_code(), effect), (libc::EBADF, FailureEffect::NoEffect));
+        assert!(take(done).0.is_none());
+    });
+}
+
+/// Ending the job ends the child, so the child is in it.
+#[cfg(windows)]
+#[test]
+#[expect(unsafe_code, reason = "makes and ends a job object")]
+fn a_child_starts_in_its_job() {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows_sys::Win32::System::JobObjects::{CreateJobObjectW, TerminateJobObject};
+
+    each(&ALL, |engine| {
+        // SAFETY: both arguments may be null.
+        let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+        assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: the call returned a new handle.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let (mut command, mut output) = sleeper();
+        command.job(job.try_clone().expect("duplicate"));
+        let child = start(engine, command);
+        started(&mut output);
+        // SAFETY: `job` is a live job object.
+        assert_ne!(unsafe { TerminateJobObject(job.as_raw_handle(), 9) }, 0);
+        assert_eq!(reap(engine, child), ExitStatus::Exited(9));
+        ended(output);
     });
 }
 
