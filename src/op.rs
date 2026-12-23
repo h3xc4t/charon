@@ -2853,6 +2853,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
     /// loads after completion.
+    ///
+    /// Redox waits on an engine-local pool worker and needs
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT):
+    /// a running wait ends only by a wake or a signal, and teardown waits
+    /// for it.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

@@ -223,11 +223,11 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             let set = set.union(KindSet::of(&[K::Socket, K::Pipe, K::Bind, K::Listen]));
             let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
-            // `FutexWake`, and I²C queries and selection, on Linux.
-            let set = if matches!(os, Os::Linux) {
-                set.union(KindSet::of(&[K::FutexWake, K::I2cControl]))
-            } else {
-                set
+            // `FutexWake` on Linux and Redox; I²C queries and selection on Linux.
+            let set = match os {
+                Os::Linux => set.union(KindSet::of(&[K::FutexWake, K::I2cControl])),
+                Os::Redox => set.union(KindSet::of(&[K::FutexWake])),
+                Os::Apple | Os::Bsd | Os::Solaris | Os::Windows | Os::Other => set,
             };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
             // `UnlockFileEx`) and `DisconnectNamedPipe`.
@@ -437,7 +437,9 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::AsymmetricSeal,
         K::AsymmetricOpen,
     ]);
-    if !matches!(os, Os::Redox) {
+    if matches!(os, Os::Redox) {
+        set = set.union(KindSet::of(&[K::FutexWake]));
+    } else {
         set = set.union(KindSet::of(&[K::ReadDirect, K::WriteDirect]));
     }
     if !matches!(os, Os::Redox)
@@ -602,7 +604,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (kind, backend),
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
-    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind))
+    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
@@ -719,6 +721,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::LockFile, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
+        (K::FutexWait, B::BlockingPool) if matches!(os, Os::Redox) => Some(built(OptInTier::T1)),
         (
             K::Recv
             | K::Send

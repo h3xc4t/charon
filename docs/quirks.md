@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames), Redox futex waits. Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -908,6 +908,17 @@ primary declines connect until descriptor identity and cancellation can be
 preserved. Accept additionally needs atomic close-on-exec admission.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
+
+Redox's `SYS_FUTEX` has no event-scheme source, so `FutexWait` blocks a
+worker and needs `Quirks::POOL_MAY_WAIT`; `FutexWake` never waits and runs
+inline or on the pool. The kernel returns `EINTR` for a signal even when a
+wake has already counted the waiter, so an interrupted wait fails with that
+code instead of sleeping again. It finds waiters by the word's physical
+address: while a forked child still shares the page, a store that copies the
+page also moves the word, and a wake can then miss the waiter. Tests:
+`futex_wake_counts_waiters_inline_and_on_the_pool`,
+`futex_wait_needs_the_waiting_opt_in` and
+`futex_wait_cancels_only_while_queued_and_teardown_waits`.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never

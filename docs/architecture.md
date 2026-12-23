@@ -564,7 +564,9 @@ kernel lets the parent reap the child, so the driver waits for that last
 step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
 heap-pinned `FutexWord`; the engine keeps a clone until terminal
 completion, so the address outlives a cancelled wait. Wakers store with
-`Release` and waiters load with `Acquire` after completion.
+`Release` and waiters load with `Acquire` after completion. Linux waits on
+io_uring; Redox waits on an engine-local pool worker behind
+`Quirks::POOL_MAY_WAIT`, where cancellation reaches only a queued wait.
 
 `Spawn` starts the program of a `ChildCommand` on the blocking pool; no
 system starts one asynchronously. The engine owns the command (program

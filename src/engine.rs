@@ -6190,7 +6190,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn has_candidate(&self, kind: SyscallOpKind) -> bool {
-        let active = if pool::waiting_kind(kind)
+        let active = if pool::waiting_kind(kind, crate::coverage::Os::CURRENT)
             && !self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
         {
             self.active.difference(BackendMask::BLOCKING_POOL)

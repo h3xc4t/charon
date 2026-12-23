@@ -9,6 +9,8 @@
 pub(crate) mod message;
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
+#[cfg(target_os = "redox")]
+pub(crate) use redox::{futex_wait, futex_wake};
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

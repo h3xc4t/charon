@@ -204,8 +204,8 @@ operation's admission and routing as shown in the matrix.
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | R T1 | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | N | – | N | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
@@ -651,7 +651,8 @@ relibc gathers and scatters buffers through userspace, including read
 destinations. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect
 routes remain planned, subject to scheme-specific nonblocking and descriptor
-ownership checks. The pool-only mode remains selectable.
+ownership checks. `FutexWake` runs inline or on the pool, and `FutexWait` on
+an engine-local worker behind `Quirks::POOL_MAY_WAIT`. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
 

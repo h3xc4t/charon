@@ -10,6 +10,7 @@ use crate::sys::{Direction, RawBuf};
 
 use crate::error::Error;
 use crate::op::{Symlinks, UnlinkKind};
+use crate::process::FutexWord;
 
 pub(super) fn open_at(
     dir: BorrowedFd<'_>,
@@ -108,6 +109,32 @@ pub(super) fn transfer(
         unsafe { syscall3(sequential, fd, address, len) }
     };
     result.map_err(|error| Errno::from_raw_os_error(error.errno))
+}
+
+/// Wakes up to `max_waiters` futex waiters on `word`.
+pub(crate) fn futex_wake(word: &FutexWord, max_waiters: u32) -> Result<u32, Error> {
+    // SAFETY: the word is live and aligned; `FUTEX_WAKE` reads no other memory.
+    let woken = unsafe { futex(word, syscall::FUTEX_WAKE, max_waiters) }?;
+    Ok(u32::try_from(woken).unwrap_or(u32::MAX))
+}
+
+/// Blocks while `word` holds `expected`, until a wake or a signal
+/// (`EINTR`). `EAGAIN` reports another value. An interrupted wait is not
+/// retried: the kernel may have counted it as woken.
+pub(crate) fn futex_wait(word: &FutexWord, expected: u32) -> Result<(), Error> {
+    // SAFETY: the word is live and aligned, and the null fourth argument
+    // means no deadline.
+    unsafe { futex(word, syscall::FUTEX_WAIT, expected) }.map(drop)
+}
+
+/// # Safety
+/// `op` must need no memory besides the word.
+unsafe fn futex(word: &FutexWord, op: usize, value: u32) -> Result<usize, Error> {
+    let address = word.as_ptr().expose_provenance();
+    let value = crate::num::usize_from(value);
+    // SAFETY: the borrowed word outlives the call, which touches only it.
+    unsafe { syscall::syscall5(syscall::SYS_FUTEX, address, op, value, 0, 0) }
+        .map_err(|error| Errno::from_raw_os_error(error.errno).into())
 }
 
 /// One nonblocking transfer without changing the open file's mode or position.

@@ -1370,26 +1370,26 @@ pub(crate) enum Request<'a> {
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            not(any(target_os = "linux", target_os = "redox")),
+            expect(dead_code, reason = "only io_uring and the Redox pool implement FutexWait")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            not(any(target_os = "linux", target_os = "redox")),
+            expect(dead_code, reason = "only io_uring and the Redox pool implement FutexWait")
         )]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
+            not(any(target_os = "linux", target_os = "redox")),
+            expect(dead_code, reason = "only Linux and Redox implement FutexWake")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
+            not(any(target_os = "linux", target_os = "redox")),
+            expect(dead_code, reason = "only Linux and Redox implement FutexWake")
         )]
         max_waiters: u32,
     },

@@ -80,9 +80,9 @@ impl Inline {
             | Request::Listen { .. }
             | Request::Pipe { .. }
             | Request::Socket { setup: Some(_), .. } => true,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
             Request::FutexWake { .. } => true,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "redox")))]
             Request::FutexWake { .. } => false,
             // A Unix lock that fails at once and every unlock end without
             // waiting; a waiting lock belongs to the completion port.
@@ -440,13 +440,13 @@ impl Driver for Inline {
                 }
                 return Start::Accepted;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
             Request::FutexWake { word, max_waiters } => {
                 let result = sys::unix::futex_wake(word, max_waiters);
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "redox")))]
             Request::FutexWake { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::Socket {

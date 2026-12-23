@@ -4,6 +4,8 @@ use super::*;
 use crate::buf::Heap;
 use crate::op::{Disposition, FileAccess, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
+use crate::process::FutexWord;
+use portable_atomic::Ordering;
 use std::io::{Seek as _, SeekFrom};
 use std::os::fd::AsFd;
 
@@ -352,4 +354,121 @@ fn pool_symlink_failure_preserves_uncertain_effect() {
     .expect("engine");
     drop(dir);
     std::fs::remove_dir(path).expect("cleanup");
+}
+
+/// Wakes one waiter, giving it time to sleep first.
+fn wake_one(word: &FutexWord) {
+    while !matches!(crate::sys::unix::futex_wake(word, 1), Ok(1)) {
+        thread::yield_now();
+    }
+}
+
+/// Sleeps on `word` again after every wake until its value changes.
+fn sleep_while_one(word: &FutexWord) {
+    while word.load(Ordering::Acquire) == 1 {
+        crate::sys::unix::futex_wait(word, 1).ok();
+    }
+}
+
+#[expect(clippy::expect_used, clippy::panic, reason = "test helper")]
+fn completed<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) -> u32 {
+    let ticket = engine.submit(op).expect("submit");
+    let done = engine.wait().expect("wait").expect("completion");
+    assert_eq!(done.cookie, ticket.cookie());
+    match done.outcome {
+        TerminalOutcome::Completed(count) => count,
+        other @ (TerminalOutcome::Canceled(_) | TerminalOutcome::Failed { .. }) => {
+            panic!("unexpected outcome {other:?}")
+        }
+    }
+}
+
+fn futex_wake_op<'e, 'fd>(word: &FutexWord, max_waiters: u32) -> SyscallOp<'e, 'fd, Heap> {
+    SyscallOp::FutexWake { word: word.clone(), max_waiters }
+}
+
+#[expect(clippy::expect_used, clippy::arithmetic_side_effects, reason = "test helper")]
+fn check_futex_wake(backend: BackendMask) {
+    let config = Config::default().with_capacity(1).with_backends(backend);
+    let word = FutexWord::new(1);
+    thread::scope(|scope| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            assert_eq!(completed(engine, futex_wake_op(&word, u32::MAX)), 0);
+            let waiter = || sleep_while_one(&word);
+            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
+            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
+            let mut woken = 0;
+            while woken < 2 {
+                let one = completed(engine, futex_wake_op(&word, 1));
+                assert!(one <= 1);
+                woken += one;
+            }
+            word.store(2, Ordering::Release);
+            completed(engine, futex_wake_op(&word, u32::MAX));
+        })
+        .expect("engine");
+    });
+}
+
+#[test]
+fn futex_wake_counts_waiters_inline_and_on_the_pool() {
+    check_futex_wake(BackendMask::INLINE);
+    check_futex_wake(BackendMask::BLOCKING_POOL);
+}
+
+fn futex_wait_op<'e, 'fd>(word: &FutexWord, expected: u32) -> SyscallOp<'e, 'fd, Heap> {
+    SyscallOp::FutexWait { word: word.clone(), expected }
+}
+
+#[test]
+fn futex_wait_needs_the_waiting_opt_in() {
+    let word = FutexWord::new(1);
+    let config = Config::default().with_capacity(2).with_workers(1);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let rejected = engine.submit(futex_wait_op(&word, 1)).expect_err("default refuses");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::FutexWait { expected: 1, .. });
+    })
+    .expect("engine");
+    let config = config.with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let _mismatch = engine.submit(futex_wait_op(&word, 0)).expect("mismatch");
+        let done = engine.wait().expect("wait").expect("completion");
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::WouldBlock
+        );
+    })
+    .expect("engine");
+}
+
+/// One worker: the first wait runs and cannot be interrupted, the second is
+/// still queued and is withdrawn. The third is left to teardown.
+#[test]
+fn futex_wait_cancels_only_while_queued_and_teardown_waits() {
+    let word = FutexWord::new(1);
+    let config =
+        Config::default().with_capacity(2).with_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
+    thread::scope(|scope| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let running = engine.submit(futex_wait_op(&word, 1)).expect("running");
+            let queued = engine.submit(futex_wait_op(&word, 1)).expect("queued");
+            let cookie = running.cookie();
+            thread::sleep(Duration::from_millis(20));
+            let _running = engine.cancel(running);
+            let _queued = engine.cancel(queued);
+            let waker = || wake_one(&word);
+            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
+            let mut outcomes = [None; 2];
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes[usize::from(done.cookie != cookie)] = Some(done.outcome);
+            }
+            assert_eq!(outcomes[0], Some(TerminalOutcome::Completed(0)));
+            core::assert_matches!(outcomes[1], Some(TerminalOutcome::Canceled(_)));
+            let _pending = engine.submit(futex_wait_op(&word, 1)).expect("pending");
+            thread::sleep(Duration::from_millis(20));
+            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
+        })
+        .expect("teardown");
+    });
 }

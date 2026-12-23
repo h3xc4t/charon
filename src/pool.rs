@@ -106,7 +106,7 @@ impl Route {
 }
 
 /// Kinds whose only pool route is behind the waiting opt-in.
-pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
+pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
     use SyscallOpKind as K;
     matches!(
         kind,
@@ -120,7 +120,7 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
             | K::RecvHandles
             | K::Accept
             | K::Connect
-    )
+    ) || (matches!(os, Os::Redox) && matches!(kind, K::FutexWait))
 }
 
 /// The address of a connect must outlive the submission's borrow.
@@ -214,6 +214,16 @@ impl BindAddress {
 #[derive(Debug)]
 enum Work {
     Sleep(std::time::Instant),
+    #[cfg(target_os = "redox")]
+    FutexWait {
+        word: crate::process::FutexWord,
+        expected: u32,
+    },
+    #[cfg(target_os = "redox")]
+    FutexWake {
+        word: crate::process::FutexWord,
+        max_waiters: u32,
+    },
     #[cfg(any(target_os = "linux", kqueue))]
     Peer {
         descriptor: HeldDescriptor,
@@ -579,6 +589,10 @@ impl Work {
     const fn may_wait(&self) -> bool {
         match *self {
             Self::Sleep(_) => true,
+            #[cfg(target_os = "redox")]
+            Self::FutexWait { .. } => true,
+            #[cfg(target_os = "redox")]
+            Self::FutexWake { .. } => false,
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => true,
             #[cfg(windows)]
@@ -650,6 +664,13 @@ impl Work {
                 thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
                 Ok(0)
             }
+            #[cfg(target_os = "redox")]
+            Self::FutexWait { ref word, expected } => {
+                sys::os::futex_wait(word, expected)?;
+                Ok(0)
+            }
+            #[cfg(target_os = "redox")]
+            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(unix)]
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
@@ -904,6 +925,8 @@ impl Work {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (descriptor, request) = match *self {
             Self::Sleep(_) => return Err(invalid()),
+            #[cfg(target_os = "redox")]
+            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::Lock { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
@@ -1249,6 +1272,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         Request::GetXattr { .. } | Request::SetXattr { .. } => return None,
+        #[cfg(target_os = "redox")]
+        Request::FutexWake { word, max_waiters } => {
+            Ok(Work::FutexWake { word: word.clone(), max_waiters })
+        }
+        #[cfg(not(target_os = "redox"))]
+        Request::FutexWake { .. } => return None,
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
         #[cfg(feature = "crypto")]
@@ -1306,7 +1335,6 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SignalWait { .. }
         | Request::WaitChild { .. }
         | Request::FutexWait { .. }
-        | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
@@ -1696,6 +1724,7 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
+            || (cfg!(target_os = "redox") && matches!(kind, K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1725,6 +1754,10 @@ impl Pool {
                 .checked_add(duration)
                 .ok_or(Error::new(ErrorKind::InvalidInput))?;
             return Ok(Some(Work::Sleep(deadline)));
+        }
+        #[cfg(target_os = "redox")]
+        if let Request::FutexWait { word, expected } = *request {
+            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
         }
         #[cfg(unix)]
         if let Request::LockFile { target, mode, range, wait: crate::op::LockWait::Wait } = *request
@@ -2126,7 +2159,7 @@ impl Driver for Pool {
         reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        if waiting_kind(request.kind()) {
+        if waiting_kind(request.kind(), Os::CURRENT) {
             return self.offer(cookie, self.waiting_work(request).transpose());
         }
         let (target, offset) = match *request {
@@ -2300,6 +2333,9 @@ impl Driver for Pool {
             | Request::RenameAt { .. }
             | Request::Pipe { .. }
             | Request::Spawn { .. } => return self.offer(cookie, bounded_work(request)),
+            Request::FutexWake { .. } if cfg!(target_os = "redox") => {
+                return self.offer(cookie, bounded_work(request));
+            }
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
