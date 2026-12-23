@@ -314,6 +314,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::LINUX_EPOLL)
             .union(B::DARWIN_KQUEUE)
             .union(B::BSD_KQUEUE)
+            .union(B::SOLARIS_EVENT_PORTS)
+            .union(B::SOLARIS_DEVPOLL)
+            .union(B::POSIX_POLL)
             .union(B::WIN_IOCP)
             .union(B::BLOCKING_POOL),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),

@@ -3915,7 +3915,12 @@ pub(super) use streams::{STREAM_CASES, force_fallback};
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/copy_file_range.rs"]
 mod copy_file_range;
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
 #[path = "engine/handoffs.rs"]

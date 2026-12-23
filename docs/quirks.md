@@ -32,7 +32,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
 | Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
-| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
+| `RecvHandles` on Solaris, and on an illumos kernel without `MSG_CMSG_CLOEXEC` (Q13) | T1 | P10 (as macOS) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`. Compiled for Solaris and not run there |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
 | Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
 | Rings over 32768 entries, clamped at the io_uring limit | T1 | P10 (a parameter substituted) | `Quirks::CLAMP_RING_ENTRIES` |
@@ -1585,10 +1585,9 @@ See the [socket catalogue](sockets.md) for the current routes.
   epoll). The process descriptor `SO_PASSPIDFD` allocates at receipt
   is unverified at that limit. Both Linux
   routes close process descriptors attached by `SO_PASSPIDFD`.
-- **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
+- **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, older illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
-  races a concurrent `fork`+`exec`. See Q13 for macOS; the Solaris and
-  illumos event-port route for handles is planned.
+  races a concurrent `fork`+`exec`. See Q13.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
@@ -1972,6 +1971,14 @@ The `RecvHandles` gate is in the engine, before any primary sees the request, an
 covers linked submissions. `EMFILE` and `ENFILE` report an unknown
 effect, as on FreeBSD. Other systems receive atomically and ignore the
 flag; the Linux and FreeBSD receive tests run with it set.
+
+Solaris has no `MSG_CMSG_CLOEXEC` in the `libc` crate and takes the same gate.
+illumos has it. An older illumos kernel ignores flags it does not know, so the
+first receive sends one descriptor over a socket pair and checks its
+`FD_CLOEXEC`. If it is missing, the gate applies.
+`receive_needs_no_q13_where_the_kernel_closes_on_exec` covers a current kernel;
+no older one was tested.
+
 `receive_without_q13_refuses_before_reading` and the receive tests under
 `each_q13` cover both sides on macOS arm64 kqueue in debug and release.
 `q13_truncation_closes_every_reported_descriptor` compares the engine's
