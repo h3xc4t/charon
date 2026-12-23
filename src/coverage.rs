@@ -325,9 +325,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Connect,
             K::Timeout,
         ]),
-        (Backend::RedoxEvent, Os::Redox) => {
-            KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout])
-        }
+        (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::Recv,
+            K::RecvMultishot,
+            K::ReadMultishot,
+            K::Send,
+            K::Timeout,
+        ]),
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
         // signal): positioned transfers, vectored direct transfers where

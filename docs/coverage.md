@@ -178,8 +178,8 @@ operation's admission and routing as shown in the matrix.
 | `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | N | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
@@ -642,7 +642,8 @@ measurement on hardware or KVM (deferred to #42) shows a benefit.
 
 Redox uses `/scheme/event` (`RedoxEvent`) for sequential `Read`/`Write`
 on nonblocking pipes and connected stream sockets, `Send`/`Recv` on those
-sockets, and `Timeout`. It routes regular files and namespace work through
+sockets, and `Timeout`. The engine builds `RecvMultishot` and
+`ReadMultishot` streams from single shots. It routes regular files and namespace work through
 the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
 for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
 changing the descriptor's mode. Task adapters monitor the event queue fd.

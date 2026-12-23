@@ -9,6 +9,7 @@ use portable_atomic::Ordering;
 use std::io::{Seek as _, SeekFrom};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -117,7 +118,7 @@ fn event_scheme_reports_pipe_and_socket_readiness() {
     .expect("open event scheme");
     let mut queue = std::fs::File::from(queue);
     let (mut reader, mut writer) = std::io::pipe().expect("pipe");
-    let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let (mut socket, mut peer) = UnixStream::pair().expect("socket pair");
     let read = syscall::EventFlags::EVENT_READ.bits();
     let pipe = usize::try_from(reader.as_raw_fd()).expect("pipe fd");
     let stream = usize::try_from(socket.as_raw_fd()).expect("socket fd");
@@ -232,7 +233,6 @@ fn readiness_pipe_write_and_access_error() {
 
 #[test]
 fn readiness_unix_stream_send_receive_and_peer_close() {
-    use std::os::unix::net::UnixStream;
     let (socket, peer) = UnixStream::pair().expect("socket pair");
     socket.set_nonblocking(true).expect("nonblocking");
     exercise_stream(socket, peer, drop);
@@ -527,4 +527,73 @@ fn statx_describes_files_links_and_directories() {
     .expect("engine");
     drop(dir);
     std::fs::remove_dir_all(path).expect("cleanup");
+}
+
+/// Ten chunks through four buffers, then the end of the stream.
+#[expect(clippy::expect_used, clippy::panic, reason = "test helper")]
+fn drain_stream(engine: &mut Engine<'_, Heap>, id: StreamId, mut tx: impl std::io::Write) {
+    for seq in b'a'..=b'j' {
+        tx.write_all(&[seq; 17]).expect("write");
+        let event = engine.wait_stream_event().expect("wait").expect("event");
+        assert_eq!(event.id, id);
+        assert!(event.more);
+        let StreamItem::Recv(buf) = event.item else { panic!("expected bytes") };
+        assert_eq!(buf.as_slice(), [seq; 17]);
+    }
+    drop(tx);
+    let end = engine.wait_stream_event().expect("wait").expect("end");
+    core::assert_matches!(end.item, StreamItem::Ended);
+    assert_eq!(end.terminal, Some(TerminalOutcome::Completed(0)));
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn cancel_stream<'env>(engine: &mut Engine<'env, Heap>, ticket: StreamTicket<'env, StreamRunning>) {
+    let _canceling = engine.cancel_stream(ticket);
+    let end = engine.wait_stream_event().expect("wait").expect("end");
+    core::assert_matches!(end.item, StreamItem::Ended);
+    core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+}
+
+#[test]
+fn streams_recycle_buffers_end_cancel_and_tear_down() {
+    let config = Config::default()
+        .with_capacity(4)
+        .with_backends(BackendMask::REDOX_EVENT)
+        .with_stream_buffers(4)
+        .with_stream_buffer_size(64);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (rx, tx) = UnixStream::pair().expect("pair");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+        drain_stream(engine, ticket.id(), tx);
+        let (rx, _tx) = UnixStream::pair().expect("pair");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+        cancel_stream(engine, ticket);
+
+        let (rx, tx) = std::io::pipe().expect("pipe");
+        rustix::io::ioctl_fionbio(&rx, true).expect("nonblocking");
+        let ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        drain_stream(engine, ticket.id(), tx);
+        let (rx, mut tx) = std::io::pipe().expect("pipe");
+        rustix::io::ioctl_fionbio(&rx, true).expect("nonblocking");
+        let ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        cancel_stream(engine, ticket);
+
+        // Bytes nobody collects go back to the pool.
+        let _ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        std::io::Write::write_all(&mut tx, b"unread").expect("write");
+        assert!(engine.reap().is_none(), "no single-shot work");
+        engine.drain().expect("drain");
+        let free = engine.stream_pool.as_ref().map(StreamBufPool::available_count);
+        assert_eq!(free, Some(4), "every buffer returned");
+    })
+    .expect("engine");
+    let config = config.with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (rx, _tx) = std::io::pipe().expect("pipe");
+        let error = engine.submit_read_stream(rx.as_fd().into()).expect_err("pool");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
 }
