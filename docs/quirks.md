@@ -1957,7 +1957,7 @@ close them.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Refuse (default) | macOS kqueue declines `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
+| Refuse (default) | kqueue and `poll` on macOS decline `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
 | `Quirks::RECV_HANDLES_LATE_CLOEXEC` | `recvmsg` without `MSG_CMSG_CLOEXEC`, then `FD_CLOEXEC` on every delivered descriptor; a failed mark turns the receipt into `Truncated` and closes all of them | The inheritance window above, and possible excess descriptors on control truncation |
 
 `quic::recv_unix` applies Q13 before reading on macOS. A plain datagram
@@ -1973,9 +1973,9 @@ effect, as on FreeBSD. Other systems receive atomically and ignore the
 flag; the Linux and FreeBSD receive tests run with it set.
 
 Solaris has no `MSG_CMSG_CLOEXEC` in the `libc` crate and takes the same gate.
-illumos has it. An older illumos kernel ignores flags it does not know, so the
-first receive sends one descriptor over a socket pair and checks its
-`FD_CLOEXEC`. If it is missing, the gate applies.
+illumos has it. An older illumos kernel ignores flags it does not know, so each
+engine sends itself one descriptor when it starts and checks its
+`FD_CLOEXEC`. If it is missing, or the probe fails, the gate applies.
 `receive_needs_no_q13_where_the_kernel_closes_on_exec` covers a current kernel;
 no older one was tested.
 

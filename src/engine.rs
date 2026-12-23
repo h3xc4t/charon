@@ -3527,7 +3527,7 @@ impl<S: KernelSource> Engine<'_, S> {
             local_workers: config.local_workers,
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
-            quirks: config.quirks,
+            quirks: granted(config.quirks),
             release_grace: config.release_grace,
             shared: &shared,
             task_waker: &task_waker,
@@ -9380,8 +9380,7 @@ fn rio_route(request: &Request<'_>, active: BackendMask) -> BackendMask {
 
 /// Whether the primary must decline `request` without the quirk that
 /// covers its effect (Q12, Q13).
-#[cfg_attr(windows, expect(clippy::missing_const_for_fn, reason = "probes the kernel on illumos"))]
-fn primary_refused(quirks: Quirks, request: &Request<'_>) -> bool {
+const fn primary_refused(quirks: Quirks, request: &Request<'_>) -> bool {
     #[cfg(unix)]
     if matches!(request, Request::RecvHandles { .. }) && late_cloexec_refused(quirks) {
         return true;
@@ -9403,20 +9402,27 @@ const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
-/// Whether descriptor receives need [`Quirks::RECV_HANDLES_LATE_CLOEXEC`]
-/// and lack it: received descriptors become close-on-exec only after
-/// `recvmsg` returns (Q13, P10).
+/// The caller's quirks, with [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] added
+/// where the kernel has nothing for it to accept: a current illumos kernel
+/// delivers descriptors close-on-exec.
 #[cfg_attr(
     not(target_os = "illumos"),
     expect(clippy::missing_const_for_fn, reason = "probes the kernel on illumos")
 )]
-fn late_cloexec_refused(quirks: Quirks) -> bool {
-    let late = core::cfg_select! {
-        any(target_vendor = "apple", target_os = "solaris") => true,
-        target_os = "illumos" => !crate::sys::unix::rights::arrive_closed_on_exec(),
-        _ => false,
-    };
-    late && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
+fn granted(quirks: Quirks) -> Quirks {
+    #[cfg(target_os = "illumos")]
+    if crate::sys::unix::rights::arrive_closed_on_exec() {
+        return quirks.union(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    }
+    quirks
+}
+
+/// Whether descriptor receives need [`Quirks::RECV_HANDLES_LATE_CLOEXEC`]
+/// and lack it: received descriptors become close-on-exec only after
+/// `recvmsg` returns (Q13, P10).
+const fn late_cloexec_refused(quirks: Quirks) -> bool {
+    cfg!(any(target_vendor = "apple", event_ports))
+        && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.

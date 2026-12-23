@@ -381,7 +381,7 @@ fn waiting_pool_transfers_rights_with_the_required_cloexec_gate() {
     .expect("engine");
 }
 
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), event_ports))]
 #[test]
 fn truncated_rights_close_every_delivered_copy() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -420,7 +420,7 @@ fn truncated_rights_close_every_delivered_copy() {
 
 /// A leaked descriptor keeps the peer open. A child forked by a parallel
 /// test may hold a copy until exec, so allow a bounded wait before failing.
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), event_ports))]
 #[expect(clippy::expect_used, reason = "test witness and checked deadline must be valid")]
 fn expect_every_copy_closed(witness: &mut UnixStream) {
     witness.set_nonblocking(true).expect("nonblocking");

@@ -182,16 +182,13 @@ fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::n
 
 /// Whether descriptors arrive close-on-exec. An illumos kernel from before
 /// `MSG_CMSG_CLOEXEC` ignores the flag, so this sends one descriptor to itself
-/// and looks. The answer is kept; a probe that fails says no and is not kept.
+/// and looks. A probe that fails says no.
 #[cfg(target_os = "illumos")]
 pub(crate) fn arrive_closed_on_exec() -> bool {
     use rustix::io::FdFlags;
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
     use std::io::IoSliceMut;
     use std::os::fd::AsFd as _;
-    use std::sync::OnceLock;
-
-    static ANSWER: OnceLock<bool> = OnceLock::new();
 
     fn probe() -> Option<bool> {
         let (tx, rx) = std::os::unix::net::UnixStream::pair().ok()?;
@@ -213,5 +210,5 @@ pub(crate) fn arrive_closed_on_exec() -> bool {
         Some(flags.contains(FdFlags::CLOEXEC))
     }
 
-    ANSWER.get().copied().or_else(|| probe().map(|yes| *ANSWER.get_or_init(|| yes))) == Some(true)
+    probe() == Some(true)
 }

@@ -62,7 +62,9 @@ the active completion backend.
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
-descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
+descriptors close-on-exec after `recvmsg`. It also covers `poll` on Apple systems and
+every primary on Solaris. A current illumos kernel delivers them close-on-exec
+and needs no flag, although it shares the Solaris column. On macOS `quic::recv_unix`
 also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
@@ -240,7 +242,7 @@ operation's admission and routing as shown in the matrix.
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N T1 | R T1 |
-| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | N | – | – | – | – | N T2 | R T2 |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | R T1 | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |

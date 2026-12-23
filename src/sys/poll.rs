@@ -219,13 +219,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        // The engine serves streams from the one-shot kinds.
-        !matches!(
-            kind,
-            SyscallOpKind::AcceptMultishot
-                | SyscallOpKind::RecvMultishot
-                | SyscallOpKind::ReadMultishot
-        ) && coverage::native(self.backend(), OS).contains(kind)
+        super::pending::takes(coverage::native(self.backend(), OS), kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
