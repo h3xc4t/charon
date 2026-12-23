@@ -675,9 +675,14 @@ const fn redox_absent(kind: SyscallOpKind, backend: Backend) -> bool {
             | K::FSetXattr
             | K::CopyFileRange
             | K::MemAdvise
+            | K::MemMap
+            | K::MemUnmap
+            | K::Spawn
     );
+    let event = matches!(kind, K::Connect | K::SendMsg | K::RecvMsg);
     (matches!(backend, Backend::Inline) && (everywhere || inline))
         || (matches!(backend, Backend::BlockingPool) && (everywhere || pool))
+        || (matches!(backend, Backend::RedoxEvent) && event)
 }
 
 /// Routing-table entries whose mechanism the backend has, where every

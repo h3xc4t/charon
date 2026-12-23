@@ -1007,10 +1007,9 @@ end. The readiness driver first performs a nonblocking raw transfer so an
 invalid end fails with `EBADF` even if it would never provide readiness.
 Relibc's IPv4 `connect` replaces the descriptor through `dup2`, so connecting
 an engine duplicate would leave the original unconnected. The readiness
-primary declines connect until descriptor identity and cancellation can be
-preserved. Redox's `accept` takes no flags, as on Apple systems: the driver sets
-close-on-exec right after, and an `exec` on another thread in between passes the
-socket on.
+primary declines `Connect` for that reason. Redox's `accept` takes no flags, as
+on Apple systems: the driver sets close-on-exec right after, and an `exec` on
+another thread in between passes the socket on.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
 
@@ -1027,6 +1026,10 @@ paired relibc.
 | `Fallocate` | `posix_fallocate` only sets the length: 64 MiB changed neither the block count nor the free space, and 1 TiB succeeded on a disk of less than 1 GiB |
 | `MemAdvise` | `madvise` returns 0 and does nothing; memory kept its bytes after `MADV_DONTNEED` |
 | `SetOption` | `setsockopt` returns 0 without effect: afterwards TCP and UDP buffer sizes are unchanged, and `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, `IP_TTL` and `IP_TOS` cannot be read back |
+| `Connect` on the event scheme | An IP `connect` replaces the descriptor, and a Unix-domain one does not tell a pending connection from a refused one (below) |
+| `SendMsg`, `RecvMsg` on the event scheme | relibc copies the payload through a buffer of its own, which memory only the kernel reaches forbids; its TCP and UDP server has no `sendmsg` |
+| `MemMap`, `MemUnmap` | A mapped view cannot be wired (below) |
+| `Spawn` | `posix_spawn` ignores `POSIX_SPAWN_SETSIGDEF`, so a child would inherit ignored signals |
 | `PipeDisconnect` | A Windows named-pipe call |
 
 `mlock` also returns 0 for any range, a range of 1 TiB included. A mapped

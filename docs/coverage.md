@@ -184,13 +184,13 @@ operation's admission and routing as shown in the matrix.
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | – | – | N T1 | R T1 |
 | `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
 | `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
@@ -209,14 +209,14 @@ operation's admission and routing as shown in the matrix.
 | `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T1 | – | – | – | – | N T2 |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | R T2 | – | – | P T2? | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | R T2 | – | – | R T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | – | – | N |
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
-| `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
+| `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
 | `FutexWait` | – | – | N | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
 | `FutexWake` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
@@ -669,9 +669,8 @@ one system call per segment, because relibc gathers and scatters buffers through
 userspace, including read destinations. The event primary runs it on pipes and
 streams, where it ends at the first segment that would wait, and the pool on
 regular files. File locks are unavailable because relibc's `flock` reports
-success without locking. Datagram, terminal, listener acceptance and connect
-routes remain planned, subject to scheme-specific nonblocking and descriptor
-ownership checks. `Statx` opens the
+success without locking. The event primary also accepts connections; it
+declines datagram sockets and terminals. `Statx` opens the
 path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
