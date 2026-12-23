@@ -392,9 +392,10 @@ The io_uring setup flags have no `Config` field:
   an entry, so it must know that the kernel consumed the entry. A polling kernel
   thread consumes it later.
 - **`SINGLE_ISSUER`, `COOP_TASKRUN` and `DEFER_TASKRUN` gain nothing measurable on
-  sockets.** `DEFER_TASKRUN` saves about 40 ns on an operation that does nothing.
+  sockets.** On Linux 7.3.4 `DEFER_TASKRUN` saved about 40 ns on a `NOP`
+  ([#42](https://github.com/h3xc4t/charon/pull/42)).
   Median, lowest and highest of seven interleaved release runs on Linux 7.3.9,
-  x86_64 bare metal with 36 CPUs, otherwise idle:
+  x86_64 bare metal with 36 CPUs, with little else running:
 
   | Flags | TCP echo, 64 bytes (µs) | 16 socket pairs, per operation (ns) | 16 TCP streams, per receive (ns) |
   | --- | --- | --- | --- |
