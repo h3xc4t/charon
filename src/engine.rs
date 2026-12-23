@@ -4275,7 +4275,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// address and port, a Unix-domain path or Linux abstract name,
     /// [`SocketName::Unnamed`](crate::net::SocketName::Unnamed) for a
     /// Unix-domain socket never bound, a `VsockAddress` on Linux and Apple,
-    /// or a `NetlinkAddress` on Linux. On Unix an IP socket never bound reports the
+    /// or a `NetlinkAddress` or TIPC socket on Linux. On Unix an IP socket never bound reports the
     /// wildcard address and port 0, and a Unix-domain one `Unnamed`; on
     /// Windows a socket neither bound nor connected has no name. Never
     /// waits, and changes nothing.
@@ -4288,7 +4288,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// neither bound nor connected; [`ErrorKind::InvalidInput`] for a Unix-domain name too long
     /// for this system's `sun_path`; [`ErrorKind::Unsupported`] for a
     /// family other than IPv4, IPv6, Unix-domain, (on Linux and Apple)
-    /// `AF_VSOCK`, (on Windows and FreeBSD) `AF_HYPERV` and (on Linux) `AF_NETLINK`.
+    /// `AF_VSOCK`, (on Windows and FreeBSD) `AF_HYPERV` and (on Linux)
+    /// `AF_NETLINK`, `AF_PACKET`, `AF_CAN` and `AF_TIPC`.
     pub fn local_address<'fd>(
         &self,
         target: impl Into<TargetDescriptor<'env, 'fd>>,

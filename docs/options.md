@@ -217,7 +217,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | *unverified* |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified*, except that `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS` |
 | `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | *unverified* |
-| `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_DEST_DROPPABLE`, `TIPC_CONN_TIMEOUT` | *unverified* |
+| `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off), `TIPC_CONN_TIMEOUT` | *unverified* |
 | `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified* |
 
 **FreeBSD**

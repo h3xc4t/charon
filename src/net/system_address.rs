@@ -131,6 +131,29 @@ impl SystemAddress {
         Self::tipc(3, 0, [port.get(), node, 0])
     }
 
+    /// The TIPC socket the kernel reported. `None` for service names, which
+    /// it reports for no socket, and other families.
+    pub(crate) fn from_tipc_name(bytes: &[u8]) -> Option<Self> {
+        let mut storage = [0; 32];
+        storage.get_mut(..16)?.copy_from_slice(bytes.get(..16)?);
+        let record: Tipc = bytemuck::must_cast(storage);
+        let [port, node, _] = record.words;
+        if record.family != rustix::net::AddressFamily::TIPC.as_raw() || record.kind != 3 {
+            return None;
+        }
+        Some(Self::tipc_socket(core::num::NonZeroU32::new(port)?, node))
+    }
+
+    /// Whether this names one TIPC socket, not a service.
+    #[cfg(feature = "quic")]
+    pub(crate) fn is_tipc_socket(&self) -> bool {
+        Self::from_tipc_name(&self.bytes) == Some(*self)
+    }
+
+    /// The kernel's topology service (`TIPC_TOP_SRV`).
+    #[cfg(feature = "quic")]
+    pub(crate) const TIPC_TOPOLOGY: Self = Self::tipc(2, 0, [1, 1, 0]);
+
     fn radio(pan: u16, kind: i32, address: &[u8]) -> Self {
         let family = rustix::net::AddressFamily::IEEE802154.as_raw();
         let mut record =

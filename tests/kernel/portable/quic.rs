@@ -802,5 +802,11 @@ mod can;
 #[path = "../linux/quic/inet.rs"]
 mod inet;
 #[cfg(target_os = "linux")]
+#[path = "../linux/quic/netlink.rs"]
+mod netlink;
+#[cfg(target_os = "linux")]
 #[path = "../linux/quic/radio.rs"]
 mod radio;
+#[cfg(target_os = "linux")]
+#[path = "../linux/quic/tipc.rs"]
+mod tipc;

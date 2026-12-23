@@ -84,8 +84,8 @@ and its peer's name (`getsockname`, `getpeername`) as a
 `net::SocketName`: an IP address and port, a `UnixAddress`,
 `Unnamed` for a Unix-domain socket never bound, (on Linux and Apple) a
 `VsockAddress` (a connected Linux VSOCK client reports `CID_ANY` for its
-local CID), (on Windows and FreeBSD) a `HyperVAddress`, a Linux `NetlinkAddress` or `PacketAddress`, or a Linux/NetBSD
-`CanAddress`. They take a borrowed or
+local CID), (on Windows and FreeBSD) a `HyperVAddress`, a Linux `NetlinkAddress`, `PacketAddress` or
+`SocketName::Tipc`, or a Linux/NetBSD `CanAddress`. They take a borrowed or
 registered target, never wait and change nothing. An accepted socket's
 peer is read the same way after `Accept`; the completion carries only
 the socket. The kernel's bytes are decoded as integers: the family
@@ -273,8 +273,11 @@ or cluster visibility. Service types below 64 are reserved.
 IEEE 802.15.4 address. Configure the interface separately. These addresses
 support bind and connect input. Linux has no name readback for radio sockets;
 `quic::RadioLink` [opens one and checks each frame's source](quic.md#ieee-802154).
-TIPC readback and packet adapters remain separate work in
-[#134](https://github.com/h3xc4t/charon/pull/134). AF_ALG has no creation route.
+`local_address` and `peer_address` report a TIPC socket's port and node as
+`SocketName::Tipc`, never a bound service name. A connected `Datagram` or `Rdm`
+socket reports no peer. An engine receive names no source for this family:
+`quic::recv_tipc` does, and [`Local::tipc`](quic.md#tipc) pins a peer.
+AF_ALG has no creation route.
 
 | Family | Use and native contract | Implementation boundary |
 |---|---|---|

@@ -73,6 +73,13 @@ summary checklist in the PR body to record sign-off.
   with `CHARON_RADIO` naming both interfaces on PAN 0x4321 with short addresses
   0x100 and 0x101. Add acknowledgement loss at the edge of range, link-layer
   security and an unplugged adapter, which simulated radios cannot produce.
+- [ ] #134 / #42: TIPC is verified on Linux 6.8 ARM64 and 7.3 x86_64, on one
+  machine between two namespaces over a veth pair ([native runs](native-runs.md),
+  row #134). Load `tipc`, give two linked network namespaces an identity and an
+  Ethernet bearer, name them and the second one's device in `CHARON_TIPC`, and
+  run the ignored `engine::shared_tests::quic::tipc` tests with
+  `--test-threads=1`, as root or inside `unshare -Urnm` with a private `/run`.
+  Add two machines on a wired link.
 - [x] Linux 6.8 ARM64 at `83f77d3` passed the six packet/CAN tests with
   and without `CAP_NET_RAW` in debug and release. Raw and cooked names
   on all interfaces contain just the 12-byte prefix.

@@ -572,6 +572,10 @@ pub enum SocketName {
     /// A Linux or NetBSD CAN socket address (`AF_CAN`).
     #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     Can(CanAddress),
+    /// A Linux TIPC socket (`AF_TIPC`), as [`SystemAddress::tipc_socket`]
+    /// builds it. A bound service name is not reported.
+    #[cfg(target_os = "linux")]
+    Tipc(SystemAddress),
 }
 
 impl SocketName {
