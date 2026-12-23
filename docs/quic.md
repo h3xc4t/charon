@@ -391,6 +391,49 @@ There is no carrier over these channels:
 - **illumos STREAMS pipes, POSIX and System V queues** hold 1200-byte messages,
   but the `quic` feature has no illumos target.
 
+### Shared memory
+
+`SharedQueue` moves packets between two processes, or a guest and its host, without
+a system call for each. The memory holds two bounded queues, one per direction. A
+pair of doorbells wakes an end that sleeps.
+
+| Memory | Systems | How the peer gets it |
+|---|---|---|
+| `SharedMemory` | Linux, macOS, FreeBSD, NetBSD, OpenBSD | Send its descriptor over a Unix socket. The peer calls `SharedMemory::from_fd`. |
+| `MemorySection` | Windows | Duplicate its handle into the peer. The peer calls `MemorySection::from_handle`. Both call `map`. |
+| Another `KernelSource` | Any | Memory both ends map with one coherent view, such as a region a hypervisor shares. |
+
+1. Allocate `SharedQueue::size_for(slots)` bytes, for a power of two of slots in each
+   direction. Call `create` before the peer gets the memory. The peer calls `join`.
+2. Give each end a doorbell the other can ring: an `eventfd`, a pipe or a Windows
+   event. A pipe or socket also tells when the peer dies, which the memory cannot.
+3. Wrap the carrier with `Local::new` and `LocalMode::Record`. Send what `poll`
+   returns with `send`, and report the full length to `written` on success. Pass what
+   `recv` returns to `receive_from` with `LocalRead::End`.
+4. Whenever either call returns `Wake::Needed`, ring the peer's doorbell.
+5. Sleep only after `recv` reports `WouldBlock`, or after `send` does with packets left
+   to send. That arms the end's own doorbell. A ring can come without a packet, so
+   read again.
+6. After dropping an end, ring the doorbell. The peer reads what is queued and then
+   gets `BrokenPipe`.
+
+The peer can write anything at any time. Each end keeps its own positions, reads the
+shared ones and each length once, checks them, and copies packets with atomic loads.
+A peer that breaks the layout ends the path with `InvalidInput`. It can still ring
+without need or stop reading, so set an idle timeout.
+
+A region serves one pair of ends. `create` refuses memory that is not zeroed, and
+`join` memory another end joined, so a new peer needs new memory. The layout starts
+with a version, uses the machine's byte order and holds 1200-byte packets.
+
+`create` and `join` are `unsafe`, because the caller promises that nothing else in the
+process touches the memory and that no process shrinks it. `SharedMemory` seals its
+size on Linux and FreeBSD. Other systems cannot, so trust the peer there: shrinking
+the object kills this process with `SIGBUS`.
+
+System V segments have no identifier to pass on here. Use `SharedMemory`, which every
+system with such segments has.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -621,7 +664,8 @@ Ethernet tests cross virtual pairs and VALE ports with and without a VLAN, with
 foreign, malformed and overlong frames, a full queue and an interface that goes
 down and away. Tunnel tests cross two TUN interfaces through the host's IPv4 and
 IPv6 routing, and a TAP interface and its host. They change the MTU and delete an
-interface.
+interface. Shared memory tests cross two processes that sleep on their doorbells, and
+kill one of them.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

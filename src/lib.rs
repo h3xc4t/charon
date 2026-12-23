@@ -92,6 +92,21 @@ mod process_ops;
 pub mod quic;
 pub mod quirks;
 pub mod resource;
+#[cfg(any(
+    loom,
+    all(
+        feature = "quic",
+        any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            windows
+        )
+    )
+))]
+mod shared_queue;
 pub mod slab;
 mod slots;
 pub mod state;

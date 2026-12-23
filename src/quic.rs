@@ -39,6 +39,7 @@ mod radio;
 mod records;
 #[cfg(target_os = "linux")]
 mod sctp;
+mod shared;
 #[cfg(target_os = "linux")]
 mod tipc;
 #[cfg(unix)]
@@ -80,6 +81,7 @@ pub use records::{
 };
 #[cfg(target_os = "linux")]
 pub use sctp::{Sctp, SctpPeer};
+pub use shared::{SharedQueue, Wake};
 #[cfg(target_os = "linux")]
 pub use tipc::{TipcRead, recv_tipc, resolve_tipc};
 #[cfg(all(unix, not(target_os = "macos")))]

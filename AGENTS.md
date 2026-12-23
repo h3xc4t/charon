@@ -80,7 +80,7 @@ cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
 cargo kani --lib                    # proofs; needs: cargo install --locked kani-verifier && cargo kani setup
-cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib -- console::model secondary::model   # loom models
+cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib -- console::model secondary::model shared_queue::model   # loom models
 cargo +1.100 check --all-targets     # the declared rust-version
 cargo deny check                     # licences, advisories, bans; needs: cargo install --locked cargo-deny
 cargo publish --dry-run              # what crates.io would receive

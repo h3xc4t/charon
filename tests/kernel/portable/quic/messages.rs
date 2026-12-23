@@ -19,6 +19,8 @@ mod mailslots;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[path = "../../unix/quic/posix_queues.rs"]
 mod posix_queues;
+#[path = "shared_queues.rs"]
+mod shared_queues;
 #[cfg(unix)]
 #[path = "../../unix/quic/system_v_queues.rs"]
 mod system_v_queues;
@@ -149,13 +151,14 @@ impl Drop for Peer {
 
 /// Run `test` of this binary in a process of its own as the peer.
 fn spawn_peer(test: &str, argument: &str) -> Peer {
+    Peer(peer_command(test, argument).spawn().expect("start the peer"))
+}
+
+fn peer_command(test: &str, argument: &str) -> Command {
     let (_, module) = module_path!().split_once("::").expect("a crate path");
-    let child = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
-        .env(PEER, argument)
-        .spawn()
-        .expect("start the peer");
-    Peer(child)
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command.args(["--exact", &format!("{module}::{test}"), "--nocapture"]).env(PEER, argument);
+    command
 }
 
 /// Finish an exchange with a peer that runs [`serve`].
