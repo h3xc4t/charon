@@ -2,7 +2,7 @@
 
 `Engine::scoped_offload` runs a caller's blocking closures on the engine's own workers
 ([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the asynchronous
-`offload`, and the shared, rayon and elastic places for both. Names of planned items are
+`offload`, the shared and rayon places for both, and an elastic local pool. Names of planned items are
 provisional.
 
 ## Forms
@@ -54,17 +54,16 @@ choose well. Threads that already exist come before new ones, to avoid oversubsc
 
 | Place | Enabled by | Scope of the setting |
 |---|---|---|
-| Local: the engine's own workers | A quirk in `Config` | One engine |
 | Shared: the process's workers | `ProcessControlBlock` | Every engine on the block |
 | Rayon: its global pool, with the `rayon` feature | `ProcessControlBlock` | Every engine on the block |
-| Elastic: threads started on demand | `ProcessControlBlock`, with a limit and an idle time | Every engine on the block |
+| Local: the engine's own workers | `Quirks::OFFLOAD_MAY_BLOCK` | One engine |
 
 Each setting is its own T1 opt-in and all are off by default. One engine's closures can
 delay every engine that shares the workers, so an engine enables only its own by itself.
 
-Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `LOCAL`,
-`SHARED`, `RAYON` and `ELASTIC`. It is a required argument without a default, so the caller
-always decides where a closure can run:
+Every call takes `OffloadPlaces`, a `bitflags` struct with one flag per place: `SHARED`,
+`RAYON` and `LOCAL`. It is a required argument without a default, so the caller always
+decides where a closure can run:
 
 - A closure runs only in a place whose flag is set.
 - A flag for a place that is not enabled is `Unsupported`, never ignored.
@@ -73,22 +72,34 @@ always decides where a closure can run:
 `RAYON` suits closures that compute. One that waits holds a thread that the program's other
 rayon work needs, and rayon does not replace it.
 
-Among the flagged places the order is fixed. charon's own bounded work keeps the opposite
-order, shared workers first.
+Among the flagged places the order is fixed:
 
-1. An idle local worker.
-2. An idle shared worker. Closures may use all but one, so charon's own work always has a
+1. An idle shared worker. Closures may use all but one, so charon's own work always has a
    worker. With one shared worker, closures never use it.
-3. Rayon. It does not report idle threads, so charon counts its own
+2. Rayon. It does not report idle threads, so charon counts its own
    closures there and leaves one thread free. A pool of one thread takes none.
-4. A new elastic thread, below the limit.
-5. The local queue, if `LOCAL` is set.
+3. An idle local worker.
+4. A new elastic thread of the local pool, below its limit.
+5. The local queue.
 
 If none applies, the call is `Busy`. Every refusal returns the closure. The local queue has
-room for a job per slot and never fills, so step 2 needs a count of idle workers.
+room for every closure the engine admits beside a job per slot, so steps 1, 3 and 4 need a
+count of idle workers.
 
-Elastic threads run only closures. One exits after the idle time, and dropping the block
-joins the rest. The proposed default idle time is 10 seconds, and the rustdoc states it.
+## Elastic local pool
+
+An opt-in in `Config`, off by default, lets the local pool grow. It then has a fixed base,
+the workers it has today, and an elastic part with a limit and an idle time.
+
+- The base starts with the engine and stays until its scope ends.
+- An elastic thread starts when local work arrives, no local worker is idle and the limit
+  is not reached. It takes any local work, so a long closure need not delay name lookups,
+  raw controls or `POOL_MAY_WAIT` work.
+- It exits after the idle time. The proposed default is 10 seconds, and the rustdoc states
+  it. The end of the engine's scope joins the rest.
+- If the system refuses a thread, the work goes to the local queue.
+
+The threads belong to one engine, so engines do not share a limit.
 
 ## Open work
 
@@ -97,8 +108,8 @@ joins the rest. The proposed default idle time is 10 seconds, and the rustdoc st
   chains and graphs accept it.
 - [ ] Add the `async fn` form of `offload` to the task adapters. Test a dropped future with
   the closure queued and running.
-- [ ] Model the idle count, and an elastic worker that times out while a job arrives, with
-  loom.
+- [ ] Add the elastic part of the local pool. Model the idle count, and an elastic worker
+  that times out while a job arrives, with loom.
 - [ ] Submit to Rayon through its scoped fork and join only, so that both forms join there.
   Compare the count of charon's closures with the load that `CpuBound` operations add.
 - [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
