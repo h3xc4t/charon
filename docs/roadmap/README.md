@@ -15,7 +15,7 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | This plan's pull request |
+| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | [#159](https://github.com/h3xc4t/charon/pull/159) |
 
 ## Blocked work
 
@@ -35,7 +35,7 @@ native verification branch synchronized with main during the feature work.
 | Work | Pull requests |
 |---|---|
 | Native kernel verification and integration sign-off | [#42](https://github.com/h3xc4t/charon/pull/42) |
-| Final language APIs and bindings | [#43](https://github.com/h3xc4t/charon/pull/43) |
+| Final [language APIs and bindings](language-bindings.md) | [#159](https://github.com/h3xc4t/charon/pull/159) |
 
 ## Dependencies
 

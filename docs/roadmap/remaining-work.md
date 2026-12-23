@@ -73,7 +73,7 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 ## Language APIs
 
 - [ ] The C ABI and the bindings over it
-  ([#43](https://github.com/h3xc4t/charon/pull/43)). They start after the native
+  ([language APIs and bindings](language-bindings.md)). They start after the native
   sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware, and
   after the other entries here.
 
