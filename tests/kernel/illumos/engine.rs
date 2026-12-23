@@ -23,6 +23,8 @@ mod poll_ready;
 mod pool;
 #[path = "../unix/engine/reservations.rs"]
 mod reservations;
+#[path = "../unix/engine/serial.rs"]
+mod serial;
 #[path = "../unix/engine/streams.rs"]
 mod streams;
 #[path = "engine/watch.rs"]

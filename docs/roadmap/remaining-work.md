@@ -20,8 +20,8 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] io_uring setup flags listed there, each probed by attempt.
 - [ ] `RecvHandles` on event ports, behind the planned opt-in in the
   [quirks catalogue](../quirks.md).
-- [ ] Terminal output drain and modem-line waits on the pool, behind
-  `Quirks::POOL_MAY_WAIT`.
+- [ ] Modem-line waits on the pool, behind `Quirks::POOL_MAY_WAIT`. They need a
+  serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).
 - [ ] Connect fields, options set after creation and graph ports that produce
   descriptors ([engine contracts](engine-contracts.md)).
 - [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins

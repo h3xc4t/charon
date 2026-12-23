@@ -298,6 +298,7 @@ impl DriverTrait for Driver<'_> {
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::SerialDrain { .. }
             | Request::I2cControl { .. }
             | Request::FenceWait { .. }
             | Request::WatchVnode { .. }

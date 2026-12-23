@@ -1008,6 +1008,9 @@ pub(crate) enum Request<'a> {
     FenceWait {
         target: Target<'a>,
     },
+    SerialDrain {
+        target: Target<'a>,
+    },
     OpenAt {
         dir: Option<Target<'a>>,
         path: RawPath,
@@ -1504,6 +1507,7 @@ impl<'a> Request<'a> {
             | Self::PipeConnect { .. }
             | Self::PipeDisconnect { .. }
             | Self::LockFile { .. }
+            | Self::SerialDrain { .. }
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
             | Self::I2cControl { .. }
@@ -1605,6 +1609,7 @@ impl<'a> Request<'a> {
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::PollReady { .. } => SyscallOpKind::PollReady,
             Self::FenceWait { .. } => SyscallOpKind::FenceWait,
+            Self::SerialDrain { .. } => SyscallOpKind::SerialDrain,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,

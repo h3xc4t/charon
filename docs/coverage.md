@@ -225,6 +225,7 @@ operation's admission and routing as shown in the matrix.
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
 | `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | – |
 | `FenceWait` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `SerialDrain` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | – | – | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |

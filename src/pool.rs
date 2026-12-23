@@ -125,6 +125,7 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
                 | K::Connect
                 | K::PollReady
                 | K::FenceWait
+                | K::SerialDrain
         )
 }
 
@@ -224,6 +225,11 @@ enum Work {
         descriptor: HeldDescriptor,
         attempt: sys::Attempt,
         connect: Option<PeerAddress>,
+    },
+    /// `tcdrain`, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(all(unix, not(target_os = "redox")))]
+    Drain {
+        descriptor: HeldDescriptor,
     },
     #[cfg(unix)]
     Lock {
@@ -618,6 +624,8 @@ impl Work {
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
+            #[cfg(all(unix, not(target_os = "redox")))]
+            Self::Drain { .. } => true,
             #[cfg(target_os = "linux")]
             Self::PipeMove(_) => true,
             Self::FutexWait { .. } => true,
@@ -690,6 +698,8 @@ impl Work {
                 thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
                 Ok(0)
             }
+            #[cfg(all(unix, not(target_os = "redox")))]
+            Self::Drain { ref descriptor } => sys::os::drain_serial(descriptor.borrow()),
             #[cfg(unix)]
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
@@ -988,6 +998,8 @@ impl Work {
             Self::Sleep(_) => return Err(invalid()),
             #[cfg(unix)]
             Self::Lock { .. } => return Err(invalid()),
+            #[cfg(all(unix, not(target_os = "redox")))]
+            Self::Drain { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => return Err(invalid()),
             Self::Read { ref descriptor, buf, offset, .. } => {
@@ -1424,6 +1436,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }
         | Request::FenceWait { .. }
+        | Request::SerialDrain { .. }
         | Request::WatchVnode { .. } => return None,
     };
     Some(work)
@@ -1845,6 +1858,7 @@ impl Pool {
             || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
+            || (cfg!(all(unix, not(target_os = "redox"))) && matches!(kind, K::SerialDrain))
             || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
             || (cfg!(any(target_os = "linux", kqueue)) && matches!(kind, K::PollReady))
@@ -1883,6 +1897,10 @@ impl Pool {
             }
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
+        }
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if let Request::SerialDrain { target } = *request {
+            return Ok(Some(Work::Drain { descriptor: target.persist()? }));
         }
         if let Request::FutexWait { word, expected } = *request {
             return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
@@ -2495,6 +2513,7 @@ impl Driver for Pool {
             | Request::ResolveDns { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
@@ -2664,6 +2683,7 @@ impl Driver for Pool {
             | Request::ResolveDns { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
