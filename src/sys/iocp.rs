@@ -1992,23 +1992,26 @@ impl<'env> Driver<'env> {
             Err(error) if error.kind() == ErrorKind::Unsupported => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         };
-        // A second registration would replace the first without a word.
-        let raw = socket.borrow().as_raw_handle();
-        let watched = |wait: &ReadinessWait| wait.socket.borrow().as_raw_handle() == raw;
+        // A second registration would replace the first without a word, and
+        // handles duplicated from one another share theirs.
+        let watched = |wait: &ReadinessWait| {
+            super::windows::same_object(wait.socket.borrow(), socket.borrow())
+        };
         let slots = 0..self.readiness.capacity();
         if slots.filter_map(|i| self.readiness.get_slot(i)).any(|(_, wait)| watched(wait)) {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        let key = readiness_key(cookie);
-        if let Err(error) =
-            notifications.register(self.port.as_handle(), socket.borrow(), key, interest)
-        {
-            return Start::Rejected(error);
-        }
         let wait = ReadinessWait { socket, interest, stage: Stage::Waiting };
         if self.readiness.insert(cookie, wait).is_err() {
-            // The engine never reuses a live slot.
             return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let Some(wait) = self.readiness.get(cookie) else {
+            return Start::Rejected(Error::new(ErrorKind::Other));
+        };
+        let (port, key) = (self.port.as_handle(), readiness_key(cookie));
+        if let Err(error) = notifications.register(port, wait.socket.borrow(), key, interest) {
+            self.readiness.remove(cookie);
+            return Start::Rejected(error);
         }
         Start::Accepted
     }

@@ -2076,8 +2076,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// and Windows.
     ///
     /// Windows (11 and Server 2022 on) waits for registered sockets only,
-    /// and for one poll per socket at a time: a second is
-    /// [`ErrorKind::Busy`].
+    /// and for one poll per socket at a time, duplicated
+    /// handles included: a second is [`ErrorKind::Busy`].
     PollReady {
         /// The descriptor to wait for.
         target: TargetDescriptor<'e, 'fd>,

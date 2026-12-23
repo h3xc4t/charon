@@ -294,6 +294,13 @@ pub(crate) fn is_socket(handle: BorrowedHandle<'_>) -> bool {
     socket_option(handle, SOL_SOCKET, SO_TYPE).is_ok()
 }
 
+/// Whether both handles name one kernel object, as duplicates do.
+pub(crate) fn same_object(first: BorrowedHandle<'_>, second: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+    // SAFETY: both handles are open for their borrows.
+    unsafe { CompareObjectHandles(first.as_raw_handle(), second.as_raw_handle()) != 0 }
+}
+
 /// `getsockopt(level, option)` for an integer option.
 fn socket_option(handle: BorrowedHandle<'_>, level: i32, option: i32) -> Result<i32, Error> {
     use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, getsockopt};

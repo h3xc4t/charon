@@ -860,7 +860,8 @@ bound.
 | FreeBSD and NetBSD refuse a write filter on a pipe whose reader is gone | The operation completes with what `poll` reports |
 | A missing reader is `POLLERR` on Linux and `POLLHUP` elsewhere | Passed on as `ERR` or `HUP` |
 
-| Windows keeps one readiness registration per socket ([`ProcessSocketNotifications`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications)), and a second on the same port replaces the first without an error | A second `PollReady` on a socket is `Busy` while one waits. Another port's is refused by Windows (`WSAEINVAL`) |
+| Windows keeps one readiness registration per socket ([`ProcessSocketNotifications`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications)), shared by duplicated handles, and a second on the same port replaces the first without an error | A second `PollReady` on a socket or its duplicate is `Busy` while one waits. Only sockets opened without overlapped I/O can be registered twice: Windows associates the others with one port, once |
+| A Windows registration outlives its port while a duplicate of the socket is open, and every other port is refused (`WSAEINVAL`) until it is removed | A wait in another engine is `InvalidInput`. Teardown removes each registration before it closes the port |
 | A Windows registration for reading alone never reports the peer's close | The driver asks for the hang-up too, and reports it as `HUP` and `IN` |
 | The packet that removes a Windows registration is the last one with its key | The operation completes on that packet, so a reused slot never sees an older wait's |
 

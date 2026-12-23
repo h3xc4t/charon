@@ -1,5 +1,9 @@
 //! `PollReady` on sockets (`ProcessSocketNotifications`).
-#![expect(clippy::print_stderr, reason = "a skipped test says so")]
+#![expect(
+    clippy::print_stderr,
+    clippy::result_large_err,
+    reason = "a skipped test says so, and the graph builder returns rejected operations intact"
+)]
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -22,6 +26,31 @@ fn polling(test: impl Fn(&mut Engine<'_, Heap>)) {
 fn pair<'e>(engine: &mut Engine<'e, Heap>) -> (ResourceId<'e>, TcpStream) {
     let (ours, peer) = tcp_pair(core::net::Ipv4Addr::LOCALHOST.into());
     (engine.register(ours).expect("register").into(), peer)
+}
+
+/// A socket opened without overlapped I/O, and its peer. No port takes it, so
+/// the engine registers its duplicates too.
+#[expect(unsafe_code, reason = "the standard library opens overlapped sockets only")]
+fn synchronous_pair() -> (UdpSocket, UdpSocket) {
+    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, INVALID_SOCKET, IPPROTO_UDP, SOCK_DGRAM, WSA_FLAG_NO_HANDLE_INHERIT, WSASocketW,
+    };
+    // The standard library starts Winsock.
+    let peer = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let flags = WSA_FLAG_NO_HANDLE_INHERIT;
+    // SAFETY: opens a socket this function owns; no protocol record is given.
+    let raw = unsafe {
+        WSASocketW(i32::from(AF_INET), SOCK_DGRAM, IPPROTO_UDP, core::ptr::null(), 0, flags)
+    };
+    assert_ne!(raw, INVALID_SOCKET, "WSASocketW");
+    // SAFETY: `raw` is a new socket nothing else owns.
+    let ours = unsafe { OwnedSocket::from_raw_socket(u64::try_from(raw).expect("fits")) };
+    let ours = UdpSocket::from(ours);
+    ours.connect(peer.local_addr().expect("address")).expect("connect");
+    peer.connect(ours.local_addr().expect("address")).expect("connect");
+    (ours, peer)
 }
 
 fn poll<'e>(
@@ -119,12 +148,17 @@ fn a_poll_waits_for_connections_and_datagrams() {
 #[test]
 fn a_socket_takes_one_poll_at_a_time() {
     polling(|engine| {
-        let (socket, mut peer) = pair(engine);
+        let (ours, peer) = synchronous_pair();
+        let duplicate = engine.register(ours.try_clone().expect("clone")).expect("register");
+        let socket = engine.register(ours).expect("register").into();
         let _ticket = poll(engine, socket, PollInterest::IN);
-        let second = SyscallOp::PollReady { target: socket.into(), interest: PollInterest::OUT };
-        let refused = engine.submit(second).expect_err("the first still waits");
-        assert_eq!(refused.error.kind(), ErrorKind::Busy);
-        peer.write_all(b"x").expect("write");
+        for target in [socket, duplicate.into()] {
+            let second =
+                SyscallOp::PollReady { target: target.into(), interest: PollInterest::OUT };
+            let refused = engine.submit(second).expect_err("the first still waits");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+        }
+        peer.send(b"x").expect("send");
         assert_eq!(seen(&only(engine)), PollEvents::IN, "the first is untouched");
         let _ticket = poll(engine, socket, PollInterest::OUT);
         assert_eq!(seen(&only(engine)), PollEvents::OUT);
@@ -144,6 +178,11 @@ fn a_poll_refuses_what_the_port_cannot_watch() {
             let op = SyscallOp::PollReady { target: target.into(), interest };
             assert_eq!(engine.submit(op).expect_err("refused").error.kind(), kind);
         }
+        let (loose, _peer) = tcp_pair(core::net::Ipv4Addr::LOCALHOST.into());
+        let target = std::os::windows::io::AsSocket::as_socket(&loose).into();
+        let op = SyscallOp::PollReady { target, interest: PollInterest::IN };
+        let refused = engine.submit(op).expect_err("not registered");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
     });
 }
 
@@ -165,8 +204,79 @@ fn a_canceled_poll_frees_its_socket() {
 
 #[test]
 fn teardown_ends_a_waiting_poll() {
+    let (ours, peer) = synchronous_pair();
     polling(|engine| {
-        let (socket, _peer) = pair(engine);
-        let _ticket = poll(engine, socket, PollInterest::IN);
+        let socket = engine.register(ours.try_clone().expect("clone")).expect("register");
+        let _ticket = poll(engine, socket.into(), PollInterest::IN);
+        assert_eq!(engine.in_flight(), 1);
+    });
+    // A registration left behind would refuse the next engine's port.
+    peer.send(b"x").expect("send");
+    polling(|engine| {
+        let socket = engine.register(ours.try_clone().expect("clone")).expect("register");
+        let _ticket = poll(engine, socket.into(), PollInterest::IN);
+        assert_eq!(seen(&only(engine)), PollEvents::IN);
+    });
+}
+
+#[test]
+fn polls_fill_the_engine_and_release_their_sockets() {
+    polling(|engine| {
+        let mut pairs: Vec<_> = (0..9).map(|_| pair(engine)).collect();
+        let (spare, _peer) = pairs.pop().expect("nine pairs");
+        let tickets: Vec<_> =
+            pairs.iter().map(|&(socket, _)| poll(engine, socket, PollInterest::IN)).collect();
+        let op = SyscallOp::PollReady { target: spare.into(), interest: PollInterest::IN };
+        assert_eq!(engine.submit(op).expect_err("full").error.kind(), ErrorKind::Busy);
+        for (_, peer) in &mut pairs {
+            peer.write_all(b"x").expect("write");
+        }
+        let mut done: Vec<_> = tickets
+            .iter()
+            .map(|_| {
+                let done = only(engine);
+                assert_eq!(seen(&done), PollEvents::IN);
+                done.cookie
+            })
+            .collect();
+        for ticket in &tickets {
+            let at = done.iter().position(|&cookie| cookie == ticket.cookie());
+            done.swap_remove(at.expect("each poll ends once"));
+        }
+        for (socket, _) in pairs {
+            drop(engine.unregister(socket).expect("released"));
+            let op = SyscallOp::PollReady { target: socket.into(), interest: PollInterest::IN };
+            let stale = engine.submit(op).expect_err("stale");
+            assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
+        }
+    });
+}
+
+/// A send starts only once the poll before it ended.
+#[test]
+fn a_graph_runs_on_after_a_poll() {
+    polling(|engine| {
+        let (gate, mut opener) = pair(engine);
+        let (out, mut sink) = pair(engine);
+        let graph = OpGraph::build(|g| {
+            let op = SyscallOp::PollReady { target: gate.into(), interest: PollInterest::IN };
+            let ready = g.add(op, &[])?;
+            g.add(SyscallOp::Send { target: out.into(), buf: filled(b"go") }, &[ready])?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit");
+        assert!(engine.reap().is_none(), "the send waits");
+        opener.write_all(b"x").expect("write");
+        let (polled, sent) = (only(engine), only(engine));
+        assert_eq!(
+            tickets.iter().map(Ticket::cookie).collect::<Vec<_>>(),
+            [polled.cookie, sent.cookie]
+        );
+        assert_eq!(seen(&polled), PollEvents::IN);
+        assert_eq!(sent.outcome, TerminalOutcome::Completed(2));
+        let mut bytes = [0; 2];
+        sink.read_exact(&mut bytes).expect("read");
+        assert_eq!(&bytes, b"go");
     });
 }
