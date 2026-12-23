@@ -11,8 +11,9 @@ use rustix::fs::{FileType, Mode, OFlags, fstat};
 use rustix::io::Errno;
 use syscall::{EVENT_TIMEOUT_ID, EventFlags};
 
+use super::unix::redox;
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBufs, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -95,7 +96,7 @@ impl Wake {
 struct Pending {
     descriptor: HeldDescriptor,
     direction: Direction,
-    buf: RawBuf,
+    bufs: RawBufs,
 }
 
 impl Pending {
@@ -112,11 +113,10 @@ impl Pending {
 
     fn attempt(&self) -> Result<u32, Errno> {
         // The raw Redox syscall keeps kernel-only buffers out of Rust references.
-        let moved = super::unix::redox::transfer_nowait(
-            self.descriptor.borrow(),
-            self.buf,
-            self.direction,
-        )?;
+        let moved = redox::each_segment(&self.bufs, |buf, _| {
+            let count = redox::transfer_nowait(self.descriptor.borrow(), buf, self.direction)?;
+            Ok((count, count == crate::num::usize_from(buf.len)))
+        })?;
         u32::try_from(moved).map_err(|_| Errno::IO)
     }
 }
@@ -220,11 +220,19 @@ impl DriverTrait for Driver<'_> {
                 Start::Rejected(Error::new(ErrorKind::Busy))
             };
         }
-        let (target, buf, direction, socket_only) = match *request {
-            Request::Read { target, buf, offset: None } => (target, buf, Direction::Read, false),
-            Request::Write { target, buf, offset: None } => (target, buf, Direction::Write, false),
-            Request::Recv { target, buf } => (target, buf, Direction::Read, true),
-            Request::Send { target, buf } => (target, buf, Direction::Write, true),
+        let (target, bufs, direction, socket_only) = match *request {
+            Request::Read { target, buf, offset: None } => {
+                (target, RawBufs::one(buf), Direction::Read, false)
+            }
+            Request::Write { target, buf, offset: None } => {
+                (target, RawBufs::one(buf), Direction::Write, false)
+            }
+            Request::Recv { target, buf } => (target, RawBufs::one(buf), Direction::Read, true),
+            Request::Send { target, buf } => (target, RawBufs::one(buf), Direction::Write, true),
+            Request::Readv { target, bufs, offset: None } => (target, bufs, Direction::Read, false),
+            Request::Writev { target, bufs, offset: None } => {
+                (target, bufs, Direction::Write, false)
+            }
             Request::Read { .. }
             | Request::Write { .. }
             | Request::ReadDirect { .. }
@@ -327,7 +335,7 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, direction, buf };
+        let pending = Pending { descriptor, direction, bufs };
         // F_GETFL on Redox pipes does not identify their access end. An
         // immediate nonblocking attempt reports EBADF even if the wrong end
         // would never generate the requested event. Successful I/O is accepted.

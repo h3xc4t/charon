@@ -594,3 +594,40 @@ fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
     })
     .expect("engine");
 }
+
+/// The event queue moves whole segments while the pipe has room or bytes, and
+/// waits only for the first.
+#[test]
+fn vectored_transfers_on_a_pipe_stop_where_they_would_wait() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    let (rx, tx) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let readv = |sizes| SyscallOp::Readv {
+            target: rx.as_fd().into(),
+            bufs: segments::<3>(sizes),
+            offset: None,
+        };
+        let waiting = engine.submit(readv([2, 2, 4])).expect("readv");
+        let mut bufs = segments([3, 2]);
+        bufs[0].fill_from(b"abc");
+        bufs[1].fill_from(b"de");
+        let writev = SyscallOp::Writev { target: tx.as_fd().into(), bufs, offset: None };
+        let sent = engine.submit(writev).expect("writev");
+        for _ in 0..2 {
+            let done = engine.wait().expect("wait").expect("completion");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+            if done.cookie == sent.cookie() {
+                continue;
+            }
+            assert_eq!(done.cookie, waiting.cookie());
+            let Done::Readv(bufs) = done.done else { panic!("another operation") };
+            assert_eq!(bufs[0].as_slice(), b"ab");
+            assert_eq!(bufs[1].as_slice(), b"cd");
+            assert_eq!(bufs[2].as_slice(), b"e");
+        }
+        drop(tx);
+        assert_eq!(completed(engine, readv([1, 1, 1])), 0);
+    })
+    .expect("engine");
+}

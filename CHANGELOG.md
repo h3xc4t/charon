@@ -13,7 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
-- Redox: event queues run `RecvMultishot` and `ReadMultishot`; the pool runs
+- Redox: event queues run `Readv`, `Writev`, `RecvMultishot` and
+  `ReadMultishot`; the pool runs
   `Statx`, `Readv` and `Writev`, and `VmCommit` and `VmDecommit` behind their
   opt-ins.
 - `FutexWake`, and `FutexWait` on the pool behind `Quirks::POOL_MAY_WAIT`, on

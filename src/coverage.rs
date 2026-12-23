@@ -337,6 +337,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
             K::Read,
             K::Write,
+            K::Readv,
+            K::Writev,
             K::Recv,
             K::RecvMultishot,
             K::ReadMultishot,

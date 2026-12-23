@@ -232,6 +232,12 @@ impl RawBufs {
         Self { bufs, len, total }
     }
 
+    /// The list with `buf` alone.
+    #[cfg(target_os = "redox")]
+    pub(crate) const fn one(buf: RawBuf) -> Self {
+        Self { bufs: [buf; crate::op::MAX_IOV], len: 1, total: buf.len }
+    }
+
     /// The active segment count (`1..=MAX_IOV`).
     pub(crate) const fn count(&self) -> usize {
         crate::num::usize_from(crate::num::u32_from_u8(self.len))
