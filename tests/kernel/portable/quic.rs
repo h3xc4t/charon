@@ -720,8 +720,8 @@ fn local_cancel_read_while_writing_preserves_frame() {
     use std::io::{Read as _, Write as _};
     each(&POLLERS, |engine| {
         let (reader, _writer) = std::io::pipe().expect("inbound");
-        // The Redox driver takes nonblocking descriptors only.
-        #[cfg(target_os = "redox")]
+        // `poll(2)`, `/dev/poll`, event ports and Redox read only a
+        // nonblocking pipe.
         rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking");
         let (mut peer, mut tx) = std::io::pipe().expect("outbound");
         let mut link = local_peer(LocalMode::Exclusive);
