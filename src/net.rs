@@ -49,7 +49,10 @@ pub use rdma::{RdmaAddress, RdmaConfig, RdmaConnection, RdmaEndpoint, RdmaMessag
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;
 #[cfg(target_os = "linux")]
-pub use xdp::{XdpConfig, XdpMode, XdpParts, XdpReceived, XdpSocket, XdpStatistics, XdpTransmit};
+pub use xdp::{
+    XdpConfig, XdpMode, XdpNotForwarded, XdpParts, XdpReceived, XdpSocket, XdpStatistics,
+    XdpTransmit,
+};
 
 use crate::buf::{IoBuf, KernelSource};
 use crate::error::Error;

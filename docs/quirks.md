@@ -738,12 +738,17 @@ Tests: `frames_cross_in_order_while_the_rings_wrap`,
   Unix socket.
 - **An outage loses nothing that was not sent.** `send` returns `ENETDOWN` and the
   frames stay in the ring.
+- **Shared memory takes its mode from the first socket.** Linux refuses bind flags on the
+  others and gives them the first one's. A second socket on the same queue would share
+  the first one's rings, which charon does not support: it fails with `EINVAL`.
 - **Layouts before Linux 5.4** lack the flags words and are refused with
   `Unsupported`.
 
 Tests: `frames_cross_in_order_while_the_rings_wrap`,
-`an_exhausted_receiver_counts_what_it_drops` and
-`refusals_and_outages_are_reported` in `net::xdp`, on Linux 6.8 over a veth pair in
+`an_exhausted_receiver_counts_what_it_drops`, `refusals_and_outages_are_reported`,
+`forwarded_frames_cross_in_order_both_ways`, `forwarded_parts_stay_one_frame`,
+`a_refused_forward_returns_the_frame` and `a_failed_shared_open_leaves_no_socket` in
+`net::xdp`, on Linux 6.8 over a veth pair in
 copy mode. Zero-copy has run on no interface yet; only its refusal is tested.
 
 ### RDMA connections (Linux)

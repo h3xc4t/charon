@@ -20,6 +20,8 @@ pushed (docs/releasing.md).
   them when idle.
 - Unix terminal devices: `SerialDrain` waits on the pool until every written byte
   is sent, behind `Quirks::POOL_MAY_WAIT`.
+- Linux: `XdpSocket::open_shared` opens sockets of several interfaces over one frame
+  memory, and `XdpReceived::forward` passes a frame between them without a copy.
 - Linux: `XdpParts::Many` sends and receives `AF_XDP` frames of several parts, and
   `PacketReceiveRing::join_fanout` shares an interface's frames between rings.
 - Event ports, `/dev/poll` and `poll` run `SendHandles` and `RecvHandles`.
