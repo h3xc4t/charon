@@ -976,7 +976,7 @@ pub(crate) enum Request<'a> {
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(kqueue, target_os = "linux", windows)),
+            not(any(kqueue, event_ports, target_os = "linux", windows)),
             expect(dead_code, reason = "no vnode watch on this target")
         )]
         events: crate::op::VnodeEvents,
@@ -1101,11 +1101,11 @@ pub(crate) enum Request<'a> {
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
@@ -1120,9 +1120,9 @@ pub(crate) enum Request<'a> {
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
@@ -2035,7 +2035,7 @@ impl<'env> Primary<'env> {
     )]
     pub(crate) fn open(
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "every driver but the pool reads it")
         )]
         config: &crate::engine::Config,
@@ -2076,7 +2076,12 @@ impl<'env> Primary<'env> {
             #[cfg(event_ports)]
             Notifier::EventPort(port) => {
                 use std::os::fd::AsFd as _;
-                Self::EventPorts(event_ports::Driver::new(port.as_fd(), capacity, pcb.modes())?)
+                Self::EventPorts(event_ports::Driver::new(
+                    port.as_fd(),
+                    capacity,
+                    pcb.modes(),
+                    config.quirks,
+                )?)
             }
             #[cfg(target_os = "redox")]
             Notifier::Redox(wake) => match redox_event::Driver::new(wake, capacity) {

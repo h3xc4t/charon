@@ -40,6 +40,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages of the size mapping it (base or huge), the range rounded out to the pages it touches | T1 | P10 (advice reaches the memory beside the buffer in its first and last page) | `Quirks::MEM_ADVISE_ROUNDS_OUT`; tested on Linux io_uring, epoll and pool, macOS kqueue and pool (`rounded_advice_keeps_both_halves_of_the_page`), on a hugetlb slab on every Linux primary (`rounded_advice_covers_the_whole_huge_page`, with the vouched `DontNeed`; needs `vm.nr_hugepages`) and Windows (`windows_discard_and_populate_take_their_opt_ins`) |
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
+| `WatchVnode` on event ports, which report no truncation | T1 | P10 | `Quirks::WATCH_MISSES_TRUNCATION` ([file events](#file-events-on-event-ports)) |
 | `VmDecommit` by fixed replacement on kqueue systems, illumos and Redox (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems and illumos, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD, DragonFly and illumos; a refused wiring reports `LimitReached`, or `PermissionDenied` without the privilege, and restores the reservation |
@@ -869,14 +870,17 @@ the count, the refusal, the cancel and the teardown.
 | Linux, Apple | The system's own | All, in the kernel | `ERANGE` |
 | NetBSD | `user.` and `system.` prefixes | All, in the kernel | The call cuts the value short without an error |
 | FreeBSD | The `user.` or `system.` prefix selects the `extattr(2)` namespace; any other name is `Unsupported` | `ReplaceOrCreate`; the call cannot tell a new attribute from an old one, so `Create` and `Replace` are `Unsupported` at submit | As NetBSD |
-
-| illumos | A file name; each attribute is a file in a hidden directory of its owner ([`fsattr(7)`](https://illumos.org/man/7/fsattr)) | No route: a reader could see a value half written | One `readv(2)` with a byte to spare tells |
+| illumos | A file name; each attribute is a file in a hidden directory of its owner ([`fsattr(7)`](https://illumos.org/man/7/fsattr)) | `ReplaceOrCreate` and `Create`; no call replaces only a name that exists, so `Replace` is `Unsupported` at submit | One `readv(2)` with a byte to spare tells |
 
 On illumos a missing attribute is `ENODATA`, as on Linux, and names that
 would leave the attribute directory (`.`, `..`, any `/`) are `InvalidInput`.
-Reading by path opens the owner, so it needs read permission and is refused
-for anything but a file or directory. Pinned by
-`attributes_are_read_whole_or_refused`.
+Both ways by path open the owner, so they need read permission and are refused
+for anything but a file or directory. A new value is written to a second
+attribute, which then takes the name with `renameat(2)`, or with `linkat(2)` for
+`Create`, so a reader sees the old value or the new one. A process that dies in
+between leaves an attribute named `charon-tmp.PID.N`. Pinned by
+`attributes_are_read_whole_or_refused` and
+`attributes_are_set_whole_by_policy`.
 
 Where the call cuts a value short, a read that filled the buffer is repeated
 into one byte more, and a longer value fails with `ERANGE` instead of a
@@ -920,6 +924,14 @@ r151060), where `PunchHole` promises to keep the size. Checking the size first
 would leave a race: a file truncated between the check and the call grows
 back. tmpfs refuses any range that does not reach the end (`EINVAL`), and
 neither file system reserves space.
+
+### I²C controls
+
+`I2cControl` names what Linux's `i2c-dev` offers: an adapter's function bits, a
+device address the descriptor keeps, and SMBus transactions. FreeBSD and NetBSD
+take whole transactions with the address in each message, and report no function
+bits. The other systems have no such device interface for applications. So only
+Linux has a route.
 
 `PipeDisconnect` names a client of a Windows named pipe. A FIFO's openers are
 anonymous and leave only by closing it, and `Shutdown` ends a socket
@@ -1016,7 +1028,7 @@ paired relibc.
 | `PipeDisconnect` | A Windows named-pipe call |
 
 `mlock` also returns 0 for any range, a range of 1 TiB included. A mapped
-file view cannot be wired, so `MemMap` and `MemUnmap` stay planned. The
+file view cannot be wired, so `MemMap` and `MemUnmap` have no route. The
 kernel still reads a page after `mprotect(PROT_NONE)`: `write` from one
 succeeds where other systems report `EFAULT`. The reservation API hands out
 no such range.
@@ -1662,11 +1674,26 @@ must not do that. Tested on OmniOS r151060
 
 ### File events on event ports
 
-`WatchVnode` has no route on illumos yet. `PORT_SOURCE_FILE` takes a path,
-and a watch by descriptor through `/proc/self/fd/N` reported only
-`FILE_MODIFIED` and `FILE_ATTRIB` in a probe on OmniOS r151060. A delete, a
-rename and a new link all arrived as `FILE_ATTRIB`, and `ftruncate(3C)`
-raised no event, so `VnodeEvents` could not name what happened.
+`WatchVnode` on illumos uses `PORT_SOURCE_FILE`, which takes a name. The port
+tells a rename or a delete apart only under the file's real name, so a watch
+looks that up in `/proc/self/path` and checks, before and after it associates,
+that the name still leads to the same file. A file
+for which `/proc` has no name is `InvalidInput`: one without a name, and
+sometimes one that had several and lost or changed one. A name that went to
+another file meanwhile fails with `WouldBlock`. Observed on OmniOS r151060, on ZFS and tmpfs:
+
+| Change | Reported as |
+|---|---|
+| Write | `WRITE`, `ATTRIB` |
+| `chmod`, add a hard link | `ATTRIB` |
+| Rename | `RENAME` |
+| Unlink the name, or rename another file over it | `DELETE` |
+| `ftruncate(3C)` in either direction | nothing |
+
+The missing truncation relaxes P10, so the watch needs
+`Quirks::WATCH_MISSES_TRUNCATION`. `EXTEND` and `LINK` have no event, and a
+watch that asks for one is `Unsupported`. `DELETE`, `RENAME` and `REVOKE` end
+every watch, requested or not. Pinned by `tests/kernel/illumos/engine/watch.rs`.
 
 ## Q7: file map or unmap may lose granules
 

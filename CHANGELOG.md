@@ -17,6 +17,8 @@ pushed (docs/releasing.md).
   `ReadMultishot`; the pool runs
   `Statx`, `Readv` and `Writev`, and `VmCommit` and `VmDecommit` behind their
   opt-ins.
+- illumos: the pool runs `SetXattr` and `FSetXattr`, and event ports run
+  `WatchVnode` behind `Quirks::WATCH_MISSES_TRUNCATION`.
 - `FutexWake`, and `FutexWait` on the pool behind `Quirks::POOL_MAY_WAIT`, on
   every system.
 - Windows: `Inline` runs `LockFile` that fails at once and `SerialControl` on

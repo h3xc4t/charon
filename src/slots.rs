@@ -261,8 +261,8 @@ impl<T> BySlot<T> {
 
     /// The mutable state stored for exactly this cookie.
     #[cfg_attr(
-        not(any(target_os = "linux", posix_aio, windows, test)),
-        expect(dead_code, reason = "only kernel AIO drivers mutate a pending slot by cookie")
+        not(any(target_os = "linux", posix_aio, event_ports, windows, test)),
+        expect(dead_code, reason = "no driver here mutates a pending slot by cookie")
     )]
     pub(crate) fn get_mut(&mut self, cookie: CompletionCookie) -> Option<&mut T> {
         match self.entries.get_mut(Self::slot(cookie)) {

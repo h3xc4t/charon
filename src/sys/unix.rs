@@ -12,9 +12,9 @@ mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
 #[cfg(event_ports)]
-use attributes::fgetxattr;
+use attributes::{fgetxattr, fsetxattr};
 #[cfg(event_ports)]
-pub(crate) use attributes::getxattr;
+pub(crate) use attributes::{getxattr, setxattr};
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 use bsd::{fgetxattr, fsetxattr};
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
@@ -1259,14 +1259,14 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
         Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(xattr_read)]
+        #[cfg(xattr)]
         Request::FGetXattr { name, buf, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
             // SAFETY: the engine holds `buf` exclusively until terminal completion.
             unsafe { fgetxattr(fd, name, buf)? }
         }
-        #[cfg(not(xattr_read))]
+        #[cfg(not(xattr))]
         Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(xattr)]
         Request::FSetXattr { name, value, flags, .. } => {

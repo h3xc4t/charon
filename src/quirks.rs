@@ -289,6 +289,14 @@ bitflags! {
         /// carry out in part or not at all without reporting it, so later
         /// accesses can still fault. No effect on other systems.
         const WINDOWS_POPULATE_MAY_FAULT_LATER = 1 << 20;
+
+        /// Allow [`SyscallOp::WatchVnode`](crate::op::SyscallOp::WatchVnode)
+        /// on event ports (P10), which report no truncation. They have no
+        /// event for [`EXTEND`](crate::op::VnodeEvents::EXTEND) or
+        /// [`LINK`](crate::op::VnodeEvents::LINK) either, so a watch that
+        /// asks for one is refused; a new link reports `ATTRIB`. No effect on
+        /// other systems.
+        const WATCH_MISSES_TRUNCATION = 1 << 21;
     }
 }
 

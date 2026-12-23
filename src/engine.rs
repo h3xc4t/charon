@@ -10005,6 +10005,12 @@ fn describe<'a, S: KernelSource>(
         {
             return Err(Error::new(ErrorKind::Unsupported));
         }
+        // No illumos call replaces only a name that exists.
+        #[cfg(event_ports)]
+        SyscallOp::SetXattr { flags: crate::op::XattrFlags::Replace, .. }
+        | SyscallOp::FSetXattr { flags: crate::op::XattrFlags::Replace, .. } => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         SyscallOp::SetXattr { ref path, ref name, ref value, flags } => {
             let raw = raw(value, Flow::Out)?;
             #[cfg(windows)]

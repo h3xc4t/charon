@@ -2041,8 +2041,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VnodeEvents::REVOKE`] ends every watch whether requested or not:
     /// the file system was unmounted or access was revoked. An empty
     /// `events` is rejected with [`ErrorKind::InvalidInput`], as is a
-    /// socket or anonymous pipe, which the kernel cannot watch. Available
-    /// on FreeBSD and macOS.
+    /// socket or anonymous pipe, which the kernel cannot watch. On event
+    /// ports it needs
+    /// [`Quirks::WATCH_MISSES_TRUNCATION`](crate::quirks::Quirks::WATCH_MISSES_TRUNCATION).
     WatchVnode {
         /// The watched file, directory or FIFO.
         target: TargetDescriptor<'e, 'fd>,
@@ -2214,7 +2215,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// asks for the value's length alone; a value longer than any other
     /// buffer fails. The four attribute operations are available on Linux,
     /// Apple systems, NetBSD, FreeBSD, whose names start with `user.` or
-    /// `system.`, and Windows; the two reads also on illumos. On FreeBSD,
+    /// `system.`, illumos and Windows. On FreeBSD,
     /// NetBSD and Windows the CPU must be able to store to `buf`.
     ///
     /// On Windows `path` starts with a drive letter and a separator and

@@ -314,7 +314,7 @@ enum Work {
         len: u64,
         flags: crate::op::SyncRangeFlags,
     },
-    #[cfg(xattr_read)]
+    #[cfg(xattr)]
     FGetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
@@ -573,7 +573,7 @@ enum Work {
         new_path: RawPath,
         symlinks: Symlinks,
     },
-    #[cfg(xattr_read)]
+    #[cfg(xattr)]
     GetXattr {
         path: RawPath,
         name: RawPath,
@@ -876,7 +876,7 @@ impl Work {
                 let (old_dir, new_dir) = (old_dir.borrow(), new_dir.borrow());
                 sys::os::link_at(old_dir, old_path, new_dir, new_path, symlinks).map(|()| 0)
             }
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
@@ -943,7 +943,7 @@ impl Work {
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
             #[cfg(any(target_os = "linux", target_os = "netbsd", windows))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Self::FGetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(xattr)]
             Self::FSetXattr { .. } => self.run_on_descriptor(local),
@@ -1023,7 +1023,7 @@ impl Work {
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
             ),
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Self::FGetXattr { ref descriptor, name, buf } => {
                 (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
             }
@@ -1074,7 +1074,7 @@ impl Work {
             Self::LinkAt { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::SymlinkAt { .. } => return Err(invalid()),
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Self::GetXattr { .. } => return Err(invalid()),
             #[cfg(xattr)]
             Self::SetXattr { .. } => return Err(invalid()),
@@ -1324,13 +1324,13 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 })
             })
         }
-        #[cfg(xattr_read)]
+        #[cfg(xattr)]
         Request::GetXattr { path, name, buf } => Ok(Work::GetXattr { path, name, buf }),
         #[cfg(xattr)]
         Request::SetXattr { path, name, value, flags } => {
             Ok(Work::SetXattr { path, name, value, flags })
         }
-        #[cfg(not(xattr_read))]
+        #[cfg(not(xattr))]
         Request::GetXattr { .. } => return None,
         #[cfg(not(xattr))]
         Request::SetXattr { .. } => return None,
@@ -2236,10 +2236,11 @@ impl Driver for Pool {
                 || cfg!(any(target_os = "linux", target_os = "netbsd", windows)))
             && (!matches!(
                 kind,
-                SyscallOpKind::GetXattr | SyscallOpKind::FGetXattr
-            ) || cfg!(xattr_read))
-            && (!matches!(kind, SyscallOpKind::SetXattr | SyscallOpKind::FSetXattr)
-                || cfg!(xattr))
+                SyscallOpKind::GetXattr
+                    | SyscallOpKind::SetXattr
+                    | SyscallOpKind::FGetXattr
+                    | SyscallOpKind::FSetXattr
+            ) || cfg!(xattr))
             && (kind != SyscallOpKind::FileAdvise
                 || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", windows))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
@@ -2303,11 +2304,11 @@ impl Driver for Pool {
             Request::SyncFileRange { target, .. } => (target, Some(0)),
             #[cfg(not(any(target_os = "linux", target_os = "netbsd", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Request::FGetXattr { target, .. } => (target, Some(0)),
             #[cfg(xattr)]
             Request::FSetXattr { target, .. } => (target, Some(0)),
-            #[cfg(not(xattr_read))]
+            #[cfg(not(xattr))]
             Request::FGetXattr { .. } => return Start::Declined,
             #[cfg(not(xattr))]
             Request::FSetXattr { .. } => return Start::Declined,
@@ -2566,13 +2567,13 @@ impl Driver for Pool {
             }
             #[cfg(not(any(target_os = "linux", target_os = "netbsd", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(xattr_read)]
+            #[cfg(xattr)]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
             #[cfg(xattr)]
             Request::FSetXattr { name, value, flags, .. } => {
                 Work::FSetXattr { descriptor, name, value, flags }
             }
-            #[cfg(not(xattr_read))]
+            #[cfg(not(xattr))]
             Request::FGetXattr { .. } => return Start::Declined,
             #[cfg(not(xattr))]
             Request::FSetXattr { .. } => return Start::Declined,

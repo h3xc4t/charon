@@ -47,8 +47,7 @@ support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
 NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. There
-`Fallocate`, `SetXattr` and `FSetXattr` stay planned for the reasons in the
-[quirks catalogue](quirks.md).
+`Fallocate` has no route ([hole punching](quirks.md#hole-punching-on-illumos)).
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
 platform allocation, ownership and registration support independently of
@@ -161,7 +160,7 @@ operation's admission and routing as shown in the matrix.
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | – | – | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | – | – | – | – | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
@@ -174,14 +173,14 @@ operation's admission and routing as shown in the matrix.
 | `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | – | – | – | – | – | N |
 | `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | – | – | – | – | – | N |
 | `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | – | – | N |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | – | – | N |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
 | `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
-| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
-| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
+| `I2cControl` | N | – | – | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
+| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
@@ -634,12 +633,12 @@ cross-checked with Clippy only.
 |---|---|
 | `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
 | `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
-| `PORT_SOURCE_FILE` | Planned `WatchVnode` route; its events are coarser than kqueue's ([quirks](quirks.md#file-events-on-event-ports)) |
+| `PORT_SOURCE_FILE` | `WatchVnode`, behind `Quirks::WATCH_MISSES_TRUNCATION` ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | Evaluated, no driver (below) |
 
-`SendHandles`, `RecvHandles` and `WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
+`SendHandles` and `RecvHandles` are planned on this route. `SignalWait` and `WaitChild` have no
 event-port route.
 
 `/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot

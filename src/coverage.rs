@@ -506,7 +506,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::MemAdvise]));
     }
     if matches!(os, Os::Solaris) {
-        set = set.union(KindSet::of(&[K::GetXattr, K::FGetXattr]));
+        set = set.union(KindSet::of(&[K::GetXattr, K::SetXattr, K::FGetXattr, K::FSetXattr]));
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
@@ -634,6 +634,13 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
                 Backend::BlockingPool
             )
         ) && matches!(os, Os::Solaris))
+        // `F_FREESP` can lengthen the file `PunchHole` promises to keep, and
+        // nothing reserves space.
+        || (matches!((kind, backend), (SyscallOpKind::Fallocate, Backend::BlockingPool))
+            && matches!(os, Os::Solaris))
+        // The controls are those of Linux's `i2c-dev`: an adapter's function
+        // bits, and an address the descriptor keeps.
+        || (matches!(kind, SyscallOpKind::I2cControl) && !matches!(os, Os::Linux))
         // XNU's one range writeback, `msync`, drops the write's error.
         || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple))
@@ -683,6 +690,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (kind, backend),
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
+            | (SyscallOpKind::WatchVnode, Backend::SolarisEventPorts)
     ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
@@ -756,7 +764,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // Q14: Winsock transfer can temporarily create an inheritable
         // socket and strand it after an interrupted transfer (P10).
         // Copying sends on other routes additionally relax P10.
-        // A futex wait holds a scoped, engine-local worker (P8).
+        // A futex wait holds a scoped, engine-local worker (P8). A watch on
+        // event ports misses truncations (P10).
         (
             K::SendZeroCopy | K::SendMsgZeroCopy,
             B::LinuxIoUring
@@ -767,6 +776,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | B::WinRio,
         )
         | (K::FutexWait, B::BlockingPool)
+        | (K::WatchVnode, B::SolarisEventPorts)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
         | (K::SendHandles, B::WinIocp)

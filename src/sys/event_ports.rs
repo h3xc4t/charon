@@ -30,6 +30,8 @@ use rustix::event::port::{self, PollFlags};
 use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
+mod files;
+
 use super::unix::Readiness;
 use super::{
     Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Transfer,
@@ -39,7 +41,8 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
-use crate::op::SyscallOpKind;
+use crate::op::{SyscallOpKind, VnodeEvents};
+use crate::quirks::Quirks;
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -125,6 +128,9 @@ pub(crate) struct Driver<'env> {
     port: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    watches: BySlot<files::Watch>,
+    /// `Quirks::WATCH_MISSES_TRUNCATION`.
+    watching: bool,
     timers: Timers,
     /// Results known without asking the kernel (cancellations, refusals).
     ready: VecDeque<Event>,
@@ -154,10 +160,14 @@ impl<'env> Driver<'env> {
         port: BorrowedFd<'env>,
         capacity: usize,
         modes: &'env super::modes::Lock,
+        quirks: Quirks,
     ) -> Result<Self, Error> {
+        let watching = quirks.contains(Quirks::WATCH_MISSES_TRUNCATION);
         Ok(Self {
             port,
             pending: BySlot::new(capacity)?,
+            watches: BySlot::new(if watching { capacity } else { 0 })?,
+            watching,
             timers: Timers::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             modes,
@@ -204,6 +214,42 @@ impl<'env> Driver<'env> {
         self.ready.push_back(Event::new(cookie, result));
     }
 
+    /// Watches the file `target` refers to, once.
+    fn watch(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        events: VnodeEvents,
+    ) -> Result<(), Error> {
+        let watch = files::Watch::new(target.duplicate()?, events)?;
+        let busy = || Error::new(ErrorKind::Busy);
+        self.watches.insert(cookie, watch).map_err(|_| busy())?;
+        // Associated in its slot, whose address names it.
+        let watch = self.watches.get_mut(cookie).ok_or_else(busy)?;
+        let result = watch.associate(self.port, cookie);
+        if result.is_err() {
+            self.watches.remove(cookie);
+        }
+        result
+    }
+
+    /// Ends a watch the port has not reported.
+    fn unwatch(&mut self, cookie: CompletionCookie) -> bool {
+        let Some(watch) = self.watches.get(cookie) else {
+            return false;
+        };
+        watch.dissociate(self.port);
+        self.watches.remove(cookie).is_some()
+    }
+
+    /// Completes a watch with what the port saw. The event ended the
+    /// association.
+    fn on_change(&mut self, cookie: CompletionCookie, events: i32, out: &mut VecDeque<Event>) {
+        if let Some(watch) = self.watches.remove(cookie) {
+            out.push_back(Event::new(cookie, Ok(watch.seen(events).bits())));
+        }
+    }
+
     /// Runs the attempt an event (readiness, hangup or error) unblocked.
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
         let Some(pending) = self.pending.get(cookie) else {
@@ -240,6 +286,7 @@ impl DriverTrait for Driver<'_> {
             return false;
         }
         coverage::native(Backend::SolarisEventPorts, Os::Solaris).contains(kind)
+            || (kind == SyscallOpKind::WatchVnode && self.watching)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -252,6 +299,12 @@ impl DriverTrait for Driver<'_> {
         }
         if !self.supports(request.kind()) {
             return Start::Declined;
+        }
+        if let Request::WatchVnode { target, events } = *request {
+            return match self.watch(cookie, target, events) {
+                Ok(()) => Start::Accepted,
+                Err(error) => Start::Rejected(error),
+            };
         }
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
@@ -307,7 +360,7 @@ impl DriverTrait for Driver<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         // A readiness transfer that has not happened yet, or a timer that
         // has not fired, can be stopped without side effects.
-        if self.finish(cookie).is_some() || self.timers.cancel(cookie) {
+        if self.finish(cookie).is_some() || self.unwatch(cookie) || self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
         }
     }
@@ -341,6 +394,7 @@ impl DriverTrait for Driver<'_> {
             // The wakeup only ends the wait; nothing is left to drain.
             if !cookie.is_internal() {
                 self.on_ready(cookie, out);
+                self.on_change(cookie, event.events(), out);
             }
         }
         self.timers.expire(out);
