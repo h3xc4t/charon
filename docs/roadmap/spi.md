@@ -1,12 +1,23 @@
 # Typed SPI transactions
 
-## Planned work
+`charon::spi` runs bounded transactions on Linux `spidev` devices, as blocking calls
+outside the engine. Its loopback and peripheral checks have not run, so the API may
+still change.
 
-- [ ] Define a bounded transaction on a registered device with ordered transmit, receive and full-duplex segments. Specify clock mode, speed, bit order, word size, fill bytes, delays and chip-select boundaries.
-- [ ] Validate segment lengths, aliasing and controller limits before admission. Preserve chip select across a compound request. Reject unsupported timing or framing before the first clock edge.
-- [ ] Start with Linux spidev SPI_IOC_MESSAGE. Probe other targets independently. Keep blocking calls off the engine thread and retain descriptor, transfer array and buffers until return. Report uncertain partial effects without replaying writes.
-- [ ] Test loopback and a peripheral with a known response. Verify framing on a logic analyzer, short results, contention, cancellation during a transfer, removal and teardown. Publish only verified receive bytes.
+## Open work
+
+- [ ] Run the three ignored `spi` tests in a controller's own loopback
+  (`tests/kernel/linux/spi.rs`). On a Raspberry Pi 5, `sudo dtparam spi=on` creates
+  `/dev/spidev0.0` until the next boot and takes GPIO7 to GPIO11. Nothing may be
+  connected to them. Older models refuse loopback and need a wire from MOSI to MISO.
+  `/dev/spidev10.0` holds the boot firmware: never write to it.
+- [ ] Test a peripheral with a known response. Verify clock mode, chip select and framing
+  on a logic analyzer, then contention and removal.
+- [ ] Add an engine operation that runs on the pool and keeps the descriptor and buffers
+  until it returns, as `I2cControl` does.
+- [ ] Probe other targets independently.
 
 [Linux SPI userspace API](https://docs.kernel.org/spi/spidev.html)
 
-Update coverage and quirks with each route. Record native fixtures, refusal cases and both test profiles in [the native checklist](../native-kernel-verification.md).
+Record native fixtures, refusal cases and both test profiles in
+[the native checklist](../native-kernel-verification.md).

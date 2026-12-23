@@ -112,6 +112,8 @@ mod shared_queue;
 pub mod slab;
 mod slots;
 mod spawn;
+#[cfg(target_os = "linux")]
+pub mod spi;
 pub mod state;
 pub mod stream;
 mod sync;
