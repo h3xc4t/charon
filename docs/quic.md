@@ -520,6 +520,32 @@ pipe message before reading the next one.
   output through `take_drained`. Cancel and reap outstanding reads and
   writes before dropping or replacing the path.
 
+### Serial lines
+
+A UART, a USB serial adapter or a pseudoterminal has no packet boundaries and can
+lose, change or invent bytes. Wrap the carrier in `Local` with `LocalMode::Record`,
+which adds no length prefix, and frame each packet with `LineFrame`. Give received
+bytes to one `LineDecoder` per direction and pass each packet it returns to `Local`
+with `LocalRead::End`.
+
+`LineFrame` uses Consistent Overhead Byte Stuffing: a frame holds no zero byte
+except one before it and one after it. So the next frame is whole again after any
+noise. A frame that was cut or changed can still decode to a packet. QUIC
+authenticates packets and drops that one, then resends what it lost.
+
+- Both ends must agree to speak QUIC on the line. Neither side detects a modem,
+  console or other device. Do not run this over a line whose peer you do not know.
+- Set eight data bits and turn off all character processing, including XON/XOFF:
+  a frame can hold any nonzero byte. `SerialControl` does this
+  ([serial devices](quirks.md#serial-devices)).
+- One writer owns each direction. After a short write, send the rest of the frame.
+  To give a frame up, start the next one: its leading zero ends the cut frame.
+- A frame is at most `LineFrame::LIMIT` bytes, 1207. At 115200 baud it takes about
+  105 ms, so raise the initial round-trip estimate on slow lines.
+- After an unplug or hangup, open the device again and use a fresh carrier.
+
+USB bulk endpoints, SPI and I²C have no adapter.
+
 ### Segmented records
 
 `quic::Records` wraps a fresh `Carrier` for a link with a fixed frame

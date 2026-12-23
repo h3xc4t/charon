@@ -4343,7 +4343,7 @@ mod raw_fcntl;
 #[path = "engine/repeaters.rs"]
 mod repeaters;
 #[path = "engine/serial.rs"]
-mod serial;
+pub(in crate::engine) mod serial;
 
 #[cfg(any(
     target_os = "linux",

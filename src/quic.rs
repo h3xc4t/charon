@@ -24,6 +24,7 @@ mod crypto;
 mod endpoint;
 mod ethernet;
 mod inet;
+mod line;
 mod local;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))]
 mod messages;
@@ -54,6 +55,7 @@ pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use ethernet::{EthernetFrame, EthernetLink};
 pub use inet::{IpPacket, RawIp};
+pub use line::{LineDecoder, LineFrame};
 #[cfg(all(unix, not(target_os = "redox")))]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};

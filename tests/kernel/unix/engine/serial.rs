@@ -20,7 +20,7 @@ fn with_inline() -> Vec<BackendMask> {
 /// A pseudoterminal: the controller, the device and the device's path.
 /// The device is opened as a serial port should be: without becoming the
 /// controlling terminal and without waiting for carrier.
-fn pty() -> (OwnedFd, OwnedFd, CString) {
+pub(in crate::engine) fn pty() -> (OwnedFd, OwnedFd, CString) {
     let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
     grantpt(&controller).expect("grantpt");
     unlockpt(&controller).expect("unlockpt");

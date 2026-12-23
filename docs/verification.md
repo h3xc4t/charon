@@ -305,6 +305,10 @@ kernel. An accepted frame has the link's addresses, VLAN and protocol, its packe
 is the range its length names, and bytes follow it only where padding explains
 them. The negative control assumes that no frame has padding.
 
+`a_zero_byte_ends_any_damage` covers `quic::line` for every decoder state and every
+byte. No byte overruns the packet, only a zero ends one, and after a zero the decoder
+is ready for a fresh frame. The negative control allows any other byte instead.
+
 The loom models in `shared_queue::model` cover `quic::SharedQueue` with one-word
 packets and one or two slots, over every interleaving of up to three preemptions. Each
 packet arrives once, whole and in order, and no end sleeps through a wakeup or the
