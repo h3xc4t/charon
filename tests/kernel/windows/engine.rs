@@ -2327,6 +2327,8 @@ mod hyperv;
 mod ioring;
 #[path = "engine/placeholders.rs"]
 mod placeholders;
+#[path = "engine/poll_ready.rs"]
+mod poll_ready;
 #[path = "engine/pool_calls.rs"]
 mod pool_calls;
 #[path = "engine/rio.rs"]

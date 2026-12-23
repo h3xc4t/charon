@@ -29,6 +29,7 @@ pub(crate) mod files;
 pub(crate) mod handles;
 pub(crate) mod links;
 pub(crate) mod message;
+pub(crate) mod readiness;
 pub(crate) mod serial;
 pub(crate) mod spawn;
 use crate::slab::PageSize;
@@ -291,6 +292,13 @@ pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
 pub(crate) fn is_socket(handle: BorrowedHandle<'_>) -> bool {
     use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOL_SOCKET};
     socket_option(handle, SOL_SOCKET, SO_TYPE).is_ok()
+}
+
+/// Whether both handles name one kernel object, as duplicates do.
+pub(crate) fn same_object(first: BorrowedHandle<'_>, second: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+    // SAFETY: both handles are open for their borrows.
+    unsafe { CompareObjectHandles(first.as_raw_handle(), second.as_raw_handle()) != 0 }
 }
 
 /// `getsockopt(level, option)` for an integer option.
@@ -1884,7 +1892,8 @@ pub(crate) enum PeerCall {
 
 /// Runs `call` on `handle`, a registered socket no completion port holds,
 /// waiting for the peer without bound: a blocking socket waits in the
-/// call, a non-blocking one in `WSAPoll` between attempts. Changes no
+/// call, a non-blocking one in `WSAPoll` between attempts, and a receive on
+/// a Unix-domain socket in `WSAPoll` first. Changes no
 /// socket mode.
 ///
 /// # Safety
@@ -1928,6 +1937,11 @@ pub(crate) unsafe fn wait_peer(handle: BorrowedHandle<'_>, call: PeerCall) -> Re
                 0 => Ok(0),
                 code => Err(Error::from_win32(code.cast_unsigned())),
             };
+        }
+        // A receive that starts to wait while the peer of a Unix-domain socket
+        // closes never ends; `WSAPoll` sees the close.
+        PeerCall::Recv(_) if stream_domain(handle) == Some(crate::op::SocketDomain::Unix) => {
+            wait(POLLRDNORM)?;
         }
         PeerCall::Recv(_) | PeerCall::Send(_) | PeerCall::Accept => {}
     }

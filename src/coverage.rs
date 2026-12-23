@@ -419,6 +419,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Connect,
             K::Shutdown,
             K::Timeout,
+            K::PollReady,
             K::SignalWait,
             K::WaitChild,
             K::ResolveDns,

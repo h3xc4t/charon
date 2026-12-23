@@ -48,8 +48,9 @@ read-only into a reservation made with `with_read_only_files`, on every route
 that maps files ([views](quirks.md#files-mapped-into-a-reservation)). `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
-NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` is
-planned on IOCP for sockets (`IOCTL_AFD_POLL`), and `FenceWait` exists only
+NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` on
+IOCP takes registered sockets and needs Windows 11 or Windows Server 2022
+(`Engine::supports`). `FenceWait` exists only
 on Linux, which has `sync_file`
 ([readiness and fences](quirks.md#readiness-and-fences)). On illumos
 `Fallocate` has no route ([hole punching](quirks.md#hole-punching-on-illumos)).
@@ -222,7 +223,7 @@ operation's admission and routing as shown in the matrix.
 | `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | – | – | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
-| `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | P | – |
+| `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | – |
 | `FenceWait` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
