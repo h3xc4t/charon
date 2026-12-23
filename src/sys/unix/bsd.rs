@@ -1,22 +1,18 @@
 //! Calls only some of the BSDs have: extended attributes on FreeBSD and
-//! NetBSD, `fsync_range(2)` on NetBSD, and the futex of NetBSD and OpenBSD.
+//! NetBSD, and `fsync_range(2)` on NetBSD.
 
-#[cfg(any(xattr, target_os = "netbsd"))]
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use crate::error::{Error, ErrorKind};
-#[cfg(xattr)]
 use {crate::op::XattrFlags, crate::sys::RawBuf, core::ffi::CStr, rustix::io::Errno};
 
 /// A call's result, or `errno` for a negative one.
-#[cfg(xattr)]
 fn result(raw: libc::ssize_t) -> Result<usize, Error> {
     usize::try_from(raw).map_err(|_| std::io::Error::last_os_error().into())
 }
 
 /// Checks an attribute read before a worker runs it. [`read_whole`] may copy
 /// the value, so the buffer must be one the CPU may store to.
-#[cfg(xattr)]
 pub(crate) const fn validate_get(view: crate::buf::CpuView) -> Result<(), Error> {
     use crate::buf::CpuView;
     match view {
@@ -33,7 +29,6 @@ pub(crate) const fn validate_get(view: crate::buf::CpuView) -> Result<(), Error>
 /// # Safety
 ///
 /// `buf` must be exclusively owned and valid for `buf.len` writable bytes.
-#[cfg(xattr)]
 unsafe fn read_whole(
     buf: RawBuf,
     get: impl Fn(*mut libc::c_void, usize) -> Result<usize, Error>,
@@ -83,7 +78,6 @@ fn stored(raw: libc::ssize_t, value: RawBuf) -> Result<(), Error> {
 /// # Safety
 ///
 /// `buf` must be exclusively owned and valid for `buf.len` writable bytes.
-#[cfg(xattr)]
 pub(crate) unsafe fn getxattr(path: &CStr, name: &CStr, buf: RawBuf) -> Result<usize, Error> {
     #[cfg(target_os = "freebsd")]
     let (space, name) = attribute(name)?;
@@ -106,7 +100,6 @@ pub(crate) unsafe fn getxattr(path: &CStr, name: &CStr, buf: RawBuf) -> Result<u
 /// # Safety
 ///
 /// `buf` must be exclusively owned and valid for `buf.len` writable bytes.
-#[cfg(xattr)]
 pub(super) unsafe fn fgetxattr(
     fd: BorrowedFd<'_>,
     name: &CStr,
@@ -157,7 +150,6 @@ unsafe extern "C" {
 /// # Safety
 ///
 /// `value` must be exclusively owned and valid for `value.len` readable bytes.
-#[cfg(xattr)]
 pub(crate) unsafe fn setxattr(
     path: &CStr,
     name: &CStr,
@@ -192,7 +184,6 @@ pub(crate) unsafe fn setxattr(
 /// # Safety
 ///
 /// `value` must be exclusively owned and valid for `value.len` readable bytes.
-#[cfg(xattr)]
 pub(super) unsafe fn fsetxattr(
     fd: BorrowedFd<'_>,
     name: &CStr,
@@ -249,56 +240,4 @@ pub(super) fn sync_file_range(fd: BorrowedFd<'_>, offset: u64, len: u64) -> Resu
     let length = libc::off_t::try_from(end.saturating_sub(offset)).map_err(invalid)?;
     // SAFETY: `fd` is borrowed for the call, which takes integers only.
     checked(unsafe { fsync_range(fd.as_raw_fd(), FDATASYNC, start, length) })
-}
-
-/// The futex call on `word`, private to this process, without a timeout.
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-fn futex(
-    word: &crate::process::FutexWord,
-    op: libc::c_int,
-    value: libc::c_int,
-) -> Result<usize, Error> {
-    let op = op | libc::FUTEX_PRIVATE_FLAG;
-    #[cfg(target_os = "netbsd")]
-    // SAFETY: `word` is a live, pinned 32-bit word, and neither operation
-    // uses the null timeout or second address.
-    let raw = unsafe {
-        /// `<sys/syscall.h>`; the C library has no wrapper.
-        const SYS_FUTEX: libc::c_int = 166;
-        let null = core::ptr::null::<libc::c_void>();
-        libc::syscall(SYS_FUTEX, word.as_ptr(), op, value, null, null, 0_i32, 0_i32)
-    };
-    #[cfg(target_os = "openbsd")]
-    // SAFETY: as above.
-    let raw = unsafe {
-        libc::futex(word.as_ptr().cast_mut(), op, value, core::ptr::null(), core::ptr::null_mut())
-    };
-    usize::try_from(raw).map_err(|_| std::io::Error::last_os_error().into())
-}
-
-/// Sleeps while `word` equals `expected`, until a wake.
-///
-/// # Errors
-///
-/// [`ErrorKind::WouldBlock`] if it already differs.
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-pub(crate) fn futex_wait(word: &crate::process::FutexWord, expected: u32) -> Result<u32, Error> {
-    let mut slept = false;
-    loop {
-        match futex(word, libc::FUTEX_WAIT, expected.cast_signed()) {
-            Ok(_) => return Ok(0),
-            // A signal ended the sleep: sleep on unless the word changed.
-            Err(error) if error.os_code() == libc::EINTR => slept = true,
-            Err(error) if slept && error.kind() == ErrorKind::WouldBlock => return Ok(0),
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Wakes up to `max_waiters` waiters on `word` and returns how many.
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> Result<u32, Error> {
-    let most = i32::try_from(max_waiters).unwrap_or(i32::MAX);
-    let woken = futex(word, libc::FUTEX_WAKE, most)?;
-    u32::try_from(woken).map_err(|_| Error::new(ErrorKind::Other))
 }

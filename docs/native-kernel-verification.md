@@ -112,6 +112,8 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
+  On OpenBSD run the library tests with `ulimit -n 512`: under load they
+  exceed the default 128 (`EMFILE`).
   Give a 4 GiB Linux guest temporary swap for
   `mem_advise_rejects_more_than_u32_bytes`.
 - [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,

@@ -46,9 +46,6 @@ fn attributes_are_read_whole_or_refused() {
         ("../data", 16, Err(Errno::INVAL)),
     ];
     each(&ALL, |engine| {
-        for kind in [SyscallOpKind::SetXattr, SyscallOpKind::FSetXattr] {
-            assert!(!engine.supports(kind), "{kind:?}");
-        }
         let scratch = Scratch::new("xattr");
         let file_path = scratch.path.join("data");
         std::fs::write(&file_path, b"contents").expect("create");
@@ -81,6 +78,63 @@ fn attributes_are_read_whole_or_refused() {
                 assert_eq!(bytes, expected.unwrap_or_default(), "{name}");
             }
         }
+    });
+}
+
+/// A set takes effect whole or not at all, and leaves nothing beside it.
+#[test]
+fn attributes_are_set_whole_by_policy() {
+    use crate::op::XattrFlags;
+    use rustix::io::Errno;
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("xattr-set");
+        let file_path = scratch.path.join("data");
+        std::fs::write(&file_path, b"contents").expect("create");
+        let file = OwnedFd::from(std::fs::File::open(&file_path).expect("open"));
+        let file_path = file_path.to_str().expect("UTF-8");
+        let by_path = |name: &str, value: &[u8], flags| SyscallOp::SetXattr {
+            path: path(file_path),
+            name: path(name),
+            value: filled(value),
+            flags,
+        };
+        let by_fd = |name: &str, value: &[u8], flags| SyscallOp::FSetXattr {
+            target: file.as_fd().into(),
+            name: path(name),
+            value: filled(value),
+            flags,
+        };
+        let any = XattrFlags::ReplaceOrCreate;
+        let new = XattrFlags::Create;
+        let cases = [
+            (by_path("a", b"ferry", any), None, &b"ferry"[..]),
+            (by_fd("a", b"obol", any), None, b"obol"),
+            (by_fd("a", b"other", new), Some(Errno::EXIST), b"obol"),
+            (by_path("b", b"new", new), None, b"new"),
+            (by_fd("b", b"", any), None, b""),
+        ];
+        for ((op, error, value), name) in cases.into_iter().zip(["a", "a", "a", "b", "b"]) {
+            let _ticket = engine.submit(op).expect("submit");
+            let failed = match only(engine).outcome {
+                TerminalOutcome::Failed { error, .. } => Some(error.os_code()),
+                TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => None,
+            };
+            assert_eq!(failed, error.map(Errno::raw_os_error), "{name}");
+            let buf = IoBuf::try_heap(16).expect("heap");
+            let get = SyscallOp::FGetXattr { target: file.as_fd().into(), name: path(name), buf };
+            assert_eq!(read(engine, get).1, value, "{name}");
+        }
+        let rejected = engine.submit(by_fd("a", b"x", XattrFlags::Replace)).expect_err("no call");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+
+        let flags = OFlags::from_bits_retain(libc::O_XATTR.cast_unsigned()) | OFlags::RDONLY;
+        let directory = rustix::fs::openat(&file, c".", flags, Mode::empty()).expect("directory");
+        let left = rustix::fs::Dir::read_from(directory)
+            .expect("list")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_bytes().starts_with(b"charon-tmp"))
+            .count();
+        assert_eq!(left, 0);
     });
 }
 

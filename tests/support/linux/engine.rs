@@ -35,7 +35,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         match self.drivers.primary_mut() {
             Primary::Uring(driver) => driver.declined = driver.declined.union(mask),
             Primary::Epoll(driver) => driver.declined = driver.declined.union(mask),
-            Primary::None | Primary::_Phantom(_, _) => {}
+            Primary::Poll(_) | Primary::None | Primary::_Phantom(_, _) => {}
         }
         if let Some(crate::sys::secondary::DriverEntry::Epoll(driver)) =
             self.drivers.secondary_mut(Backend::LinuxEpoll)

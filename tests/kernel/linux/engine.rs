@@ -898,6 +898,11 @@ fn transfer_splices_where_a_pipe_is_an_end() {
         let kept = file.try_clone().expect("dup");
         let file = engine.register_as::<Seekable>(file).expect("file");
         let (reader, writer) = std::io::pipe().expect("pipe");
+        if engine.active_backends().contains(BackendMask::POSIX_POLL) {
+            // Its driver declines a blocking pipe.
+            rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+            rustix::io::ioctl_fionbio(&writer, true).expect("nonblocking");
+        }
         let reader_kept = reader.try_clone().expect("dup");
         let writer_kept = writer.try_clone().expect("dup");
         let pipe_in = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");

@@ -23,6 +23,8 @@ mod pool;
 mod reservations;
 #[path = "../unix/engine/streams.rs"]
 mod streams;
+#[path = "engine/watch.rs"]
+mod watch;
 use files::*;
 
 fn make_nonblocking(fd: impl AsFd) {

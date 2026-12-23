@@ -80,21 +80,6 @@ fn render() -> String {
         }
         out.push('\n');
     }
-    out.push('\n');
-    out.push_str(
-        "Backends without a driver yet (`P` where routing lists them, `–` elsewhere):\n\n",
-    );
-    for backend in Backend::ALL {
-        if DRIVERS.contains(backend.mask()) {
-            continue;
-        }
-        let kinds: heapless::Vec<_, { SyscallOpKind::COUNT }> = SyscallOpKind::ALL
-            .into_iter()
-            .filter(|&kind| cell(kind, backend, Os::CURRENT).route == Route::Planned)
-            .map(|kind| format!("`{kind:?}`"))
-            .collect();
-        writeln!(out, "- `{backend:?}`: {}", kinds.join(", ")).expect("write");
-    }
     out
 }
 

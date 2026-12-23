@@ -7285,6 +7285,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let source = self.drivers.primary().wait_source(&self.wake)?;
         let waiter = crate::task::readiness::Waiter::new(self.task_scope, source)?;
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut()
+            && let Err(error) = apc.suspend()
+        {
+            waiter.shutdown(|| {});
+            return Err(error);
+        }
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
         Ok(waker)
@@ -7319,6 +7326,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             && let Some(notification) = waiter.shutdown(|| self.remote.notify())
         {
             notification.deliver(self);
+        }
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut() {
+            apc.resume();
         }
     }
 
@@ -9936,11 +9947,15 @@ fn describe<'a, S: KernelSource>(
             }
             Request::Truncate { target: resolve(files, target)?, len }
         }
-        SyscallOp::SymlinkAt { ref target, dir, ref link } => Request::SymlinkAt {
-            target: RawPath::new(target),
-            dir: resolve_dir(files, dir)?,
-            link: RawPath::new(link),
-        },
+        SyscallOp::SymlinkAt { ref target, dir, ref link } => {
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(dir, link)?;
+                crate::sys::os::links::validate_target(target.as_c_str())?;
+            }
+            Request::SymlinkAt { target: RawPath::new(target), dir, link: RawPath::new(link) }
+        }
         SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
             let old_dir = resolve_dir(files, old_dir)?;
             let new_dir = resolve_dir(files, new_dir)?;
@@ -10003,6 +10018,12 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SetXattr { flags, .. } | SyscallOp::FSetXattr { flags, .. }
             if flags != crate::op::XattrFlags::ReplaceOrCreate =>
         {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        // No illumos call replaces only a name that exists.
+        #[cfg(event_ports)]
+        SyscallOp::SetXattr { flags: crate::op::XattrFlags::Replace, .. }
+        | SyscallOp::FSetXattr { flags: crate::op::XattrFlags::Replace, .. } => {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         SyscallOp::SetXattr { ref path, ref name, ref value, flags } => {

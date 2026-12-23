@@ -204,6 +204,112 @@ fn kpath(name: &str) -> KernelPath {
     KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"))
 }
 
+/// The outcome of a symbolic link `link` to `target` in the directory `dir`.
+fn symlink(engine: &mut Engine<'_, Heap>, dir: &Path, target: &str, link: &str) -> TerminalOutcome {
+    let dir = open_dir(dir);
+    let _t = engine
+        .submit(SyscallOp::SymlinkAt {
+            target: kpath(target),
+            dir: Some(dir.as_handle().into()),
+            link: kpath(link),
+        })
+        .expect("submit");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::SymlinkAt { .. });
+    done.outcome
+}
+
+/// `SymlinkAt` makes a link of the kind its target has, replaces nothing, and
+/// leaves no entry behind when it fails.
+#[test]
+#[expect(clippy::print_stderr, reason = "says which part this system could not run")]
+fn symbolic_links_are_created_relative_to_directory_handles() {
+    use std::os::windows::fs::FileTypeExt as _;
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::SymlinkAt));
+        let scratch = Scratch::new("symlink");
+        let root = scratch.0.join("root");
+        std::fs::create_dir_all(root.join("sub").join("deep")).expect("directories");
+        std::fs::write(root.join("a"), b"one").expect("file");
+        std::fs::write(root.join("sub").join("b"), b"two").expect("file");
+        if let Err(error) = symlink(engine, &root, "a", "file").to_result() {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert!(std::fs::symlink_metadata(root.join("file")).is_err(), "nothing is left");
+            std::eprintln!("NOTE: no symbolic links here: the privilege is not held");
+            return;
+        }
+        assert_eq!(std::fs::read(root.join("file")).expect("follow"), b"one");
+        for (dir, target, link, is_dir) in [
+            (".", "sub", "🦀", true),
+            (".", "./sub/../sub/deep", "dots", true),
+            (".", "sub/b", "slash", false),
+            (".", "🦀", "again", true),
+            (".", "missing", "dangling", false),
+            ("sub", "../a", "up", false),
+            ("sub", "..", "parent", true),
+            ("sub", ".", "self", true),
+        ] {
+            let dir = root.join(dir);
+            let outcome = symlink(engine, &dir, target, link);
+            assert_eq!(outcome, TerminalOutcome::Completed(0), "{target}");
+            let path = dir.join(link);
+            let kind = std::fs::symlink_metadata(&path).expect("stat").file_type();
+            assert_eq!(kind.is_symlink_dir(), is_dir, "{target}");
+            assert_eq!(kind.is_symlink_file(), !is_dir, "{target}");
+            let stored = std::fs::read_link(&path).expect("target");
+            assert_eq!(stored.to_str(), Some(target.replace('/', r"\").as_str()));
+            assert_eq!(std::fs::metadata(&path).is_ok(), target != "missing", "{target}");
+        }
+        assert_eq!(std::fs::read(root.join("sub").join("up")).expect("follow"), b"one");
+
+        let existing = symlink(engine, &root, "sub", "a").to_result().expect_err("taken");
+        assert_eq!(existing.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(root.join("a")).expect("kept"), b"one");
+        // The look at the target follows no link on the way.
+        symlink(engine, &root, "🦀/deep", "through").to_result().expect_err("through a link");
+        assert!(std::fs::symlink_metadata(root.join("through")).is_err(), "nothing is left");
+    });
+}
+
+#[test]
+fn a_symbolic_link_that_cannot_be_made_is_refused_intact() {
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("symlink-refused");
+        let top = open_dir(&scratch.0);
+        let deep = String::from("a") + &r"\..".repeat(3000);
+        for (dir, target, link, expected) in [
+            (None, "a", "x", ErrorKind::Unsupported),
+            (Some(&top), r"C:\a", "x", ErrorKind::Unsupported),
+            (Some(&top), "/a", "x", ErrorKind::Unsupported),
+            (Some(&top), "", "x", ErrorKind::InvalidInput),
+            (Some(&top), "sub//b", "x", ErrorKind::InvalidInput),
+            (Some(&top), &deep, "x", ErrorKind::InvalidInput),
+            (Some(&top), "a", r"sub\x", ErrorKind::InvalidInput),
+        ] {
+            let rejected = engine
+                .submit(SyscallOp::SymlinkAt {
+                    target: kpath(target),
+                    dir: dir.map(|dir| dir.as_handle().into()),
+                    link: kpath(link),
+                })
+                .expect_err("refused");
+            assert_eq!(rejected.error.kind(), expected, "{link}");
+            core::assert_matches!(
+                rejected.op,
+                SyscallOp::SymlinkAt { target: kept, .. } if kept == kpath(target)
+            );
+        }
+        // Teardown waits for a link nobody reaped.
+        let _t = engine
+            .submit(SyscallOp::SymlinkAt {
+                target: kpath("a"),
+                dir: Some(top.as_handle().into()),
+                link: kpath("last"),
+            })
+            .expect("submit");
+    });
+}
+
 /// `LinkAt` names a file again from two directory handles, never replaces
 /// an entry, and does not link directories.
 #[test]

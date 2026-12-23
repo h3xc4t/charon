@@ -11,8 +11,9 @@ use rustix::fs::{FileType, Mode, OFlags, fstat};
 use rustix::io::Errno;
 use syscall::{EVENT_TIMEOUT_ID, EventFlags};
 
+use super::unix::redox;
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBufs, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -95,7 +96,15 @@ impl Wake {
 struct Pending {
     descriptor: HeldDescriptor,
     direction: Direction,
-    buf: RawBuf,
+    work: Work,
+}
+
+#[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "it lives in a slot allocated at startup")]
+enum Work {
+    Transfer(RawBufs),
+    /// Accepts one connection, as the descriptor the engine adopts.
+    Accept,
 }
 
 impl Pending {
@@ -111,12 +120,15 @@ impl Pending {
     }
 
     fn attempt(&self) -> Result<u32, Errno> {
+        let bufs = match self.work {
+            Work::Transfer(ref bufs) => bufs,
+            Work::Accept => return super::unix::accept_nowait(self.descriptor.borrow()),
+        };
         // The raw Redox syscall keeps kernel-only buffers out of Rust references.
-        let moved = super::unix::redox::transfer_nowait(
-            self.descriptor.borrow(),
-            self.buf,
-            self.direction,
-        )?;
+        let moved = redox::each_segment(bufs, |buf, _| {
+            let count = redox::transfer_nowait(self.descriptor.borrow(), buf, self.direction)?;
+            Ok((count, count == crate::num::usize_from(buf.len)))
+        })?;
         u32::try_from(moved).map_err(|_| Errno::IO)
     }
 }
@@ -207,8 +219,12 @@ impl DriverTrait for Driver<'_> {
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
         // The engine re-arms single shots for the streams.
-        !matches!(kind, SyscallOpKind::RecvMultishot | SyscallOpKind::ReadMultishot)
-            && coverage::native(Backend::RedoxEvent, Os::Redox).contains(kind)
+        !matches!(
+            kind,
+            SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+                | SyscallOpKind::AcceptMultishot
+        ) && coverage::native(Backend::RedoxEvent, Os::Redox).contains(kind)
     }
 
     #[expect(clippy::too_many_lines, reason = "exhaustive request admission")]
@@ -220,11 +236,26 @@ impl DriverTrait for Driver<'_> {
                 Start::Rejected(Error::new(ErrorKind::Busy))
             };
         }
-        let (target, buf, direction, socket_only) = match *request {
-            Request::Read { target, buf, offset: None } => (target, buf, Direction::Read, false),
-            Request::Write { target, buf, offset: None } => (target, buf, Direction::Write, false),
-            Request::Recv { target, buf } => (target, buf, Direction::Read, true),
-            Request::Send { target, buf } => (target, buf, Direction::Write, true),
+        let (target, work, direction, socket_only) = match *request {
+            Request::Read { target, buf, offset: None } => {
+                (target, Work::Transfer(RawBufs::one(buf)), Direction::Read, false)
+            }
+            Request::Write { target, buf, offset: None } => {
+                (target, Work::Transfer(RawBufs::one(buf)), Direction::Write, false)
+            }
+            Request::Accept { target } => (target, Work::Accept, Direction::Read, true),
+            Request::Recv { target, buf } => {
+                (target, Work::Transfer(RawBufs::one(buf)), Direction::Read, true)
+            }
+            Request::Send { target, buf } => {
+                (target, Work::Transfer(RawBufs::one(buf)), Direction::Write, true)
+            }
+            Request::Readv { target, bufs, offset: None } => {
+                (target, Work::Transfer(bufs), Direction::Read, false)
+            }
+            Request::Writev { target, bufs, offset: None } => {
+                (target, Work::Transfer(bufs), Direction::Write, false)
+            }
             Request::Read { .. }
             | Request::Write { .. }
             | Request::ReadDirect { .. }
@@ -240,7 +271,6 @@ impl DriverTrait for Driver<'_> {
             | Request::SendZeroCopy { .. }
             | Request::SendMsgZeroCopy { .. }
             | Request::Socket { .. }
-            | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
             | Request::ReadMultishot { .. }
@@ -327,7 +357,7 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, direction, buf };
+        let pending = Pending { descriptor, direction, work };
         // F_GETFL on Redox pipes does not identify their access end. An
         // immediate nonblocking attempt reports EBADF even if the wrong end
         // would never generate the requested event. Successful I/O is accepted.

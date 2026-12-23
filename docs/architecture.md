@@ -120,7 +120,8 @@ with Q12, since the lookup runs on the engine thread (Windows IOCP runs a blocki
 `ConnectEx` needs a bound socket). Bluetooth connects use the primary;
 Windows RFCOMM uses IOCP extension probes (see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
-Solaris, the event scheme on Redox, IOCP on Windows). The engine
+Solaris, the event scheme on Redox, IOCP on Windows, or `poll` on any Unix but
+Redox where none of these is allowed or works). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
 the primary wait target. A compatible backend binds its wakeup to that target
@@ -178,7 +179,10 @@ driver by backend. Both `iocp::Driver::poll` and the parked task waiter's
 `receive_packet` record `IORING_KEY` and `RIO_KEY` in a coalescing wake mask
 without emitting user completions, so each collection drains and re-arms only
 the secondary that rang (plus any secondary with unsubmitted or unarmed
-in-flight work).
+in-flight work). [Alertable I/O](coverage.md#alertable-io) (`WinApc`) is a third,
+behind `Quirks::ALERTABLE_WAITS`: its completion routines run on the engine
+thread and touch only per-slot records, which each collection drains while a
+transfer is in flight.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -570,12 +574,11 @@ kqueue uses `EVFILT_PROC` with `NOTE_EXIT`, and IOCP uses a registered
 wait on the process handle. kqueue reports the end shortly before the
 kernel lets the parent reap the child, so the driver waits for that last
 step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
-heap-pinned `FutexWord` (a wait runs on io_uring, or on the Linux pool behind
-`Quirks::POOL_MAY_WAIT`); the engine keeps a clone until terminal
-completion, so the address outlives a cancelled wait. Wakers store with
-`Release` and waiters load with `Acquire` after completion. Linux waits on
-io_uring; Redox waits on an engine-local pool worker behind
-`Quirks::POOL_MAY_WAIT`, where cancellation reaches only a queued wait.
+heap-pinned `FutexWord`. A wait runs on io_uring, or on an engine-local pool
+worker behind `Quirks::POOL_MAY_WAIT`; the engine keeps a clone until terminal
+completion, so the address outlives a cancelled wait. Outside Linux the word
+carries its own list of waiters ([futex words](quirks.md#futex-words)). Wakers
+store with `Release` and waiters load with `Acquire` after completion.
 
 `Spawn` starts the program of a `ChildCommand` on the blocking pool; no
 system starts one asynchronously. The engine owns the command (program
@@ -861,8 +864,6 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends. Each new
-  route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket

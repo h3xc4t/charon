@@ -7,24 +7,20 @@
 
 #[cfg(event_ports)]
 mod attributes;
-#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
 #[cfg(event_ports)]
-use attributes::fgetxattr;
+use attributes::{fgetxattr, fsetxattr};
 #[cfg(event_ports)]
-pub(crate) use attributes::getxattr;
+pub(crate) use attributes::{getxattr, setxattr};
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 use bsd::{fgetxattr, fsetxattr};
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-pub(crate) use bsd::{futex_wait, futex_wake};
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 pub(crate) use bsd::{getxattr, setxattr, validate_get};
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
-#[cfg(target_os = "redox")]
-pub(crate) use redox::{futex_wait, futex_wake};
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1263,14 +1259,14 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
         Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(xattr_read)]
+        #[cfg(xattr)]
         Request::FGetXattr { name, buf, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
             // SAFETY: the engine holds `buf` exclusively until terminal completion.
             unsafe { fgetxattr(fd, name, buf)? }
         }
-        #[cfg(not(xattr_read))]
+        #[cfg(not(xattr))]
         Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(xattr)]
         Request::FSetXattr { name, value, flags, .. } => {
@@ -2402,11 +2398,14 @@ pub(crate) const fn socket_flags() -> rustix::net::SocketFlags {
 }
 
 /// Sets what [`socket_flags`] sets elsewhere: Apple's `socket` and
-/// `accept` take no flags. Another thread may `exec` before this runs and
-/// leak the descriptor into the child.
-#[cfg(target_vendor = "apple")]
+/// `accept` take no flags, nor does Redox's `accept`. Another thread may
+/// `exec` before this runs and leak the descriptor into the child.
+#[cfg(any(target_vendor = "apple", target_os = "redox"))]
 fn set_socket_flags(fd: &std::os::fd::OwnedFd) -> Result<(), Errno> {
+    #[cfg(target_vendor = "apple")]
     rustix::io::ioctl_fionbio(fd, true)?;
+    #[cfg(target_os = "redox")]
+    rustix::fs::fcntl_setfl(fd, rustix::fs::fcntl_getfl(fd)? | rustix::fs::OFlags::NONBLOCK)?;
     rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)
 }
 
@@ -3291,13 +3290,13 @@ pub(crate) fn attempt_ready(
 /// Accepts one connection on a non-blocking listener, as a result the
 /// engine [`adopt`]s.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports)),
+    not(any(target_os = "linux", kqueue, event_ports, target_os = "redox")),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+pub(crate) fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     loop {
         let accepted = core::cfg_select! {
-            target_vendor = "apple" => {
+            any(target_vendor = "apple", target_os = "redox") => {
                 rustix::net::accept(fd)
                     .and_then(|accepted| set_socket_flags(&accepted).map(|()| accepted))
             }
@@ -3424,9 +3423,6 @@ fn vectored_transfer_once(
     counted(result)
 }
 
-/// One transfer per segment: relibc's vectored calls read the destinations,
-/// which kernel-only or uninitialized memory forbids. Ends at the first short
-/// segment; an error after some bytes moved reports those bytes.
 #[cfg(target_os = "redox")]
 fn vectored_transfer_once(
     fd: BorrowedFd<'_>,
@@ -3435,23 +3431,13 @@ fn vectored_transfer_once(
     direction: Direction,
     limit: Option<usize>,
 ) -> Result<usize, Errno> {
-    let mut total = 0_usize;
-    for &buf in bufs.iter() {
-        let buf = buf.prefix(limit.map(|limit| limit.saturating_sub(total)));
-        let moved = crate::num::u64_from_usize(total);
+    redox::each_segment(bufs, |buf, moved| {
+        let buf = buf.prefix(limit.map(|limit| limit.saturating_sub(moved)));
+        let moved = crate::num::u64_from_usize(moved);
         let offset = offset.map(|base| base.checked_add(moved).ok_or(Errno::INVAL)).transpose()?;
-        match redox::transfer(fd, buf, offset, direction) {
-            Ok(count) => {
-                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
-                if count < crate::num::usize_from(buf.len) {
-                    break;
-                }
-            }
-            Err(_) if total > 0 => break,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(total)
+        let count = redox::transfer(fd, buf, offset, direction)?;
+        Ok((count, count == crate::num::usize_from(buf.len)))
+    })
 }
 
 /// Repeats `call` while a signal interrupts it.
@@ -3672,6 +3658,10 @@ pub(crate) fn create_pipe(
 /// Wakes up to `max_waiters` private futex waiters on `word`.
 #[cfg(target_os = "linux")]
 pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> Result<u32, Error> {
+    // `FUTEX_WAKE` counts a waiter before it compares, so 0 would wake one.
+    if max_waiters == 0 {
+        return Ok(0);
+    }
     let val = i32::try_from(max_waiters).unwrap_or(i32::MAX);
     // SAFETY: `word.as_ptr()` points to a live heap-pinned `AtomicU32` and
     // `FUTEX_WAKE_PRIVATE` reads only the address, never dereferencing null

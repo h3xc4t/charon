@@ -242,7 +242,7 @@ impl Error {
             F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND | WSAHOST_NOT_FOUND | WSANO_DATA => {
                 ErrorKind::NotFound
             }
-            F::ERROR_ACCESS_DENIED => ErrorKind::PermissionDenied,
+            F::ERROR_ACCESS_DENIED | F::ERROR_PRIVILEGE_NOT_HELD => ErrorKind::PermissionDenied,
             F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
             F::ERROR_INVALID_PARAMETER | WSAEAFNOSUPPORT | WSAEINVAL => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,

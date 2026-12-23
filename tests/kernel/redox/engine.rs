@@ -4,8 +4,6 @@ use super::*;
 use crate::buf::Heap;
 use crate::op::{Disposition, FileAccess, FileKind, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
-use crate::process::FutexWord;
-use portable_atomic::Ordering;
 use std::io::{Seek as _, SeekFrom};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -253,6 +251,61 @@ fn readiness_tcp_stream_send_receive_and_peer_close() {
     });
 }
 
+/// An accept takes a waiting connection, waits for one, and leaves the listener
+/// usable after a cancel. The socket is nonblocking and close-on-exec.
+#[test]
+fn listeners_accept_through_the_event_scheme() {
+    use core::net::Ipv4Addr;
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    let config = Config::default().with_capacity(4).with_backends(BackendMask::REDOX_EVENT);
+    Engine::scope(&PCB, &config, |engine: &mut Engine<'_, Heap>| {
+        assert!(engine.supports(SyscallOpKind::Accept));
+        assert!(engine.supports(SyscallOpKind::AcceptMultishot));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address");
+        let accept = || SyscallOp::Accept { target: listener.as_fd().into(), setup: None };
+
+        let ticket = engine.submit(accept()).expect("accept");
+        let _canceling = engine.cancel(ticket);
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+
+        for already_there in [true, false] {
+            let early = already_there.then(|| TcpStream::connect(address).expect("connect"));
+            let _ticket = engine.submit(accept()).expect("accept");
+            let mut peer = early.unwrap_or_else(|| TcpStream::connect(address).expect("connect"));
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Accept(Some(accepted)) = done.done else {
+                panic!("no socket: {:?}", done.outcome)
+            };
+            let flags = rustix::io::fcntl_getfd(&accepted).expect("flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+            assert!(crate::sys::unix::is_nonblocking(accepted.as_fd()).expect("mode"));
+            peer.write_all(b"obol").expect("write");
+            let accepted = TcpStream::from(accepted);
+            accepted.set_nonblocking(false).expect("blocking");
+            let mut bytes = [0; 4];
+            std::io::Read::read_exact(&mut &accepted, &mut bytes).expect("read");
+            assert_eq!(&bytes, b"obol");
+        }
+
+        // The engine re-arms single accepts for a stream.
+        let stream = engine.submit_accept_stream(listener.as_fd().into(), None).expect("stream");
+        for _ in 0..3 {
+            let _client = TcpStream::connect(address).expect("connect");
+            let event = engine.wait_stream_event().expect("wait").expect("event");
+            assert!(event.more);
+            core::assert_matches!(event.item, StreamItem::Accept(_));
+        }
+        let _canceling = engine.cancel_stream(stream);
+        let end = engine.wait_stream_event().expect("wait").expect("event");
+        core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+    })
+    .expect("engine");
+}
+
 #[expect(clippy::expect_used, reason = "test helper fails by panicking")]
 fn exercise_stream<P: std::io::Read>(socket: impl AsFd, mut peer: P, close_peer: impl FnOnce(P)) {
     let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
@@ -357,20 +410,6 @@ fn pool_symlink_failure_preserves_uncertain_effect() {
     std::fs::remove_dir(path).expect("cleanup");
 }
 
-/// Wakes one waiter, giving it time to sleep first.
-fn wake_one(word: &FutexWord) {
-    while !matches!(crate::sys::unix::futex_wake(word, 1), Ok(1)) {
-        thread::yield_now();
-    }
-}
-
-/// Sleeps on `word` again after every wake until its value changes.
-fn sleep_while_one(word: &FutexWord) {
-    while word.load(Ordering::Acquire) == 1 {
-        crate::sys::unix::futex_wait(word, 1).ok();
-    }
-}
-
 #[expect(clippy::expect_used, clippy::panic, reason = "test helper")]
 fn completed<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) -> u32 {
     let ticket = engine.submit(op).expect("submit");
@@ -382,96 +421,6 @@ fn completed<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap
             panic!("unexpected outcome {other:?}")
         }
     }
-}
-
-fn futex_wake_op<'e, 'fd>(word: &FutexWord, max_waiters: u32) -> SyscallOp<'e, 'fd, Heap> {
-    SyscallOp::FutexWake { word: word.clone(), max_waiters }
-}
-
-#[expect(clippy::expect_used, clippy::arithmetic_side_effects, reason = "test helper")]
-fn check_futex_wake(backend: BackendMask) {
-    let config = Config::default().with_capacity(1).with_backends(backend);
-    let word = FutexWord::new(1);
-    thread::scope(|scope| {
-        Engine::<Heap>::scope(&PCB, &config, |engine| {
-            assert_eq!(completed(engine, futex_wake_op(&word, u32::MAX)), 0);
-            let waiter = || sleep_while_one(&word);
-            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
-            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
-            let mut woken = 0;
-            while woken < 2 {
-                let one = completed(engine, futex_wake_op(&word, 1));
-                assert!(one <= 1);
-                woken += one;
-            }
-            word.store(2, Ordering::Release);
-            completed(engine, futex_wake_op(&word, u32::MAX));
-        })
-        .expect("engine");
-    });
-}
-
-#[test]
-fn futex_wake_counts_waiters_inline_and_on_the_pool() {
-    check_futex_wake(BackendMask::INLINE);
-    check_futex_wake(BackendMask::BLOCKING_POOL);
-}
-
-fn futex_wait_op<'e, 'fd>(word: &FutexWord, expected: u32) -> SyscallOp<'e, 'fd, Heap> {
-    SyscallOp::FutexWait { word: word.clone(), expected }
-}
-
-#[test]
-fn futex_wait_needs_the_waiting_opt_in() {
-    let word = FutexWord::new(1);
-    let config = Config::default().with_capacity(2).with_workers(1);
-    Engine::<Heap>::scope(&PCB, &config, |engine| {
-        let rejected = engine.submit(futex_wait_op(&word, 1)).expect_err("default refuses");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(rejected.op, SyscallOp::FutexWait { expected: 1, .. });
-    })
-    .expect("engine");
-    let config = config.with_quirks(Quirks::POOL_MAY_WAIT);
-    Engine::<Heap>::scope(&PCB, &config, |engine| {
-        let _mismatch = engine.submit(futex_wait_op(&word, 0)).expect("mismatch");
-        let done = engine.wait().expect("wait").expect("completion");
-        core::assert_matches!(
-            done.outcome,
-            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::WouldBlock
-        );
-    })
-    .expect("engine");
-}
-
-/// One worker: the first wait runs and cannot be interrupted, the second is
-/// still queued and is withdrawn. The third is left to teardown.
-#[test]
-fn futex_wait_cancels_only_while_queued_and_teardown_waits() {
-    let word = FutexWord::new(1);
-    let config =
-        Config::default().with_capacity(2).with_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
-    thread::scope(|scope| {
-        Engine::<Heap>::scope(&PCB, &config, |engine| {
-            let running = engine.submit(futex_wait_op(&word, 1)).expect("running");
-            let queued = engine.submit(futex_wait_op(&word, 1)).expect("queued");
-            let cookie = running.cookie();
-            thread::sleep(Duration::from_millis(20));
-            let _running = engine.cancel(running);
-            let _queued = engine.cancel(queued);
-            let waker = || wake_one(&word);
-            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
-            let mut outcomes = [None; 2];
-            while let Some(done) = engine.wait().expect("wait") {
-                outcomes[usize::from(done.cookie != cookie)] = Some(done.outcome);
-            }
-            assert_eq!(outcomes[0], Some(TerminalOutcome::Completed(0)));
-            core::assert_matches!(outcomes[1], Some(TerminalOutcome::Canceled(_)));
-            let _pending = engine.submit(futex_wait_op(&word, 1)).expect("pending");
-            thread::sleep(Duration::from_millis(20));
-            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
-        })
-        .expect("teardown");
-    });
 }
 
 #[test]
@@ -697,6 +646,43 @@ fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
             SyscallOp::Readv { target: rx.as_fd().into(), bufs: segments([1, 1]), offset: None };
         let refused = engine.submit(op).expect_err("a pipe could wait between segments");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+}
+
+/// The event queue moves whole segments while the pipe has room or bytes, and
+/// waits only for the first.
+#[test]
+fn vectored_transfers_on_a_pipe_stop_where_they_would_wait() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    let (rx, tx) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("pipe");
+    let config = Config::default().with_capacity(2).with_backends(BackendMask::REDOX_EVENT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let readv = |sizes| SyscallOp::Readv {
+            target: rx.as_fd().into(),
+            bufs: segments::<3>(sizes),
+            offset: None,
+        };
+        let waiting = engine.submit(readv([2, 2, 4])).expect("readv");
+        let mut bufs = segments([3, 2]);
+        bufs[0].fill_from(b"abc");
+        bufs[1].fill_from(b"de");
+        let writev = SyscallOp::Writev { target: tx.as_fd().into(), bufs, offset: None };
+        let sent = engine.submit(writev).expect("writev");
+        for _ in 0..2 {
+            let done = engine.wait().expect("wait").expect("completion");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+            if done.cookie == sent.cookie() {
+                continue;
+            }
+            assert_eq!(done.cookie, waiting.cookie());
+            let Done::Readv(bufs) = done.done else { panic!("another operation") };
+            assert_eq!(bufs[0].as_slice(), b"ab");
+            assert_eq!(bufs[1].as_slice(), b"cd");
+            assert_eq!(bufs[2].as_slice(), b"e");
+        }
+        drop(tx);
+        assert_eq!(completed(engine, readv([1, 1, 1])), 0);
     })
     .expect("engine");
 }

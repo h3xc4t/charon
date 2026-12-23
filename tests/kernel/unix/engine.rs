@@ -20,10 +20,37 @@ use crate::resource::Directory;
 use crate::state::Unsubmitted;
 use std::os::fd::{AsFd, OwnedFd};
 
+/// A pipe `engine`'s primary takes: `poll(2)` does not say how much is ready,
+/// so its driver declines a blocking one.
+#[expect(clippy::expect_used, reason = "test helper fails by panicking")]
+fn pipe_for(engine: &Engine<'_, Heap>) -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    if engine.active_backends().intersects(POLL_LIKE) {
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+        rustix::io::ioctl_fionbio(&writer, true).expect("nonblocking");
+    }
+    (reader, writer)
+}
+
+/// `poll(2)` does not bound what a blocking transfer would wait for.
+#[test]
+fn poll_declines_a_blocking_pipe() {
+    each(&[POLL], |engine| {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        rustix::io::write(&writer, b"ready").expect("write");
+        let rejected = engine.submit(read_op(reader.as_fd().into(), 8)).expect_err("blocking");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+        let _ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+    });
+}
+
 #[test]
 fn pipe_round_trip() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: writer.as_fd().into(),
@@ -44,7 +71,7 @@ fn pipe_round_trip() {
 #[test]
 fn large_pipe_write_completes_short() {
     each(&POLLERS, |engine| {
-        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let (_reader, writer) = pipe_for(engine);
         let started = Instant::now();
         let _ticket = engine
             .submit(SyscallOp::Write {
@@ -57,7 +84,7 @@ fn large_pipe_write_completes_short() {
         assert!(written > 0 && written < 1 << 20, "{written}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let (_reader, writer) = pipe_for(engine);
         let wbufs = vectored_vec([filled(&vec![7; 1 << 19]), filled(&vec![8; 1 << 19])]);
         let _ticket = engine
             .submit(SyscallOp::Writev { target: writer.as_fd().into(), bufs: wbufs, offset: None })
@@ -70,7 +97,7 @@ fn large_pipe_write_completes_short() {
 #[test]
 fn cancelled_read_returns_its_buffer() {
     each(&POLLERS, |engine| {
-        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let (reader, _writer) = pipe_for(engine);
         let ticket = engine.submit(read_op(reader.as_fd().into(), 32)).expect("submit");
         assert!(engine.reap().is_none(), "nothing was written to the pipe");
         assert_eq!((engine.in_flight(), engine.in_limbo()), (1, 0));
@@ -90,7 +117,7 @@ fn cancelled_read_returns_its_buffer() {
 #[test]
 fn cancel_after_completion_is_harmless() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: writer.as_fd().into(),
@@ -115,7 +142,7 @@ fn cancel_after_completion_is_harmless() {
 #[test]
 fn target_may_be_closed_once_submitted() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
         drop(reader);
 
@@ -409,7 +436,7 @@ fn a_reused_file_slot_reaches_the_new_file() {
 #[test]
 fn concurrent_operations_on_one_registered_descriptor() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let id = engine.register(reader).expect("register");
         let first = engine.submit(read_op(id.into(), 4)).expect("first");
         let second = engine.submit(read_op(id.into(), 4)).expect("second");
@@ -2085,7 +2112,7 @@ fn detach_refuses_and_leaves_the_registration() {
     static OTHER: ProcessControlBlock = ProcessControlBlock::new();
     for backends in ALL {
         Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let (reader, _writer) = pipe_for(engine);
             let id = engine.register_as::<Sequential>(reader).expect("register");
             let wrong = engine.detach(&OTHER, id).expect_err("another block");
             assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
@@ -2458,7 +2485,7 @@ fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
         let dir = engine
             .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
             .expect("register directory");
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let reader = engine.register(reader).expect("register pipe");
 
         let graph = OpGraph::build(|build| {
@@ -2991,7 +3018,7 @@ fn vectored_readv_writev_across_all_backends() {
 
     // Streaming pipes with offset: None and EOF zero-trailing segments.
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let wbufs = vectored_vec([filled(b"hi-"), filled(b"pipe")]);
         let _wt = engine
             .submit(SyscallOp::Writev { target: writer.as_fd().into(), bufs: wbufs, offset: None })
@@ -3850,6 +3877,24 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
     IoBuf::try_heap(0).expect("heap")
 }
 
+/// Closes `reader` and waits until the pipe has none: a child that another test
+/// forks holds a copy until it calls `exec`, and a write would still succeed.
+pub(super) fn close_reader(reader: std::io::PipeReader, writer: &std::io::PipeWriter) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    drop(reader);
+    let closed = Instant::now();
+    loop {
+        let mut state = [PollFd::new(writer, PollFlags::OUT)];
+        poll(&mut state, Some(&Timespec::default())).expect("poll");
+        // Linux reports the missing reader as an error, others as a hang-up.
+        if state[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+            return;
+        }
+        assert!(closed.elapsed().as_secs() < 10, "the pipe still has a reader");
+        thread::yield_now();
+    }
+}
+
 #[path = "engine/copies.rs"]
 mod copies;
 #[path = "../../support/unix/files.rs"]
@@ -3937,7 +3982,7 @@ pub(super) fn put(fd: impl AsFd, bytes: &[u8]) {
 fn detach_waits_for_a_transfer() {
     use crate::resource::Sequential;
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
         let into = Endpoint::Buffer(IoBuf::try_heap(8).expect("heap"));
         let op = SyscallOp::Transfer { from: Endpoint::Sequential(reader), to: into, len: 8 };
@@ -3955,14 +4000,10 @@ fn detach_waits_for_a_transfer() {
 #[test]
 fn detach_waits_for_a_transfer_into_its_end() {
     use crate::resource::Sequential;
-    use rustix::fs::{OFlags, fcntl_setfl};
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
-        // Fill the pipe without blocking, whatever its capacity, then
-        // hand the engine the write end as it came.
-        fcntl_setfl(&writer, OFlags::NONBLOCK).expect("non-blocking");
-        while rustix::io::write(&writer, &[0_u8; 4096]).is_ok() {}
-        fcntl_setfl(&writer, OFlags::empty()).expect("blocking");
+        let (reader, writer) = pipe_for(engine);
+        // The engine gets the write end as it came.
+        fill_nonblocking(&writer);
         let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
         let op = SyscallOp::Transfer {
             from: Endpoint::Buffer(filled(b"nyx")),
@@ -4004,8 +4045,9 @@ fn kernel_errors_are_normalised() {
     });
 }
 
-/// Assumes the kernel drops a fixed-file entry's reference before the
-/// update returns, as it does here; older kernels may defer it.
+/// The kernel may drop a fixed-file entry's reference after the update
+/// returns, and a child another test forks holds one until it calls `exec`,
+/// so the end of file may take a moment.
 #[test]
 fn unregistering_releases_the_kernels_reference() {
     each(&ALL, |engine| {
@@ -4015,10 +4057,18 @@ fn unregistering_releases_the_kernels_reference() {
         let mut byte = [0_u8; 1];
         let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
         assert_eq!(open, rustix::io::Errno::AGAIN);
-        // If a fixed-file entry still held the file, this would not be
-        // the last writer and the read would not see end of file.
+        // If a fixed-file entry kept the file, this would not be the last
+        // writer and the read would never see end of file.
         drop(engine.unregister(id).expect("unregister"));
-        assert_eq!(rustix::io::read(&reader, &mut byte), Ok(0));
+        let released = Instant::now();
+        loop {
+            match rustix::io::read(&reader, &mut byte) {
+                Err(rustix::io::Errno::AGAIN) if released.elapsed().as_secs() < 10 => {
+                    thread::yield_now();
+                }
+                end => break assert_eq!(end, Ok(0)),
+            }
+        }
     });
 }
 

@@ -13,8 +13,8 @@ use crate::sys::Event;
 
 #[derive(Debug)]
 #[cfg_attr(
-    not(any(target_os = "linux", windows, event_ports, target_os = "redox", test)),
-    expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
+    not(any(target_os = "linux", kqueue, windows, event_ports, target_os = "redox", test)),
+    expect(dead_code, reason = "no driver here keeps its own timers")
 )]
 pub(crate) struct Timers {
     /// Deadlines, earliest first. Cancelled entries stay until they surface.
@@ -24,8 +24,8 @@ pub(crate) struct Timers {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", windows, event_ports, target_os = "redox", test)),
-    expect(dead_code, reason = "only epoll, event ports and IOCP keep their own timers")
+    not(any(target_os = "linux", kqueue, windows, event_ports, target_os = "redox", test)),
+    expect(dead_code, reason = "no driver here keeps its own timers")
 )]
 impl Timers {
     /// Room for one timer per engine slot.

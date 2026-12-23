@@ -266,7 +266,7 @@ fn open_path(path: &CStr, access: u32) -> Result<OwnedHandle, Error> {
         access,
         FILE_OPEN,
         FILE_SYNCHRONOUS_IO_NONALERT,
-        false,
+        super::Opening::SHARED,
     )
 }
 

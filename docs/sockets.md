@@ -42,11 +42,10 @@ Virtualization.framework guest, `AF_VSOCK` socket creation fails with
 `ENODEV` (`NoEffect`). Pairs are checked at run time; sealed family and
 type combinations remain planned ([typed socket families](roadmap/typed-socket-families.md)).
 On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
-on connected nonblocking stream sockets. It uses raw nonblocking kernel
-transfers to preserve buffer ownership. Listener acceptance needs atomic
-close-on-exec admission, and IP `connect` in relibc replaces the descriptor
-rather than changing its shared open-file description. These routes need
-additional scheme-specific ownership work.
+on connected nonblocking stream sockets, and `Accept` on listeners. It uses raw
+nonblocking kernel transfers to preserve buffer ownership. IP `connect` in relibc
+replaces the descriptor rather than changing its shared open-file description,
+so `Connect` has no route.
 Linux packet and CAN addresses use the ordinary bind/connect conversion;
 the kernel decides whether a particular protocol supports `connect`.
 On Linux, `PacketProtocol` selects the `AF_PACKET` protocol and

@@ -135,6 +135,16 @@ pub(crate) fn notify(kq: &OwnedFd) {
     wake(kq.as_fd(), Wake::Trigger).ok();
 }
 
+/// Takes the pending wakeup of a kqueue that `poll(2)` waits on.
+pub(super) fn drain(kq: BorrowedFd<'_>) -> Result<(), Error> {
+    let mut buffer = [const { core::mem::MaybeUninit::<KEvent>::uninit() }; 8];
+    // SAFETY: no change is made, so no descriptor is named.
+    match unsafe { kevent(kq, &[], &mut buffer, Some(Duration::ZERO)) } {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
 /// The `udata` that carries an operation's slot through the kernel.
 const fn slot_data(cookie: CompletionCookie) -> *mut core::ffi::c_void {
     ptr::without_provenance_mut(usize_from(cookie.slot().value()))

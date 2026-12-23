@@ -50,7 +50,7 @@ use std::os::windows::io::{
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, INVALID_HANDLE_VALUE,
-    RtlNtStatusToDosError, WAIT_TIMEOUT,
+    RtlNtStatusToDosError, WAIT_IO_COMPLETION, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExW, NS_ALL, SOCK_STREAM, TIMEVAL, WSA_IO_PENDING,
@@ -163,10 +163,20 @@ fn timeout_millis(timeout: Option<Duration>) -> u32 {
     })
 }
 
+/// Whether a wait runs the APCs queued to the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alertable {
+    No,
+    Yes,
+}
+
+/// Takes the packets that arrived. None after `timeout`, or, in an alertable
+/// wait, once APCs have run.
 fn dequeue(
     port: BorrowedHandle<'_>,
     entries: &mut [OVERLAPPED_ENTRY],
     timeout: u32,
+    alertable: Alertable,
 ) -> Result<usize, Error> {
     let count = u32::try_from(entries.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let mut removed = 0_u32;
@@ -178,12 +188,12 @@ fn dequeue(
             count,
             &raw mut removed,
             timeout,
-            0,
+            i32::from(alertable == Alertable::Yes),
         )
     };
     if ok == 0 {
         let code = last_error();
-        (code == WAIT_TIMEOUT).ok_or_else(|| Error::from_win32(code))?;
+        matches!(code, WAIT_TIMEOUT | WAIT_IO_COMPLETION).ok_or_else(|| Error::from_win32(code))?;
         return Ok(0);
     }
     Ok(usize_from(removed))
@@ -194,8 +204,12 @@ pub(crate) fn wait_packet(
     timeout: Option<Duration>,
 ) -> Result<Option<PortPacket>, Error> {
     let mut entry = OVERLAPPED_ENTRY::default();
-    let removed =
-        dequeue(port.as_handle(), core::slice::from_mut(&mut entry), timeout_millis(timeout))?;
+    let removed = dequeue(
+        port.as_handle(),
+        core::slice::from_mut(&mut entry),
+        timeout_millis(timeout),
+        Alertable::No,
+    )?;
     Ok((removed != 0).then(|| PortPacket::from(entry)))
 }
 
@@ -206,13 +220,13 @@ pub(crate) fn wait_packet(
 /// array is never reached through a Rust reference, only through raw
 /// pointers into the allocation.
 #[derive(Debug)]
-struct RawArray<T> {
+pub(super) struct RawArray<T> {
     base: NonNull<T>,
     len: usize,
 }
 
 impl<T: Default> RawArray<T> {
-    fn new(len: usize) -> Result<Self, Error> {
+    pub(super) fn new(len: usize) -> Result<Self, Error> {
         let boxed: Box<[T]> = crate::fallible::boxed_slice(len, |_| T::default())?;
         let raw: *mut [T] = Box::into_raw(boxed);
         // `Box::into_raw` never returns null.
@@ -223,7 +237,7 @@ impl<T: Default> RawArray<T> {
 
 impl<T> RawArray<T> {
     /// The entry for slot `index`.
-    fn get(&self, index: usize) -> Option<*mut T> {
+    pub(super) fn get(&self, index: usize) -> Option<*mut T> {
         (index < self.len).then(|| self.base.as_ptr().wrapping_add(index))
     }
 
@@ -238,7 +252,7 @@ impl<T> RawArray<T> {
     ///
     /// No operation may be in flight: the kernel must hold no pointer into
     /// the array.
-    unsafe fn free(&mut self) {
+    pub(super) unsafe fn free(&mut self) {
         let raw = ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.len);
         // SAFETY: `raw` is the allocation from `new`, freed only here, and
         // the caller guarantees the kernel no longer uses it.
@@ -585,6 +599,8 @@ pub(crate) struct Driver<'env> {
     /// Secondary backends whose dedicated IOCP wake keys arrived since the
     /// last secondary poll, coalesced across batches and parked-waiter packets.
     secondary_wakes: BackendMask,
+    /// Whether blocking waits run APCs, for the `WinApc` secondary.
+    alertable: Alertable,
 }
 
 struct ChildWaitCtx {
@@ -1047,6 +1063,7 @@ impl<'env> Driver<'env> {
             child_waits: BySlot::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             secondary_wakes: BackendMask::empty(),
+            alertable: Alertable::No,
         })
     }
 
@@ -1911,6 +1928,11 @@ impl<'env> Driver<'env> {
 
     /// Returns and clears the mask of secondary backends whose dedicated wake
     /// keys arrived since the last drain.
+    /// Makes blocking waits alertable, for the `WinApc` secondary.
+    pub(crate) const fn wait_alertably(&mut self) {
+        self.alertable = Alertable::Yes;
+    }
+
     pub(crate) const fn take_secondary_wakes(&mut self) -> BackendMask {
         let wakes = self.secondary_wakes;
         self.secondary_wakes = BackendMask::empty();
@@ -2268,7 +2290,7 @@ impl DriverTrait for Driver<'_> {
 
         // On the stack, so the handlers can borrow the driver mutably.
         let mut entries = [OVERLAPPED_ENTRY::default(); usize_from(ENTRIES)];
-        let removed = dequeue(self.port, &mut entries, timeout)?;
+        let removed = dequeue(self.port, &mut entries, timeout, self.alertable)?;
         for &entry in entries.iter().take(removed) {
             self.receive_packet(&PortPacket::from(entry), out);
         }

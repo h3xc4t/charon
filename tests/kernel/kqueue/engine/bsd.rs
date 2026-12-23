@@ -1,5 +1,5 @@
 //! Pool calls only some of the BSDs have: extended attributes (FreeBSD and
-//! NetBSD), range writeback (NetBSD) and futexes (NetBSD and OpenBSD).
+//! NetBSD) and range writeback (NetBSD).
 
 use super::*;
 
@@ -12,7 +12,7 @@ fn bsd_pool_kinds_follow_the_system() {
             assert_eq!(engine.supports(kind), cfg!(xattr), "{kind:?}");
         }
         assert_eq!(engine.supports(K::SyncFileRange), cfg!(target_os = "netbsd"));
-        assert_eq!(engine.supports(K::FutexWake), cfg!(futex));
+        assert!(engine.supports(K::FutexWake));
         assert!(!engine.supports(K::FutexWait));
 
         let file = scratch_file();
@@ -180,116 +180,4 @@ fn a_range_is_written_back_and_waited_for() {
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         }
     });
-}
-
-#[cfg(futex)]
-mod futex {
-    use super::*;
-    use crate::process::FutexWord;
-
-    const fn wait<'e, 'fd>(word: FutexWord, expected: u32) -> SyscallOp<'e, 'fd, Heap> {
-        SyscallOp::FutexWait { word, expected }
-    }
-
-    fn wake(engine: &mut Engine<'_, Heap>, word: &FutexWord, max_waiters: u32) -> CompletionCookie {
-        let op = SyscallOp::FutexWake { word: word.clone(), max_waiters };
-        let ticket = engine.submit(op).expect("wake");
-        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
-        ticket.cookie()
-    }
-
-    fn await_running(engine: &Engine<'_, Heap>, cookie: CompletionCookie) {
-        let started = Instant::now();
-        while !engine.pool.as_ref().expect("pool").running(cookie) {
-            assert!(started.elapsed() < Duration::from_secs(5));
-            thread::yield_now();
-        }
-        // The job runs; let it reach the kernel.
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    #[test]
-    fn a_wake_counts_the_waiters_it_woke() {
-        for primary in ALL {
-            let config = config(primary).with_workers(4).with_quirks(Quirks::POOL_MAY_WAIT);
-            Engine::<Heap>::scope(&PCB, &config, |engine| {
-                assert!(engine.supports(SyscallOpKind::FutexWait));
-                let word = FutexWord::new(1);
-                let _differs = engine.submit(wait(word.clone(), 0)).expect("mismatch");
-                core::assert_matches!(
-                    only(engine).outcome,
-                    TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::WouldBlock
-                );
-                let _none = wake(engine, &word, 1);
-                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-
-                for _ in 0..3 {
-                    let waiter = engine.submit(wait(word.clone(), 1)).expect("wait");
-                    assert_eq!(engine.backend_of(waiter.cookie()), Some(Backend::BlockingPool));
-                    await_running(engine, waiter.cookie());
-                }
-                let mut waits = 0_usize;
-                for (max_waiters, woken) in [(2, 2), (u32::MAX, 1)] {
-                    let cookie = wake(engine, &word, max_waiters);
-                    for _ in 0..=woken {
-                        let done = engine.wait().expect("wait").expect("in flight");
-                        let count = if done.cookie == cookie {
-                            woken
-                        } else {
-                            waits += 1;
-                            0
-                        };
-                        assert_eq!(done.outcome, TerminalOutcome::Completed(count));
-                    }
-                }
-                assert_eq!(waits, 3);
-                assert_eq!(engine.in_flight(), 0);
-            })
-            .expect("engine");
-        }
-    }
-
-    /// As for the other waiting work: a queued wait is withdrawn, a running
-    /// one ends with its wake, which teardown waits for.
-    #[test]
-    fn cancel_withdraws_only_a_queued_wait() {
-        let config = config(POOL).with_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
-        let word = FutexWord::new(1);
-        thread::scope(|scope| {
-            let waker = word.clone();
-            Engine::<Heap>::scope(&PCB, &config, |engine| {
-                let running = engine.submit(wait(word.clone(), 1)).expect("running");
-                await_running(engine, running.cookie());
-                let queued = engine.submit(wait(word.clone(), 1)).expect("queued");
-                let (running_cookie, queued_cookie) = (running.cookie(), queued.cookie());
-                let _canceling = engine.cancel(queued);
-                let _canceling = engine.cancel(running);
-                assert!(engine.reap().is_none());
-                scope.spawn(move || {
-                    thread::sleep(Duration::from_millis(50));
-                    waker.store(2, Ordering::Release);
-                    while crate::sys::os::futex_wake(&waker, 1).expect("wake") == 0 {
-                        thread::yield_now();
-                    }
-                });
-                let done = only(engine);
-                assert_eq!(done.cookie, running_cookie);
-                assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-                let done = only(engine);
-                assert_eq!(done.cookie, queued_cookie);
-                assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-
-                // Left asleep for teardown, which the wake below ends.
-                let word = FutexWord::new(1);
-                let waker = word.clone();
-                let left = engine.submit(wait(word, 1)).expect("left");
-                await_running(engine, left.cookie());
-                scope.spawn(move || {
-                    thread::sleep(Duration::from_millis(50));
-                    crate::sys::os::futex_wake(&waker, 1).expect("wake")
-                });
-            })
-            .expect("engine");
-        });
-    }
 }

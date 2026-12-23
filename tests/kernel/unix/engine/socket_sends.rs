@@ -177,7 +177,7 @@ fn sockets_connect_accept_send_and_shut_down() {
 fn transfer_between_a_buffer_and_a_stream() {
     use crate::resource::Sequential;
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
         let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
         let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
@@ -202,6 +202,8 @@ fn a_transfer_to_a_closed_peer_has_no_effect() {
     use crate::resource::Sequential;
     each(&POLLERS, |engine| {
         let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        // A child that another test forks holds a copy until it calls `exec`.
+        right.shutdown(std::net::Shutdown::Both).expect("shutdown");
         drop(right);
         let left = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
         let done =

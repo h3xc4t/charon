@@ -2041,8 +2041,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VnodeEvents::REVOKE`] ends every watch whether requested or not:
     /// the file system was unmounted or access was revoked. An empty
     /// `events` is rejected with [`ErrorKind::InvalidInput`], as is a
-    /// socket or anonymous pipe, which the kernel cannot watch. Available
-    /// on FreeBSD and macOS.
+    /// socket or anonymous pipe, which the kernel cannot watch. On event
+    /// ports it needs
+    /// [`Quirks::WATCH_MISSES_TRUNCATION`](crate::quirks::Quirks::WATCH_MISSES_TRUNCATION).
     WatchVnode {
         /// The watched file, directory or FIFO.
         target: TargetDescriptor<'e, 'fd>,
@@ -2151,6 +2152,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         len: u64,
     },
     /// Create a symbolic link at `link` pointing to `target` (`symlinkat(2)`).
+    /// On Windows `target` is relative, else
+    /// [`Unsupported`](ErrorKind::Unsupported), `dir` is required, and the
+    /// link leads to a directory only if `target` is one by then. It takes a
+    /// privilege that administrators hold, else
+    /// [`PermissionDenied`](ErrorKind::PermissionDenied).
     SymlinkAt {
         /// Link target text stored in the symlink.
         target: KernelPath,
@@ -2214,7 +2220,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// asks for the value's length alone; a value longer than any other
     /// buffer fails. The four attribute operations are available on Linux,
     /// Apple systems, NetBSD, FreeBSD, whose names start with `user.` or
-    /// `system.`, and Windows; the two reads also on illumos. On FreeBSD,
+    /// `system.`, illumos and Windows. On FreeBSD,
     /// NetBSD and Windows the CPU must be able to store to `buf`.
     ///
     /// On Windows `path` starts with a drive letter and a separator and
@@ -2895,11 +2901,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion. Linux, NetBSD, OpenBSD and Redox
-    /// only: io_uring, or the pool
-    /// behind [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
-    /// where a wait nobody wakes holds the engine's teardown for ever. A
-    /// signal can end a wait on Redox.
+    /// loads after completion. Runs on io_uring, or on the pool behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
+    /// where a wait nobody wakes holds the engine's teardown for ever.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,
@@ -2909,7 +2913,6 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     ///
     /// Completes with the number of waiters woken in the outcome count.
-    /// Available on Linux, NetBSD and OpenBSD, whose calls count them.
     FutexWake {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

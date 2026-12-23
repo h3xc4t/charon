@@ -6,11 +6,10 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::sys::{Direction, RawBuf};
+use crate::sys::{Direction, RawBuf, RawBufs};
 
 use crate::error::Error;
 use crate::op::{Symlinks, UnlinkKind};
-use crate::process::FutexWord;
 
 pub(super) fn open_at(
     dir: BorrowedFd<'_>,
@@ -111,30 +110,29 @@ pub(super) fn transfer(
     result.map_err(|error| Errno::from_raw_os_error(error.errno))
 }
 
-/// Wakes up to `max_waiters` futex waiters on `word`.
-pub(crate) fn futex_wake(word: &FutexWord, max_waiters: u32) -> Result<u32, Error> {
-    // SAFETY: the word is live and aligned; `FUTEX_WAKE` reads no other memory.
-    let woken = unsafe { futex(word, syscall::FUTEX_WAKE, max_waiters) }?;
-    Ok(u32::try_from(woken).unwrap_or(u32::MAX))
-}
-
-/// Blocks while `word` holds `expected`, until a wake or a signal
-/// (`EINTR`). `EAGAIN` reports another value. An interrupted wait is not
-/// retried: the kernel may have counted it as woken.
-pub(crate) fn futex_wait(word: &FutexWord, expected: u32) -> Result<u32, Error> {
-    // SAFETY: the word is live and aligned, and the null fourth argument
-    // means no deadline.
-    unsafe { futex(word, syscall::FUTEX_WAIT, expected) }.map(|_| 0)
-}
-
-/// # Safety
-/// `op` must need no memory besides the word.
-unsafe fn futex(word: &FutexWord, op: usize, value: u32) -> Result<usize, Error> {
-    let address = word.as_ptr().expose_provenance();
-    let value = crate::num::usize_from(value);
-    // SAFETY: the borrowed word outlives the call, which touches only it.
-    unsafe { syscall::syscall5(syscall::SYS_FUTEX, address, op, value, 0, 0) }
-        .map_err(|error| Errno::from_raw_os_error(error.errno).into())
+/// One call per segment: relibc's vectored calls read the destinations, which
+/// kernel-only or uninitialized memory forbids. `transfer` gets a segment and
+/// the bytes moved before it, and returns its count and whether the segment
+/// is full. Ends at the first that is not; an error after some bytes moved
+/// reports those bytes.
+pub(in crate::sys) fn each_segment(
+    bufs: &RawBufs,
+    mut transfer: impl FnMut(RawBuf, usize) -> Result<(usize, bool), Errno>,
+) -> Result<usize, Errno> {
+    let mut total = 0_usize;
+    for &buf in bufs.iter() {
+        match transfer(buf, total) {
+            Ok((count, full)) => {
+                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
+                if !full {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 /// One nonblocking transfer without changing the open file's mode or position.

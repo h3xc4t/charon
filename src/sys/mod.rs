@@ -44,10 +44,14 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::{RawMetadata, RawPath};
 
+#[cfg(windows)]
+pub(crate) mod apc;
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports))]
 mod control;
+#[cfg(event_ports)]
+mod devpoll;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 #[cfg(event_ports)]
@@ -72,6 +76,10 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+mod pending;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(crate) mod poll;
 #[cfg(posix_aio)]
 pub(crate) mod posix_aio;
 #[cfg(target_os = "redox")]
@@ -230,6 +238,12 @@ impl RawBufs {
     /// segment lengths.
     pub(crate) const fn new(bufs: [RawBuf; crate::op::MAX_IOV], len: u8, total: u32) -> Self {
         Self { bufs, len, total }
+    }
+
+    /// The list with `buf` alone.
+    #[cfg(target_os = "redox")]
+    pub(crate) const fn one(buf: RawBuf) -> Self {
+        Self { bufs: [buf; crate::op::MAX_IOV], len: 1, total: buf.len }
     }
 
     /// The active segment count (`1..=MAX_IOV`).
@@ -970,7 +984,7 @@ pub(crate) enum Request<'a> {
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(kqueue, target_os = "linux", windows)),
+            not(any(kqueue, event_ports, target_os = "linux", windows)),
             expect(dead_code, reason = "no vnode watch on this target")
         )]
         events: crate::op::VnodeEvents,
@@ -1029,11 +1043,8 @@ pub(crate) enum Request<'a> {
         len: u64,
     },
     SymlinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         target: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         link: RawPath,
     },
     LinkAt {
@@ -1095,11 +1106,11 @@ pub(crate) enum Request<'a> {
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
@@ -1114,9 +1125,9 @@ pub(crate) enum Request<'a> {
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
@@ -1354,16 +1365,12 @@ pub(crate) enum Request<'a> {
     },
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         max_waiters: u32,
     },
 }
@@ -1886,6 +1893,8 @@ pub(crate) enum Primary<'env> {
     Kqueue(kqueue::Driver<'env>),
     #[cfg(event_ports)]
     EventPorts(event_ports::Driver<'env>),
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
+    Poll(poll::Driver<'env>),
     #[cfg(target_os = "redox")]
     Redox(redox_event::Driver<'env>),
     #[cfg(windows)]
@@ -1917,6 +1926,9 @@ impl Primary<'_> {
             Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(event_ports)]
             Self::EventPorts(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            // `poll` has no descriptor that stands for all it waits on.
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => return Err(Error::new(ErrorKind::Unsupported)),
             #[cfg(target_os = "redox")]
             Self::Redox(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(windows)]
@@ -1949,6 +1961,13 @@ impl Primary<'_> {
     }
 
     #[cfg(windows)]
+    pub(crate) const fn wait_alertably(&mut self) {
+        if let Self::Iocp(driver) = self {
+            driver.wait_alertably();
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) const fn take_secondary_wakes(&mut self) -> crate::backend::BackendMask {
         if let Self::Iocp(driver) = self {
             driver.take_secondary_wakes()
@@ -1956,6 +1975,24 @@ impl Primary<'_> {
             crate::backend::BackendMask::empty()
         }
     }
+}
+
+/// Takes what made the platform's notifier readable, so that it polls idle
+/// until the next trigger.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+fn drain_notifier(notifier: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // The non-blocking eventfd: one read takes every trigger.
+        match rustix::io::read(notifier, &mut [0_u8; 8]) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(()),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+    #[cfg(kqueue)]
+    return kqueue::drain(notifier);
+    #[cfg(event_ports)]
+    return event_ports::drain(notifier);
 }
 
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.
@@ -1971,6 +2008,8 @@ macro_rules! with_primary {
             Primary::Kqueue($driver) => $body,
             #[cfg(event_ports)]
             Primary::EventPorts($driver) => $body,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Primary::Poll($driver) => $body,
             #[cfg(target_os = "redox")]
             Primary::Redox($driver) => $body,
             #[cfg(windows)]
@@ -2033,7 +2072,7 @@ impl<'env> Primary<'env> {
     )]
     pub(crate) fn open(
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "every driver but the pool reads it")
         )]
         config: &crate::engine::Config,
@@ -2058,13 +2097,14 @@ impl<'env> Primary<'env> {
             }
             // A kernel AIO secondary alone also creates the kqueue.
             #[cfg(kqueue)]
-            Notifier::Kqueue(_)
+            Notifier::Kqueue(kq)
                 if !config.backends.intersects(
                     crate::backend::BackendMask::DARWIN_KQUEUE
                         | crate::backend::BackendMask::BSD_KQUEUE,
                 ) =>
             {
-                Self::None
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, kq.as_fd(), pcb)?
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
@@ -2072,9 +2112,21 @@ impl<'env> Primary<'env> {
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
             }
             #[cfg(event_ports)]
+            Notifier::EventPort(port)
+                if !config.backends.contains(crate::backend::BackendMask::SOLARIS_EVENT_PORTS) =>
+            {
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, port.as_fd(), pcb)?
+            }
+            #[cfg(event_ports)]
             Notifier::EventPort(port) => {
                 use std::os::fd::AsFd as _;
-                Self::EventPorts(event_ports::Driver::new(port.as_fd(), capacity, pcb.modes())?)
+                Self::EventPorts(event_ports::Driver::new(
+                    port.as_fd(),
+                    capacity,
+                    pcb.modes(),
+                    config.quirks,
+                )?)
             }
             #[cfg(target_os = "redox")]
             Notifier::Redox(wake) => match redox_event::Driver::new(wake, capacity) {
@@ -2137,7 +2189,33 @@ impl<'env> Primary<'env> {
         {
             return Self::Epoll(driver);
         }
+        if config.backends.contains(BackendMask::POSIX_POLL)
+            && let Ok(driver) = poll::Driver::new(eventfd, capacity, modes)
+        {
+            return Self::Poll(driver);
+        }
         Self::None
+    }
+
+    /// Opens `poll`, or `/dev/poll` on illumos and Solaris, where the system's
+    /// own primary is not allowed.
+    #[cfg(any(kqueue, event_ports))]
+    fn open_poll(
+        config: &crate::engine::Config,
+        capacity: usize,
+        notifier: std::os::fd::BorrowedFd<'env>,
+        pcb: &'env ProcessControlBlock,
+    ) -> Result<Self, Error> {
+        #[cfg(event_ports)]
+        if config.backends.contains(crate::backend::BackendMask::SOLARIS_DEVPOLL)
+            && let Ok(driver) = poll::Driver::with_devpoll(notifier, capacity, pcb.modes())
+        {
+            return Ok(Self::Poll(driver));
+        }
+        if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
+            return Ok(Self::None);
+        }
+        poll::Driver::new(notifier, capacity, pcb.modes()).map(Self::Poll)
     }
 
     /// Registers epoll's readiness fd with io_uring before the first ring
@@ -2232,7 +2310,7 @@ impl<'env> Primary<'env> {
     pub(crate) const fn pbuf_ring(&self) -> Option<&pbuf::KernelPbufRing> {
         match self {
             Self::Uring(driver) => driver.pbuf_ring(),
-            Self::Epoll(_) | Self::None => None,
+            Self::Epoll(_) | Self::Poll(_) | Self::None => None,
             Self::_Phantom(_, p) => match *p {},
         }
     }
@@ -2385,6 +2463,8 @@ impl<'env> Primary<'env> {
             Self::Kqueue(_) => socket_kind,
             #[cfg(event_ports)]
             Self::EventPorts(_) => socket_kind,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => socket_kind,
             _ => {
                 let _ = socket_kind;
                 false
@@ -2494,7 +2574,7 @@ impl<'env> Primary<'env> {
     pub(crate) fn pins(&self, buf: RawBuf) -> bool {
         match self {
             Self::Uring(driver) => driver.pins(buf),
-            Self::None | Self::Epoll(_) | Self::_Phantom(..) => false,
+            Self::None | Self::Epoll(_) | Self::Poll(_) | Self::_Phantom(..) => false,
         }
     }
 

@@ -25,7 +25,7 @@ fn no_row_is_empty() {
 fn documented_traces() {
     use BackendMask as B;
 
-    let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
+    let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadDirect, seccomp_linux), Some(Backend::LinuxLibaio));
     let linux_secondary = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadvDirect, linux_secondary), Some(Backend::BlockingPool));
@@ -53,19 +53,36 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
     if cfg!(target_os = "linux") {
         assert_eq!(
             primaries,
-            BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL | BackendMask::LINUX_LIBAIO
+            BackendMask::LINUX_IO_URING
+                | BackendMask::LINUX_EPOLL
+                | BackendMask::LINUX_LIBAIO
+                | BackendMask::POSIX_POLL
         );
     } else if cfg!(target_os = "freebsd") {
-        assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
+        assert_eq!(
+            primaries,
+            BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO | BackendMask::POSIX_POLL
+        );
     } else if cfg!(target_os = "macos") {
-        assert_eq!(primaries, BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO);
+        assert_eq!(
+            primaries,
+            BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO | BackendMask::POSIX_POLL
+        );
     } else if cfg!(windows) {
         assert_eq!(
             primaries,
-            BackendMask::WIN_IOCP | BackendMask::WIN_IORING | BackendMask::WIN_RIO
+            BackendMask::WIN_IOCP
+                | BackendMask::WIN_IORING
+                | BackendMask::WIN_RIO
+                | BackendMask::WIN_APC
         );
     } else {
-        assert!(primaries.bits().count_ones() <= 1);
+        assert!(
+            (primaries - BackendMask::POSIX_POLL - BackendMask::SOLARIS_DEVPOLL)
+                .bits()
+                .count_ones()
+                <= 1
+        );
     }
 }
 

@@ -262,8 +262,8 @@ bitflags! {
 
         /// Allow selected peer-dependent operations on engine-local pool
         /// workers (P8). Running work cannot be interrupted and scope
-        /// teardown waits for it; queued work can still be canceled. On
-        /// Linux that includes `Splice`, `Tee` and `FutexWait`: a futex
+        /// teardown waits for it; queued work can still be canceled. That
+        /// includes `FutexWait`, and on Linux `Splice` and `Tee`: a futex
         /// wait nobody wakes holds teardown for ever.
         const POOL_MAY_WAIT = 1 << 17;
 
@@ -289,6 +289,21 @@ bitflags! {
         /// carry out in part or not at all without reporting it, so later
         /// accesses can still fault. No effect on other systems.
         const WINDOWS_POPULATE_MAY_FAULT_LATER = 1 << 20;
+
+        /// Allow [`SyscallOp::WatchVnode`](crate::op::SyscallOp::WatchVnode)
+        /// on event ports (P10), which report no truncation. They have no
+        /// event for [`EXTEND`](crate::op::VnodeEvents::EXTEND) or
+        /// [`LINK`](crate::op::VnodeEvents::LINK) either, so a watch that
+        /// asks for one is refused; a new link reports `ATTRIB`. No effect on
+        /// other systems.
+        const WATCH_MISSES_TRUNCATION = 1 << 21;
+
+        /// Allow the `WinApc` backend, which needs alertable waits (P10):
+        /// waiting for the engine also runs the asynchronous procedure
+        /// calls (`QueueUserAPC`, `ReadFileEx` routines) the application
+        /// has queued to the engine's thread. By default a wait leaves them
+        /// queued. No effect on other systems.
+        const ALERTABLE_WAITS = 1 << 22;
     }
 }
 
