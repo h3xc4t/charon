@@ -8,6 +8,9 @@
 //!   write-protected however much memory the engines hold. glibc's
 //!   `pidfd_spawnp` needs 2.39 and musl has none; `posix_spawn` with
 //!   `pidfd_open` could name another process if `SIGCHLD` is ignored.
+//!   A command with a control group uses `clone3(2)` without sharing memory:
+//!   it takes the group with the child, and a child that shares memory needs
+//!   a stack switch only assembly can make.
 //! * FreeBSD: `pdfork(2)`, whose process descriptor is made the same way.
 //! * Other BSDs, illumos and Solaris: `fork(2)`. Their `posix_spawn` cannot
 //!   close every other descriptor or change the directory everywhere.
@@ -45,6 +48,8 @@ pub(crate) fn spawn(parts: &Parts) -> Result<ChildHandle, Error> {
         envp: environment.as_ptr(),
         directory: parts.current_dir.as_ref().map_or(ptr::null(), |dir| dir.as_c_str().as_ptr()),
         stdio: stdio.each_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+        #[cfg(target_os = "linux")]
+        group: parts.group.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
     })
 }
 
@@ -58,6 +63,9 @@ struct Image {
     /// All above the standard descriptors, so `dup2` onto those never
     /// overwrites one still needed and always clears close-on-exec.
     stdio: [c_int; 3],
+    /// The control group to start in.
+    #[cfg(target_os = "linux")]
+    group: Option<c_int>,
 }
 
 /// `first` and the address of each NUL-terminated string in `block`, ending
@@ -251,6 +259,10 @@ fn fork(birth: &Birth<'_>) -> Result<ChildHandle, Error> {
     }
     /// 64 KiB, which `born` uses little of; `u128` for the stack alignment.
     const STACK: usize = 4096;
+
+    if let Some(group) = birth.image.group {
+        return fork_into(birth, group);
+    }
     let mut stack = crate::fallible::vec::<u128>(STACK)?;
     // SAFETY: one past the end of the allocation.
     let top = unsafe { stack.as_mut_ptr().add(STACK) };
@@ -281,6 +293,39 @@ fn fork(birth: &Birth<'_>) -> Result<ChildHandle, Error> {
     // SAFETY: the kernel opened `pidfd` for this call, close-on-exec.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     Ok(ChildHandle::spawned(pid.cast_unsigned(), pidfd))
+}
+
+/// Runs [`born`] in a new process that starts in the control group `group`.
+#[cfg(target_os = "linux")]
+fn fork_into(birth: &Birth<'_>, group: c_int) -> Result<ChildHandle, Error> {
+    use std::os::fd::FromRawFd as _;
+
+    /// `CLONE_INTO_CGROUP` (`linux/sched.h`); `libc` types the flags `c_int`.
+    const INTO_CGROUP: u64 = 0x2_0000_0000;
+
+    let mut pidfd: c_int = -1;
+    // SAFETY: all zero bytes are a valid `clone_args`.
+    let mut args: libc::clone_args = unsafe { core::mem::zeroed() };
+    args.flags = INTO_CGROUP | u64::from(libc::CLONE_PIDFD.cast_unsigned());
+    args.pidfd = crate::num::u64_from_usize((&raw mut pidfd).expose_provenance());
+    args.exit_signal = u64::from(libc::SIGCHLD.cast_unsigned());
+    args.cgroup = u64::from(group.cast_unsigned());
+    // SAFETY: `args` is live with its own size, and `pidfd` is writable. The
+    // child gets a copy of this process's memory, calls only `born` and
+    // `_exit`, and has every signal blocked (`start`).
+    let pid = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
+    if pid == 0 {
+        // SAFETY: this is the new child, and its copy of `birth` is live.
+        let code = unsafe { born(ptr::from_ref(birth).cast_mut().cast()) };
+        // SAFETY: ends the child without running this process's exit code.
+        unsafe { libc::_exit(code) };
+    }
+    let Ok(pid) = u32::try_from(pid) else {
+        return Err(std::io::Error::last_os_error().into());
+    };
+    // SAFETY: `clone3` succeeded, so it opened `pidfd` for us, close-on-exec.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    Ok(ChildHandle::spawned(pid, pidfd))
 }
 
 /// Runs [`born`] in a new process.

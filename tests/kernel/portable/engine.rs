@@ -72,7 +72,7 @@ pub(super) const ALL: [BackendMask; 2] = [IOCP, POOL];
 
 /// The primaries that wait through `poll(2)` or `/dev/poll`, which need a
 /// non-blocking descriptor and have none that stands for their wait.
-#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[cfg(any(target_os = "linux", kqueue))]
 pub(super) const POLL_LIKE: BackendMask =
     BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL);
 

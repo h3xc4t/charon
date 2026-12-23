@@ -548,6 +548,7 @@ enum Held<S: KernelSource, P: Phase> {
     WatchVnode,
     PollReady,
     FenceWait,
+    SerialDrain,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -785,6 +786,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::PollReady { .. } => Self::PollReady,
             SyscallOp::FenceWait { .. } => Self::FenceWait,
+            SyscallOp::SerialDrain { .. } => Self::SerialDrain,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -982,6 +984,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::I2cControl { .. }
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
+            | SyscallOp::SerialDrain { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -1075,6 +1078,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::WatchVnode => Held::WatchVnode,
             Self::PollReady => Held::PollReady,
             Self::FenceWait => Held::FenceWait,
+            Self::SerialDrain => Held::SerialDrain,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1234,6 +1238,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1320,6 +1325,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::PollReady => SyscallOpKind::PollReady,
             Self::FenceWait => SyscallOpKind::FenceWait,
+            Self::SerialDrain => SyscallOpKind::SerialDrain,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1391,6 +1397,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
 
     /// Whether a successful result is a descriptor the operation created,
     /// rather than a byte count.
+    #[expect(clippy::too_many_lines, reason = "one line per kind of operation")]
     const fn creates_descriptor(&self) -> bool {
         match self {
             #[cfg(any(unix, windows))]
@@ -1443,6 +1450,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1566,6 +1574,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SerialControl
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1697,6 +1706,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1860,6 +1870,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Some(PollEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
             Self::FenceWait => Done::FenceWait,
+            Self::SerialDrain => Done::SerialDrain,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -2414,6 +2425,7 @@ impl Expect {
             | Request::I2cControl { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2951,6 +2963,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::PollReady { .. } => Done::PollReady(None),
         SyscallOp::FenceWait { .. } => Done::FenceWait,
+        SyscallOp::SerialDrain { .. } => Done::SerialDrain,
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -3564,7 +3577,7 @@ impl<S: KernelSource> Engine<'_, S> {
             },
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
-            quirks: config.quirks,
+            quirks: granted(config.quirks),
             release_grace: config.release_grace,
             shared: &shared,
             task_waker: &task_waker,
@@ -4265,6 +4278,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let inline = RegisteredFile::classify(&descriptor);
         #[cfg(windows)]
         let calls_inline = crate::sys::os::calls_inline(borrowed);
+        #[cfg(windows)]
+        let unix_stream = crate::sys::os::unix_stream(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
@@ -4272,6 +4287,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline,
             #[cfg(windows)]
             calls_inline,
+            #[cfg(windows)]
+            unix_stream,
             medium,
             direct,
             tls,
@@ -4800,6 +4817,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: file.inline,
             #[cfg(windows)]
             calls_inline: file.calls_inline,
+            #[cfg(windows)]
+            unix_stream: file.unix_stream,
             medium: file.medium,
             direct: file.direct,
         }
@@ -8848,6 +8867,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::I2cControl
             | Done::PollReady(_)
             | Done::FenceWait
+            | Done::SerialDrain
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -9476,11 +9496,27 @@ const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
-/// Whether macOS must refuse descriptor receives: received descriptors
-/// become close-on-exec only after `recvmsg` returns, unless
-/// [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] accepts that (Q13, P10).
+/// The caller's quirks, with [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] added
+/// where the kernel has nothing for it to accept: a current illumos kernel
+/// delivers descriptors close-on-exec.
+#[cfg_attr(
+    not(target_os = "illumos"),
+    expect(clippy::missing_const_for_fn, reason = "probes the kernel on illumos")
+)]
+fn granted(quirks: Quirks) -> Quirks {
+    #[cfg(target_os = "illumos")]
+    if crate::sys::unix::rights::arrive_closed_on_exec() {
+        return quirks.union(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    }
+    quirks
+}
+
+/// Whether descriptor receives need [`Quirks::RECV_HANDLES_LATE_CLOEXEC`]
+/// and lack it: received descriptors become close-on-exec only after
+/// `recvmsg` returns (Q13, P10).
 const fn late_cloexec_refused(quirks: Quirks) -> bool {
-    cfg!(target_vendor = "apple") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
+    cfg!(any(target_vendor = "apple", event_ports))
+        && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.
@@ -9749,6 +9785,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::WatchVnode { target, .. }
         | Request::PollReady { target, .. }
         | Request::FenceWait { target }
+        | Request::SerialDrain { target }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
         | Request::FileAdvise { target, .. }
@@ -10025,6 +10062,9 @@ fn describe<'a, S: KernelSource>(
             #[cfg(target_os = "linux")]
             crate::sys::os::validate_fence(target.descriptor)?;
             Request::FenceWait { target }
+        }
+        SyscallOp::SerialDrain { target } => {
+            Request::SerialDrain { target: resolve(files, target)? }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             let dir = resolve_dir(files, dir)?;
@@ -11488,6 +11528,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::I2cControl { .. }
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
+            | SyscallOp::SerialDrain { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -11814,6 +11855,7 @@ fn chain_candidate<'a, S: KernelSource>(
                 | Request::SendMsgZeroCopy { .. }
                 // The kernel would start what follows a failed fence.
                 | Request::FenceWait { .. }
+                | Request::SerialDrain { .. }
         );
     let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
         Some((node, len))

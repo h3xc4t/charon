@@ -13,7 +13,12 @@ mod records;
 /// Descriptor numbers whose owners are retained in the engine slot.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal)),
+    not(any(
+        target_os = "linux",
+        all(kqueue, not(target_vendor = "apple")),
+        darwin_msg_nosignal,
+        event_ports
+    )),
     expect(dead_code, reason = "this target has no rights send route")
 )]
 pub(crate) struct Send {
@@ -40,7 +45,8 @@ impl Send {
     #[cfg(any(
         target_os = "linux",
         all(kqueue, not(target_vendor = "apple")),
-        darwin_msg_nosignal
+        darwin_msg_nosignal,
+        event_ports
     ))]
     pub(super) unsafe fn send(
         &self,
@@ -74,7 +80,12 @@ impl Send {
 }
 
 /// Check transport before waiting for readiness or sending.
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
 pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
     use rustix::net::{AddressFamily, SocketType};
 
@@ -106,7 +117,7 @@ pub(super) unsafe fn receive(
 /// # Safety
 ///
 /// The engine owns the output buffer until the terminal event.
-#[cfg(any(all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[cfg(any(all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal, event_ports))]
 pub(super) unsafe fn receive(
     socket: std::os::fd::BorrowedFd<'_>,
     out: crate::net::RawHandleBuf,
@@ -122,10 +133,10 @@ pub(super) unsafe fn receive(
         socket,
         &mut [IoSliceMut::new(&mut marker)],
         &mut ancillary,
-        // macOS has no atomic close-on-exec; Q13 marks each descriptor below.
+        // Without an atomic close-on-exec, Q13 marks each descriptor below.
         core::cfg_select! {
-            target_vendor = "apple" => RecvFlags::DONTWAIT,
-            _ => RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+            any(target_vendor = "apple", target_os = "solaris") => RecvFlags::DONTWAIT,
+            _ => RecvFlags::DONTWAIT | RecvFlags::from_bits_retain(libc::MSG_CMSG_CLOEXEC.cast_unsigned()),
         },
     )?;
     let mut truncated = result.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC);
@@ -140,7 +151,7 @@ pub(super) unsafe fn receive(
         }
     }
     // A descriptor left inheritable would break the receipt's promise.
-    if cfg!(target_vendor = "apple")
+    if cfg!(any(target_vendor = "apple", event_ports))
         && !handles
             .iter()
             .all(|handle| rustix::io::fcntl_setfd(handle, rustix::io::FdFlags::CLOEXEC).is_ok())
@@ -153,7 +164,12 @@ pub(super) unsafe fn receive(
     Ok(u32::from(marker.is_some()))
 }
 
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
 fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::net::HandleReceipt {
     use crate::net::HandleReceipt;
 
@@ -162,4 +178,37 @@ fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::n
         (false, Some(marker)) => HandleReceipt::Message { marker, handles },
         (false, None) => HandleReceipt::NoMarker,
     }
+}
+
+/// Whether descriptors arrive close-on-exec. An illumos kernel from before
+/// `MSG_CMSG_CLOEXEC` ignores the flag, so this sends one descriptor to itself
+/// and looks. A probe that fails says no.
+#[cfg(target_os = "illumos")]
+pub(crate) fn arrive_closed_on_exec() -> bool {
+    use rustix::io::FdFlags;
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    use std::io::IoSliceMut;
+    use std::os::fd::AsFd as _;
+
+    fn probe() -> Option<bool> {
+        let (tx, rx) = std::os::unix::net::UnixStream::pair().ok()?;
+        let own = tx.try_clone().ok()?;
+        let handles = core::iter::once(std::os::fd::OwnedFd::from(own)).collect();
+        let message = Send::new(0, &handles).ok()?;
+        // SAFETY: `handles` holds the descriptor past the call.
+        unsafe { message.send(tx.as_fd()) }.ok()?;
+        let mut space = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let flags = RecvFlags::DONTWAIT
+            | RecvFlags::from_bits_retain(libc::MSG_CMSG_CLOEXEC.cast_unsigned());
+        let mut marker = [0_u8];
+        rustix::net::recvmsg(&rx, &mut [IoSliceMut::new(&mut marker)], &mut control, flags).ok()?;
+        let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next() else {
+            return None;
+        };
+        let flags = rustix::io::fcntl_getfd(rights.next()?).ok()?;
+        Some(flags.contains(FdFlags::CLOEXEC))
+    }
+
+    probe() == Some(true)
 }

@@ -200,6 +200,8 @@ flat_enum! {
         PollReady,
         /// Wait for the GPU work behind a `sync_file`.
         FenceWait,
+        /// Wait until a terminal device has sent what was written to it.
+        SerialDrain,
         /// Create a socket.
         Socket,
         /// Accept a connection.
@@ -1827,9 +1829,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         backlog: u32,
     },
     /// Change one typed option on a registered IPv4 or IPv6 TCP stream.
-    /// Runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. It
-    /// does not wait for
-    /// unrelated in-flight operations. Use graph dependencies to order it.
+    /// Runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and
+    /// Apple systems. It does not wait for unrelated in-flight operations. Use
+    /// graph dependencies to order it.
     SetOption {
         /// The registered socket. Borrowed targets are rejected.
         target: TargetDescriptor<'e, 'fd>,
@@ -2367,6 +2369,20 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// What to do.
         control: SerialControl,
+    },
+    /// Wait until a terminal device has sent every byte written to it
+    /// (`tcdrain`). The line may hold them back for as long as flow control
+    /// or, on a pseudoterminal, its reader does, so only an engine's own pool
+    /// workers run this, with
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT).
+    /// Cancelling cannot stop a wait that has started: it keeps its worker,
+    /// and reports its own result. A descriptor that is not a terminal fails
+    /// (`ENOTTY`) with no effect. Windows refuses it.
+    ///
+    /// Order it after the writes with a graph dependency.
+    SerialDrain {
+        /// The open terminal device.
+        target: TargetDescriptor<'e, 'fd>,
     },
     /// Query an I²C adapter (`/dev/i2c-N`), select the device later
     /// transfers address, or run one SMBus transaction on Linux. Queries
@@ -3513,6 +3529,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::FenceWait { target: t }
             }
+            Self::SerialDrain { target } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SerialDrain { target });
+                };
+                SyscallOp::SerialDrain { target: t }
+            }
             Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
@@ -3791,6 +3813,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::I2cControl { .. }
             | Self::PollReady { .. }
             | Self::FenceWait { .. }
+            | Self::SerialDrain { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3867,6 +3890,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::I2cControl { target, .. }
             | Self::PollReady { target, .. }
             | Self::FenceWait { target }
+            | Self::SerialDrain { target }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -4007,6 +4031,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::PollReady { .. } => SyscallOpKind::PollReady,
             Self::FenceWait { .. } => SyscallOpKind::FenceWait,
+            Self::SerialDrain { .. } => SyscallOpKind::SerialDrain,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -4194,6 +4219,9 @@ pub enum Done<S: KernelSource> {
     PollReady(Option<PollEvents>),
     /// The fence signalled, if the outcome is success.
     FenceWait,
+    /// Everything written to the terminal device was sent, if the outcome is
+    /// success.
+    SerialDrain,
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {

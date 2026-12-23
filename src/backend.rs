@@ -274,6 +274,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::UnlockFile => B::INLINE.union(B::WIN_IOCP),
         // `tcsetattr` with `TCSANOW`, `tcflush` and `TIOCEXCL` never wait.
         K::SerialControl => B::INLINE,
+        // Sleeps until the line has taken every byte.
+        K::SerialDrain => B::BLOCKING_POOL,
         // `I2C_FUNCS` and `I2C_SLAVE` never wait; an SMBus transaction waits
         // for the bus lock and the bus driver's transfer, which it bounds.
         K::I2cControl => B::INLINE.union(B::BLOCKING_POOL),
@@ -314,6 +316,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::LINUX_EPOLL)
             .union(B::DARWIN_KQUEUE)
             .union(B::BSD_KQUEUE)
+            .union(B::SOLARIS_EVENT_PORTS)
+            .union(B::SOLARIS_DEVPOLL)
+            .union(B::POSIX_POLL)
             .union(B::WIN_IOCP)
             .union(B::BLOCKING_POOL),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),

@@ -619,13 +619,14 @@ command names a directory.
 | System | Route | Handle |
 |---|---|---|
 | Linux 5.9 and later | `clone(2)` with `CLONE_VM`, `CLONE_VFORK` and `CLONE_PIDFD` | pidfd, made with the child |
+| Linux, with a control group | `clone3(2)` with `CLONE_INTO_CGROUP` and `CLONE_PIDFD` | as above |
 | FreeBSD | `pdfork(2)` | process descriptor, made with the child |
 | NetBSD, OpenBSD, DragonFly, illumos, Solaris | `fork(2)` | PID |
 | macOS | `posix_spawn(2)` with `POSIX_SPAWN_CLOEXEC_DEFAULT` | PID |
 | Windows | `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | process handle |
 | Redox | none: `Unsupported` | – |
 
-The Linux child shares this process's memory until it runs the program,
+Without a control group, the Linux child shares this process's memory until it runs the program,
 as in the C libraries' `posix_spawn`, so nothing is copied or
 write-protected however much memory the engines hold. It has its own
 stack, and the worker is suspended with every signal blocked. `posix_spawn`
@@ -683,7 +684,8 @@ bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
 pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
 engine-local workers (P8). Windows communication ports take the same
 controls through `SetCommState` and move bytes on the completion port.
-Output drain (`tcdrain`) and line events are planned; see [serial devices](quirks.md#serial-devices).
+`SerialDrain` (`tcdrain`) waits on an engine-local pool worker behind
+`Quirks::POOL_MAY_WAIT`. Line events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`
 (`I2C_FUNCS`) and `Select` (`I2C_SLAVE`) never touch the bus and run on
@@ -893,7 +895,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   [typed socket families](roadmap/typed-socket-families.md)).
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket
+- Implement graph handoffs from socket
   and pipe creation, hardware sparse memory driver bindings and operation
   routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

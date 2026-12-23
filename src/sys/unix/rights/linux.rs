@@ -213,14 +213,19 @@ unsafe fn discard_pidfd(data: &[u8]) -> bool {
     true
 }
 
+/// The descriptor numbers in a rights record's data, and whether they fill it.
+fn numbers(data: &[u8]) -> (impl Iterator<Item = RawFd>, bool) {
+    let (numbers, remainder) = data.as_chunks::<FD>();
+    (numbers.iter().map(|raw| RawFd::from_ne_bytes(*raw)), remainder.is_empty())
+}
+
 /// # Safety
 ///
 /// Every number in data comes from this receive's complete rights record.
 unsafe fn adopt(data: &[u8], handles: &mut HandleList, truncated: &mut bool) {
-    let (numbers, remainder) = data.as_chunks::<FD>();
-    *truncated |= !remainder.is_empty();
-    for raw in numbers {
-        let number = RawFd::from_ne_bytes(*raw);
+    let (numbers, whole) = numbers(data);
+    *truncated |= !whole;
+    for number in numbers {
         if number < 0 {
             *truncated = true;
             continue;
@@ -262,3 +267,7 @@ pub(super) unsafe fn receive_nowait(
 #[cfg(test)]
 #[path = "../../../../tests/unit/linux/sys/unix/rights/linux.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../../../../tests/kani/linux/sys/unix/rights/linux.rs"]
+mod proofs;
