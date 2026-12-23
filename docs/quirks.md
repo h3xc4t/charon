@@ -722,6 +722,22 @@ Tests: `frames_cross_in_order_while_the_rings_wrap`,
 `refusals_and_outages_are_reported` in `net::xdp`, on Linux 6.8 over a veth pair in
 copy mode. Zero-copy has run on no interface yet; only its refusal is tested.
 
+### RDMA connections (Linux)
+
+- **Seven tries can mean forever.** The specification gives that meaning to a count of
+  seven for a receiver that is not ready. Linux's software device `rdma_rxe` also gives
+  it to a peer that does not answer, so a lost peer would never show. charon uses six
+  for both.
+- **Closing waits for events.** `ibv_destroy_cq` blocks until every event is
+  acknowledged. `RdmaConnection` acknowledges each one as it takes it.
+- **The library's inline functions are not exported.** Sending, receiving and polling
+  go through the function table in `struct ibv_context`, whose offsets charon asserts.
+
+Tests: `messages_cross_in_order_both_ways`, `arming_reports_the_next_message`,
+`the_shorter_limit_holds`, `a_lost_peer_ends_the_connection` and
+`bad_configurations_and_addresses_are_refused` in `net::rdma`, on Linux 6.8 arm64 over
+`rdma_rxe`. No RDMA hardware has run them.
+
 ### Link timeouts on worker-only operations
 
 The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it

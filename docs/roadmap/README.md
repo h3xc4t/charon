@@ -13,10 +13,6 @@ separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
 gated by their acceptance criteria.
 
-| Order | Work | Pull requests |
-|---|---|---|
-| 1 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-
 ## Blocked work
 
 [Redox scheme rings](redox-rings.md) wait for a Redox image that serves them. These

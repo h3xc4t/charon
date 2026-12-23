@@ -131,8 +131,8 @@ summary checklist in the PR body to record sign-off.
   [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then `XdpSocket` in zero-copy mode on a spare interface whose
-  driver supports it, and RDMA capability and refusal on their scoped
-  hardware. Record each probe and run independently.
+  driver supports it, and `RdmaConnection` between two adapters or against another
+  host. Record each probe and run independently.
   [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/124)
 - [x] Verify typed file locks (`locks::*`: whole-file and byte-range
   conflicts, shared holders, refused waits and ranges past `off_t`,

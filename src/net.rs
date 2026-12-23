@@ -18,6 +18,8 @@ mod handles;
 mod packet_can;
 #[cfg(target_os = "linux")]
 mod packet_ring;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+mod rdma;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 mod route;
 #[cfg(target_os = "linux")]
@@ -42,6 +44,8 @@ pub use packet_ring::{
     PacketBlock, PacketReceiveConfig, PacketReceiveRing, PacketRingStatistics, PacketTransmitRing,
     RingPacket, TransmitFrame,
 };
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+pub use rdma::{RdmaAddress, RdmaConfig, RdmaConnection, RdmaEndpoint, RdmaMessage, RdmaReceived};
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;
 #[cfg(target_os = "linux")]

@@ -60,6 +60,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --features compression,checksum,crypto,rayon,tokio,async-io -- -D warnings
       - run: cargo clippy --locked --all-targets --features crypto,rayon,tokio,async-io -- -D warnings
       - run: cargo clippy --locked --all-targets --features quic -- -D warnings
+      - run: cargo clippy --locked --all-targets --features rdma -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"

@@ -72,6 +72,8 @@ crypto = [
 compression = ["dep:ruzstd", "dep:lz4_flex", "dep:flate2", "dep:brotli"]
 # Non-cryptographic buffer checksums (`charon::checksum`).
 checksum = ["dep:crc32fast", "dep:crc32c", "dep:adler2", "dep:twox-hash"]
+# Reliable RDMA messages over `libibverbs`, loaded at run time (64-bit Linux).
+rdma = []
 # Local task executors. The runtime-neutral readiness contract is always available.
 tokio = ["dep:tokio"]
 async-io = ["dep:async-io"]
