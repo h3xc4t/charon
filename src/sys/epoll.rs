@@ -8,6 +8,11 @@
 //! at once and wait for a writable socket. Regular files cannot be polled (`epoll_ctl` refuses them
 //! with `EPERM`), so they are declined and go to the blocking pool.
 //!
+//! A splice or tee is tried at once with `SPLICE_F_NONBLOCK`, then waits
+//! for one end at a time. The flag covers pipes only: a socket end must
+//! itself be non-blocking, and any other end is declined, since a file's
+//! side of a splice can wait for its disk.
+//!
 //! Each accepted operation holds its own duplicate of the descriptor, and
 //! deregisters it before closing it: epoll keys registrations by open file
 //! description, so closing a duplicate alone would leave a stale entry.
@@ -18,13 +23,15 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
+use rustix::pipe::SpliceFlags;
 use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
 };
 
-use super::unix::Readiness;
+use super::unix::{PipeMove, Readiness};
 use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Wait,
+    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Medium, Request, Start,
+    Target, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -63,13 +70,60 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// A splice or tee waiting for one of its ends.
+#[derive(Debug)]
+struct Moving<'env> {
+    pipes: PipeMove,
+    /// The end registered with epoll.
+    armed: Direction,
+    /// The socket end and its share, as for [`Pending::hold`].
+    hold: Option<(Direction, super::unix::Hold<'env>)>,
+}
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        if let Some((socket, hold)) = self.hold.take() {
+            // As for `Pending`.
+            hold.release(self.pipes.end(socket)).ok();
+        }
+    }
+}
+
+impl Moving<'_> {
+    /// Tries the move, and registers the end it lacks if it would wait.
+    fn step(&mut self, epoll: &OwnedFd, cookie: CompletionCookie) -> Option<Result<u32, Error>> {
+        match self.pipes.attempt(SpliceFlags::NONBLOCK) {
+            Err(Errno::AGAIN) => {}
+            result => return Some(result.map_err(Error::from)),
+        }
+        let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+        self.armed = match self.pipes.ready(Direction::Read, Some(&now)) {
+            Ok(true) => Direction::Write,
+            Ok(false) => Direction::Read,
+            Err(errno) => return Some(Err(errno.into())),
+        };
+        let data = EventData::new_u64(cookie.raw_value());
+        epoll::add(epoll, self.pipes.end(self.armed), data, one_shot(self.armed))
+            .err()
+            .map(|errno| Err(errno.into()))
+    }
+
+    fn disarm(&self, epoll: &OwnedFd) {
+        epoll::delete(epoll, self.pipes.end(self.armed)).ok();
+    }
+}
+
+fn one_shot(direction: Direction) -> EventFlags {
+    let interest = match direction {
+        Direction::Read => EventFlags::IN,
+        Direction::Write => EventFlags::OUT,
+    };
+    interest | EventFlags::ONESHOT
+}
+
 impl Pending<'_> {
     fn flags(&self) -> EventFlags {
-        let interest = match self.attempt.direction() {
-            Direction::Read => EventFlags::IN,
-            Direction::Write => EventFlags::OUT,
-        };
-        interest | EventFlags::ONESHOT
+        one_shot(self.attempt.direction())
     }
 
     fn attempt(&self) -> Result<super::Ready, Errno> {
@@ -87,6 +141,8 @@ pub(crate) struct Driver<'env> {
     pending: BySlot<Pending<'env>>,
     /// Child-process pidfd waits, by engine slot.
     child_waits: BySlot<(OwnedFd, crate::process::WaitMode)>,
+    /// Splices and tees, by engine slot.
+    moves: BySlot<Moving<'env>>,
     timers: Timers,
     inotify: Option<super::inotify::Inotify>,
     capacity: usize,
@@ -135,6 +191,7 @@ impl<'env> Driver<'env> {
             timer_armed: false,
             pending: BySlot::new(capacity)?,
             child_waits: BySlot::new(capacity)?,
+            moves: BySlot::new(capacity)?,
             timers: Timers::new(capacity)?,
             inotify: None,
             capacity,
@@ -236,7 +293,45 @@ impl<'env> Driver<'env> {
         self.ready.push_back(Event::new(cookie, result));
     }
 
+    /// Starts a splice or tee between two pipes, or a pipe and a
+    /// non-blocking socket.
+    fn start_move(&mut self, cookie: CompletionCookie, pipes: PipeMove) -> Result<Start, Error> {
+        let medium = |end| super::unix::medium(pipes.end(end));
+        let socket = match (medium(Direction::Read)?, medium(Direction::Write)?) {
+            (Medium::Pipe, Medium::Pipe) => None,
+            (Medium::Socket, Medium::Pipe) => Some(Direction::Read),
+            (Medium::Pipe, Medium::Socket) => Some(Direction::Write),
+            _ => return Ok(Start::Declined),
+        };
+        let hold = match socket {
+            Some(end) if !super::unix::is_nonblocking(pipes.end(end))? => {
+                return Ok(Start::Declined);
+            }
+            Some(end) => {
+                super::unix::hold_nonblocking(pipes.end(end), self.modes)?.map(|hold| (end, hold))
+            }
+            None => None,
+        };
+        let mut moving = Moving { pipes, armed: Direction::Read, hold };
+        if let Some(result) = moving.step(&self.epoll, cookie) {
+            self.ready.push_back(Event::new(cookie, result));
+        } else if let Err(moving) = self.moves.insert(cookie, moving) {
+            // The engine never reuses a live slot; undo and refuse.
+            moving.disarm(&self.epoll);
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        Ok(Start::Accepted)
+    }
+
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
+        if let Some(moving) = self.moves.get_mut(cookie) {
+            moving.disarm(&self.epoll);
+            if let Some(result) = moving.step(&self.epoll, cookie) {
+                self.moves.remove(cookie);
+                out.push_back(Event::new(cookie, result));
+            }
+            return;
+        }
         if let Some((pidfd, mode)) = self.child_waits.remove(cookie) {
             epoll::delete(&self.epoll, &pidfd).ok();
             let result = super::unix::waitid_pidfd(pidfd.as_fd(), mode)
@@ -326,6 +421,13 @@ impl DriverTrait for Driver<'_> {
                 Err(errno) => Start::Rejected(errno.into()),
             };
         }
+        match PipeMove::of(request, Target::duplicate) {
+            Ok(Some(pipes)) => {
+                return self.start_move(cookie, pipes).unwrap_or_else(Start::Rejected);
+            }
+            Ok(None) => {}
+            Err(error) => return Start::Rejected(error),
+        }
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
@@ -376,6 +478,11 @@ impl DriverTrait for Driver<'_> {
         }
         if let Some((pidfd, _)) = self.child_waits.remove(cookie) {
             epoll::delete(&self.epoll, &pidfd).ok();
+            self.ready.push_back(Event::canceled(cookie));
+            return;
+        }
+        if let Some(moving) = self.moves.remove(cookie) {
+            moving.disarm(&self.epoll);
             self.ready.push_back(Event::canceled(cookie));
             return;
         }

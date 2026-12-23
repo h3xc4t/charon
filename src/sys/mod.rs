@@ -1377,12 +1377,12 @@ pub(crate) enum Request<'a> {
     FutexWait {
         #[cfg_attr(
             not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            expect(dead_code, reason = "only Linux implements FutexWait")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
             not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            expect(dead_code, reason = "only Linux implements FutexWait")
         )]
         expected: u32,
     },

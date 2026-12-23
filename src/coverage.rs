@@ -272,6 +272,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Accept,
             K::AcceptMultishot,
             K::Connect,
+            K::Bind,
+            K::Listen,
+            K::Pipe,
             K::Shutdown,
             K::OpenAt,
             K::Close,
@@ -302,7 +305,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[
+            let set = READINESS.union(KindSet::of(&[
                 K::Send,
                 K::SendMsg,
                 K::RecvMsg,
@@ -311,7 +314,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::WatchVnode,
                 K::SignalWait,
                 K::WaitChild,
-            ]))
+            ]));
+            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::Splice, K::Tee])) } else { set }
         }
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
@@ -492,6 +496,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
             K::I2cControl,
+            K::FutexWake,
             K::Fallocate,
             K::CopyFileRange,
             K::MemMap,
@@ -613,7 +618,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (kind, backend),
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
-    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind))
+    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
@@ -743,8 +748,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendMsgZeroCopy,
             B::BlockingPool,
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
-        // A bounded positional user-space copy after Linux EXDEV (P10).
-        (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+        // Waiting on a pipe's peer or a waker, as above (P8); a bounded
+        // positional user-space copy after Linux EXDEV (P10).
+        (K::Splice | K::Tee | K::FutexWait | K::CopyFileRange, B::BlockingPool)
+            if matches!(os, Os::Linux) =>
+        {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping
