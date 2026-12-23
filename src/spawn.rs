@@ -186,8 +186,13 @@ impl ChildCommand {
     /// The spawn then copies this process's page tables, as `fork(2)` does,
     /// and takes longer the more memory the process uses. It fails with the
     /// kernel's error if this process may not move a process into the group
-    /// or the group's `pids.max` is reached. It waits for as long as the group
-    /// is frozen, and holds its worker. It needs Linux 5.9.
+    /// or the group's `pids.max` is reached. It needs Linux 5.9.
+    ///
+    /// A child in a frozen group cannot run its program until the group
+    /// thaws, and the spawn holds its worker until then. The operation is
+    /// therefore [`ErrorKind::Unsupported`] without
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT) and
+    /// workers of the engine's own.
     #[cfg(target_os = "linux")]
     pub fn cgroup(&mut self, group: impl Into<std::os::fd::OwnedFd>) {
         self.parts_mut().group = Some(group.into());
@@ -247,7 +252,11 @@ impl ChildCommand {
 
     /// What the worker fills.
     pub(crate) const fn raw(&self) -> RawCommand {
-        RawCommand(self.parts)
+        RawCommand {
+            parts: self.parts,
+            #[cfg(target_os = "linux")]
+            may_wait: self.parts().group.is_some(),
+        }
     }
 
     /// The child a successful spawn started.
@@ -274,10 +283,13 @@ impl core::fmt::Debug for ChildCommand {
 /// A command's address, as a worker sees it. The engine keeps the
 /// [`ChildCommand`] alive and untouched until the terminal event.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RawCommand(
+pub(crate) struct RawCommand {
     #[cfg_attr(target_os = "redox", expect(dead_code, reason = "no spawn route on this target"))]
-    NonNull<Parts>,
-);
+    parts: NonNull<Parts>,
+    /// The command names a control group, which may be frozen.
+    #[cfg(target_os = "linux")]
+    pub(crate) may_wait: bool,
+}
 
 // SAFETY: one worker uses the parts, which are `Send`, while the engine
 // leaves them alone.
@@ -297,7 +309,7 @@ impl RawCommand {
     #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
     pub(crate) unsafe fn run(mut self) -> Result<u32, Error> {
         // SAFETY: the caller's contract.
-        let parts = unsafe { self.0.as_mut() };
+        let parts = unsafe { self.parts.as_mut() };
         parts.child = Some(crate::sys::os::spawn::spawn(parts)?);
         Ok(0)
     }

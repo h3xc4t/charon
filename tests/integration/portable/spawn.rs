@@ -27,6 +27,7 @@ use charon::path::KernelPath;
 use charon::process::{
     ChildCommand, ChildHandle, ExitStatus, PipeSetup, ProcessControlBlock, WaitMode,
 };
+use charon::quirks::Quirks;
 
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -49,8 +50,13 @@ fn config(backends: BackendMask) -> Config {
 
 /// Runs `test` with an engine on each of `backends`, all of them active.
 fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
+    each_with(backends, Quirks::empty(), test);
+}
+
+/// As [`each`], with the opt-ins `quirks`.
+fn each_with(backends: &[BackendMask], quirks: Quirks, test: impl Fn(&mut Engine<'_, Heap>)) {
     for &backends in backends {
-        Engine::scope(&PCB, &config(backends), |engine| {
+        Engine::scope(&PCB, &config(backends).with_quirks(quirks), |engine| {
             assert_eq!(engine.active_backends(), backends);
             test(engine);
         })
@@ -412,7 +418,7 @@ fn a_child_starts_in_its_control_group() {
     let name = format!("{}/charon-spawn-{}", own_group(), std::process::id());
     let directory = format!("/sys/fs/cgroup{name}");
     std::fs::create_dir(&directory).expect("a delegated control group");
-    each(&ALL, |engine| {
+    each_with(&ALL, Quirks::POOL_MAY_WAIT, |engine| {
         let group = || std::fs::File::open(&directory).expect("control group");
         let (mut output, stderr) = std::io::pipe().expect("pipe");
         let mut command = role("group");
@@ -454,11 +460,26 @@ fn a_child_starts_in_its_control_group() {
     std::fs::remove_dir(&directory).expect("no process is left in the group");
 }
 
+/// The group may be frozen, so the pool takes the command only with the
+/// opt-in for work that waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_control_group_needs_the_opt_in() {
+    each(&ALL, |engine| {
+        let mut command = role("sleep");
+        command.cgroup(std::fs::File::open("/").expect("directory"));
+        let rejected = engine.submit(SyscallOp::Spawn { command }).expect_err("refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert!(matches!(rejected.op, SyscallOp::Spawn { .. }));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
 /// A descriptor that is no control group starts nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_directory_is_not_a_control_group() {
-    each(&ALL, |engine| {
+    each_with(&ALL, Quirks::POOL_MAY_WAIT, |engine| {
         let mut command = role("sleep");
         command.cgroup(std::fs::File::open("/").expect("directory"));
         let _ticket = engine.submit(SyscallOp::Spawn { command }).expect("submit");
@@ -493,6 +514,29 @@ fn a_child_starts_in_its_job() {
         // SAFETY: `job` is a live job object.
         assert_ne!(unsafe { TerminateJobObject(job.as_raw_handle(), 9) }, 0);
         assert_eq!(reap(engine, child), ExitStatus::Exited(9));
+        ended(output);
+    });
+}
+
+/// A handle that is no job starts nothing.
+#[cfg(windows)]
+#[test]
+fn a_file_is_not_a_job() {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    each(&ALL, |engine| {
+        let (mut command, output) = sleeper();
+        command.job(std::fs::File::open("NUL").expect("null device"));
+        let _ticket = engine.submit(SyscallOp::Spawn { command }).expect("submit");
+        let done = only(engine);
+        let TerminalOutcome::Failed { error, effect } = done.outcome else {
+            panic!("a failure, got {done:?}");
+        };
+        let code = ERROR_INVALID_HANDLE.cast_signed();
+        assert_eq!((error.os_code(), effect), (code, FailureEffect::NoEffect));
+        let (child, command) = take(done);
+        assert!(child.is_none());
+        drop(command);
         ended(output);
     });
 }

@@ -384,10 +384,10 @@ IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 handles, environment and directory everywhere. Two options exist on one
 system each and place the child as the kernel creates it:
 
-| Option | System | Mechanism |
-|---|---|---|
-| `ChildCommand::cgroup` | Linux 5.9 and later, version 2 control groups | `clone3(2)` with `CLONE_INTO_CGROUP` |
-| `ChildCommand::job` | Windows | `PROC_THREAD_ATTRIBUTE_JOB_LIST` |
+| Option | System | Mechanism | Gate |
+|---|---|---|---|
+| `ChildCommand::cgroup` | Linux 5.9 and later, version 2 control groups | `clone3(2)` with `CLONE_INTO_CGROUP` | `Quirks::POOL_MAY_WAIT` (T1, P8) |
+| `ChildCommand::job` | Windows | `PROC_THREAD_ATTRIBUTE_JOB_LIST` | none |
 
 ## Raw controls
 
