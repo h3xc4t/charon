@@ -239,16 +239,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        // The engine serves streams from the one-shot kinds.
-        if matches!(
-            kind,
-            SyscallOpKind::AcceptMultishot
-                | SyscallOpKind::RecvMultishot
-                | SyscallOpKind::ReadMultishot
-        ) {
-            return false;
-        }
-        coverage::native(Backend::SolarisEventPorts, Os::Solaris).contains(kind)
+        super::pending::takes(coverage::native(Backend::SolarisEventPorts, Os::Solaris), kind)
             || (kind == SyscallOpKind::WatchVnode && self.watching)
     }
 

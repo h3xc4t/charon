@@ -554,6 +554,72 @@ fn waiting_pool_passes_handle_frames_when_enabled() {
     .expect("waiting engine");
 }
 
+/// Closes each round's client at about the time its receive starts.
+fn close_in_step(round: &AtomicU32, clients: std::sync::mpsc::Receiver<OwnedSocket>) {
+    for (this, client) in (1..).zip(clients) {
+        while round.load(Ordering::Acquire) < this {
+            core::hint::spin_loop();
+        }
+        for _ in 0..this % 1024 {
+            core::hint::spin_loop();
+        }
+        drop(client);
+    }
+}
+
+/// A plain receive in odd rounds, a handle message's in even ones.
+fn racing_receive(this: u32, peer: Resource<'_>) -> SyscallOp<'_, 'static, Heap> {
+    if this % 2 == 1 {
+        return SyscallOp::Recv { target: peer.into(), buf: IoBuf::try_heap(8).expect("heap") };
+    }
+    let buf = HandleBuf::try_new().expect("allocate");
+    // SAFETY: the private peer sends no handle values on this connection.
+    SyscallOp::RecvHandles { receive: unsafe { WinHandleReceive::new(peer.into(), buf) } }
+}
+
+/// IOCP cancels a receive that Windows lost the close for and receives
+/// again, handle messages included. A caller's own cancel still ends it. The
+/// timeout only turns a lost close into a failure.
+#[test]
+fn an_overlapped_receive_sees_a_racing_close() {
+    const ROUNDS: u32 = 40_000;
+    let path = SocketPath(ntfs().join(format!("charon-iocp-close-{}.sock", std::process::id())));
+    let address = unix_address(&path.0);
+    let listener = bind_listener(&address);
+    let round = AtomicU32::new(0);
+    let (clients, closing) = std::sync::mpsc::sync_channel::<OwnedSocket>(1);
+    thread::scope(|scope| {
+        let round = &round;
+        thread::Builder::new()
+            .spawn_scoped(scope, move || close_in_step(round, closing))
+            .expect("closing thread");
+        // Owned here, so a failure ends the closing thread too.
+        let clients = clients;
+        Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            for this in 1..=ROUNDS {
+                let client = connect_client(&address);
+                let peer = engine.register(accept_client(&listener)).expect("register");
+                let limit = SyscallOp::Timeout { duration: Duration::from_secs(5) };
+                let limit = engine.submit(limit).expect("timeout");
+                clients.send(client).expect("closing thread");
+                round.store(this, Ordering::Release);
+                let ticket = engine.submit(racing_receive(this, peer)).expect("receive");
+                let cancel = this % 8 == 1;
+                let _canceling = cancel.then(|| engine.cancel(ticket));
+                let done = only(engine);
+                assert!(!matches!(done.done, Done::Timeout), "round {this}: the close was lost");
+                let canceled =
+                    cancel && done.outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect);
+                assert!(canceled || done.outcome == TerminalOutcome::Completed(0), "{done:?}");
+                let _canceling = engine.cancel(limit);
+                assert!(matches!(only(engine).done, Done::Timeout));
+                drop(engine.unregister(peer).expect("idle"));
+            }
+        })
+        .expect("engine");
+    });
+}
+
 /// Windows can lose a close that races the start of a receive, about once in
 /// thousands, so the receive waits in `WSAPoll` first.
 #[test]

@@ -50,7 +50,7 @@ use std::os::windows::io::{
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, INVALID_HANDLE_VALUE,
-    RtlNtStatusToDosError, WAIT_IO_COMPLETION, WAIT_TIMEOUT,
+    RtlNtStatusToDosError, STATUS_CANCELLED, WAIT_IO_COMPLETION, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExW, NS_ALL, SOCK_STREAM, TIMEVAL, WSA_IO_PENDING,
@@ -608,6 +608,9 @@ pub(crate) struct Driver<'env> {
     socket_calls: BySlot<SocketCall>,
     /// Handles kept open for operations in flight, by engine slot.
     pending: BySlot<Arc<OwnedDescriptor>>,
+    /// Receives cancelled to start again (`catch_close`), with the buffer of
+    /// each that is not a handle message.
+    again: BySlot<Option<RawBuf>>,
     /// A valid event for buffered control requests. Only the port is waited on.
     #[cfg(charon_hazmat)]
     control_event: Option<ManuallyDrop<OwnedHandle>>,
@@ -705,6 +708,7 @@ impl core::fmt::Debug for Driver<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum TransferKind<'a> {
     Single(RawBuf),
     Vectored(&'a RawBufs),
@@ -814,8 +818,6 @@ impl<'env> Driver<'env> {
         status: i32,
         transferred: u32,
     ) -> Event {
-        use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, STATUS_CANCELLED};
-
         use crate::op::VnodeEvents;
 
         if status == STATUS_CANCELLED {
@@ -906,6 +908,11 @@ impl<'env> Driver<'env> {
             if code != ERROR_IO_PENDING {
                 self.pending.remove(cookie);
                 self.ready.push_back(Event::new(cookie, eof_as_zero(code)));
+            } else if let TransferKind::Single(buf) = payload
+                && read
+                && registered.unix_stream
+            {
+                self.catch_close(cookie, Some(buf));
             }
         } else if super::windows::skips_port_on_success(handle) == Some(true) {
             // No packet follows a transfer that finished at once here.
@@ -917,6 +924,64 @@ impl<'env> Driver<'env> {
             self.ready.push_back(Event::new(cookie, Ok(moved)));
         }
         Start::Accepted
+    }
+
+    /// Cancels the pending receive of `cookie` on a Unix-domain stream if
+    /// the peer is gone; its packet starts it again. Windows can lose a close
+    /// that races the start of a receive, which then waits for ever, while a
+    /// new receive ends at once. By then the socket shows the close, so one
+    /// look is enough. A receive that did see it finishes despite the cancel
+    /// or ends the same way the second time.
+    fn catch_close(&mut self, cookie: CompletionCookie, buf: Option<RawBuf>) {
+        let (Some(handle), Some(entry)) =
+            (self.pending.get(cookie), self.overlapped.get(usize_from(cookie.slot().value())))
+        else {
+            return;
+        };
+        let handle = handle.as_handle();
+        if !super::windows::hung_up(handle) || self.again.insert(cookie, buf).is_err() {
+            return;
+        }
+        // SAFETY: the handle is open and the entry is in use by this
+        // operation until its packet is processed.
+        let canceled = unsafe { CancelIoEx(handle.as_raw_handle(), entry) };
+        // Not found means the receive is already completing.
+        check(canceled).ok();
+    }
+
+    /// Issues the receive into `buf` that `catch_close` cancelled once more:
+    /// an event if it finished without a packet.
+    fn receive_again(
+        &mut self,
+        cookie: CompletionCookie,
+        handle: Arc<OwnedDescriptor>,
+        buf: RawBuf,
+    ) -> Option<Event> {
+        let raw = handle.as_handle().as_raw_handle();
+        let entry = self.overlapped.get(usize_from(cookie.slot().value()))?;
+        if self.pending.insert(cookie, handle).is_err() {
+            return Some(Event::new(cookie, Err(Error::new(ErrorKind::Busy))));
+        }
+        // SAFETY: the packet of the first receive freed the slot's entry.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: handle and buffer stay live until packet arrival.
+        let ok = unsafe { ReadFile(raw, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) };
+        let result = match check(ok) {
+            Err(ERROR_IO_PENDING) => {
+                self.catch_close(cookie, Some(buf));
+                return None;
+            }
+            Err(code) => eof_as_zero(code),
+            // No packet follows a receive that finished at once here.
+            Ok(()) if super::windows::skips_port_on_success(raw) == Some(true) => {
+                // SAFETY: the call has finished, so the kernel no longer
+                // writes the entry.
+                Ok(u32::try_from(unsafe { (*entry).InternalHigh }).unwrap_or(u32::MAX))
+            }
+            Ok(()) => return None,
+        };
+        self.pending.remove(cookie);
+        Some(Event::new(cookie, result))
     }
 
     /// Issues one overlapped call on the slot's `OVERLAPPED`, holding the
@@ -1094,6 +1159,7 @@ impl<'env> Driver<'env> {
             handle_flights: BySlot::new(capacity)?,
             socket_calls: BySlot::new(capacity)?,
             pending: BySlot::new(capacity)?,
+            again: BySlot::new(capacity)?,
             #[cfg(charon_hazmat)]
             control_event: super::windows::new_event().map(ManuallyDrop::new),
             timers: Timers::new(capacity)?,
@@ -1565,6 +1631,7 @@ impl<'env> Driver<'env> {
             return Some(fail(flight, busy));
         };
         let handle_value = handle.as_handle().as_raw_handle();
+        let unix_stream = super::windows::unix_stream(handle.as_handle());
         if self.pending.insert(cookie, handle).is_err() {
             return Some(fail(flight, busy));
         }
@@ -1586,6 +1653,9 @@ impl<'env> Driver<'env> {
         };
         let Err(code) = check(ok) else { return None };
         if code == ERROR_IO_PENDING {
+            if read && unix_stream {
+                self.catch_close(cookie, None);
+            }
             return None;
         }
         self.pending.remove(cookie);
@@ -2068,6 +2138,28 @@ impl<'env> Driver<'env> {
         wakes
     }
 
+    /// The event of a received datagram's packet.
+    fn on_message(
+        cookie: CompletionCookie,
+        room: &message::Room,
+        status: i32,
+        transferred: u32,
+    ) -> Event {
+        let error = (status < 0).then(|| {
+            // SAFETY: a pure status conversion.
+            unsafe { RtlNtStatusToDosError(status) }
+        });
+        match room.received(transferred, error) {
+            Ok((bytes, message)) => {
+                Event { message: Some(message), ..Event::new(cookie, Ok(bytes)) }
+            }
+            Err(error) => {
+                let moved = NonZeroU32::new(transferred).map_or(Moved::Nothing, Moved::Bytes);
+                Event { moved, ..Event::new(cookie, Err(error)) }
+            }
+        }
+    }
+
     /// Turns one dequeued packet into an event, if it is one of ours.
     pub(crate) fn receive_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
         if packet.key == IORING_KEY {
@@ -2112,6 +2204,11 @@ impl<'env> Driver<'env> {
         let internal = unsafe { (*overlapped).Internal };
         // The NTSTATUS sits in the low 32 bits of `Internal`.
         let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
+        let again = self.again.remove_slot(index).filter(|_| status == STATUS_CANCELLED);
+        if let Some((_, Some(buf))) = again {
+            out.extend(self.receive_again(cookie, handle, buf));
+            return;
+        }
         if let Some((_, call)) = self.socket_calls.remove_slot(index) {
             out.push_back(Event::new(cookie, Self::on_socket_call(call, &handle, status)));
             return;
@@ -2121,6 +2218,12 @@ impl<'env> Driver<'env> {
             return;
         }
         if let Some((_, flight)) = self.handle_flights.remove_slot(index) {
+            if again.is_some()
+                && let Some(room) = self.handle_rooms.get(index)
+            {
+                out.extend(self.issue_handle_frame(cookie, handle, flight, room));
+                return;
+            }
             out.extend(self.handle_frame_packet(
                 cookie,
                 handle,
@@ -2133,23 +2236,9 @@ impl<'env> Driver<'env> {
         if cookie.kind() == Some(SyscallOpKind::RecvMsg)
             && let Some(room) = self.messages.get(index)
         {
-            let error = (status < 0).then(|| {
-                // SAFETY: a pure status conversion.
-                unsafe { RtlNtStatusToDosError(status) }
-            });
             // SAFETY: this terminal packet returns ownership of the room.
             let room = unsafe { &*room };
-            let transferred = packet.transferred;
-            let event = match room.received(transferred, error) {
-                Ok((bytes, message)) => {
-                    Event { message: Some(message), ..Event::new(cookie, Ok(bytes)) }
-                }
-                Err(error) => {
-                    let moved = NonZeroU32::new(transferred).map_or(Moved::Nothing, Moved::Bytes);
-                    Event { moved, ..Event::new(cookie, Err(error)) }
-                }
-            };
-            out.push_back(event);
+            out.push_back(Self::on_message(cookie, room, status, packet.transferred));
             return;
         }
         #[cfg(charon_hazmat)]
@@ -2396,6 +2485,8 @@ impl DriverTrait for Driver<'_> {
         if let Some(flight) = self.handle_flights.get(cookie) {
             flight.canceling.set(true);
         }
+        // The packet of a receive that was to start again now ends it.
+        self.again.remove(cookie);
         if let Some(handle) = self.pending.get(cookie) {
             let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
                 return;

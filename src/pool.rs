@@ -637,6 +637,9 @@ impl Work {
             Self::ResolveDns { .. } => true,
             Self::RawFcntl { may_block, .. } => may_block,
             Self::RawIoctl { .. } => true,
+            // The control group may be frozen.
+            #[cfg(target_os = "linux")]
+            Self::Spawn { command } => command.may_wait,
             _ => false,
         }
     }
@@ -2471,6 +2474,10 @@ impl Driver for Pool {
                 if disposition.modifies()
                     && !self.quirks.contains(Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT) =>
             {
+                return Start::Declined;
+            }
+            #[cfg(target_os = "linux")]
+            Request::Spawn { command } if command.may_wait && !self.may_wait() => {
                 return Start::Declined;
             }
             Request::Socket { .. }

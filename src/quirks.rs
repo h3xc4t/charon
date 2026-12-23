@@ -211,18 +211,19 @@ bitflags! {
         /// Q13: received descriptors may be marked close-on-exec only after
         /// `recvmsg` returns (`docs/quirks.md`).
         ///
-        /// macOS has no `MSG_CMSG_CLOEXEC`, so descriptors arrive without
+        /// macOS and Solaris have no `MSG_CMSG_CLOEXEC`, nor do older illumos
+        /// kernels, which charon probes. There, descriptors arrive without
         /// `FD_CLOEXEC` and a concurrent `fork` + `exec` can inherit them
         /// before `fcntl` marks them. A peer that sends more descriptors
         /// than fit in the control buffer may also leave the excess open in
         /// this process. Every received descriptor is promised close-on-exec
         /// (P10), so by default
         /// [`RecvHandles`](crate::op::SyscallOp::RecvHandles) is refused on
-        /// macOS with
+        /// these systems with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
         /// before any message is read.
         ///
-        /// With this flag macOS kqueue receives descriptors and marks each
+        /// With this flag they receive descriptors and mark each
         /// one close-on-exec straight after `recvmsg`. If marking fails,
         /// the receipt is truncated and every delivered descriptor closed.
         /// The local QUIC receive helper also requires this flag on macOS
@@ -263,8 +264,9 @@ bitflags! {
         /// Allow selected peer-dependent operations on engine-local pool
         /// workers (P8). Running work cannot be interrupted and scope
         /// teardown waits for it; queued work can still be canceled. That
-        /// includes `FutexWait`, and on Linux `Splice` and `Tee`: a futex
-        /// wait nobody wakes holds teardown for ever.
+        /// includes `FutexWait`, and on Linux `Splice`, `Tee` and `Spawn` into
+        /// a control group: a futex wait nobody wakes, or a group nobody
+        /// thaws, holds teardown for ever.
         const POOL_MAY_WAIT = 1 << 17;
 
         /// Allow [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)

@@ -3540,7 +3540,7 @@ impl<S: KernelSource> Engine<'_, S> {
             local_workers: config.local_workers,
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
-            quirks: config.quirks,
+            quirks: granted(config.quirks),
             release_grace: config.release_grace,
             shared: &shared,
             task_waker: &task_waker,
@@ -4243,6 +4243,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let inline = RegisteredFile::classify(&descriptor);
         #[cfg(windows)]
         let calls_inline = crate::sys::os::calls_inline(borrowed);
+        #[cfg(windows)]
+        let unix_stream = crate::sys::os::unix_stream(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
@@ -4250,6 +4252,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline,
             #[cfg(windows)]
             calls_inline,
+            #[cfg(windows)]
+            unix_stream,
             medium,
             direct,
             tls,
@@ -4778,6 +4782,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: file.inline,
             #[cfg(windows)]
             calls_inline: file.calls_inline,
+            #[cfg(windows)]
+            unix_stream: file.unix_stream,
             medium: file.medium,
             direct: file.direct,
         }
@@ -9416,11 +9422,27 @@ const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
-/// Whether macOS must refuse descriptor receives: received descriptors
-/// become close-on-exec only after `recvmsg` returns, unless
-/// [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] accepts that (Q13, P10).
+/// The caller's quirks, with [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] added
+/// where the kernel has nothing for it to accept: a current illumos kernel
+/// delivers descriptors close-on-exec.
+#[cfg_attr(
+    not(target_os = "illumos"),
+    expect(clippy::missing_const_for_fn, reason = "probes the kernel on illumos")
+)]
+fn granted(quirks: Quirks) -> Quirks {
+    #[cfg(target_os = "illumos")]
+    if crate::sys::unix::rights::arrive_closed_on_exec() {
+        return quirks.union(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    }
+    quirks
+}
+
+/// Whether descriptor receives need [`Quirks::RECV_HANDLES_LATE_CLOEXEC`]
+/// and lack it: received descriptors become close-on-exec only after
+/// `recvmsg` returns (Q13, P10).
 const fn late_cloexec_refused(quirks: Quirks) -> bool {
-    cfg!(target_vendor = "apple") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
+    cfg!(any(target_vendor = "apple", event_ports))
+        && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.

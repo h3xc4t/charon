@@ -2683,13 +2683,15 @@ pub(crate) fn ready_check<'m>(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3412,7 +3414,8 @@ pub(crate) fn attempt_ready(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::SendHandles(ref rights) => {
             // SAFETY: the engine holds the sent descriptors until this attempt ends.
@@ -3421,7 +3424,8 @@ pub(crate) fn attempt_ready(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::RecvHandles(buf) => {
             // SAFETY: the engine holds the output buffer through the terminal event.
@@ -5199,6 +5203,10 @@ fn decode_name_with_can_protocol(
         _ => Err(unsupported()),
     }
 }
+
+#[cfg(all(kani, target_os = "linux"))]
+#[path = "../../tests/kani/linux/sys/unix/names.rs"]
+mod name_proofs;
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 #[path = "../../tests/unit/unix/sys/unix_name.rs"]
