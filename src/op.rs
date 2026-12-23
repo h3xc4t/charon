@@ -2072,8 +2072,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// support (`/dev/null`) is ready at once; io_uring and epoll refuse to
     /// wait for priority data alone from it, which never comes. A GPU fence needs
     /// [`FenceWait`](Self::FenceWait): a failed one also polls readable.
-    /// [`PollInterest::PRI`] is [`ErrorKind::Unsupported`] on kqueue and
-    /// Redox.
+    /// [`PollInterest::PRI`] is [`ErrorKind::Unsupported`] on kqueue, Redox
+    /// and Windows.
+    ///
+    /// Windows (11 and Server 2022 on) waits for registered sockets only,
+    /// and for one poll per socket at a time: a second is
+    /// [`ErrorKind::Busy`].
     PollReady {
         /// The descriptor to wait for.
         target: TargetDescriptor<'e, 'fd>,

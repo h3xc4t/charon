@@ -860,7 +860,15 @@ bound.
 | FreeBSD and NetBSD refuse a write filter on a pipe whose reader is gone | The operation completes with what `poll` reports |
 | A missing reader is `POLLERR` on Linux and `POLLHUP` elsewhere | Passed on as `ERR` or `HUP` |
 
-Pinned by `poll_ready.rs` on every Unix primary, and
+| Windows keeps one readiness registration per socket ([`ProcessSocketNotifications`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications)), and a second on the same port replaces the first without an error | A second `PollReady` on a socket is `Busy` while one waits. Another port's is refused by Windows (`WSAEINVAL`) |
+| A Windows registration for reading alone never reports the peer's close | The driver asks for the hang-up too, and reports it as `HUP` and `IN` |
+| The packet that removes a Windows registration is the last one with its key | The operation completes on that packet, so a reused slot never sees an older wait's |
+
+On IOCP the socket must be registered with the engine, `PRI` is
+`Unsupported`, and so is any other descriptor. Systems before Windows 11 and
+Windows Server 2022 lack the call, and `Engine::supports` returns `false`.
+
+Pinned by `poll_ready.rs` on every Unix primary and on Windows, and
 `priority_data_wakes_a_blocked_wait` and
 `a_device_without_poll_support_is_ready` on Linux.
 

@@ -503,7 +503,8 @@ route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
 `PollReady` reports readiness and moves nothing. The readiness drivers run it
 like a transfer whose attempt is a `poll(2)` that does not wait. io_uring uses
-`IORING_OP_POLL_ADD`. `FenceWait` waits the same way, then reads the
+`IORING_OP_POLL_ADD`. IOCP registers the socket once per wait and completes
+when the registration is gone. `FenceWait` waits the same way, then reads the
 `sync_file`'s status, so failed GPU work fails the operation
 ([readiness and fences](quirks.md#readiness-and-fences)).
 

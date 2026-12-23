@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows 11 and Windows Server 2022: IOCP runs `PollReady` on registered
+  sockets.
 - `Reservation<KernelOnly>::with_read_only_files` maps files opened for reading,
   and `Reservation::lend` lends mapped granules to a device.
 - `PollReady` waits until a descriptor is readable, writable or has priority

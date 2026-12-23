@@ -66,14 +66,15 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::windows::readiness::{Notice, Notifications, notice};
 use super::windows::{
     AddressRoom, MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments,
     issue_scatter_gather, last_error, split_offset,
 };
 use super::windows::{handles, message};
 use super::{
-    Attachment, Direction, Driver as DriverTrait, Event, Moved, RawBuf, RawBufs, Request, Start,
-    Wait,
+    Attachment, Direction, Driver as DriverTrait, Event, HeldDescriptor, Moved, RawBuf, RawBufs,
+    Request, Start, Wait,
 };
 use super::{console, lookup};
 use crate::backend::{Backend, BackendMask};
@@ -81,7 +82,9 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{IpFamily, OwnedDescriptor, SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{
+    IpFamily, OwnedDescriptor, PollEvents, PollInterest, SignalInfo, SignalSet, SyscallOpKind,
+};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -105,9 +108,47 @@ pub(crate) const IORING_KEY: usize = 6;
 /// Completion key of Windows RIO completion-queue notifications.
 pub(crate) const RIO_KEY: usize = 7;
 
+/// The keys from here on are readiness waits', one per engine slot.
+const READINESS_KEYS: usize = 1 << 8;
+
 /// Most packets taken from the port per wait: the length of the array on
 /// `poll`'s stack the system fills, so no buffer is allocated or kept.
 const ENTRIES: u32 = 64;
+
+/// A readiness wait whose registration still names its slot.
+#[derive(Debug)]
+struct ReadinessWait {
+    /// The registered socket, open until the registration is gone.
+    socket: HeldDescriptor,
+    interest: PollInterest,
+    stage: Stage,
+}
+
+/// How far a readiness wait is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Waiting,
+    /// The socket was ready; the registration is being removed.
+    Seen(PollEvents),
+    /// Cancelled; the registration is being removed.
+    Canceled,
+}
+
+impl Stage {
+    const fn event(self, cookie: CompletionCookie) -> Event {
+        match self {
+            Self::Seen(events) => Event::new(cookie, Ok(events.bits())),
+            Self::Canceled => Event::canceled(cookie),
+            // Only this driver removes a registration.
+            Self::Waiting => Event::new(cookie, Err(Error::new(ErrorKind::Other))),
+        }
+    }
+}
+
+/// The key of the packets for the readiness wait in the slot of `cookie`.
+const fn readiness_key(cookie: CompletionCookie) -> usize {
+    READINESS_KEYS.saturating_add(usize_from(cookie.slot().value()))
+}
 
 /// Creates the completion port.
 pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
@@ -594,6 +635,11 @@ pub(crate) struct Driver<'env> {
     watches: BySlot<WatchSlot>,
     /// Active child-process waits (`RegisterWaitForSingleObject`), by engine slot.
     child_waits: BySlot<ChildWait>,
+    /// Socket readiness waits, by engine slot, until their registrations are
+    /// removed.
+    readiness: BySlot<ReadinessWait>,
+    /// `None` where the system posts no socket readiness.
+    notifications: Option<Notifications>,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
     /// Secondary backends whose dedicated IOCP wake keys arrived since the
@@ -1061,6 +1107,8 @@ impl<'env> Driver<'env> {
             winsock,
             watches: BySlot::new(capacity)?,
             child_waits: BySlot::new(capacity)?,
+            readiness: BySlot::new(capacity)?,
+            notifications: Notifications::get(),
             ready: crate::fallible::deque(capacity)?,
             secondary_wakes: BackendMask::empty(),
             alertable: Alertable::No,
@@ -1926,13 +1974,91 @@ impl<'env> Driver<'env> {
         out.push_back(Event::new(cookie, result));
     }
 
-    /// Returns and clears the mask of secondary backends whose dedicated wake
-    /// keys arrived since the last drain.
+    /// Waits for a registered socket to become ready. Another descriptor, and
+    /// priority data, have no notification.
+    fn start_readiness(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        interest: PollInterest,
+    ) -> Start {
+        let Some(notifications) = self.notifications else { return Start::Declined };
+        if interest.contains(PollInterest::PRI) || !super::windows::is_socket(target.descriptor) {
+            return Start::Declined;
+        }
+        let socket = match target.persist() {
+            Ok(socket) => socket,
+            // Only registration can keep a socket open.
+            Err(error) if error.kind() == ErrorKind::Unsupported => return Start::Declined,
+            Err(error) => return Start::Rejected(error),
+        };
+        // A second registration would replace the first without a word.
+        let raw = socket.borrow().as_raw_handle();
+        let watched = |wait: &ReadinessWait| wait.socket.borrow().as_raw_handle() == raw;
+        let slots = 0..self.readiness.capacity();
+        if slots.filter_map(|i| self.readiness.get_slot(i)).any(|(_, wait)| watched(wait)) {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let key = readiness_key(cookie);
+        if let Err(error) =
+            notifications.register(self.port.as_handle(), socket.borrow(), key, interest)
+        {
+            return Start::Rejected(error);
+        }
+        let wait = ReadinessWait { socket, interest, stage: Stage::Waiting };
+        if self.readiness.insert(cookie, wait).is_err() {
+            // The engine never reuses a live slot.
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        Start::Accepted
+    }
+
+    /// Ends a wait as `stage`, once the packet of its removal has come: until
+    /// then another could name its slot.
+    fn end_readiness(&mut self, cookie: CompletionCookie, stage: Stage) {
+        let (Some(wait), Some(notifications)) =
+            (self.readiness.get_mut(cookie), self.notifications)
+        else {
+            return;
+        };
+        if wait.stage != Stage::Waiting {
+            return;
+        }
+        wait.stage = stage;
+        let socket = wait.socket.borrow();
+        if notifications.remove(self.port.as_handle(), socket, readiness_key(cookie)).is_err() {
+            // No packet will come.
+            self.readiness.remove(cookie);
+            self.ready.push_back(stage.event(cookie));
+        }
+    }
+
+    /// Advances the readiness wait whose key `packet` carries, if any.
+    fn readiness_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
+        let slot = packet.key.checked_sub(READINESS_KEYS);
+        let Some((cookie, wait)) = slot.and_then(|slot| self.readiness.get_slot(slot)) else {
+            return;
+        };
+        match notice(packet.transferred, wait.interest) {
+            Notice::Ready(events) => {
+                self.end_readiness(cookie, Stage::Seen(events));
+                out.extend(self.ready.drain(..));
+            }
+            Notice::Removed => {
+                let stage = wait.stage;
+                self.readiness.remove(cookie);
+                out.push_back(stage.event(cookie));
+            }
+        }
+    }
+
     /// Makes blocking waits alertable, for the `WinApc` secondary.
     pub(crate) const fn wait_alertably(&mut self) {
         self.alertable = Alertable::Yes;
     }
 
+    /// Returns and clears the mask of secondary backends whose dedicated wake
+    /// keys arrived since the last drain.
     pub(crate) const fn take_secondary_wakes(&mut self) -> BackendMask {
         let wakes = self.secondary_wakes;
         self.secondary_wakes = BackendMask::empty();
@@ -1965,6 +2091,7 @@ impl<'env> Driver<'env> {
             return;
         }
         if packet.key != IO_KEY {
+            self.readiness_packet(packet, out);
             return;
         }
         let Some((index, overlapped)) = self
@@ -2106,6 +2233,9 @@ impl DriverTrait for Driver<'_> {
         if kind == SyscallOpKind::RawIoctl {
             return self.control_event.is_some();
         }
+        if kind == SyscallOpKind::PollReady {
+            return self.notifications.is_some();
+        }
         coverage::native(Backend::WinIocp, Os::Windows).contains(kind)
     }
 
@@ -2158,6 +2288,9 @@ impl DriverTrait for Driver<'_> {
                 self.start_message(cookie, target, message::Operation::Receive(message))
             }
             Request::Timeout { duration } => self.start_timer(cookie, duration),
+            Request::PollReady { target, interest } => {
+                self.start_readiness(cookie, target, interest)
+            }
             Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
             Request::Accept { target } => self.start_accept(cookie, target),
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
@@ -2246,7 +2379,6 @@ impl DriverTrait for Driver<'_> {
             // Only io_uring links operations; cached vectored I/O is Unix-only.
             | Request::Readv { .. }
             | Request::Writev { .. }
-            | Request::PollReady { .. }
             | Request::FenceWait { .. }
             | Request::LinkTimeout { .. } => Start::Declined,
             Request::ResolveDns { host, port, family, out } => {
@@ -2278,6 +2410,8 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(wait) = self.child_waits.remove(cookie) {
             drop(wait);
             self.ready.push_back(Event::canceled(cookie));
+        } else if self.readiness.get(cookie).is_some() {
+            self.end_readiness(cookie, Stage::Canceled);
         } else if let Some(lookup) = self.resolving.get(cookie) {
             // Winsock's handle lifetime ends at callback entry, which
             // can race cancellation. Keep the record and discard on reap.

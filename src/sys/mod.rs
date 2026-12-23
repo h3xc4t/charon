@@ -1003,7 +1003,6 @@ pub(crate) enum Request<'a> {
     },
     PollReady {
         target: Target<'a>,
-        #[cfg_attr(windows, expect(dead_code, reason = "no readiness poll on this target"))]
         interest: PollInterest,
     },
     FenceWait {
