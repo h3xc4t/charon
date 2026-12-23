@@ -81,10 +81,12 @@ impl<'env> Pending<'env> {
 fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
     match *attempt {
         Attempt::Transfer(Transfer::Recv | Transfer::Send, _)
-        | Attempt::SendMsg(_)
-        | Attempt::RecvMsg(_)
         | Attempt::Accept
         | Attempt::Connect => Ok(true),
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
+        Attempt::SendMsg(_) => Ok(true),
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+        Attempt::RecvMsg(_) => Ok(true),
         Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
         | Attempt::Vectored { .. } => super::unix::is_nonblocking(fd),
         // No driver that shares this code lists them.
