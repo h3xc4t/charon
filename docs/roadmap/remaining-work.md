@@ -70,6 +70,13 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
 - [ ] The open items for [additional kqueue targets](additional-kqueue-targets.md).
 
+## Language APIs
+
+- [ ] The C ABI and the bindings over it
+  ([#43](https://github.com/h3xc4t/charon/pull/43)). They start after the native
+  sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware, and
+  after the other entries here.
+
 ## Tests
 
 - [ ] Race conditions behind spurious failures
