@@ -29,7 +29,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
-| Degrading zero-copy packet socket rings (`AF_XDP` UMEM) to copying socket paths | T1 | P10 | Deferred to the [AF_XDP ring plan](roadmap/af-xdp.md) |
+| Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
 | Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
@@ -703,6 +703,25 @@ Tests: `frames_cross_in_order_while_the_rings_wrap`,
 `a_full_receive_ring_counts_what_it_drops`, `limits_and_outages_are_reported` and
 `an_overlong_frame_is_an_error`, on Linux 6.8 over a veth pair.
 
+### AF_XDP sockets (Linux)
+
+- **The transmit index can lag.** Linux 6.8 copies 32 frames per call, returns
+  `EAGAIN` for the rest and moves the shared consumer index only later. A full queue
+  returns the same error. `XdpSocket::send` calls once per 32 frames that may be
+  left, so it stops either way.
+- **Names need another socket.** An `AF_XDP` socket refuses `SIOCGIFINDEX` with
+  `EOPNOTSUPP`, the error for a missing zero-copy mode. charon looks the name up on a
+  Unix socket.
+- **An outage loses nothing that was not sent.** `send` returns `ENETDOWN` and the
+  frames stay in the ring.
+- **Layouts before Linux 5.4** lack the flags words and are refused with
+  `Unsupported`.
+
+Tests: `frames_cross_in_order_while_the_rings_wrap`,
+`an_exhausted_receiver_counts_what_it_drops` and
+`refusals_and_outages_are_reported` in `net::xdp`, on Linux 6.8 over a veth pair in
+copy mode. Zero-copy has run on no interface yet; only its refusal is tested.
+
 ### Link timeouts on worker-only operations
 
 The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it
@@ -990,7 +1009,7 @@ it supports (`docs/sockets.md`):
   and [`netcan/can.h`](https://github.com/NetBSD/src/blob/trunk/sys/netcan/can.h);
   Linux follows [`packet(7)`](https://man7.org/linux/man-pages/man7/packet.7.html)
   and [`can(7)`](https://man7.org/linux/man-pages/man7/can.7.html).
-  AF_XDP rings remain unimplemented.
+  `XdpSocket` opens `AF_XDP` sockets.
 - **CAN transports:** an ISO-TP or J1939 write succeeds once the kernel has
   queued the PDU. If the peer never answers, the socket's next operation fails
   instead: on Linux 6.18 with `ECOMM` for ISO-TP and `EHOSTUNREACH` for J1939.

@@ -54,7 +54,7 @@ options are tier 2.
   `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec,
   and zero-copy packet/XDP ring setup (`XDP_UMEM_REG`, `XDP_UMEM_FILL_RING`,
   `XDP_UMEM_COMPLETION_RING`, `XDP_RX_RING`, `XDP_TX_RING`,
-  `PACKET_RX_RING`, `PACKET_TX_RING`) once charon owns those rings.
+  `PACKET_RX_RING`, `PACKET_TX_RING`), whose rings charon owns.
 - **Order.** Setup runs between `Socket` and `Bind` (options the kernel
   reads at bind or listen time must be set first); options that only
   apply after connect or accept, or change later, go through "After

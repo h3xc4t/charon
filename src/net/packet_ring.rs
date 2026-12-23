@@ -83,8 +83,8 @@ impl Ring {
         let len = usize_from(request.tp_block_size)
             .checked_mul(usize_from(request.tp_block_nr))
             .ok_or_else(invalid)?;
-        set(&socket, libc::PACKET_VERSION, &libc::tpacket_versions::TPACKET_V3)?;
-        set(&socket, option, request)?;
+        set(&socket, libc::SOL_PACKET, libc::PACKET_VERSION, &libc::tpacket_versions::TPACKET_V3)?;
+        set(&socket, libc::SOL_PACKET, option, request)?;
         // SAFETY: a new mapping of the whole ring, at an address the kernel picks.
         let base = unsafe {
             let access = ProtFlags::READ | ProtFlags::WRITE;
@@ -125,13 +125,12 @@ impl Ring {
     }
 }
 
-/// Set a `SOL_PACKET` option whose value has the layout that `name` requires.
-fn set<T>(socket: &OwnedFd, name: i32, value: &T) -> Result<(), Error> {
+/// Set an option whose value has the layout that `level` and `name` require.
+pub(super) fn set<T>(socket: &OwnedFd, level: i32, name: i32, value: &T) -> Result<(), Error> {
     let len = libc::socklen_t::try_from(size_of::<T>()).map_err(|_| invalid())?;
     let value = core::ptr::from_ref(value).cast();
     // SAFETY: the kernel reads `len` bytes of the live value before it returns.
-    let result =
-        unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_PACKET, name, value, len) };
+    let result = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, value, len) };
     if result < 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }
 }
 

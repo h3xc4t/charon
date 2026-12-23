@@ -112,8 +112,8 @@ on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
 raw `CanAddress` share the socket bind/connect and name-decoding paths;
 `socket_parts` checks packet raw/cooked, CAN and Bluetooth protocol/type
 pairs before creation. Windows IOCP probes RFCOMM `ConnectEx` and
-`AcceptEx` independently; Windows L2CAP is absent. AF_XDP ring execution remains deferred to its
-[dedicated plan](roadmap/af-xdp.md). The primary connects to a path only
+`AcceptEx` independently; Windows L2CAP is absent. `XdpSocket` runs
+`AF_XDP` rings outside the engine. The primary connects to a path only
 with Q12, since the lookup runs on the engine thread (Windows IOCP runs a blocking `connect`, since
 `ConnectEx` needs a bound socket). Bluetooth connects use the primary;
 Windows RFCOMM uses IOCP extension probes (see [sockets](sockets.md)). One primary owns the wait
@@ -850,7 +850,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends: Linux `AF_XDP` and RDMA verbs. Each new
+- Add remaining secondary and target backends, such as RDMA verbs. Each new
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.

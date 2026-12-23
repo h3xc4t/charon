@@ -69,8 +69,7 @@ tests; Kani proves the RFCOMM channel and L2CAP PSM validators for every
 input.
 Remaining non-IP `sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
 length/alignment via `CMSG_SPACE`/`CMSG_LEN` and fd-count decoding into
-`HandleBuf`) and zero-copy socket ring bookkeeping (`AF_XDP` UMEM and ring
-indices) remain planned; per-family kernel behaviour stays with real-kernel
+`HandleBuf`) remain planned; per-family kernel behaviour stays with real-kernel
 tests.
 
 What charon asks of a tool, in order:
@@ -313,6 +312,10 @@ is ready for a fresh frame. The negative control allows any other byte instead.
 `net::packet_ring` on Linux for every header a block can hold. A frame lies inside
 its block and after its header, and the walk always moves on. The negative control
 assumes that a block that holds a header also holds its frame.
+
+`received_bytes_stay_inside_one_frame` covers `net::xdp` on Linux for every receive
+descriptor and up to 32768 frames. The bytes lie inside one frame of the receive
+memory. The negative control assumes that lying inside the memory is enough.
 
 The loom models in `shared_queue::model` cover `quic::SharedQueue` with one-word
 packets and one or two slots, over every interleaving of up to three preemptions. Each

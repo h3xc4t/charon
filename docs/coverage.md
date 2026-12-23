@@ -681,8 +681,7 @@ above:
   NetBSD exposes only the raw classical CAN boundary and probes the family at
   socket creation. The NetBSD 11.1 GENERIC kernel leaves `options CAN` out and
   refuses the socket; a kernel built with it remains unverified.
-- **Linux packet rings:** AF_XDP UMEM/rings remain deferred in the
-  [AF_XDP plan](roadmap/af-xdp.md). AF_PACKET
+- **Linux packet rings:** `AF_XDP` is [`XdpSocket`](sockets.md#af_xdp-sockets-linux). AF_PACKET
   `PACKET_MMAP`/`TPACKET_V3` is [`PacketReceiveRing` and
   `PacketTransmitRing`](sockets.md#packet-rings-linux), outside the engine.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
