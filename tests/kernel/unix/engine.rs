@@ -3263,12 +3263,14 @@ fn a_taken_or_foreign_address_fails_the_bind() {
     });
 }
 
-/// Only `Inline` binds and listens, and only on an IP or Unix-domain
-/// socket (the pool binds Unix-domain paths only): anything else is
-/// rejected, the operation intact.
+/// Only `Inline` and io_uring bind and listen, and only on an IP or
+/// Unix-domain socket (the pool binds Unix-domain paths only): anything
+/// else is rejected, the operation intact.
 #[test]
 fn bind_and_listen_have_no_other_route() {
     each(&ALL, |engine| {
+        #[cfg(target_os = "linux")]
+        engine.decline_on_uring(SyscallOpKind::Bind);
         let fd = rustix::net::socket(
             rustix::net::AddressFamily::INET,
             rustix::net::SocketType::STREAM,

@@ -201,6 +201,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::AcceptMultishot,
                 K::Connect,
                 K::Bind,
+                K::Listen,
                 K::Send,
                 K::SendMsg,
                 K::Recv,
@@ -418,8 +419,12 @@ fn supported_kinds_follow_the_active_backends() {
         ),
     ];
     for (backends, kinds) in expected {
-        let names = |kind: &K| *kind != K::MemMap || crate::sys::os::names();
         each(&[backends], |engine| {
+            // `Listen` needs Linux 6.11, and the pool does not listen.
+            let names = |kind: &K| {
+                (*kind != K::MemMap || crate::sys::os::names())
+                    && (*kind != K::Listen || engine.uring_runs(K::Listen))
+            };
             let supported: heapless::Vec<_, { K::COUNT }> =
                 K::ALL.into_iter().filter(|&kind| engine.supports(kind)).collect();
             let kinds = kinds.iter().copied().filter(names);
@@ -3708,6 +3713,9 @@ fn path_operations_link() {
 
 #[path = "engine/signals.rs"]
 mod signals;
+
+#[path = "engine/setup_opcodes.rs"]
+mod setup_opcodes;
 
 #[path = "engine/libaio.rs"]
 mod libaio;

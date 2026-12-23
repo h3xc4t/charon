@@ -406,7 +406,8 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     (`SIO_TIMESTAMPING`, `AF_ALG` headers), decoded through integer
     layouts (`AGENTS.md` §10). Descriptor
     rights travel only through `SendHandles` and `RecvHandles`.
-  - `Bind` and `Listen` run `Inline` only where provably O(1) and
+  - `Bind` and `Listen` run `Inline`, or on io_uring from Linux 6.11
+    where `Inline` is off, only where provably O(1) and
     non-blocking (`AF_INET`/`AF_INET6`, `AF_UNIX` abstract names and
     listen); `AF_UNIX` filesystem paths bind on `BlockingPool`, which
     creates the socket file as `mknod` would. Other families (`AF_XDP`
