@@ -4034,8 +4034,9 @@ fn kernel_errors_are_normalised() {
     });
 }
 
-/// Assumes the kernel drops a fixed-file entry's reference before the
-/// update returns, as it does here; older kernels may defer it.
+/// The kernel may drop a fixed-file entry's reference after the update
+/// returns, and a child another test forks holds one until it calls `exec`,
+/// so the end of file may take a moment.
 #[test]
 fn unregistering_releases_the_kernels_reference() {
     each(&ALL, |engine| {
@@ -4045,10 +4046,18 @@ fn unregistering_releases_the_kernels_reference() {
         let mut byte = [0_u8; 1];
         let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
         assert_eq!(open, rustix::io::Errno::AGAIN);
-        // If a fixed-file entry still held the file, this would not be
-        // the last writer and the read would not see end of file.
+        // If a fixed-file entry kept the file, this would not be the last
+        // writer and the read would never see end of file.
         drop(engine.unregister(id).expect("unregister"));
-        assert_eq!(rustix::io::read(&reader, &mut byte), Ok(0));
+        let released = Instant::now();
+        loop {
+            match rustix::io::read(&reader, &mut byte) {
+                Err(rustix::io::Errno::AGAIN) if released.elapsed().as_secs() < 10 => {
+                    thread::yield_now();
+                }
+                end => break assert_eq!(end, Ok(0)),
+            }
+        }
     });
 }
 
