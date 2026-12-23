@@ -7,27 +7,12 @@ the patch that ships it.
 
 ## Planned coverage
 
-These are the 102 `P` entries of the [coverage matrix](../coverage.md): the backend has
-a mechanism and charon has not built it. Submitting one returns `Unsupported`.
+Two entries of the [coverage matrix](../coverage.md) are `P`: the backend has a
+mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
-| Backend | Entries | Operations |
-|---|---:|---|
-| Inline (Unix) | 1 | `PipeDisconnect` |
-| Inline (Windows) | 4 | `LockFile`, `SerialControl`, `I2cControl`, `FutexWake` |
-| Inline (Redox) | 4 | `I2cControl`, `PipeDisconnect`, `FutexWake`, `SetOption` |
-| io_uring | 4 | `Bind`, `Listen`, `RecvZeroCopy`, `Pipe` |
-| epoll | 2 | `Splice`, `Tee` |
-| event ports | 6 | `WatchVnode`, `AcceptMultishot`, `SendMsg`, `RecvMsg`, `RecvMultishot`, `ReadMultishot` |
-| event (Redox) | 9 | `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `SendMsg`, `RecvMsg`, `RecvMultishot`, `ReadMultishot` |
-| IOCP | 1 | `FsSync` |
-| pool (Linux) | 4 | `Splice`, `Tee`, `FutexWait`, `FutexWake` |
-| pool (Apple) | 5 | `FileAdvise`, `SyncFileRange`, `I2cControl`, `FutexWait`, `FutexWake` |
-| pool (BSD) | 8 | `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `I2cControl`, `FutexWait`, `FutexWake` |
-| pool (illumos/Solaris) | 17 | `Fallocate`, `Statx`, `FileAdvise`, `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `I2cControl`, `CopyFileRange`, `MemAdvise`, `VmCommit`, `VmDecommit`, `MemMap`, `MemUnmap`, `FutexWait`, `FutexWake` |
-| pool (Windows) | 13 | `SymlinkAt`, `LinkAt`, `FileAdvise`, `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `I2cControl`, `Socket`, `Shutdown`, `FutexWait`, `FutexWake` |
-| pool (Redox) | 24 | `Readv`, `Writev`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Fallocate`, `Statx`, `FileAdvise`, `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `I2cControl`, `CopyFileRange`, `MemAdvise`, `VmCommit`, `VmDecommit`, `MemMap`, `MemUnmap`, `Spawn`, `FutexWait`, `FutexWake` |
-
-`RecvZeroCopy` on io_uring is [#55](https://github.com/h3xc4t/charon/pull/55).
+- [ ] `RecvZeroCopy` on io_uring. It needs a network card with header split and flow
+  steering ([#161](https://github.com/h3xc4t/charon/issues/161)).
+- [ ] `PollReady` on IOCP, through `IOCTL_AFD_POLL` on a socket.
 
 ## Options and engine contracts
 
@@ -36,7 +21,8 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 - [ ] io_uring setup flags listed there, each probed by attempt.
 - [ ] `RecvHandles` on event ports, behind the planned opt-in in the
   [quirks catalogue](../quirks.md).
-- [ ] The planned opt-in for operations that wait on another party on the pool.
+- [ ] Terminal output drain and modem-line waits on the pool, behind
+  `Quirks::POOL_MAY_WAIT`.
 - [ ] Connect fields, options set after creation and graph ports that produce
   descriptors ([engine contracts](engine-contracts.md)).
 - [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
@@ -63,7 +49,7 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
 ## Devices and Redox
 
-- [ ] Windows communication ports (`SetCommState`, `WaitCommEvent`).
+- [ ] Line events on Windows communication ports (`WaitCommEvent`).
 - [ ] USB bulk transfers.
 - [ ] Redox UDP endpoints and shared memory between processes, and
   [scheme rings](redox-rings.md) once an image serves them.
