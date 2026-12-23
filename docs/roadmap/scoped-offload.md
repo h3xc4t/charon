@@ -37,9 +37,9 @@ on and its result is discarded, so it owns what it uses or borrows it from outsi
 
 `offload` has its own kind, `SyscallOpKind::Offload`, in the flat operation table. It takes
 an engine slot and a cookie, and submission, cancellation, completion and teardown work as
-for any other operation. The blocking pool is its only backend. Its
-[coverage](../coverage.md) cell there is refused without the opt-in (`R T1`), and every
-other backend is absent. `Engine::supports` answers from the same table.
+for any other operation. It runs on two backends: the blocking pool, and `CpuBound` for rayon's
+threads. Its [coverage](../coverage.md) cells there are refused without the opt-in
+(`R T1`), and every other backend is absent. `Engine::supports` answers from the same table.
 
 `scoped_offload` has no kind. Its closures use the same workers, but the scope collects
 their results, so none reaches the completion queue.
@@ -47,19 +47,23 @@ their results, so none reaches the completion queue.
 ## Where a closure runs
 
 The user chooses twice. Configuration enables places, and each call names the ones it
-accepts.
+accepts. charon cannot tell whether a closure waits or computes, so only the caller can
+choose well. Threads that already exist come before new ones, to avoid oversubscription.
 
 | Place | Enabled by | Scope of the setting |
 |---|---|---|
 | Local: the engine's own workers | A quirk in `Config` | One engine |
 | Shared: the process's workers | `ProcessControlBlock` | Every engine on the block |
+| Rayon: its global pool, with the `rayon` feature | `ProcessControlBlock` | Every engine on the block |
 | Elastic: threads started on demand | `ProcessControlBlock`, with a limit and an idle time | Every engine on the block |
 
 Each setting is its own T1 opt-in and all are off by default. One engine's closures can
-delay every engine that shares the workers, so an engine cannot enable shared or elastic
-places by itself.
+delay every engine that shares the workers, so an engine enables only its own by itself.
 
-A call passes a set of places, or asks for all enabled ones. Naming a place that is not
+Rayon suits closures that compute. One that waits holds a thread that the program's other
+rayon work needs, and rayon does not replace it. A call must therefore name Rayon.
+
+A call passes a set of places, or takes the default: every enabled place but Rayon. Naming a place that is not
 enabled is `Unsupported`: the call never moves to a place the caller left out. Among the
 accepted places the order is fixed. charon's own bounded work keeps the opposite order,
 shared workers first.
@@ -67,8 +71,10 @@ shared workers first.
 1. An idle local worker.
 2. An idle shared worker. Closures may use all but one, so charon's own work always has a
    worker. With one shared worker, closures never use it.
-3. A new elastic thread, below the limit.
-4. The local queue, if the call accepts local workers.
+3. Rayon, if the call names it. rayon does not report idle threads, so charon counts its own
+   closures there and leaves one thread free. A pool of one thread takes none.
+4. A new elastic thread, below the limit.
+5. The local queue, if the call accepts local workers.
 
 If none applies, the call is `Busy`. Every refusal returns the closure. The local queue has
 room for a job per slot and never fills, so step 2 needs a count of idle workers.
@@ -88,6 +94,9 @@ joins the rest. The proposed default idle time is 10 seconds, and the rustdoc st
   the closure queued and running.
 - [ ] Model the idle count, and an elastic worker that times out while a job arrives, with
   loom.
+- [ ] Submit to Rayon through its scoped fork and join only, so that both forms join there.
+  Compare the count of charon's closures with the load that `CpuBound` operations add.
+- [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
 - [ ] Decide whether closures may take every local worker. They would then delay name
   lookups, raw controls and `POOL_MAY_WAIT` work.
 - [ ] Test every set of places with each opt-in on and off, cancellation, panic, exhaustion, failed
