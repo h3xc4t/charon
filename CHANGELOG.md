@@ -21,6 +21,7 @@ pushed (docs/releasing.md).
   `WatchVnode` behind `Quirks::WATCH_MISSES_TRUNCATION`.
 - Windows: the pool runs `SymlinkAt` for relative targets.
 - Redox: the event-scheme primary runs `Accept` and `AcceptMultishot`.
+- `Backend::PosixPoll` is a primary on Linux, Apple systems, the BSDs and illumos.
 - `FutexWake`, and `FutexWait` on the pool behind `Quirks::POOL_MAY_WAIT`, on
   every system.
 - Windows: `Inline` runs `LockFile` that fails at once and `SerialControl` on

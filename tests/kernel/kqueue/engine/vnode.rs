@@ -63,7 +63,7 @@ const NO_VNODE: ErrorKind =
 #[test]
 fn each_change_reports_its_event() {
     use std::io::Write as _;
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode");
         let file = file_in(&scratch);
         let (a, b, c) = (scratch.path.join("a"), scratch.path.join("b"), scratch.path.join("c"));
@@ -106,7 +106,7 @@ fn each_change_reports_its_event() {
 /// A directory reports an entry added or removed as a write.
 #[test]
 fn a_directory_reports_entries_as_writes() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-dir");
         let _ticket =
             engine.submit(watch(scratch.dir.as_fd().into(), VnodeEvents::WRITE)).expect("watch");
@@ -120,7 +120,7 @@ fn a_directory_reports_entries_as_writes() {
 /// with one.
 #[test]
 fn changes_coalesce_into_the_requested_events() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-mask");
         let file = file_in(&scratch);
         let _ticket = engine.submit(watch(file.as_fd().into(), VnodeEvents::WRITE)).expect("watch");
@@ -145,7 +145,7 @@ fn changes_coalesce_into_the_requested_events() {
 /// after either ends works as the first did.
 #[test]
 fn watches_on_one_descriptor_are_independent() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-two");
         let file = file_in(&scratch);
         let registered =
@@ -182,7 +182,7 @@ fn watches_on_one_descriptor_are_independent() {
 /// cancellation completes only the watch that reused its slot.
 #[test]
 fn a_canceled_watch_never_completes_its_slot_again() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-cancel");
         let file = file_in(&scratch);
         let ticket = engine.submit(watch(file.as_fd().into(), VnodeEvents::ATTRIB)).expect("watch");
@@ -206,7 +206,7 @@ fn a_canceled_watch_never_completes_its_slot_again() {
 /// submission leaves the watch armed.
 #[test]
 fn the_watch_outlives_the_callers_descriptor() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-close");
         let file = file_in(&scratch);
         let _ticket =
@@ -234,7 +234,7 @@ fn teardown_ends_a_pending_watch() {
 /// no vnode, and an engine without kqueue.
 #[test]
 fn refusals_return_the_watch_intact() {
-    each(&POLLERS, |engine| {
+    each(&[KQUEUE], |engine| {
         let scratch = Scratch::new("vnode-refused");
         let file = file_in(&scratch);
         let rejected =

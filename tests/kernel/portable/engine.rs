@@ -19,14 +19,17 @@ pub(super) const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffe
 pub(super) static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
 pub(super) const POOL: BackendMask = BackendMask::BLOCKING_POOL;
+/// The primary every Unix but Redox has beside its own.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(super) const POLL: BackendMask = BackendMask::POSIX_POLL.union(POOL);
 #[cfg(target_os = "linux")]
 pub(super) const URING: BackendMask = BackendMask::LINUX_IO_URING.union(POOL);
 #[cfg(target_os = "linux")]
 pub(super) const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(POOL);
 #[cfg(target_os = "linux")]
-pub(super) const ALL: [BackendMask; 3] = [URING, EPOLL, POOL];
+pub(super) const ALL: [BackendMask; 4] = [URING, EPOLL, POLL, POOL];
 #[cfg(target_os = "linux")]
-pub(super) const POLLERS: [BackendMask; 2] = [URING, EPOLL];
+pub(super) const POLLERS: [BackendMask; 3] = [URING, EPOLL, POLL];
 
 #[cfg(kqueue)]
 pub(super) const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
@@ -35,19 +38,20 @@ pub(super) const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
     BackendMask::BSD_KQUEUE.union(POOL)
 };
 #[cfg(kqueue)]
-pub(super) const POLLERS: [BackendMask; 1] = [KQUEUE];
+pub(super) const POLLERS: [BackendMask; 2] = [KQUEUE, POLL];
 #[cfg(all(kqueue, not(target_os = "freebsd")))]
-pub(super) const ALL: [BackendMask; 2] = [KQUEUE, POOL];
+pub(super) const ALL: [BackendMask; 3] = [KQUEUE, POLL, POOL];
 /// FreeBSD also runs every shared test with kernel AIO taking registered files.
 #[cfg(target_os = "freebsd")]
-pub(super) const ALL: [BackendMask; 3] = [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POOL];
+pub(super) const ALL: [BackendMask; 4] =
+    [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POLL, POOL];
 
 #[cfg(event_ports)]
 pub(super) const EVENT_PORTS: BackendMask = BackendMask::SOLARIS_EVENT_PORTS.union(POOL);
 #[cfg(event_ports)]
-pub(super) const POLLERS: [BackendMask; 1] = [EVENT_PORTS];
+pub(super) const POLLERS: [BackendMask; 2] = [EVENT_PORTS, POLL];
 #[cfg(event_ports)]
-pub(super) const ALL: [BackendMask; 2] = [EVENT_PORTS, POOL];
+pub(super) const ALL: [BackendMask; 3] = [EVENT_PORTS, POLL, POOL];
 
 #[cfg(target_os = "redox")]
 pub(super) const REDOX_EVENT: BackendMask = BackendMask::REDOX_EVENT.union(POOL);
@@ -87,8 +91,7 @@ pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>
 
 #[test]
 fn compatibility_candidates_cannot_activate_by_configuration() {
-    let mut candidates = BackendMask::POSIX_POLL
-        | BackendMask::POSIX_SELECT
+    let mut candidates = BackendMask::POSIX_SELECT
         | BackendMask::POSIX_SIGIO
         | BackendMask::DARWIN_DISPATCH_IO
         | BackendMask::WIN_APC

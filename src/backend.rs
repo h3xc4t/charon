@@ -197,8 +197,13 @@ impl BackendMask {
         } else {
             Self::empty()
         };
+        let poll = if cfg!(any(target_os = "linux", kqueue, event_ports)) {
+            Self::POSIX_POLL
+        } else {
+            Self::empty()
+        };
         let cpu = if cfg!(feature = "rayon") { Self::CPU_BOUND } else { Self::empty() };
-        primary.union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
+        primary.union(poll).union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
     };
 
     /// Backends outside the kernel wait groups: `Inline`, `CpuBound` and the
@@ -378,6 +383,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
             .union(B::SOLARIS_EVENT_PORTS) // timer queue bounding port_getn
+            .union(B::POSIX_POLL) // timer queue bounding poll
             .union(B::REDOX_EVENT) // event-scheme wait timeout
             .union(B::BLOCKING_POOL),
         K::LinkTimeout => B::LINUX_IO_URING,

@@ -53,19 +53,28 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
     if cfg!(target_os = "linux") {
         assert_eq!(
             primaries,
-            BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL | BackendMask::LINUX_LIBAIO
+            BackendMask::LINUX_IO_URING
+                | BackendMask::LINUX_EPOLL
+                | BackendMask::LINUX_LIBAIO
+                | BackendMask::POSIX_POLL
         );
     } else if cfg!(target_os = "freebsd") {
-        assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
+        assert_eq!(
+            primaries,
+            BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO | BackendMask::POSIX_POLL
+        );
     } else if cfg!(target_os = "macos") {
-        assert_eq!(primaries, BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO);
+        assert_eq!(
+            primaries,
+            BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO | BackendMask::POSIX_POLL
+        );
     } else if cfg!(windows) {
         assert_eq!(
             primaries,
             BackendMask::WIN_IOCP | BackendMask::WIN_IORING | BackendMask::WIN_RIO
         );
     } else {
-        assert!(primaries.bits().count_ones() <= 1);
+        assert!((primaries - BackendMask::POSIX_POLL).bits().count_ones() <= 1);
     }
 }
 

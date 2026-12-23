@@ -72,6 +72,10 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+mod pending;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(crate) mod poll;
 #[cfg(posix_aio)]
 pub(crate) mod posix_aio;
 #[cfg(target_os = "redox")]
@@ -1885,6 +1889,8 @@ pub(crate) enum Primary<'env> {
     Kqueue(kqueue::Driver<'env>),
     #[cfg(event_ports)]
     EventPorts(event_ports::Driver<'env>),
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
+    Poll(poll::Driver<'env>),
     #[cfg(target_os = "redox")]
     Redox(redox_event::Driver<'env>),
     #[cfg(windows)]
@@ -1916,6 +1922,9 @@ impl Primary<'_> {
             Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(event_ports)]
             Self::EventPorts(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            // `poll` has no descriptor that stands for all it waits on.
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => return Err(Error::new(ErrorKind::Unsupported)),
             #[cfg(target_os = "redox")]
             Self::Redox(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(windows)]
@@ -1957,6 +1966,24 @@ impl Primary<'_> {
     }
 }
 
+/// Takes what made the platform's notifier readable, so that it polls idle
+/// until the next trigger.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+fn drain_notifier(notifier: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // The non-blocking eventfd: one read takes every trigger.
+        match rustix::io::read(notifier, &mut [0_u8; 8]) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(()),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+    #[cfg(kqueue)]
+    return kqueue::drain(notifier);
+    #[cfg(event_ports)]
+    return event_ports::drain(notifier);
+}
+
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.
 macro_rules! with_primary {
     ($primary:expr, $driver:ident => $body:expr, None => $none:expr) => {
@@ -1970,6 +1997,8 @@ macro_rules! with_primary {
             Primary::Kqueue($driver) => $body,
             #[cfg(event_ports)]
             Primary::EventPorts($driver) => $body,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Primary::Poll($driver) => $body,
             #[cfg(target_os = "redox")]
             Primary::Redox($driver) => $body,
             #[cfg(windows)]
@@ -2057,18 +2086,26 @@ impl<'env> Primary<'env> {
             }
             // A kernel AIO secondary alone also creates the kqueue.
             #[cfg(kqueue)]
-            Notifier::Kqueue(_)
+            Notifier::Kqueue(kq)
                 if !config.backends.intersects(
                     crate::backend::BackendMask::DARWIN_KQUEUE
                         | crate::backend::BackendMask::BSD_KQUEUE,
                 ) =>
             {
-                Self::None
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, kq.as_fd(), pcb)?
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
+            }
+            #[cfg(event_ports)]
+            Notifier::EventPort(port)
+                if !config.backends.contains(crate::backend::BackendMask::SOLARIS_EVENT_PORTS) =>
+            {
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, port.as_fd(), pcb)?
             }
             #[cfg(event_ports)]
             Notifier::EventPort(port) => {
@@ -2141,7 +2178,26 @@ impl<'env> Primary<'env> {
         {
             return Self::Epoll(driver);
         }
+        if config.backends.contains(BackendMask::POSIX_POLL)
+            && let Ok(driver) = poll::Driver::new(eventfd, capacity, modes)
+        {
+            return Self::Poll(driver);
+        }
         Self::None
+    }
+
+    /// Opens `poll` where the system's own primary is not allowed.
+    #[cfg(any(kqueue, event_ports))]
+    fn open_poll(
+        config: &crate::engine::Config,
+        capacity: usize,
+        notifier: std::os::fd::BorrowedFd<'env>,
+        pcb: &'env ProcessControlBlock,
+    ) -> Result<Self, Error> {
+        if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
+            return Ok(Self::None);
+        }
+        poll::Driver::new(notifier, capacity, pcb.modes()).map(Self::Poll)
     }
 
     /// Registers epoll's readiness fd with io_uring before the first ring
@@ -2236,7 +2292,7 @@ impl<'env> Primary<'env> {
     pub(crate) const fn pbuf_ring(&self) -> Option<&pbuf::KernelPbufRing> {
         match self {
             Self::Uring(driver) => driver.pbuf_ring(),
-            Self::Epoll(_) | Self::None => None,
+            Self::Epoll(_) | Self::Poll(_) | Self::None => None,
             Self::_Phantom(_, p) => match *p {},
         }
     }
@@ -2389,6 +2445,8 @@ impl<'env> Primary<'env> {
             Self::Kqueue(_) => socket_kind,
             #[cfg(event_ports)]
             Self::EventPorts(_) => socket_kind,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => socket_kind,
             _ => {
                 let _ = socket_kind;
                 false
@@ -2498,7 +2556,7 @@ impl<'env> Primary<'env> {
     pub(crate) fn pins(&self, buf: RawBuf) -> bool {
         match self {
             Self::Uring(driver) => driver.pins(buf),
-            Self::None | Self::Epoll(_) | Self::_Phantom(..) => false,
+            Self::None | Self::Epoll(_) | Self::Poll(_) | Self::_Phantom(..) => false,
         }
     }
 

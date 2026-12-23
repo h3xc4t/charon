@@ -318,7 +318,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
         // accepts and connects on non-blocking sockets.
-        (Backend::SolarisEventPorts, Os::Solaris) => KindSet::of(&[
+        (Backend::SolarisEventPorts, Os::Solaris)
+        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => KindSet::of(&[
             K::Read,
             K::Write,
             K::Readv,
@@ -601,6 +602,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::BSD_KQUEUE)
     .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::SOLARIS_EVENT_PORTS)
+    .union(BackendMask::POSIX_POLL)
     .union(BackendMask::REDOX_EVENT)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);

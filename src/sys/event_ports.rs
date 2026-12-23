@@ -27,16 +27,12 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 
 use rustix::event::Timespec;
 use rustix::event::port::{self, PollFlags};
-use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
 mod files;
 
-use super::unix::Readiness;
-use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Transfer,
-    Wait,
-};
+use super::pending::{Pending, Refusal};
+use super::{Direction, Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
@@ -75,51 +71,21 @@ pub(crate) fn notify(port: &OwnedFd) {
     port::send(port, 0, user_data(CompletionCookie::internal(WAKE))).ok();
 }
 
-/// An operation waiting for its descriptor to become ready.
-#[derive(Debug)]
-struct Pending<'env> {
-    descriptor: HeldDescriptor,
-    attempt: Attempt,
-    /// An accept's or connect's share in the socket's non-blocking mode,
-    /// released when the operation ends, however it ends.
-    hold: Option<super::unix::Hold<'env>>,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if let Some(hold) = self.hold.take() {
-            // Should restoring fail, the socket stays non-blocking and
-            // counted, as a registration's failed restore leaves it.
-            hold.release(self.descriptor.borrow()).ok();
-        }
+/// Takes the queued wakeups of a port that `poll(2)` waits on.
+pub(super) fn drain(port: BorrowedFd<'_>) -> Result<(), Error> {
+    let mut buffer = [const { core::mem::MaybeUninit::<port::Event>::uninit() }; EVENTS];
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    match port::getn(port, &mut buffer, 1, Some(&now)) {
+        Ok(_) | Err(Errno::TIME | Errno::INTR) => Ok(()),
+        Err(errno) => Err(errno.into()),
     }
 }
 
-impl Pending<'_> {
-    const fn events(&self) -> PollFlags {
-        match self.attempt.direction() {
-            Direction::Read => PollFlags::IN,
-            Direction::Write => PollFlags::OUT,
-        }
-    }
-
-    fn attempt(&self) -> Result<super::Ready, Errno> {
-        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), None)
-    }
-}
-
-/// Whether `attempt` on `fd` returns without waiting once it is started:
-/// the socket calls pass `MSG_DONTWAIT`, accepts and connects are checked
-/// by `ready_check`, and anything else needs the descriptor non-blocking.
-fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
-    match *attempt {
-        Attempt::Transfer(Transfer::Recv | Transfer::Send, _)
-        | Attempt::SendMsg(_)
-        | Attempt::RecvMsg(_)
-        | Attempt::Accept
-        | Attempt::Connect => Ok(true),
-        Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
-        | Attempt::Vectored { .. } => super::unix::is_nonblocking(fd),
+/// The poll events that end the wait of `pending`.
+const fn poll_events(pending: &Pending<'_>) -> PollFlags {
+    match pending.direction() {
+        Direction::Read => PollFlags::IN,
+        Direction::Write => PollFlags::OUT,
     }
 }
 
@@ -182,7 +148,7 @@ impl<'env> Driver<'env> {
             port::associate_fd(
                 self.port,
                 pending.descriptor.borrow(),
-                pending.events(),
+                poll_events(pending),
                 user_data(cookie),
             )
         }
@@ -306,39 +272,15 @@ impl DriverTrait for Driver<'_> {
                 Err(error) => Start::Rejected(error),
             };
         }
-        let Some((target, attempt)) = request.readiness() else {
-            return Start::Declined;
-        };
-        // Storage always polls ready; it belongs to the blocking pool.
-        let stat = match fstat(target.descriptor) {
-            Ok(stat) => stat,
-            Err(error) => return Start::Rejected(error.into()),
-        };
-        let file_type = FileType::from_raw_mode(stat.st_mode);
-        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice | FileType::Directory)
-        {
-            return Start::Declined;
-        }
-        match bounded(target.descriptor, &attempt) {
-            Ok(true) => {}
-            Ok(false) => return Start::Declined,
-            Err(error) => return Start::Rejected(error),
-        }
-        let descriptor = match target.duplicate() {
-            Ok(descriptor) => descriptor,
-            Err(error) => return Start::Rejected(error),
-        };
-        // On the duplicate the pending operation keeps, which its hold
-        // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, Some(self.modes)) {
-            Ok(Readiness::Ready(hold)) => hold,
-            Ok(Readiness::Forbidden) => {
-                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
+        let pending = match Pending::admit(request, self.modes) {
+            Ok(pending) => pending,
+            Err(Refusal::Declined) => return Start::Declined,
+            Err(Refusal::Rejected(error)) => return Start::Rejected(error),
+            Err(Refusal::Failed(errno)) => {
+                self.ready.push_back(Event::new(cookie, Err(errno.into())));
                 return Start::Accepted;
             }
-            Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt, hold };
         if let Err(errno) = self.associate(&pending, cookie) {
             return Start::Rejected(errno.into());
         }

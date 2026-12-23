@@ -114,23 +114,40 @@ admission. Shipped AIO routes and their target limits appear below the matrix.
 | `PosixSigio` | Linux signal delivery requires process coordination and overflow recovery. Setting `O_ASYNC` and signal ownership affects aliases of the open file description. BSD and Darwin already have kqueue readiness. |
 | `DarwinDispatchIo` | Callbacks can wake the primary kqueue. The [Darwin file I/O catalogue](darwin-file-io.md) records the route's buffer and teardown requirements and the shipped kernel AIO path. |
 | `WinApc` and `WinEventWait` | APCs require alertable waits. A direct multiple-object wait is limited to 64 handles. An IOCP integration needs a tested alertable dequeue or a thread-pool event notification, respectively. |
-| `PosixPoll` and `PosixSelect` | Both scan readiness sets. A select route must reject descriptors at or above `FD_SETSIZE` before registration. |
+| `PosixSelect` | A set holds only descriptors below `FD_SETSIZE`, so any other would have to be refused. `PosixPoll` serves the same operations without that limit. |
 
 These candidates stay disabled even when explicitly requested alongside the
 pool. `compatibility_candidates_cannot_activate_by_configuration` checks the
 active mask. Linux uses epoll or io_uring, Darwin and the BSDs use kqueue,
 Windows uses IOCP, illumos uses event ports and Redox uses its event scheme.
-No current primary needs a second readiness scan. On Darwin arm64 a socket
-pair duplicated to fd 1024 reported idle, readable and idle again via poll.
-Python's fixed-set select wrapper refused that fd before the syscall.
+On Darwin arm64 Python's fixed-set select wrapper refused fd 1024 before the
+syscall.
 An added driver must demonstrate bounded admission, cancellation, overflow
 recovery and teardown before it can enter the active mask.
 
 A compatibility secondary registers its wakeup with the primary when the
 platform supports it. The engine drains the secondary's completion queue
 under the [secondary wakeup protocol](architecture.md#engine-and-routing).
-The [compatibility backend draft](https://github.com/h3xc4t/charon/pull/122)
-owns driver admission and native verification.
+
+### `poll(2)`
+
+`PosixPoll` is a primary on Linux, Apple systems, the BSDs and illumos. It is
+used where the system's own primary is not allowed by `Config::with_backends` or,
+on Linux, does not work in the process. It runs what the event ports column of the
+matrix shows as `N`. It differs from the other primaries in this:
+
+- The kernel keeps no registration, so each wait passes every waiting descriptor
+  and costs time in proportion to the engine's capacity.
+- `poll` does not say how many bytes are ready. A plain read or write therefore
+  needs a non-blocking descriptor, as on event ports, and a blocking one is
+  declined. Socket calls, accepts and connects take either.
+- A descriptor the system cannot poll (`POLLNVAL`) is declined.
+- Timers end at the next millisecond.
+- Signal, process, file and handle operations have no route on it.
+- An executor cannot wait on it: no one descriptor stands for all it waits on, so
+  `task::Driver::readiness` returns `Unsupported`. `turn` works.
+
+The shared engine tests run on it beside each system's own primary.
 
 ## Executor readiness
 
@@ -140,6 +157,7 @@ owns driver admission and native verification.
 | epoll | Epoll descriptor readable, or the next userspace timer deadline |
 | Apple or BSD kqueue | Kqueue descriptor readable, including native timers and the wake filter. The Apple signal recheck follows [Q2](quirks.md#q2-signal-waits-on-apple-systems). |
 | Windows IOCP | One completion-port dequeue, or the next userspace timer deadline |
+| `poll` | None: `readiness` is `Unsupported` |
 | Pool-only or inline-only | Engine wake channel for worker results and remote messages |
 
 Pool and Rayon results notify the active primary after publication. Inline
@@ -245,7 +263,6 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
 - `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 <!-- matrix:end -->

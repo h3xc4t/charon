@@ -30,7 +30,7 @@ fn signal_of(done: Done<Heap>) -> (Option<SignalInfo>, SignalBuf) {
 
 #[test]
 fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
@@ -66,7 +66,7 @@ fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
 /// block would be delivered, never read.
 #[test]
 fn a_signal_not_blocked_here_is_rejected() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         // No test blocks `SIGWINCH`.
         let rejected = engine.submit(wait_op(Signal::WindowChange)).expect_err("unblocked");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
@@ -116,7 +116,7 @@ fn a_wait_cannot_be_linked() {
 
 #[test]
 fn a_cancelled_wait_leaves_the_signal_pending() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
         let _canceling = engine.cancel(ticket);
@@ -137,7 +137,7 @@ fn a_cancelled_wait_leaves_the_signal_pending() {
 
 #[test]
 fn one_signal_ends_one_wait() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         let first = engine.submit(wait_op(Signal::User1)).expect("first");
         let second = engine.submit(wait_op(Signal::User1)).expect("second");
@@ -170,7 +170,7 @@ fn one_signal_ends_one_wait() {
 /// wait fails.
 #[test]
 fn a_wait_outlasts_unwanted_signals() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
         testing::block_realtime();
         let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
@@ -215,7 +215,7 @@ fn realtime_signals_queue_with_their_values() {
     // Not the noise signal (offset 5).
     let signal = RealtimeSignal::new(1).expect("offset");
     let values = [0x7_u64, 0x1_0000_0008, 0x9, 0x7fff_ffff_0000_000a];
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of_realtime(signal)).expect("block");
         for value in values {
             Thread::current().queue(signal, value);
@@ -246,7 +246,7 @@ fn realtime_signals_queue_with_their_values() {
 /// times while blocked is pending once, and ends one wait.
 #[test]
 fn standard_signals_do_not_queue() {
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         PCB.block_signals(SignalSet::of(Signal::User2)).expect("block");
         for _ in 0..3 {
             Thread::current().send(Signal::User2);
@@ -284,7 +284,7 @@ fn the_realtime_range_and_mask_are_checked() {
     }
     // Not blocked by any test.
     let unblocked = RealtimeSignal::new(2).expect("offset");
-    each(&POLLERS, |engine| {
+    each(&[URING, EPOLL], |engine| {
         let buf = SignalBuf::new(unblocked.into()).expect("signalfd");
         let rejected = engine.submit(SyscallOp::SignalWait { buf }).expect_err("unblocked");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
