@@ -63,14 +63,12 @@ different check:
 Formal verification can only reach the third kind: it reasons about
 charon's source, not about the kernel. Within it, what pays off is a
 property that has to hold for *every* input (every 64-bit cookie, every slot
-order, every granule index), where tests can only sample. Packet, CAN and
-Bluetooth `sockaddr_*` conversions and CAN frame decoding have bounded unit
-tests; Kani proves the RFCOMM channel and L2CAP PSM validators for every
-input.
-Remaining non-IP `sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
-length/alignment via `CMSG_SPACE`/`CMSG_LEN` and fd-count decoding into
-`HandleBuf`) remain planned; per-family kernel behaviour stays with real-kernel
-tests.
+order, every granule index), where tests can only sample. Kani proves the
+RFCOMM channel and L2CAP PSM validators for every input, and on Linux the
+vsock, Netlink, packet, CAN and TIPC `sockaddr_*` conversions and the
+`SCM_RIGHTS` records. The Bluetooth, Hyper-V, IEEE 802.15.4, NetBSD CAN and
+macOS control conversions and CAN frame decoding have bounded unit tests.
+Per-family kernel behaviour stays with real-kernel tests.
 
 What charon asks of a tool, in order:
 
@@ -262,6 +260,21 @@ index one past the end, a mapping one granule short, a reservation range allowed
 past the end, and a metadata read
 one element past the buffer (reported as a dereference outside the
 allocation).
+
+`a_sent_rights_record_reads_back` in `sys::unix::rights::linux` covers every
+list of up to `MAX_HANDLES` descriptors that `SendHandles` encodes: one
+`SCM_RIGHTS` record that reads back whole, in order, at the length reported.
+`rights_records_never_exceed_the_list` covers any control bytes a receive
+reports: the walk ends and its records carry no more descriptors than a
+`HandleList` takes. Negative controls: a length check one word too wide, and
+records that advance by their header alone.
+
+`sys::unix::name_proofs` covers the Linux socket names. Every vsock, Netlink,
+packet, CAN (raw, ISO-TP, J1939) and TIPC socket address that charon encodes
+decodes to itself, and `a_name_of_any_bytes_is_decoded_or_refused` covers up
+to 28 arbitrary bytes of every family except Unix. Negative controls: swapped
+fields, a protocol in host order, a lost extended-identifier flag and an
+unchecked CAN length.
 
 `control_record_progress_and_bounds` covers UDP ancillary records in
 `sys::unix::message`. An accepted record fits the reported control

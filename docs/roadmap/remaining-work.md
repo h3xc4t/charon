@@ -15,18 +15,16 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Options and engine contracts
 
-- [ ] Tier 2 and tier 3 `SetOption` values, and the option families that the
-  [option catalogue](../options.md) lists as planned.
+- [ ] The option families that the [option catalogue](../options.md) lists as
+  planned.
 - [ ] io_uring setup flags listed there, each probed by attempt.
-- [ ] `RecvHandles` on event ports, behind the planned opt-in in the
-  [quirks catalogue](../quirks.md).
-- [ ] Terminal output drain and modem-line waits on the pool, behind
-  `Quirks::POOL_MAY_WAIT`.
-- [ ] Connect fields, options set after creation and graph ports that produce
-  descriptors ([engine contracts](engine-contracts.md)).
+- [ ] `SerialDrain` on Windows with `FlushFileBuffers`. It needs a serial line.
+- [ ] Modem-line waits on the pool, behind `Quirks::POOL_MAY_WAIT`. They need a
+  serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).
+- [ ] Graph ports that produce descriptors
+  ([engine contracts](engine-contracts.md)).
 - [ ] `offload`, and more places for `scoped_offload`, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
-- [ ] The `HandleBuf` proofs that [verification](../verification.md) lists as planned.
 
 ## Sockets and packets
 
@@ -34,18 +32,14 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   ([typed socket families](typed-socket-families.md)).
 - [ ] Remaining QUIC message contracts
   ([QUIC datagram transports](quic-datagram-transports.md)).
-- [ ] Packet rings: fanout and hardware time stamps.
+- [ ] Packet rings: hardware time stamps.
 - [ ] `XdpSocket`: shared frame memory, frames in several buffers and time stamps.
 - [ ] `RdmaConnection`: one-sided access, after its memory permissions and remote
   completion are pinned, datagrams, and a QUIC carrier.
 - [ ] `SIO_TIMESTAMPING` on Windows.
-- [ ] IOCP receives on Windows `AF_UNIX` streams that cannot miss the peer's close
-  ([socket quirks](../quirks.md)), as the pool's no longer do.
 
 ## Processes
 
-- [ ] Start a child in a cgroup with `CLONE_INTO_CGROUP`.
-- [ ] Start a child in a Windows job object.
 - [ ] Run the `spawn` test target on Solaris.
 
 ## Devices and Redox

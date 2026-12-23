@@ -69,6 +69,10 @@ engine operations.
   returns `None`. The frames of a block stay valid until the next call to
   `next_packet`; dropping the block gives it back. The kernel copies each frame into the
   ring. When every block is full it drops frames, and `statistics` counts them.
+- **Fanout:** `join_fanout` puts receive rings of one interface and protocol in a
+  group, for instance one ring per thread. Each frame then goes to one ring, which
+  `PacketFanout` picks: by flow hash, in turn, by CPU or device queue, at random, or
+  the next one when a ring is full. A ring gets every frame until it joins.
 - **Transmit:** write each frame in place with `next_frame` and `commit`, then
   call `send` once for all of them. The interface reads the frames from the ring.
   Nothing tells when a frame is free again, so retry on a timer
@@ -454,7 +458,8 @@ BSD kqueue (FreeBSD, NetBSD, OpenBSD and DragonFly), and uses `MSG_CMSG_CLOEXEC`
 macOS kqueue (deployment target 11 or newer) refuses reception before
 reading unless `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) accepts marking
 each descriptor close-on-exec after `recvmsg`; a failed mark truncates
-the receipt.
+the receipt. Event ports, `/dev/poll` and `poll` take both operations too.
+illumos adopts atomically, and Solaris needs Q13.
 `HandleBuf::take` returns the receipt. A truncated message reports the
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no

@@ -337,13 +337,18 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::ReadMultishot,
                 K::SendMsg,
                 K::RecvMsg,
+                K::SendHandles,
                 K::Accept,
                 K::AcceptMultishot,
                 K::Connect,
                 K::Timeout,
                 K::PollReady,
             ]);
-            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FenceWait])) } else { set }
+            match os {
+                Os::Linux => set.union(KindSet::of(&[K::RecvHandles, K::FenceWait])),
+                Os::Bsd => set.union(KindSet::of(&[K::RecvHandles])),
+                Os::Apple | Os::Solaris | Os::Windows | Os::Redox | Os::Other => set,
+            }
         }
         (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
             K::PollReady,
@@ -645,6 +650,10 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && matches!(os, Os::Apple))
         // `sync_file` is a Linux object.
         || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
+        // Windows would drain a port with `FlushFileBuffers`: planned with a
+        // physical line. relibc is untested.
+        || (matches!(kind, SyscallOpKind::SerialDrain)
+            && !matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -690,7 +699,8 @@ const fn redox_absent(kind: SyscallOpKind, backend: Backend) -> bool {
 /// can resolve a name, but the resolver may wait without bound (Q5); the
 /// pool of the kqueue systems, illumos and Redox can allow access to a reservation, but not
 /// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
-/// can receive descriptors, but not atomically close-on-exec (Q13).
+/// and `poll`, and Solaris, can receive descriptors, but not atomically
+/// close-on-exec (Q13). illumos can.
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
     matches!(
         (kind, backend),
@@ -701,6 +711,13 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
             | (_, Backend::WinApc)
     ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
+        || (matches!(
+            (kind, backend),
+            (
+                SyscallOpKind::RecvHandles,
+                Backend::PosixPoll | Backend::SolarisEventPorts | Backend::SolarisDevPoll
+            )
+        ) && matches!(os, Os::Apple | Os::Solaris))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
@@ -789,7 +806,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         | (K::WatchVnode, B::SolarisEventPorts)
         | (K::Read | K::Write | K::ReadDirect | K::WriteDirect, B::WinApc)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
-        | (K::RecvHandles, B::DarwinKqueue)
+        | (K::RecvHandles, B::DarwinKqueue | B::SolarisEventPorts | B::SolarisDevPoll)
         | (K::SendHandles, B::WinIocp)
         | (
             K::Connect,
@@ -803,6 +820,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // A peer-supplied Windows handle value needs an ownership vouch,
         // on the port and on the waiting pool alike.
         (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
+        (K::RecvHandles, B::PosixPoll) if matches!(os, Os::Apple | Os::Solaris) => {
+            Some(built(OptInTier::T1))
+        }
         (K::RecvHandles, B::BlockingPool) if matches!(os, Os::Windows) => {
             Some(built(OptInTier::T2))
         }
@@ -844,6 +864,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
+        (K::SerialDrain, B::BlockingPool)
+            if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) =>
+        {
+            Some(built(OptInTier::T1))
+        }
         // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
         // positional user-space copy after Linux EXDEV (P10).
         (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)

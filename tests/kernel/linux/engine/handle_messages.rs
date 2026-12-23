@@ -63,7 +63,7 @@ fn receive_discards_kernel_process_descriptors() {
         return;
     }
 
-    each(&ROUTES, |engine| {
+    each(ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let on = 1_i32;
         let len = libc::socklen_t::try_from(size_of::<i32>()).expect("option length");
