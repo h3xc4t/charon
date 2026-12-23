@@ -58,6 +58,12 @@ fn wake_one(word: &FutexWord) {
 
 const WAITERS: u32 = 4;
 
+/// Every backend that wakes.
+#[cfg(target_os = "linux")]
+const WAKERS: [BackendMask; 3] = [BackendMask::INLINE, BackendMask::LINUX_IO_URING, POOL];
+#[cfg(not(target_os = "linux"))]
+const WAKERS: [BackendMask; 2] = [BackendMask::INLINE, POOL];
+
 /// Waits once on `word`, on an engine of its own.
 fn sleep(word: &FutexWord) {
     Engine::<Heap>::scope(&PCB, &waiting(), |engine| {
@@ -86,7 +92,7 @@ fn wake_all(engine: &mut Engine<'_, Heap>, word: &FutexWord) {
 
 #[test]
 fn each_waiter_is_counted_once() {
-    for backends in [BackendMask::INLINE, POOL] {
+    for backends in WAKERS {
         let word = FutexWord::new(1);
         let config = Config::default().with_capacity(1).with_workers(1).with_backends(backends);
         thread::scope(|scope| {
