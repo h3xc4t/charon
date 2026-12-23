@@ -260,3 +260,164 @@ fn one_part_is_the_limit_by_default() {
         assert!(queue(&mut a, 0, 60), "the frame stayed free");
     });
 }
+
+/// Run `test` between two links: `chxdp0` to `chxdp1` and `chxdp2` to `chxdp3`.
+fn two_links(test: impl FnOnce() + Send) {
+    isolated(|| {
+        ip("link add chxdp2 type veth peer name chxdp3");
+        for name in ["chxdp2", "chxdp3"] {
+            ip(&format!("link set {name} addrgenmode none"));
+            ip(&format!("link set {name} up"));
+        }
+        test();
+    });
+}
+
+/// Pass on every frame that waits, with its tag doubled.
+fn relay(from: &mut XdpSocket, to: &mut XdpSocket) {
+    while let Some(mut frame) = from.next_received().expect("receive") {
+        let doubled = tag(&frame).strict_mul(2);
+        frame.bytes_mut().get_mut(14..18).expect("tag").copy_from_slice(&doubled.to_be_bytes());
+        frame.forward(to).expect("forward");
+    }
+    to.send().expect("send");
+}
+
+/// Frames cross two links through one memory, both ways, while every ring wraps many
+/// times: the exchanged chunks come back.
+#[test]
+#[ignore = "requires root"]
+fn forwarded_frames_cross_in_order_both_ways() {
+    const COUNT: u32 = 10_000;
+    two_links(|| {
+        let mut left = XdpSocket::open("chxdp0", config(64)).expect("left");
+        let mut right = XdpSocket::open("chxdp3", config(64)).expect("right");
+        let [mut a, mut b] =
+            XdpSocket::open_shared([("chxdp1", 0), ("chxdp2", 0)], config(64)).expect("relay");
+        for round in 0..COUNT {
+            assert!(queue(&mut left, round, 1514));
+            left.send().expect("send");
+            assert!(ready(&a));
+            relay(&mut a, &mut b);
+            assert!(ready(&right));
+            let seen = tag(&right.next_received().expect("receive").expect("frame"));
+            assert_eq!(seen, round.strict_mul(2));
+
+            assert!(queue(&mut right, round, 60));
+            right.send().expect("send");
+            assert!(ready(&b));
+            relay(&mut b, &mut a);
+            assert!(ready(&left));
+            let seen = tag(&left.next_received().expect("receive").expect("frame"));
+            assert_eq!(seen, round.strict_mul(2));
+        }
+        let none = XdpStatistics { dropped: 0, ring_full: 0, no_frame: 0 };
+        assert_eq!([&a, &b].map(|socket| socket.statistics().expect("statistics")), [none; 2]);
+        // The memory outlives the socket that registered it.
+        drop(a);
+        assert!(queue(&mut right, 9, 60));
+        right.send().expect("send");
+        assert!(ready(&b));
+        assert_eq!(tag(&b.next_received().expect("receive").expect("frame")), 9);
+        assert!(queue(&mut b, 8, 60));
+        b.send().expect("send");
+        assert!(ready(&right));
+        assert_eq!(tag(&right.next_received().expect("receive").expect("frame")), 8);
+    });
+}
+
+/// A refused frame comes back whole, and both sockets keep their frames.
+#[test]
+#[ignore = "requires root"]
+fn a_refused_forward_returns_the_frame() {
+    two_links(|| {
+        let mut left = XdpSocket::open("chxdp0", config(8)).expect("left");
+        let mut other = XdpSocket::open("chxdp3", config(8)).expect("other memory");
+        let [mut a, mut b] =
+            XdpSocket::open_shared([("chxdp1", 0), ("chxdp2", 0)], config(2)).expect("relay");
+        let mut receive = |a: &mut XdpSocket, tag| {
+            assert!(queue(&mut left, tag, 60));
+            left.send().expect("send");
+            assert!(ready(a));
+        };
+        receive(&mut a, 1);
+        let frame = a.next_received().expect("receive").expect("frame");
+        let XdpNotForwarded { error, frame } = frame.forward(&mut other).expect_err("other memory");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!((tag(&frame), frame.bytes().len()), (1, 60));
+        frame.forward(&mut b).expect("shared memory");
+        receive(&mut a, 2);
+        a.next_received().expect("receive").expect("frame").forward(&mut b).expect("forward");
+        receive(&mut a, 3);
+        let frame = a.next_received().expect("receive").expect("frame");
+        let XdpNotForwarded { error, frame } = frame.forward(&mut b).expect_err("nothing sent");
+        assert_eq!((error.kind(), tag(&frame)), (ErrorKind::Busy, 3));
+        drop(frame);
+        b.send().expect("send");
+        for expected in [1, 2] {
+            assert!(ready(&other));
+            assert_eq!(tag(&other.next_received().expect("receive").expect("frame")), expected);
+        }
+        // Both receive frames of `a` are still there.
+        receive(&mut a, 4);
+        receive(&mut a, 5);
+        for expected in [4, 5] {
+            assert_eq!(tag(&a.next_received().expect("receive").expect("frame")), expected);
+        }
+    });
+}
+
+/// The parts of a frame stay together on the way. Needs Linux 6.6.
+#[test]
+#[ignore = "requires root"]
+fn forwarded_parts_stay_one_frame() {
+    two_links(|| {
+        for name in ["chxdp0", "chxdp1", "chxdp2", "chxdp3"] {
+            ip(&format!("link set {name} mtu 65535"));
+        }
+        let config = XdpConfig { parts: XdpParts::Many, ..config(64) };
+        let mut left = XdpSocket::open("chxdp0", config).expect("left");
+        let mut right = XdpSocket::open("chxdp3", config).expect("right");
+        let [mut a, mut b] =
+            XdpSocket::open_shared([("chxdp1", 0), ("chxdp2", 0)], config).expect("relay");
+        for sent in [3_u8, 1, 5] {
+            queue_parts(&mut left, sent, 3800);
+            left.send().expect("send");
+            assert!(ready(&a));
+            while let Some(part) = a.next_received().expect("receive") {
+                part.forward(&mut b).expect("forward");
+            }
+            b.send().expect("send");
+            let (frame, _) = receive_parts(&mut right);
+            assert_eq!(frame.len(), 3800_usize.strict_mul(usize::from(sent)), "{sent} parts");
+            for (index, part) in frame.chunks(3800).enumerate() {
+                let body = part.get(14..).expect("body");
+                assert!(body.iter().all(|&byte| usize::from(byte) == index), "part {index}");
+            }
+        }
+    });
+}
+
+/// If one socket cannot open, none stays. An interface can appear once.
+#[test]
+#[ignore = "requires root"]
+fn a_failed_shared_open_leaves_no_socket() {
+    /// The first error but `EBUSY`: Linux gives the queue of a closed socket back a
+    /// little later.
+    fn settled<T>(mut open: impl FnMut() -> Result<T, Error>) -> Result<T, i32> {
+        let start = Instant::now();
+        loop {
+            match open().map_err(|error| error.os_code()) {
+                Err(libc::EBUSY) if start.elapsed().as_secs() < 5 => {}
+                result => return result,
+            }
+        }
+    }
+    isolated(|| {
+        for (second, code) in [("chxdp9", libc::ENODEV), ("chxdp0", libc::EINVAL)] {
+            let shared = || XdpSocket::open_shared([("chxdp0", 0), (second, 0)], config(8));
+            assert_eq!(settled(shared).map(drop), Err(code), "{second}");
+            settled(|| XdpSocket::open("chxdp0", config(8))).expect("the queue is free");
+        }
+    });
+}

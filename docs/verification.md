@@ -327,8 +327,7 @@ its block and after its header, and the walk always moves on. The negative contr
 assumes that a block that holds a header also holds its frame.
 
 `received_bytes_stay_inside_one_frame` covers `net::xdp` on Linux for every receive
-descriptor and up to 32768 frames. The bytes lie inside one frame of the receive
-memory. The negative control assumes that lying inside the memory is enough.
+descriptor and any number of frames. The bytes lie inside one frame of the memory. The negative control assumes that lying inside the memory is enough.
 
 The loom models in `shared_queue::model` cover `quic::SharedQueue` with one-word
 packets and one or two slots, over every interleaving of up to three preemptions. Each

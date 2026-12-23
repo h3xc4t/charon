@@ -2,6 +2,7 @@
 //! with the kernel.
 #![allow(unsafe_code, reason = "AF_XDP and BPF calls and memory shared with the kernel")]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
@@ -40,6 +41,12 @@ struct Mapping {
     base: NonNull<u8>,
     len: usize,
 }
+
+// SAFETY: a mapping is an address and a length, and any thread may unmap it. Whoever
+// uses the memory behind it says why no other thread does.
+unsafe impl Send for Mapping {}
+// SAFETY: as above. Through a shared reference it only computes addresses.
+unsafe impl Sync for Mapping {}
 
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -199,7 +206,8 @@ pub struct XdpStatistics {
     pub no_frame: u64,
 }
 
-/// An `AF_XDP` socket with memory of its own.
+/// An `AF_XDP` socket. Its frame memory is its own, or shared with the sockets that
+/// [`open_shared`](Self::open_shared) opened with it.
 ///
 /// While it exists, every frame that arrives on its queue comes here and does not
 /// reach the host's network stack. Frames of other queues are not affected. Dropping
@@ -214,17 +222,20 @@ pub struct XdpSocket {
     receive: Ring<libc::xdp_desc>,
     transmit: Ring<libc::xdp_desc>,
     completion: Ring<u64>,
-    /// Transmit frames that are free, by address.
+    /// Transmit frames that are free, by the address of their chunk.
     free: Vec<u64>,
     /// Whether a frame can have several parts.
     parts: XdpParts,
     /// Committed parts of a frame whose last part is not.
     open: u32,
-    frames: u32,
-    memory: Mapping,
+    /// Chunks in the whole memory.
+    chunks: u32,
+    memory: Arc<Mapping>,
 }
 
-// SAFETY: every pointer goes to memory this value owns, which any thread may use.
+// SAFETY: every pointer goes to a ring this value owns or to the frame memory. Each
+// chunk of that belongs to one socket at a time, and only `XdpReceived::forward`, which
+// borrows both sockets exclusively, exchanges two.
 unsafe impl Send for XdpSocket {}
 
 /// Use only for readiness: the socket is readable while a received frame waits.
@@ -254,10 +265,61 @@ impl XdpSocket {
     /// the privileges. `EINVAL` can mean that the kernel does not know
     /// [`XdpParts::Many`].
     pub fn open(interface: &str, config: XdpConfig) -> Result<Self, Error> {
-        let XdpConfig { queue, frames, mode, parts } = config;
+        let [socket] = Self::open_shared([(interface, config.queue)], config)?;
+        Ok(socket)
+    }
+
+    /// Take over the queue of each named interface, with one memory for all of them, so
+    /// that [`XdpReceived::forward`] can pass a frame on without a copy. Each socket gets
+    /// the frames, mode and parts that `config` names. Its `queue` is not used.
+    ///
+    /// Each interface can appear once, or the second is refused with `EINVAL`. The sockets are independent otherwise: each can
+    /// go to a thread of its own, and the memory lasts until the last one is dropped.
+    /// More than one needs Linux 5.10.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open). If one socket fails, the others are closed.
+    pub fn open_shared<const N: usize>(
+        queues: [(&str, u32); N],
+        config: XdpConfig,
+    ) -> Result<[Self; N], Error> {
+        const { assert!(N > 0, "no socket to open") };
+        let XdpConfig { frames, mode, parts, .. } = config;
         if !frames.is_power_of_two() || frames.get() > 1 << 15 {
             return Err(invalid());
         }
+        let chunks = u32::try_from(N).ok().and_then(|sockets| sockets.checked_mul(2));
+        let chunks = chunks.and_then(|halves| halves.checked_mul(frames.get()));
+        let memory = Arc::new(map_frames(chunks.ok_or_else(invalid)?)?);
+        let mode = match mode {
+            XdpMode::Copy => libc::XDP_COPY,
+            XdpMode::ZeroCopy => libc::XDP_ZEROCOPY,
+        };
+        let several = match parts {
+            XdpParts::One => 0,
+            XdpParts::Many => libc::XDP_USE_SG,
+        };
+        let flags = mode | several | libc::XDP_USE_NEED_WAKEUP;
+        let mut sockets: Vec<Self> = crate::fallible::vec(N)?;
+        let mut chunk = 0;
+        for (interface, queue) in queues {
+            let bound = sockets.first().map_or(Umem::New(flags), |first| Umem::Of(&first.socket));
+            let socket = Self::open_one((interface, queue), bound, &memory, chunk, config)?;
+            sockets.push(socket);
+            chunk = chunk.strict_add(frames.get().strict_mul(2));
+        }
+        // One was pushed for each queue.
+        sockets.try_into().map_err(|_| invalid())
+    }
+
+    /// Open a socket whose frames start at chunk `first` of `memory`.
+    fn open_one(
+        (interface, queue): (&str, u32),
+        umem: Umem<'_>,
+        memory: &Arc<Mapping>,
+        first: u32,
+        XdpConfig { frames, parts, .. }: XdpConfig,
+    ) -> Result<Self, Error> {
         // SAFETY: takes no pointers.
         let socket = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         let socket = owned(socket.into())?;
@@ -265,7 +327,9 @@ impl XdpSocket {
         let flags = net::SocketFlags::CLOEXEC;
         let any = net::socket_with(net::AddressFamily::UNIX, net::SocketType::DGRAM, flags, None)?;
         let index = net::netdevice::name_to_index(&any, interface)?;
-        let memory = register(&socket, frames.get())?;
+        if let Umem::New(_) = umem {
+            register(&socket, memory)?;
+        }
         for ring in [
             libc::XDP_UMEM_FILL_RING,
             libc::XDP_UMEM_COMPLETION_RING,
@@ -281,24 +345,15 @@ impl XdpSocket {
             Ring::map(&socket, frames, libc::XDP_UMEM_PGOFF_COMPLETION_RING, offsets.cr)?;
         let receive = Ring::map(&socket, frames, page(libc::XDP_PGOFF_RX_RING)?, offsets.rx)?;
         let transmit = Ring::map(&socket, frames, page(libc::XDP_PGOFF_TX_RING)?, offsets.tx)?;
-        // The first half of the memory is for receiving.
+        // The first half of the socket's frames is for receiving.
         let mut free = crate::fallible::vec(usize_from(frames.get()))?;
-        for chunk in 0..frames.get() {
+        for chunk in first..first.strict_add(frames.get()) {
             fill.push(address(chunk));
             free.push(address(chunk.strict_add(frames.get())));
         }
-        let mode = match mode {
-            XdpMode::Copy => libc::XDP_COPY,
-            XdpMode::ZeroCopy => libc::XDP_ZEROCOPY,
-        };
-        let several = match parts {
-            XdpParts::One => 0,
-            XdpParts::Many => libc::XDP_USE_SG,
-        };
-        bind(&socket, mode | several | libc::XDP_USE_NEED_WAKEUP, index, queue)?;
+        bind(&socket, umem, index, queue)?;
         let map = bpf::socket_map(queue, &socket)?;
         let program = bpf::redirect(&map, index, parts)?;
-        let frames = frames.get();
         Ok(Self {
             _program: program,
             _map: map,
@@ -310,8 +365,9 @@ impl XdpSocket {
             free,
             parts,
             open: 0,
-            frames,
-            memory,
+            chunks: u32::try_from(memory.len.strict_div(usize_from(CHUNK)))
+                .map_err(|_| invalid())?,
+            memory: Arc::clone(memory),
         })
     }
 
@@ -331,15 +387,17 @@ impl XdpSocket {
             }
             return Ok(None);
         };
-        let range = place(descriptor.addr, descriptor.len, self.frames).ok_or_else(invalid)?;
-        // SAFETY: the range lies inside one received frame. The kernel does not write to
-        // it until the fill ring has it again, which waits for the borrow to end.
+        let range = place(descriptor.addr, descriptor.len, self.chunks).ok_or_else(invalid)?;
+        // SAFETY: the range lies inside one frame, which the kernel received into and so
+        // had from this socket's fill ring. Nothing else uses it until a ring has it
+        // again, which waits for the borrow to end.
         let bytes = unsafe {
             let first = self.memory.at::<u8>(range.start)?;
-            core::slice::from_raw_parts(first.as_ptr(), range.len())
+            core::slice::from_raw_parts_mut(first.as_ptr(), range.len())
         };
         let continues = descriptor.options & libc::XDP_PKT_CONTD != 0;
-        Ok(Some(XdpReceived { bytes, continues, address: descriptor.addr, fill: &mut self.fill }))
+        let (fill, memory) = (&mut self.fill, &self.memory);
+        Ok(Some(XdpReceived { bytes, continues, address: descriptor.addr, fill, memory }))
     }
 
     /// Ask the driver to look at the fill ring.
@@ -355,12 +413,39 @@ impl XdpSocket {
     /// [`Self::send`], then retry on a timer.
     #[must_use]
     pub fn next_frame(&mut self) -> Option<XdpTransmit<'_>> {
+        let address = self.take_free()?;
+        Some(XdpTransmit { address, socket: self, _bytes: PhantomData })
+    }
+
+    /// Take the chunk of a free transmit frame.
+    fn take_free(&mut self) -> Option<u64> {
         // Room for every transmit frame, so nothing allocates.
         while let Some(address) = self.completion.pop() {
-            self.free.push(address);
+            self.free.push(chunk_of(address));
         }
-        let address = self.free.pop()?;
-        Some(XdpTransmit { address, socket: self, _bytes: PhantomData })
+        self.free.pop()
+    }
+
+    /// How many parts wait for the last one once another is committed that `continues`.
+    fn open_after(&self, continues: bool) -> Result<u32, Error> {
+        if !continues {
+            return Ok(0);
+        }
+        if self.parts == XdpParts::One {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let open = self.open.strict_add(1);
+        if open >= Self::PARTS_LIMIT {
+            return Err(Error::new(ErrorKind::LimitReached));
+        }
+        Ok(open)
+    }
+
+    /// Hand the kernel a part, after which `open` parts wait for their last one.
+    fn transmit(&mut self, address: u64, len: u32, open: u32) {
+        let options = if open == 0 { 0 } else { libc::XDP_PKT_CONTD };
+        self.open = open;
+        self.transmit.push(libc::xdp_desc { addr: address, len, options });
     }
 
     /// Have the kernel send every committed frame, without waiting.
@@ -416,16 +501,33 @@ impl XdpSocket {
 /// A received frame, from its link-layer header on, or one part of it.
 #[derive(Debug)]
 pub struct XdpReceived<'socket> {
-    bytes: &'socket [u8],
+    bytes: &'socket mut [u8],
     continues: bool,
+    /// Where `bytes` starts. The fill ring gets its chunk.
     address: u64,
     fill: &'socket mut Ring<u64>,
+    memory: &'socket Arc<Mapping>,
 }
 
-impl XdpReceived<'_> {
+/// A frame that [`XdpReceived::forward`] did not take, and why.
+#[derive(Debug)]
+pub struct XdpNotForwarded<'socket> {
+    /// Why.
+    pub error: Error,
+    /// The frame, as it was.
+    pub frame: XdpReceived<'socket>,
+}
+
+impl<'socket> XdpReceived<'socket> {
     /// The frame, or this part of it.
     #[must_use]
     pub const fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    /// The same bytes, for a change before [`forward`](Self::forward).
+    #[must_use]
+    pub const fn bytes_mut(&mut self) -> &mut [u8] {
         self.bytes
     }
 
@@ -434,6 +536,41 @@ impl XdpReceived<'_> {
     #[must_use]
     pub const fn continues(&self) -> bool {
         self.continues
+    }
+
+    /// Queue the frame on another socket for [`XdpSocket::send`], without a copy. The two
+    /// sockets come from one [`XdpSocket::open_shared`]. A free transmit frame of `to`
+    /// takes its place here, so neither socket ever has fewer.
+    ///
+    /// A part that [`continues`](Self::continues) goes on there as well: forward the rest
+    /// of the frame next.
+    ///
+    /// # Errors
+    /// The frame comes back. `InvalidInput` if `to` has other memory, or for no bytes.
+    /// `Busy` if `to` has no free frame: call [`XdpSocket::send`], then retry on a timer.
+    /// `LimitReached` as for [`XdpTransmit::commit_part`].
+    pub fn forward(mut self, to: &mut XdpSocket) -> Result<(), XdpNotForwarded<'socket>> {
+        let (free, len, open) = match self.admit(to) {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(XdpNotForwarded { error, frame: self }),
+        };
+        to.transmit(self.address, len, open);
+        // Dropping `self` gives this chunk to the kernel to receive into.
+        self.address = free;
+        Ok(())
+    }
+
+    /// The chunk that `to` gives for this frame, the frame's length and the parts that
+    /// are open there after it.
+    fn admit(&self, to: &mut XdpSocket) -> Result<(u64, u32, u32), Error> {
+        if !Arc::ptr_eq(self.memory, &to.memory) || self.bytes.is_empty() {
+            return Err(invalid());
+        }
+        let len = u32::try_from(self.bytes.len()).map_err(|_| invalid())?;
+        let open = to.open_after(self.continues)?;
+        // Last: it changes `to`.
+        let free = to.take_free().ok_or(Error::new(ErrorKind::Busy))?;
+        Ok((free, len, open))
     }
 }
 
@@ -485,13 +622,7 @@ impl XdpTransmit<'_> {
     /// if only the last of [`XdpSocket::PARTS_LIMIT`] parts is left. The parts
     /// committed before stay queued.
     pub fn commit_part(self, len: usize) -> Result<(), Error> {
-        if self.socket.parts == XdpParts::One {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
-        let open = self.socket.open.strict_add(1);
-        if open >= XdpSocket::PARTS_LIMIT {
-            return Err(Error::new(ErrorKind::LimitReached));
-        }
+        let open = self.socket.open_after(true)?;
         self.push(len, open)
     }
 
@@ -499,9 +630,7 @@ impl XdpTransmit<'_> {
     fn push(self, len: usize, open: u32) -> Result<(), Error> {
         let len = u32::try_from(len).ok().filter(|len| (1..=CHUNK).contains(len));
         let len = len.ok_or_else(invalid)?;
-        let options = if open == 0 { 0 } else { libc::XDP_PKT_CONTD };
-        self.socket.open = open;
-        self.socket.transmit.push(libc::xdp_desc { addr: self.address, len, options });
+        self.socket.transmit(self.address, len, open);
         // The kernel has the frame now.
         let _sent = core::mem::ManuallyDrop::new(self);
         Ok(())
@@ -519,7 +648,13 @@ fn address(index: u32) -> u64 {
     u64::from(index).strict_mul(u64::from(CHUNK))
 }
 
-/// The bytes a receive descriptor names, if they lie inside one of the first `frames`
+/// The start of the chunk that holds `address`.
+fn chunk_of(address: u64) -> u64 {
+    // A power of two, so this clears the offset.
+    address & !u64::from(CHUNK.strict_sub(1))
+}
+
+/// The bytes a receive descriptor names, if they lie inside one of the memory's `frames`
 /// chunks.
 fn place(address: u64, len: u32, frames: u32) -> Option<Range<usize>> {
     let (start, frames) = (usize::try_from(address).ok()?, usize_from(frames));
@@ -539,26 +674,37 @@ fn owned(result: libc::c_long) -> Result<OwnedFd, Error> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Give the socket memory for `frames` frames in each direction.
-fn register(socket: &OwnedFd, frames: u32) -> Result<Mapping, Error> {
-    let len = address(frames.strict_mul(2));
-    let size = usize::try_from(len).map_err(|_| invalid())?;
+/// Memory for `chunks` frames.
+fn map_frames(chunks: u32) -> Result<Mapping, Error> {
+    let len = usize::try_from(address(chunks)).map_err(|_| invalid())?;
     let access = ProtFlags::READ | ProtFlags::WRITE;
     // Shared, so a fork does not leave this process with a copy.
     // SAFETY: a new mapping at an address the kernel picks.
-    let base = unsafe { mmap_anonymous(core::ptr::null_mut(), size, access, MapFlags::SHARED) }?;
-    let base = NonNull::new(base.cast::<u8>()).ok_or_else(invalid)?;
-    let memory = Mapping { base, len: size };
+    let base = unsafe { mmap_anonymous(core::ptr::null_mut(), len, access, MapFlags::SHARED) }?;
+    Ok(Mapping { base: NonNull::new(base.cast()).ok_or_else(invalid)?, len })
+}
+
+/// Make `memory` the socket's frame memory.
+fn register(socket: &OwnedFd, memory: &Mapping) -> Result<(), Error> {
+    let number = |value: usize| u64::try_from(value).map_err(|_| invalid());
     let request = libc::xdp_umem_reg {
-        addr: u64::try_from(base.as_ptr().expose_provenance()).map_err(|_| invalid())?,
-        len,
+        addr: number(memory.base.as_ptr().expose_provenance())?,
+        len: number(memory.len)?,
         chunk_size: CHUNK,
         headroom: 0,
         flags: 0,
         tx_metadata_len: 0,
     };
-    set(socket, libc::SOL_XDP, libc::XDP_UMEM_REG, &request)?;
-    Ok(memory)
+    set(socket, libc::SOL_XDP, libc::XDP_UMEM_REG, &request)
+}
+
+/// The frame memory a socket binds with.
+#[derive(Debug, Clone, Copy)]
+enum Umem<'first> {
+    /// What it registered, with these bind flags.
+    New(u16),
+    /// That of a bound socket, whose flags hold here too.
+    Of(&'first OwnedFd),
 }
 
 fn offsets(socket: &OwnedFd) -> Result<libc::xdp_mmap_offsets, Error> {
@@ -582,13 +728,19 @@ fn get<T: Copy>(socket: &OwnedFd, name: i32, mut value: T) -> Result<T, Error> {
     if len == wanted { Ok(value) } else { Err(Error::new(ErrorKind::Unsupported)) }
 }
 
-fn bind(socket: &OwnedFd, flags: u16, interface: u32, queue: u32) -> Result<(), Error> {
+fn bind(socket: &OwnedFd, umem: Umem<'_>, interface: u32, queue: u32) -> Result<(), Error> {
+    let (flags, shared) = match umem {
+        Umem::New(flags) => (flags, 0),
+        Umem::Of(first) => {
+            (libc::XDP_SHARED_UMEM, u32::try_from(first.as_raw_fd()).map_err(|_| invalid())?)
+        }
+    };
     let address = libc::sockaddr_xdp {
         sxdp_family: u16::try_from(libc::AF_XDP).map_err(|_| invalid())?,
         sxdp_flags: flags,
         sxdp_ifindex: interface,
         sxdp_queue_id: queue,
-        sxdp_shared_umem_fd: 0,
+        sxdp_shared_umem_fd: shared,
     };
     let len = libc::socklen_t::try_from(size_of_val(&address)).map_err(|_| invalid())?;
     // SAFETY: the kernel reads `len` bytes of the live address before it returns.
