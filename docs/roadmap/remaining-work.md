@@ -39,6 +39,8 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 - [ ] The planned opt-in for operations that wait on another party on the pool.
 - [ ] Connect fields, options set after creation and graph ports that produce
   descriptors ([engine contracts](engine-contracts.md)).
+- [ ] `scoped_offload`: a caller's blocking closures on the pool, behind T1 opt-ins
+  ([scoped offload](scoped-offload.md)).
 - [ ] The `HandleBuf` proofs that [verification](../verification.md) lists as planned.
 
 ## Sockets and packets
