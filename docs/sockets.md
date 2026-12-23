@@ -93,8 +93,14 @@ needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
 - **Transmit:** `next_frame`, write in place, `commit`, then `send` once for all.
   When no frame is free, call `send` and retry on a timer.
 - Each direction has its own frames, so neither can starve the other. A frame is at
-  most 4096 bytes to send and 3840 to receive. Longer frames are dropped, since
-  charon does not use multi-buffer frames.
+  most 4096 bytes to send and 3840 to receive with `XdpParts::One`, and longer frames
+  are dropped.
+- **Longer frames:** `XdpParts::Many` (Linux 6.6) splits a frame into parts, each with
+  memory of its own. Receive until `XdpReceived::continues` is false. To send, call
+  `commit_part` for every part but the last and `commit` for that one, up to
+  `XdpSocket::PARTS_LIMIT` parts. Linux sends nothing of a frame before its last part.
+  With `XdpMode::ZeroCopy` the interface can allow fewer parts, and Linux drops a frame
+  that has more.
 
 #### RDMA connections (Linux)
 
