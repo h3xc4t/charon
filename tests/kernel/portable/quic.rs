@@ -812,6 +812,8 @@ mod ethernet;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/inet.rs"]
 mod inet;
+#[path = "quic/messages.rs"]
+mod messages;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/netlink.rs"]
 mod netlink;

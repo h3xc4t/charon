@@ -85,6 +85,9 @@ Per-descriptor TCP kTLS capability is independent.
 [IP carriers](quic.md#ip-carriers) support UDP, framed TCP and complete
 raw IP envelope decoding on all QUIC targets. Native SCTP record I/O
 and raw IPv4 socket setup are Linux-only and probed at use.
+[Message queue carriers](quic.md#message-queues) make their own system calls,
+not engine operations: POSIX queues on Linux and FreeBSD, System V queues on
+Linux, FreeBSD and macOS, Mach ports on macOS and mailslots on Windows.
 
 ## Compatibility backends
 

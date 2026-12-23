@@ -310,6 +310,11 @@ of up to 8 bytes: an accepted datagram is one message that re-encodes to the
 same bytes, with nothing after its zero padding. The negative control assumes
 that no message has padding.
 
+`accepted_headers_are_canonical` covers `quic::MachPorts` on macOS. For every
+message ID and size, an accepted pair is the one a packet of the decoded length
+gets, and the packet lies inside the message. The negative control assumes that
+no message has padding.
+
 `accepted_fragments_are_canonical_and_in_range` and
 `padding_picks_the_next_controller_length` cover `quic::can` on Linux with
 `quic`. For every classical or FD payload of up to 8 bytes, an accepted
@@ -335,6 +340,14 @@ sctp_partial_and_wrong_stream_retire_path raw_ip_privilege_denied` as a user
 without `CAP_NET_RAW` on an SCTP-capable kernel. Run the same test binary
 with `--ignored carrier_over_raw_ip` in a private network namespace with
 loopback up and `CAP_NET_RAW`. The two raw tests require opposite privileges.
+
+The `quic::messages` tests need no setup except these ignored ones:
+
+- `a_low_system_limit_is_refused_at_creation` runs on Linux in an IPC namespace
+  of its own (`unshare -Uri`). Write 1024 to `/proc/sys/kernel/msgmax` and
+  `/proc/sys/fs/mqueue/msgsize_max` there and set `CHARON_LOW_MESSAGE_LIMITS`.
+- `queues_are_unsupported_without_the_module` runs on FreeBSD before `mqueuefs`
+  is loaded. The other POSIX queue tests need the module.
 
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.
