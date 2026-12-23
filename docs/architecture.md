@@ -495,7 +495,8 @@ route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
 flush has uncertain effect. Windows runs `FlushFileBuffers` on a pool worker
-for both sync modes. Windows also closes owned disk handles on that pool.
+for both sync modes: the flush is synchronous and takes no completion
+context, so the completion port has no route for it. Windows also closes owned disk handles on that pool.
 A refused close keeps the input intact, and a failed native close returns
 the open handle in `Done::Close`. Kqueue targets obtain basic metadata through
 `fstatat`, or `fstat` for an empty path naming the descriptor. Linux `Statx`

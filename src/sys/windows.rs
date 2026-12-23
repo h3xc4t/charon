@@ -809,21 +809,75 @@ pub(crate) fn rename_at(
     to_dir: BorrowedHandle<'_>,
     to: &core::ffi::CStr,
 ) -> Result<(), Error> {
+    use std::os::windows::io::AsHandle as _;
     use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
-        FILE_RENAME_REPLACE_IF_EXISTS, FileRenameInformationEx, NtSetInformationFile,
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS,
+        FILE_RENAME_REPLACE_IF_EXISTS, FileRenameInformationEx,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, SYNCHRONIZE};
+
+    require_local_volume(to_dir)?;
+    let handle =
+        open_child(from_dir, from, DELETE | SYNCHRONIZE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    set_name(
+        handle.as_handle(),
+        FileRenameInformationEx,
+        FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        to_dir,
+        to,
+    )
+}
+
+/// Creates the hard link `new_dir/new` to the file `old_dir/old`. An entry
+/// already there is a collision, as with `linkat(2)`. A symbolic link at
+/// `old` is followed, or linked to itself, as `symlinks` says.
+pub(crate) fn link_at(
+    old_dir: BorrowedHandle<'_>,
+    old: &core::ffi::CStr,
+    new_dir: BorrowedHandle<'_>,
+    new: &core::ffi::CStr,
+    symlinks: crate::op::Symlinks,
+) -> Result<(), Error> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FileLinkInformation,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_WRITE_ATTRIBUTES, SYNCHRONIZE};
+
+    require_local_volume(new_dir)?;
+    let (follow, options) = match symlinks {
+        crate::op::Symlinks::Follow => (true, 0),
+        crate::op::Symlinks::DoNotFollow => (false, FILE_OPEN_REPARSE_POINT),
+    };
+    let access = FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    let handle = open_child_mode(old_dir, old, access, FILE_OPEN, options, follow)?;
+    // No flags: `ReplaceIfExists` is false.
+    set_name(handle.as_handle(), FileLinkInformation, 0, new_dir, new)
+}
+
+/// Gives the file `handle` the name `name` in `directory`, by the rename or
+/// link information `class`: both take the same record.
+fn set_name(
+    handle: BorrowedHandle<'_>,
+    class: windows_sys::Wdk::Storage::FileSystem::FILE_INFORMATION_CLASS,
+    flags: u32,
+    directory: BorrowedHandle<'_>,
+    name: &core::ffi::CStr,
+) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_LINK_INFORMATION, FILE_RENAME_INFORMATION, NtSetInformationFile,
     };
     use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, SYNCHRONIZE};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     const NAME_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     const ROOT_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory);
-    /// The fixed part of `FILE_RENAME_INFORMATION` (`ntifs.h`), the
-    /// directory handle as its bits and the padding before it named.
+    /// The fixed part of `FILE_RENAME_INFORMATION` and
+    /// `FILE_LINK_INFORMATION` (`ntifs.h`), the directory handle as its
+    /// bits and the padding before it named.
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
-    struct RenameHeader {
+    struct NameHeader {
         flags: u32,
         pad: [u8; ROOT_OFFSET - 4],
         root: [u8; size_of::<usize>()],
@@ -831,40 +885,40 @@ pub(crate) fn rename_at(
     }
     const _: () = {
         use core::mem::offset_of;
-        assert!(size_of::<RenameHeader>() == NAME_OFFSET);
-        assert!(offset_of!(RenameHeader, flags) == offset_of!(FILE_RENAME_INFORMATION, Anonymous));
-        assert!(offset_of!(RenameHeader, root) == ROOT_OFFSET);
+        assert!(size_of::<NameHeader>() == NAME_OFFSET);
+        assert!(offset_of!(NameHeader, flags) == offset_of!(FILE_RENAME_INFORMATION, Anonymous));
+        assert!(offset_of!(NameHeader, root) == ROOT_OFFSET);
         assert!(
-            offset_of!(RenameHeader, name_len)
-                == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
+            offset_of!(NameHeader, name_len) == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
         );
+        assert!(offset_of!(FILE_LINK_INFORMATION, Anonymous) == offset_of!(NameHeader, flags));
+        assert!(offset_of!(FILE_LINK_INFORMATION, RootDirectory) == ROOT_OFFSET);
+        assert!(
+            offset_of!(FILE_LINK_INFORMATION, FileNameLength) == offset_of!(NameHeader, name_len)
+        );
+        assert!(offset_of!(FILE_LINK_INFORMATION, FileName) == NAME_OFFSET);
     };
     #[repr(C, align(8))]
-    struct RenameBuf {
+    struct NameBuf {
         bytes: [u8; NAME_OFFSET + 255 * 2],
     }
 
-    require_local_volume(from_dir)?;
-    require_local_volume(to_dir)?;
-    let to_name = child_name(to)?;
-    let handle =
-        open_child(from_dir, from, DELETE | SYNCHRONIZE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
-
-    let mut buf = RenameBuf { bytes: [0u8; NAME_OFFSET + 255 * 2] };
+    let name = child_name(name)?;
+    let mut buf = NameBuf { bytes: [0u8; NAME_OFFSET + 255 * 2] };
     let mut units: u32 = 0;
     let Some(name_dst) = buf.bytes.get_mut(NAME_OFFSET..) else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
     let (chunks, _) = name_dst.as_chunks_mut::<2>();
-    for (unit, chunk) in to_name.encode_utf16().zip(chunks) {
+    for (unit, chunk) in name.encode_utf16().zip(chunks) {
         *chunk = unit.to_ne_bytes();
         units = units.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
     }
     let name_bytes = units.checked_mul(2).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    let header = RenameHeader {
-        flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+    let header = NameHeader {
+        flags,
         pad: [0; ROOT_OFFSET - 4],
-        root: to_dir.as_raw_handle().addr().to_ne_bytes(),
+        root: directory.as_raw_handle().addr().to_ne_bytes(),
         name_len: name_bytes,
     };
     let Some(header_dst) = buf.bytes.get_mut(..NAME_OFFSET) else {
@@ -883,7 +937,7 @@ pub(crate) fn rename_at(
             &raw mut status,
             buf.bytes.as_ptr().cast(),
             total_len,
-            FileRenameInformationEx,
+            class,
         )
     };
     if res < 0 {
@@ -1295,8 +1349,8 @@ pub(crate) const fn is_inline_device(_handle: BorrowedHandle<'_>) -> Result<bool
 }
 
 /// Performs `request` on `handle`, blocking until it is done. Used by pool
-/// workers, which receive disk handles and, for a bind to a Unix-domain
-/// path, registered sockets.
+/// workers, which receive disk handles and, for a shutdown or a bind to a
+/// Unix-domain path, registered sockets.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per request kind: exhaustive match (AGENTS.md §3)"
@@ -1357,6 +1411,7 @@ pub(crate) fn perform_blocking(
         Request::RawFcntl { .. } | Request::RawIoctl { .. } | Request::RawUringCmd { .. } => {
             Err(Error::new(ErrorKind::Unsupported))
         }
+        Request::Shutdown { how, .. } => shutdown(handle, how).map(|()| 0),
         // A bind that creates a Unix-domain socket file.
         Request::Bind { address: crate::net::SocketAddress::Unix(address), .. } => {
             bind_unix(handle, address).map(|()| 0)
@@ -1399,7 +1454,6 @@ pub(crate) fn perform_blocking(
         | Request::Bind { address: crate::net::SocketAddress::HyperV(_), .. }
         | Request::Listen { .. }
         | Request::SetOption { .. }
-        | Request::Shutdown { .. }
         | Request::PipeConnect { .. }
         | Request::PipeDisconnect { .. }
         | Request::LockFile { .. }
@@ -1578,20 +1632,20 @@ pub(crate) fn new_rio_socket(
     )
 }
 
-fn new_socket_with_flags(
+/// The address family and protocol [`new_socket`] creates `domain` and
+/// `kind` with, or `None` where no Windows backend creates one.
+pub(crate) const fn creatable(
     domain: crate::op::SocketDomain,
     kind: crate::op::SocketType,
-    flags: u32,
-) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
+) -> Option<(u16, i32)> {
     use crate::op::{SocketDomain, SocketType};
-    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
     use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM};
     use windows_sys::Win32::Networking::WinSock::{
-        AF_HYPERV, AF_INET, AF_INET6, AF_UNIX, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSASocketW,
+        AF_HYPERV, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP,
     };
     use windows_sys::Win32::System::Hypervisor::HV_PROTOCOL_RAW;
     // Windows `AF_UNIX` takes no protocol and has only stream sockets.
-    let (family, protocol) = match (domain, kind) {
+    Some(match (domain, kind) {
         (SocketDomain::Ipv4, SocketType::Stream) => (AF_INET, IPPROTO_TCP),
         (SocketDomain::Ipv6, SocketType::Stream) => (AF_INET6, IPPROTO_TCP),
         (SocketDomain::Unix, SocketType::Stream) => (AF_UNIX, 0),
@@ -1602,7 +1656,17 @@ fn new_socket_with_flags(
             (AF_HYPERV, const { crate::num::const_i32(HV_PROTOCOL_RAW) })
         }
         _ => return None,
-    };
+    })
+}
+
+fn new_socket_with_flags(
+    domain: crate::op::SocketDomain,
+    kind: crate::op::SocketType,
+    flags: u32,
+) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
+    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+    use windows_sys::Win32::Networking::WinSock::{INVALID_SOCKET, SOCK_STREAM, WSASocketW};
+    let (family, protocol) = creatable(domain, kind)?;
     // SAFETY: no protocol info is passed; the arguments are plain values.
     let raw = unsafe { WSASocketW(family.into(), SOCK_STREAM, protocol, ptr::null(), 0, flags) };
     if raw == INVALID_SOCKET {
@@ -2886,6 +2950,72 @@ pub(crate) const fn lock_span(range: crate::op::LockRange) -> (u64, u64) {
         crate::op::LockRange::WholeFile => (0, u64::MAX),
         crate::op::LockRange::Bytes { offset, len } => (offset, len.get()),
     }
+}
+
+/// Whether [`lock_file_now`] may run on `handle` during `submit`: an
+/// overlapped handle, since the kernel queues calls on a synchronous one,
+/// to a file on a local disk. A failed probe proves nothing, so it says no.
+pub(crate) fn locks_inline(handle: BorrowedHandle<'_>) -> bool {
+    is_disk(handle).unwrap_or(false)
+        && is_synchronous(handle.as_raw_handle()) == Some(false)
+        && require_local_volume(handle).is_ok()
+}
+
+/// `LockFileEx` on `range`, failing with `ERROR_LOCK_VIOLATION` when another
+/// handle conflicts. `LOCKFILE_FAIL_IMMEDIATELY` keeps the lock manager from
+/// waiting, and queues no packet on the handle's port. Should a filter or an
+/// oplock break hold the request up all the same, it is cancelled, and
+/// reported as a conflict unless it took the lock first.
+pub(crate) fn lock_file_now(
+    handle: BorrowedHandle<'_>,
+    mode: crate::op::LockMode,
+    range: crate::op::LockRange,
+    local: &Local,
+) -> Result<u32, Error> {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_OPERATION_ABORTED};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    let raw = handle.as_raw_handle();
+    let event = local.event().ok_or(Error::new(ErrorKind::Other))?;
+    let exclusive = match mode {
+        crate::op::LockMode::Exclusive => LOCKFILE_EXCLUSIVE_LOCK,
+        crate::op::LockMode::Shared => 0,
+    };
+    let (offset, len) = lock_span(range);
+    let (low, high) = split_offset(offset);
+    let (len_low, len_high) = split_offset(len);
+    let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = low;
+    overlapped.Anonymous.Anonymous.OffsetHigh = high;
+    // The low bit keeps the completion off the handle's port.
+    overlapped.hEvent = event.as_raw_handle().map_addr(|address| address | 1);
+    // SAFETY: the handle is open for the call, and `overlapped` lives until
+    // the request is complete (below).
+    let ok = unsafe {
+        LockFileEx(
+            raw,
+            exclusive | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            len_low,
+            len_high,
+            &raw mut overlapped,
+        )
+    };
+    match check(ok) {
+        Ok(()) => return Ok(0),
+        Err(ERROR_IO_PENDING) => {}
+        Err(code) => return Err(Error::from_win32(code)),
+    }
+    // SAFETY: names only the request just made. Failure means it completed.
+    unsafe { CancelIoEx(raw, &raw const overlapped) };
+    let mut transferred = 0_u32;
+    // SAFETY: waits until the request is complete, before `overlapped` drops.
+    let ok = unsafe { GetOverlappedResult(raw, &raw const overlapped, &raw mut transferred, 1) };
+    check(ok).map(|()| 0).map_err(|code| {
+        Error::from_win32(if code == ERROR_OPERATION_ABORTED { ERROR_LOCK_VIOLATION } else { code })
+    })
 }
 
 /// `UnlockFileEx` on `range`. `NtUnlockFile` takes no event or completion

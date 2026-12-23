@@ -230,12 +230,14 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 set
             };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
-            // `UnlockFileEx`) and `DisconnectNamedPipe`.
+            // `LockFileEx` failing at once, `UnlockFileEx`) and `DisconnectNamedPipe`.
             let set = match os {
                 Os::Linux | Os::Apple | Os::Bsd => {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
-                Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
+                Os::Windows => {
+                    set.union({ KindSet::of(&[K::LockFile, K::UnlockFile, K::PipeDisconnect]) })
+                }
                 Os::Solaris | Os::Redox | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.
@@ -450,10 +452,13 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::Bind,
             K::Close,
             K::Fallocate,
+            K::LinkAt,
             K::MkdirAt,
             K::OpenAt,
             K::Readv,
             K::RenameAt,
+            K::Shutdown,
+            K::Socket,
             K::Statx,
             K::Truncate,
             K::UnlinkAt,

@@ -53,7 +53,7 @@ use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(any(unix, windows))]
 use crate::op::{Disposition, FileAccess, UnlinkKind};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
@@ -424,8 +424,8 @@ enum Work {
     MemUnmap {
         range: sys::RawRange,
     },
-    /// `socket(2)` returns at once.
-    #[cfg(unix)]
+    /// `socket(2)` and `WSASocketW` return at once.
+    #[cfg(any(unix, windows))]
     Socket {
         domain: SocketDomain,
         kind: SocketType,
@@ -454,10 +454,18 @@ enum Work {
         control: crate::op::I2cControl,
     },
     /// `shutdown(2)` returns at once; lingering applies to `close`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Shutdown {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
+    },
+    #[cfg(windows)]
+    LinkAt {
+        old_dir: HeldDescriptor,
+        old_path: RawPath,
+        new_dir: HeldDescriptor,
+        new_path: RawPath,
+        symlinks: Symlinks,
     },
     /// The path belongs to the engine's slot, like a buffer. Opening is
     /// non-blocking, so it never waits for a FIFO's other end.
@@ -658,6 +666,10 @@ impl Work {
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
+            #[cfg(windows)]
+            Self::Socket { domain, kind } => sys::os::new_socket(domain, kind)
+                .ok_or(Error::new(ErrorKind::Unsupported))?
+                .and_then(sys::os::release),
             Self::Pipe { setup, out } => {
                 let pair = sys::os::create_pipe(setup)?;
                 // SAFETY: `out` belongs exclusively to this in-flight `Pipe` job.
@@ -831,6 +843,15 @@ impl Work {
                 )
                 .map(|()| 0)
             }
+            #[cfg(windows)]
+            Self::LinkAt { ref old_dir, old_path, ref new_dir, new_path, symlinks } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let old_path = unsafe { old_path.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let new_path = unsafe { new_path.as_c_str() };
+                let (old_dir, new_dir) = (old_dir.borrow(), new_dir.borrow());
+                sys::os::link_at(old_dir, old_path, new_dir, new_path, symlinks).map(|()| 0)
+            }
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
@@ -888,7 +909,7 @@ impl Work {
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
             Self::Bind { .. } => self.run_on_descriptor(local),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::I2cControl { .. } => self.run_on_descriptor(local),
@@ -971,7 +992,7 @@ impl Work {
                 descriptor,
                 Request::Bind { target: target(descriptor), address: address.borrow() },
             ),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
             }
@@ -995,10 +1016,12 @@ impl Work {
             }
             #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::Spawn { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::Socket { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::LinkAt { .. } => return Err(invalid()),
             #[cfg(unix)]
-            Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
-                return Err(invalid());
-            }
+            Self::SymlinkAt { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
@@ -1345,6 +1368,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(Ok(Work::Spawn { command }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
+    } else if let Request::Socket { domain, kind, setup: None } = *request {
+        sys::os::creatable(domain, kind).map(|_| Ok(Work::Socket { domain, kind }))
+    } else if let Request::Shutdown { target, how } = *request {
+        Some(target.persist().map(|descriptor| Work::Shutdown { descriptor, how }))
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
         *request
     {
@@ -1366,6 +1393,18 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     {
         Some(from_dir.persist().and_then(|from_dir| {
             to_dir.persist().map(|to_dir| Work::RenameAt { from_dir, from, to_dir, to })
+        }))
+    } else if let Request::LinkAt {
+        old_dir: Some(old_dir),
+        old_path,
+        new_dir: Some(new_dir),
+        new_path,
+        symlinks,
+    } = *request
+    {
+        Some(old_dir.persist().and_then(|old_dir| {
+            let new_dir = new_dir.persist()?;
+            Ok(Work::LinkAt { old_dir, old_path, new_dir, new_path, symlinks })
         }))
     } else {
         None

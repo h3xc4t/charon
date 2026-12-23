@@ -921,7 +921,11 @@ there (`Unsupported`); see the planned opt-in for operations that wait on
 another party in [opt-ins](#opt-ins). Windows waits on the completion port;
 cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
 a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
-packet. Native tests cover conflicts, shared holders, cancellation, a
+packet. `Inline` makes that call for a registered overlapped handle to a
+file on a local disk, on every primary. It declines a synchronous handle,
+whose calls the kernel queues behind each other, and a remote file, whose
+server the call waits for. Should a try pend all the same, `Inline` cancels
+it and reports a conflict, or the lock if it was granted first. Native tests cover conflicts, shared holders, cancellation, a
 granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
 io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·

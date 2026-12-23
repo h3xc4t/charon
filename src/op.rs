@@ -2002,8 +2002,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         dst: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. On Windows the completion port runs it at once on a
-    /// registered IPv4 or IPv6 stream socket; any other target is
+    /// connection. On Windows the completion port runs it at once, or the
+    /// pool, on a registered IPv4 or IPv6 stream socket; any other target is
     /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
     /// intact.
     Shutdown {
@@ -2156,6 +2156,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         link: KernelPath,
     },
     /// Create a hard link at `new_path` referring to `old_path` (`linkat(2)`).
+    /// An existing `new_path` fails with
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists). On Windows both need a
+    /// directory on a local disk and a single child name.
     LinkAt {
         /// Directory for resolving a relative `old_path`, or `None` for cwd.
         old_dir: Option<DirectoryDescriptor<'e, 'fd>>,

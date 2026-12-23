@@ -146,7 +146,7 @@ operation's admission and routing as shown in the matrix.
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
@@ -156,19 +156,19 @@ operation's admission and routing as shown in the matrix.
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
 | `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
 | `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
 | `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
+| `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
@@ -185,7 +185,7 @@ operation's admission and routing as shown in the matrix.
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
 | `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |

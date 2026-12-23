@@ -3550,15 +3550,12 @@ impl<'env> Parts<'env> {
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
         if inline.is_some() {
             active |= BackendMask::INLINE;
-            // `Inline` creates Windows sockets. Should Winsock not start,
-            // each `Socket` fails with `WSANOTINITIALISED` instead.
-            #[cfg(windows)]
-            self.pcb.winsock().start().ok();
         }
-        // The pool resolves names behind Q5 through Winsock; should it not
-        // start, each lookup fails with `WSANOTINITIALISED` instead.
+        // `Inline` and the pool create sockets, and the pool resolves names
+        // behind Q5. Should Winsock not start, each `Socket` or lookup
+        // fails with `WSANOTINITIALISED` instead.
         #[cfg(windows)]
-        if self.workers > 0 && self.quirks.contains(Quirks::DNS_MAY_BLOCK) {
+        if inline.is_some() || self.workers > 0 {
             self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
@@ -4190,11 +4187,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         let inline = RegisteredFile::classify(&descriptor);
+        #[cfg(windows)]
+        let locks_inline = crate::sys::os::locks_inline(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
+            #[cfg(windows)]
+            locks_inline,
             medium,
             direct,
             tls,
@@ -4721,6 +4722,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor,
             mode: file.mode,
             inline: file.inline,
+            #[cfg(windows)]
+            locks_inline: file.locks_inline,
             medium: file.medium,
             direct: file.direct,
         }
@@ -9926,10 +9929,17 @@ fn describe<'a, S: KernelSource>(
             link: RawPath::new(link),
         },
         SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
+            let old_dir = resolve_dir(files, old_dir)?;
+            let new_dir = resolve_dir(files, new_dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(old_dir, old_path)?;
+                crate::sys::os::validate_child(new_dir, new_path)?;
+            }
             Request::LinkAt {
-                old_dir: resolve_dir(files, old_dir)?,
+                old_dir,
                 old_path: RawPath::new(old_path),
-                new_dir: resolve_dir(files, new_dir)?,
+                new_dir,
                 new_path: RawPath::new(new_path),
                 symlinks,
             }

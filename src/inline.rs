@@ -84,9 +84,9 @@ impl Inline {
             Request::FutexWake { .. } => true,
             #[cfg(not(target_os = "linux"))]
             Request::FutexWake { .. } => false,
-            // A Unix lock that fails at once and every unlock end without
+            // A lock that fails at once and every unlock end without
             // waiting; a waiting lock belongs to the completion port.
-            Request::LockFile { wait, .. } => cfg!(unix) && matches!(wait, LockWait::Fail),
+            Request::LockFile { wait, .. } => matches!(wait, LockWait::Fail),
             Request::UnlockFile { .. } => true,
             Request::SerialControl { .. } => cfg!(unix),
             // Queries and selection; a transaction drives the bus.
@@ -96,7 +96,7 @@ impl Inline {
             Request::PipeDisconnect { .. } => cfg!(windows),
             Request::PipeConnect { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
-            // No other Windows backend creates a socket.
+            // Windows creates it during `submit`; the pool does without `Inline`.
             Request::Socket { setup: None, .. } => cfg!(windows),
             Request::LinkTimeout { .. }
             | Request::ReadDirect { .. }
@@ -396,6 +396,16 @@ impl Driver for Inline {
             Request::UnlockFile { target, range } => {
                 return self.lock(cookie, range, || sys::unix::lock_file_now(target.descriptor, None, range));
             }
+            // A synchronous handle would queue the call behind its other I/O.
+            #[cfg(windows)]
+            Request::LockFile { target, mode, range, wait: LockWait::Fail }
+                if target.registered.is_some_and(|registered| registered.locks_inline) =>
+            {
+                let result =
+                    sys::windows::lock_file_now(target.descriptor, mode, range, &self.local);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
             #[cfg(windows)]
             Request::UnlockFile { target, range } => {
                 let result = sys::windows::unlock_file(target.descriptor, range);
@@ -463,7 +473,6 @@ impl Driver for Inline {
             Request::Socket { domain, kind, setup: Some(setup) } => {
                 return self.set_up_socket(cookie, domain, kind, Some(setup));
             }
-            // No other Windows backend creates a socket.
             #[cfg(windows)]
             Request::Socket { domain, kind, setup: None } => {
                 return self.set_up_socket(cookie, domain, kind, None);

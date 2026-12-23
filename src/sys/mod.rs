@@ -418,6 +418,11 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// Whether `Inline` may try a lock on it: an overlapped handle to a
+    /// file on a local disk. Found at registration, before any transfer
+    /// through a synchronous handle could hold up the probe.
+    #[cfg(windows)]
+    pub(crate) locks_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -1035,15 +1040,10 @@ pub(crate) enum Request<'a> {
         link: RawPath,
     },
     LinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         symlinks: Symlinks,
     },
     FileAdvise {
