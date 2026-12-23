@@ -32,7 +32,12 @@ fn isolated(test: impl FnOnce() + Send) {
 }
 
 const fn config(frames: u32) -> XdpConfig {
-    XdpConfig { queue: 0, frames: NonZeroU32::new(frames).expect("nonzero"), mode: XdpMode::Copy }
+    XdpConfig {
+        queue: 0,
+        frames: NonZeroU32::new(frames).expect("nonzero"),
+        mode: XdpMode::Copy,
+        parts: XdpParts::One,
+    }
 }
 
 fn ready(socket: &XdpSocket) -> bool {
@@ -162,4 +167,96 @@ fn bad_configurations_are_refused() {
         let error = XdpSocket::open("lo", config(frames)).map(drop).expect_err("frames");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
+}
+
+/// Queue a broadcast frame of `parts` parts of `len` bytes, each filled with its index
+/// after the header.
+fn queue_parts(socket: &mut XdpSocket, parts: u8, len: usize) {
+    for part in 0..parts {
+        let mut frame = socket.next_frame().expect("free frame");
+        let bytes = frame.bytes_mut().expect("bytes").get_mut(..len).expect("part");
+        bytes.fill(part);
+        if part == 0 {
+            bytes.get_mut(..12).expect("addresses").fill(0xff);
+            bytes.get_mut(12..14).expect("type").copy_from_slice(&[0x88, 0xb5]);
+        }
+        if part.strict_add(1) == parts { frame.commit(len) } else { frame.commit_part(len) }
+            .expect("commit");
+    }
+}
+
+/// Take one whole frame and put its parts together. Also their number.
+fn receive_parts(socket: &mut XdpSocket) -> (Vec<u8>, usize) {
+    assert!(ready(socket));
+    let (mut frame, mut parts) = (Vec::new(), 0_usize);
+    loop {
+        let part = socket.next_received().expect("receive").expect("the parts arrive at once");
+        frame.extend_from_slice(part.bytes());
+        parts = parts.strict_add(1);
+        if !part.continues() {
+            return (frame, parts);
+        }
+    }
+}
+
+/// Frames longer than one part cross whole, up to the limit of parts, and the frame
+/// after one starts anew. Needs Linux 6.6.
+#[test]
+#[ignore = "requires root"]
+fn frames_of_several_parts_cross_whole() {
+    const LEN: usize = 3800;
+    isolated(|| {
+        for name in ["chxdp0", "chxdp1"] {
+            ip(&format!("link set {name} mtu 65535"));
+        }
+        let config = XdpConfig { parts: XdpParts::Many, ..config(64) };
+        let mut a = XdpSocket::open("chxdp0", config).expect("a");
+        let mut b = XdpSocket::open("chxdp1", config).expect("b");
+        let most = u8::try_from(XdpSocket::PARTS_LIMIT).expect("few");
+        for sent in [3, 1, 2, most, 1] {
+            queue_parts(&mut a, sent, LEN);
+            a.send().expect("send");
+            let (frame, parts) = receive_parts(&mut b);
+            assert_eq!(frame.len(), LEN.strict_mul(usize::from(sent)), "{sent} parts");
+            assert_eq!(parts > 1, sent > 1, "{sent} parts arrived as {parts}");
+            for (index, part) in frame.chunks(LEN).enumerate() {
+                let body = part.get(14..).expect("body");
+                assert!(body.iter().all(|&byte| usize::from(byte) == index), "part {index}");
+            }
+            assert!(b.next_received().expect("receive").is_none());
+        }
+
+        for _ in 1..most {
+            let frame = a.next_frame().expect("free frame");
+            frame.commit_part(LEN).expect("part");
+        }
+        let error = a.next_frame().expect("free").commit_part(LEN).expect_err("one too many");
+        assert_eq!(error.kind(), ErrorKind::LimitReached);
+        a.next_frame().expect("free").commit(LEN).expect("the last part");
+        a.send().expect("send");
+        assert_eq!(receive_parts(&mut b).0.len(), LEN.strict_mul(usize::from(most)));
+    });
+}
+
+/// Without the opt-in no frame has parts, and Linux refuses an interface whose frames
+/// may need them.
+#[test]
+#[ignore = "requires root"]
+fn one_part_is_the_limit_by_default() {
+    isolated(|| {
+        // Linux checks the sender's MTU: the frames that can arrive.
+        ip("link set chxdp1 mtu 9000");
+        XdpSocket::open("chxdp0", config(64)).expect_err("frames can be longer than a part");
+        ip("link set chxdp1 mtu 1500");
+        // Linux gives the queue of a closed socket back a little later.
+        let start = Instant::now();
+        while let Err(error) = XdpSocket::open("chxdp0", config(64)).map(drop) {
+            assert_eq!(error.os_code(), libc::EBUSY);
+            assert!(start.elapsed().as_secs() < 5);
+        }
+        let mut a = XdpSocket::open("chxdp1", config(64)).expect("a");
+        let error = a.next_frame().expect("free").commit_part(60).expect_err("one part");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(queue(&mut a, 0, 60), "the frame stayed free");
+    });
 }

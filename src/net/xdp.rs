@@ -164,6 +164,17 @@ pub enum XdpMode {
     ZeroCopy,
 }
 
+/// Whether a frame can take more than one part of an [`XdpSocket`]'s memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XdpParts {
+    /// Longer frames are dropped on receipt. The interface's MTU must fit one part:
+    /// Linux refuses the program otherwise.
+    One,
+    /// Frames of up to [`XdpSocket::PARTS_LIMIT`] parts. Needs Linux 6.6, and in
+    /// [`XdpMode::ZeroCopy`] a driver with support.
+    Many,
+}
+
 /// Which queue an [`XdpSocket`] takes, and how many frames it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XdpConfig {
@@ -173,6 +184,8 @@ pub struct XdpConfig {
     pub frames: NonZeroU32,
     /// Whether the kernel copies.
     pub mode: XdpMode,
+    /// Whether a frame can have several parts, each with memory of its own.
+    pub parts: XdpParts,
 }
 
 /// What an [`XdpSocket`] lost since it was opened.
@@ -203,6 +216,10 @@ pub struct XdpSocket {
     completion: Ring<u64>,
     /// Transmit frames that are free, by address.
     free: Vec<u64>,
+    /// Whether a frame can have several parts.
+    parts: XdpParts,
+    /// Committed parts of a frame whose last part is not.
+    open: u32,
     frames: u32,
     memory: Mapping,
 }
@@ -218,8 +235,12 @@ impl AsFd for XdpSocket {
 }
 
 impl XdpSocket {
-    /// Longest frame that can be sent.
+    /// Longest part, or frame of one part, that can be sent.
     pub const FRAME_LIMIT: usize = usize_from(CHUNK);
+
+    /// Most parts of a frame to send. Linux's own limit depends on its configuration
+    /// (`CONFIG_MAX_SKB_FRAGS`) and is never lower.
+    pub const PARTS_LIMIT: u32 = 17;
 
     /// Take over a queue of the named interface. Needs `CAP_NET_RAW`, `CAP_NET_ADMIN`
     /// and `CAP_BPF`.
@@ -228,9 +249,11 @@ impl XdpSocket {
     /// `InvalidInput` for a number of frames that [`XdpConfig::frames`] excludes.
     /// Otherwise the OS error: `ENODEV` for an unknown name, `EBUSY` if the interface
     /// has an XDP program or the queue a socket, `EOPNOTSUPP` if the driver has no
-    /// zero-copy support, and `EPERM` without the privileges.
+    /// zero-copy support, or none for [`XdpParts::Many`] with it, and `EPERM` without
+    /// the privileges. `EINVAL` can mean that the kernel does not know
+    /// [`XdpParts::Many`].
     pub fn open(interface: &str, config: XdpConfig) -> Result<Self, Error> {
-        let XdpConfig { queue, frames, mode } = config;
+        let XdpConfig { queue, frames, mode, parts } = config;
         if !frames.is_power_of_two() || frames.get() > 1 << 15 {
             return Err(invalid());
         }
@@ -267,9 +290,13 @@ impl XdpSocket {
             XdpMode::Copy => libc::XDP_COPY,
             XdpMode::ZeroCopy => libc::XDP_ZEROCOPY,
         };
-        bind(&socket, mode | libc::XDP_USE_NEED_WAKEUP, index, queue)?;
+        let several = match parts {
+            XdpParts::One => 0,
+            XdpParts::Many => libc::XDP_USE_SG,
+        };
+        bind(&socket, mode | several | libc::XDP_USE_NEED_WAKEUP, index, queue)?;
         let map = bpf::socket_map(queue, &socket)?;
-        let program = bpf::redirect(&map, index)?;
+        let program = bpf::redirect(&map, index, parts)?;
         let frames = frames.get();
         Ok(Self {
             _program: program,
@@ -280,12 +307,18 @@ impl XdpSocket {
             transmit,
             completion,
             free,
+            parts,
+            open: 0,
             frames,
             memory,
         })
     }
 
     /// Take the next received frame without waiting. Dropping it frees its memory.
+    ///
+    /// With [`XdpParts::Many`] this is the frame's next part: the frame goes on in the
+    /// following one while [`XdpReceived::continues`] says so. Linux shows a frame's
+    /// parts at once, so the rest is already there.
     ///
     /// # Errors
     /// `None` means no frame waits: wait for readable readiness. `InvalidInput` for a
@@ -304,7 +337,8 @@ impl XdpSocket {
             let first = self.memory.at::<u8>(range.start)?;
             core::slice::from_raw_parts(first.as_ptr(), range.len())
         };
-        Ok(Some(XdpReceived { bytes, address: descriptor.addr, fill: &mut self.fill }))
+        let continues = descriptor.options & libc::XDP_PKT_CONTD != 0;
+        Ok(Some(XdpReceived { bytes, continues, address: descriptor.addr, fill: &mut self.fill }))
     }
 
     /// Ask the driver to look at the fill ring.
@@ -378,19 +412,27 @@ impl XdpSocket {
     }
 }
 
-/// A received frame, from its link-layer header on.
+/// A received frame, from its link-layer header on, or one part of it.
 #[derive(Debug)]
 pub struct XdpReceived<'socket> {
     bytes: &'socket [u8],
+    continues: bool,
     address: u64,
     fill: &'socket mut Ring<u64>,
 }
 
 impl XdpReceived<'_> {
-    /// The frame.
+    /// The frame, or this part of it.
     #[must_use]
     pub const fn bytes(&self) -> &[u8] {
         self.bytes
+    }
+
+    /// Whether the next received part belongs to the same frame. Never with
+    /// [`XdpParts::One`].
+    #[must_use]
+    pub const fn continues(&self) -> bool {
+        self.continues
     }
 }
 
@@ -423,15 +465,42 @@ impl XdpTransmit<'_> {
         Ok(unsafe { &mut *first.as_ptr() })
     }
 
-    /// Queue the first `len` bytes for [`XdpSocket::send`].
+    /// Queue the first `len` bytes for [`XdpSocket::send`], as the whole frame or the
+    /// last part of one.
     ///
     /// # Errors
     /// `InvalidInput` for no bytes or more than [`XdpSocket::FRAME_LIMIT`]. The frame
     /// stays free.
     pub fn commit(self, len: usize) -> Result<(), Error> {
+        self.push(len, 0)
+    }
+
+    /// Queue the first `len` bytes as a part of a frame that goes on in the next one
+    /// committed. Linux sends nothing of the frame before its last part, which
+    /// [`commit`](Self::commit) queues.
+    ///
+    /// # Errors
+    /// As [`commit`](Self::commit). `Unsupported` with [`XdpParts::One`]. `LimitReached`
+    /// if only the last of [`XdpSocket::PARTS_LIMIT`] parts is left. The parts
+    /// committed before stay queued.
+    pub fn commit_part(self, len: usize) -> Result<(), Error> {
+        if self.socket.parts == XdpParts::One {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let open = self.socket.open.strict_add(1);
+        if open >= XdpSocket::PARTS_LIMIT {
+            return Err(Error::new(ErrorKind::LimitReached));
+        }
+        self.push(len, open)
+    }
+
+    /// Hand the kernel a part, after which `open` parts wait for their last one.
+    fn push(self, len: usize, open: u32) -> Result<(), Error> {
         let len = u32::try_from(len).ok().filter(|len| (1..=CHUNK).contains(len));
         let len = len.ok_or_else(invalid)?;
-        self.socket.transmit.push(libc::xdp_desc { addr: self.address, len, options: 0 });
+        let options = if open == 0 { 0 } else { libc::XDP_PKT_CONTD };
+        self.socket.open = open;
+        self.socket.transmit.push(libc::xdp_desc { addr: self.address, len, options });
         // The kernel has the frame now.
         let _sent = core::mem::ManuallyDrop::new(self);
         Ok(())
@@ -528,7 +597,7 @@ fn bind(socket: &OwnedFd, flags: u16, interface: u32, queue: u32) -> Result<(), 
 
 /// The program that sends a queue's frames to its socket.
 mod bpf {
-    use super::{Error, OwnedFd, invalid, owned};
+    use super::{Error, OwnedFd, XdpParts, invalid, owned};
     use std::os::fd::AsRawFd as _;
 
     const MAP_CREATE: libc::c_long = 0;
@@ -543,6 +612,8 @@ mod bpf {
     /// `BPF_FUNC_redirect_map`.
     const REDIRECT_MAP: i32 = 51;
     const XDP_PASS: i32 = 2;
+    /// `BPF_F_XDP_HAS_FRAGS`: the program takes frames of several parts.
+    const HAS_FRAGS: u32 = 1 << 5;
     /// `offsetof(struct xdp_md, rx_queue_index)`.
     const QUEUE: i16 = 16;
 
@@ -567,6 +638,11 @@ mod bpf {
         count: u32,
         instructions: u64,
         license: u64,
+        log_level: u32,
+        log_size: u32,
+        log: u64,
+        kernel_version: u32,
+        flags: u32,
     }
     #[repr(C)]
     struct Link {
@@ -584,7 +660,7 @@ mod bpf {
     }
     const _: () = {
         assert!(size_of::<Map>() == 16 && size_of::<Update>() == 32);
-        assert!(size_of::<Program>() == 24 && size_of::<Link>() == 16);
+        assert!(size_of::<Program>() == 48 && size_of::<Link>() == 16);
         assert!(size_of::<Instruction>() == 8);
     };
 
@@ -629,7 +705,11 @@ mod bpf {
 
     /// Attach a program that redirects frames of the queues in `map` and passes all
     /// others on. It is attached until the returned link is closed.
-    pub(super) fn redirect(map: &OwnedFd, interface: u32) -> Result<OwnedFd, Error> {
+    pub(super) fn redirect(
+        map: &OwnedFd,
+        interface: u32,
+        parts: XdpParts,
+    ) -> Result<OwnedFd, Error> {
         const fn op(code: u8, to: u8, from: u8, offset: i16, immediate: i32) -> Instruction {
             let registers =
                 if cfg!(target_endian = "little") { from << 4 | to } else { to << 4 | from };
@@ -654,6 +734,14 @@ mod bpf {
             license: pointer(
                 c"MIT OR Apache-2.0".to_bytes_with_nul().first().ok_or_else(invalid)?,
             )?,
+            log_level: 0,
+            log_size: 0,
+            log: 0,
+            kernel_version: 0,
+            flags: match parts {
+                XdpParts::One => 0,
+                XdpParts::Many => HAS_FRAGS,
+            },
         };
         // SAFETY: `Program` is what the command reads. The instructions and the license,
         // which ends in NUL, outlive the call.
