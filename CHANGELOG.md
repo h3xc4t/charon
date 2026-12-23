@@ -210,6 +210,6 @@ pushed (docs/releasing.md).
 
 ### Fixed
 
-- Windows: a pool receive on a Unix-domain socket no longer waits forever when
-  the peer closes as it starts.
+- Windows: a receive on a Unix-domain socket no longer waits forever when the
+  peer closes as it starts, on IOCP and on the pool.
 - Linux: `FutexWake` with `max_waiters` 0 no longer wakes a waiter.

@@ -1481,9 +1481,12 @@ it supports (`docs/sockets.md`):
   Seen without charon on Windows 11 ARM64 and Windows Server 2025 x64, about
   once in 300 to 8,000 closes timed to race. `WSAPoll` missed none of 58,000.
   The pool therefore waits in `WSAPoll` before it receives on such a socket.
-  IOCP receives keep the kernel's behaviour: cancel them after a `Timeout`, or
-  let the peer end the exchange with a message. Pinned for the pool by
-  `a_waiting_pool_receive_sees_a_racing_close`.
+  IOCP looks once with `WSAPoll` after a receive starts to wait: the socket
+  shows a lost close by then (50 of 50 on Windows 11 ARM64). If the peer is
+  gone, the driver cancels the receive and starts it again, which ends at
+  once. A caller's cancel in between ends the operation. Pinned by
+  `a_waiting_pool_receive_sees_a_racing_close` and
+  `an_overlapped_receive_sees_a_racing_close`, which covers handle messages.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).
