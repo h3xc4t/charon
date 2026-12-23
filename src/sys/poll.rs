@@ -6,6 +6,9 @@
 //! The wakeup is the platform's own notifier (an eventfd, a kqueue or an event
 //! port), which polls readable once triggered. Timers are the deadline queue
 //! that bounds the wait, to the next millisecond.
+//!
+//! On illumos and Solaris the same driver can wait on a
+//! [`/dev/poll`](super::devpoll) set, as the backend `SolarisDevPoll`.
 #![allow(unsafe_code, reason = "poll takes an array that outlives the borrowed descriptors")]
 
 use alloc::collections::VecDeque;
@@ -38,8 +41,12 @@ pub(crate) struct Driver<'env> {
     /// The array of one wait: the notifier, then the waiting descriptors.
     /// Sized at startup.
     polled: Vec<libc::pollfd>,
-    /// The operation of each entry after the first.
+    /// The operation of each entry after the first; after a wait, those
+    /// whose descriptors are ready.
     cookies: Vec<CompletionCookie>,
+    /// The set to wait on in place of `polled`.
+    #[cfg(event_ports)]
+    devpoll: Option<super::devpoll::Set>,
     timers: Timers,
     /// Results known without asking the kernel (cancellations, refusals).
     ready: VecDeque<Event>,
@@ -58,25 +65,33 @@ impl core::fmt::Debug for Driver<'_> {
 
 /// The entry that waits for `fd` to become ready in `direction`.
 fn entry(fd: BorrowedFd<'_>, direction: Direction) -> libc::pollfd {
-    let events = match direction {
+    libc::pollfd { fd: fd.as_raw_fd(), events: events(direction), revents: 0 }
+}
+
+/// The events that show readiness in `direction`.
+pub(super) const fn events(direction: Direction) -> libc::c_short {
+    match direction {
         Direction::Read => libc::POLLIN,
         Direction::Write => libc::POLLOUT,
-    };
-    libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }
+    }
+}
+
+/// `timeout` in milliseconds, -1 for none. Rounded up, so that a timer has
+/// expired when its wait ends. A wait cut short at the longest one the call
+/// takes is repeated.
+fn millis(timeout: Option<Duration>) -> libc::c_int {
+    timeout.map_or(-1, |timeout| {
+        libc::c_int::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX)
+    })
 }
 
 /// Waits until an entry is ready or `timeout` has passed; `None` waits
 /// without bound. A signal ends the wait with nothing ready.
 fn wait(polled: &mut [libc::pollfd], timeout: Option<Duration>) -> Result<(), Errno> {
-    // Rounded up, so that a timer has expired when its wait ends. A wait cut
-    // short at the longest one the call takes is repeated.
-    let timeout = timeout.map_or(-1, |timeout| {
-        libc::c_int::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX)
-    });
     let count = libc::nfds_t::try_from(polled.len()).map_err(|_| Errno::INVAL)?;
     // SAFETY: `polled` is writable for `count` entries, whose descriptors are
     // open: the pending operations and the engine own them.
-    if unsafe { libc::poll(polled.as_mut_ptr(), count, timeout) } >= 0 {
+    if unsafe { libc::poll(polled.as_mut_ptr(), count, millis(timeout)) } >= 0 {
         return Ok(());
     }
     match Errno::from_io_error(&std::io::Error::last_os_error()) {
@@ -104,10 +119,57 @@ impl<'env> Driver<'env> {
             pending: BySlot::new(capacity)?,
             polled: crate::fallible::vec(entries)?,
             cookies: crate::fallible::vec(capacity)?,
+            #[cfg(event_ports)]
+            devpoll: None,
             timers: Timers::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             modes,
         })
+    }
+
+    /// The same driver, waiting on a `/dev/poll` set.
+    #[cfg(event_ports)]
+    pub(crate) fn with_devpoll(
+        notifier: BorrowedFd<'env>,
+        capacity: usize,
+        modes: &'env super::modes::Lock,
+    ) -> Result<Self, Error> {
+        let devpoll = Some(super::devpoll::Set::new(notifier, capacity)?);
+        Ok(Self { devpoll, ..Self::new(notifier, capacity, modes)? })
+    }
+
+    /// Takes a waiting operation out, and its descriptor out of the set that
+    /// waits for it.
+    fn take(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
+        let pending = self.pending.remove(cookie)?;
+        #[cfg(event_ports)]
+        if let Some(set) = &mut self.devpoll {
+            set.remove(pending.descriptor.borrow());
+        }
+        Some(pending)
+    }
+
+    /// Waits, and leaves in `cookies` the operations whose descriptors are
+    /// ready. Returns whether the notifier is.
+    fn wait(&mut self, timeout: Option<Duration>) -> Result<bool, Errno> {
+        self.cookies.clear();
+        #[cfg(event_ports)]
+        if let Some(set) = &self.devpoll {
+            return set.wait(millis(timeout), &mut self.cookies);
+        }
+        self.polled.clear();
+        self.polled.push(entry(self.notifier, Direction::Read));
+        for (cookie, pending) in
+            (0..self.pending.capacity()).filter_map(|i| self.pending.get_slot(i))
+        {
+            self.polled.push(entry(pending.descriptor.borrow(), pending.direction()));
+            self.cookies.push(cookie);
+        }
+        wait(&mut self.polled, timeout)?;
+        let mut ready = self.polled.iter().map(|entry| entry.revents != 0);
+        let notified = ready.next() == Some(true);
+        self.cookies.retain(|_| ready.next() == Some(true));
+        Ok(notified)
     }
 
     /// Starts the connect of an accepted `Connect`. Its result is known at
@@ -121,7 +183,7 @@ impl<'env> Driver<'env> {
             Ok(()) => Ok(0),
             Err(errno) => Err(errno.into()),
         };
-        self.pending.remove(cookie);
+        self.take(cookie);
         self.ready.push_back(Event::new(cookie, result));
     }
 
@@ -136,13 +198,17 @@ impl<'env> Driver<'env> {
             Ok(transferred) => Ok(transferred),
             Err(errno) => Err(errno.into()),
         };
-        self.pending.remove(cookie);
+        self.take(cookie);
         out.push_back(Event::readiness(cookie, result));
     }
 }
 
 impl DriverTrait for Driver<'_> {
     fn backend(&self) -> Backend {
+        #[cfg(event_ports)]
+        if self.devpoll.is_some() {
+            return Backend::SolarisDevPoll;
+        }
         Backend::PosixPoll
     }
 
@@ -153,7 +219,7 @@ impl DriverTrait for Driver<'_> {
             SyscallOpKind::AcceptMultishot
                 | SyscallOpKind::RecvMultishot
                 | SyscallOpKind::ReadMultishot
-        ) && coverage::native(Backend::PosixPoll, OS).contains(kind)
+        ) && coverage::native(self.backend(), OS).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -185,6 +251,12 @@ impl DriverTrait for Driver<'_> {
         if probe.iter().any(|entry| entry.revents & libc::POLLNVAL != 0) {
             return Start::Declined;
         }
+        #[cfg(event_ports)]
+        if let Some(set) = &mut self.devpoll
+            && let Err(error) = set.add(pending.descriptor.borrow(), pending.direction(), cookie)
+        {
+            return Start::Rejected(error);
+        }
         match self.pending.insert(cookie, pending) {
             Ok(()) => {
                 if let Request::Connect { address, .. } = *request {
@@ -200,7 +272,7 @@ impl DriverTrait for Driver<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         // A readiness transfer that has not happened yet, or a timer that
         // has not fired, can be stopped without side effects.
-        if self.pending.remove(cookie).is_some() || self.timers.cancel(cookie) {
+        if self.take(cookie).is_some() || self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
         }
     }
@@ -213,24 +285,11 @@ impl DriverTrait for Driver<'_> {
         } else {
             Some(Duration::ZERO)
         };
-        self.polled.clear();
-        self.cookies.clear();
-        self.polled.push(entry(self.notifier, Direction::Read));
-        for (cookie, pending) in
-            (0..self.pending.capacity()).filter_map(|i| self.pending.get_slot(i))
-        {
-            self.polled.push(entry(pending.descriptor.borrow(), pending.direction()));
-            self.cookies.push(cookie);
-        }
-        wait(&mut self.polled, timeout)?;
-        if self.polled.first().is_some_and(|notifier| notifier.revents != 0) {
+        if self.wait(timeout)? {
             super::drain_notifier(self.notifier)?;
         }
         for index in 0..self.cookies.len() {
-            let entry = index.checked_add(1).and_then(|entry| self.polled.get(entry));
-            if let Some(&cookie) = self.cookies.get(index)
-                && entry.is_some_and(|entry| entry.revents != 0)
-            {
+            if let Some(&cookie) = self.cookies.get(index) {
                 self.on_ready(cookie, out);
             }
         }

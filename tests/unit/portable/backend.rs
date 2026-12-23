@@ -25,7 +25,7 @@ fn no_row_is_empty() {
 fn documented_traces() {
     use BackendMask as B;
 
-    let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
+    let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadDirect, seccomp_linux), Some(Backend::LinuxLibaio));
     let linux_secondary = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadvDirect, linux_secondary), Some(Backend::BlockingPool));
@@ -71,10 +71,18 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
     } else if cfg!(windows) {
         assert_eq!(
             primaries,
-            BackendMask::WIN_IOCP | BackendMask::WIN_IORING | BackendMask::WIN_RIO
+            BackendMask::WIN_IOCP
+                | BackendMask::WIN_IORING
+                | BackendMask::WIN_RIO
+                | BackendMask::WIN_APC
         );
     } else {
-        assert!((primaries - BackendMask::POSIX_POLL).bits().count_ones() <= 1);
+        assert!(
+            (primaries - BackendMask::POSIX_POLL - BackendMask::SOLARIS_DEVPOLL)
+                .bits()
+                .count_ones()
+                <= 1
+        );
     }
 }
 

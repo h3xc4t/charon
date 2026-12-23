@@ -25,7 +25,7 @@ use std::os::fd::{AsFd, OwnedFd};
 #[expect(clippy::expect_used, reason = "test helper fails by panicking")]
 fn pipe_for(engine: &Engine<'_, Heap>) -> (std::io::PipeReader, std::io::PipeWriter) {
     let (reader, writer) = std::io::pipe().expect("pipe");
-    if engine.active_backends().contains(BackendMask::POSIX_POLL) {
+    if engine.active_backends().intersects(POLL_LIKE) {
         rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
         rustix::io::ioctl_fionbio(&writer, true).expect("nonblocking");
     }

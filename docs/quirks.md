@@ -41,6 +41,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
 | `WatchVnode` on event ports, which report no truncation | T1 | P10 | `Quirks::WATCH_MISSES_TRUNCATION` ([file events](#file-events-on-event-ports)) |
+| Alertable I/O on Windows (`WinApc`, Q16) | T1 | P10 (waiting for the engine also runs the asynchronous procedure calls the application queued to its thread) | `Quirks::ALERTABLE_WAITS`; both sides tested on Windows 11 arm64 and Windows Server 2025 x86_64 (`application_apcs_run_only_behind_the_opt_in`) |
 | `VmDecommit` by fixed replacement on kqueue systems, illumos and Redox (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems and illumos, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD, DragonFly and illumos; a refused wiring reports `LimitReached`, or `PermissionDenied` without the privilege, and restores the reservation |
@@ -1721,6 +1722,21 @@ The missing truncation relaxes P10, so the watch needs
 `Quirks::WATCH_MISSES_TRUNCATION`. `EXTEND` and `LINK` have no event, and a
 watch that asks for one is `Unsupported`. `DELETE`, `RENAME` and `REVOKE` end
 every watch, requested or not. Pinned by `tests/kernel/illumos/engine/watch.rs`.
+
+## Q16: alertable waits
+
+`ReadFileEx` and `WriteFileEx` report through an asynchronous procedure call
+(APC), which Windows runs only while the thread that started the transfer waits
+alertably. Such a wait runs every APC queued to the thread, also those the
+application queued with `QueueUserAPC` or its own `ReadFileEx`. Without the flag
+the engine never waits alertably and leaves them queued.
+
+With `Quirks::ALERTABLE_WAITS`, the `WinApc` backend starts beside IOCP and the
+engine's blocking waits become alertable. The application's APCs then run inside
+`wait`, on the engine's thread, and must not expect otherwise. The reverse also
+holds: an alertable wait of the application's runs the engine's routines, which
+record the result for the engine's next wait. Pinned by
+`tests/kernel/windows/engine/apc.rs`.
 
 ## Q7: file map or unmap may lose granules
 

@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows: `Backend::WinApc` runs `Read`, `Write`, `ReadDirect` and `WriteDirect`
+  on overlapped handles no completion port holds, behind
+  `Quirks::ALERTABLE_WAITS`.
+- `Backend::SolarisDevPoll` is a primary on illumos and Solaris.
 - Redox: event queues run `Readv`, `Writev`, `RecvMultishot` and
   `ReadMultishot`; the pool runs
   `Statx`, `Readv` and `Writev`, and `VmCommit` and `VmDecommit` behind their

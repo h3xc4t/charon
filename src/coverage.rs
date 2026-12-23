@@ -10,7 +10,7 @@
 //! `docs/coverage.md` shows the table as a matrix, and a test keeps the
 //! two in step.
 
-use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, capable};
+use crate::backend::{Backend, TRANSFER_ROUTES, capable};
 use crate::op::SyscallOpKind;
 
 /// How far an opt-in route departs from the contract (`AGENTS.md` §18).
@@ -318,7 +318,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
         // accepts and connects on non-blocking sockets.
-        (Backend::SolarisEventPorts, Os::Solaris)
+        (Backend::SolarisEventPorts | Backend::SolarisDevPoll, Os::Solaris)
         | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => KindSet::of(&[
             K::Read,
             K::Write,
@@ -588,25 +588,6 @@ const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Timeout,
 ]);
 
-/// Backends with a driver in some build of this crate. Only they can be
-/// [`Route::Native`].
-pub const DRIVERS: BackendMask = BackendMask::INLINE
-    .union(BackendMask::LINUX_IO_URING)
-    .union(BackendMask::LINUX_EPOLL)
-    .union(BackendMask::LINUX_LIBAIO)
-    .union(BackendMask::WIN_IOCP)
-    .union(BackendMask::WIN_IORING)
-    .union(BackendMask::WIN_RIO)
-    .union(BackendMask::DARWIN_KQUEUE)
-    .union(BackendMask::DARWIN_POSIX_AIO)
-    .union(BackendMask::BSD_KQUEUE)
-    .union(BackendMask::BSD_KERNEL_AIO)
-    .union(BackendMask::SOLARIS_EVENT_PORTS)
-    .union(BackendMask::POSIX_POLL)
-    .union(BackendMask::REDOX_EVENT)
-    .union(BackendMask::CPU_BOUND)
-    .union(BackendMask::BLOCKING_POOL);
-
 /// Routing-table entries whose mechanism the backend lacks: they are
 /// listed so that an opt-in could use them, not because a contract-keeping
 /// route exists. The pool cannot send or receive without copying; Windows
@@ -701,6 +682,8 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
             | (SyscallOpKind::WatchVnode, Backend::SolarisEventPorts)
+            // Every wait runs the application's APCs.
+            | (_, Backend::WinApc)
     ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
@@ -775,7 +758,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // socket and strand it after an interrupted transfer (P10).
         // Copying sends on other routes additionally relax P10.
         // A futex wait holds a scoped, engine-local worker (P8). A watch on
-        // event ports misses truncations (P10).
+        // event ports misses truncations (P10). An alertable wait runs the
+        // application's APCs (P10).
         (
             K::SendZeroCopy | K::SendMsgZeroCopy,
             B::LinuxIoUring
@@ -787,6 +771,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         )
         | (K::FutexWait, B::BlockingPool)
         | (K::WatchVnode, B::SolarisEventPorts)
+        | (K::Read | K::Write | K::ReadDirect | K::WriteDirect, B::WinApc)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
         | (K::SendHandles, B::WinIocp)
@@ -930,7 +915,7 @@ pub const COVERAGE: [[Cell; Backend::COUNT]; SyscallOpKind::COUNT] = {
 };
 
 /// Asserts, for one system, that a native kind is one routing offers to a
-/// backend with a driver and the mechanism.
+/// backend with the mechanism.
 const fn check_native(os: Os) {
     let mut backends: &[Backend] = &Backend::ALL;
     while let [backend, rest @ ..] = backends {
@@ -938,7 +923,6 @@ const fn check_native(os: Os) {
         let mut kinds: &[SyscallOpKind] = &SyscallOpKind::ALL;
         while let [kind, rest @ ..] = kinds {
             let mask = backend.mask();
-            assert!(!set.contains(*kind) || DRIVERS.contains(mask), "no driver");
             assert!(!set.contains(*kind) || capable(*kind).contains(mask), "not routed");
             assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend, os), "no mechanism");
             assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend, os), "refused");

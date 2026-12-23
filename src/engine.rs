@@ -7285,6 +7285,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let source = self.drivers.primary().wait_source(&self.wake)?;
         let waiter = crate::task::readiness::Waiter::new(self.task_scope, source)?;
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut()
+            && let Err(error) = apc.suspend()
+        {
+            waiter.shutdown(|| {});
+            return Err(error);
+        }
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
         Ok(waker)
@@ -7319,6 +7326,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             && let Some(notification) = waiter.shutdown(|| self.remote.notify())
         {
             notification.deliver(self);
+        }
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut() {
+            apc.resume();
         }
     }
 

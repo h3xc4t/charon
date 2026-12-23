@@ -11,12 +11,16 @@ use crate::process::ProcessControlBlock;
 use crate::task::Driver;
 use crate::task::test_support::{local, thread_waker};
 
-/// Runs `test` on the backends an executor can wait on. `poll(2)` has no
-/// descriptor that stands for all it waits on, so its engine has no readiness.
+/// Runs `test` on the backends an executor can wait on. `poll(2)` and
+/// `/dev/poll` have no descriptor that stands for all they wait on, so their
+/// engines have no readiness.
 #[expect(clippy::expect_used, reason = "test helper fails by panicking")]
 fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
     each_backend(backends, |engine| {
-        if !engine.active_backends().contains(BackendMask::POSIX_POLL) {
+        if !engine
+            .active_backends()
+            .intersects(BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL))
+        {
             return test(engine);
         }
         let driver = Driver::try_new(engine).expect("allocate");

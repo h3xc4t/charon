@@ -8,7 +8,7 @@ use crate::op::SyscallOpKind as K;
 #[derive(Clone, Copy)]
 enum Disposition {
     Operation(K),
-    PlannedRoute,
+    NotExposed,
     Internal,
     Gated(K),
 }
@@ -17,21 +17,21 @@ impl Disposition {
     const fn kind(self) -> Option<K> {
         match self {
             Self::Operation(kind) | Self::Gated(kind) => Some(kind),
-            Self::Internal | Self::PlannedRoute => None,
+            Self::Internal | Self::NotExposed => None,
         }
     }
 
     const fn label(self) -> &'static str {
         match self {
             Self::Operation(_) => "Public operation route",
-            Self::PlannedRoute => "Planned route",
+            Self::NotExposed => "Not exposed",
             Self::Internal => "Internal",
             Self::Gated(_) => "Gated extension",
         }
     }
 }
 
-use Disposition::{Gated, Internal, Operation, PlannedRoute};
+use Disposition::{Gated, Internal, NotExposed, Operation};
 
 /// Each pinned opcode has an explicit disposition and a description.
 const OPCODES: [(Op, Disposition, &str); 63] = [
@@ -92,7 +92,7 @@ const OPCODES: [(Op, Disposition, &str); 63] = [
     (Op::IORING_OP_WAITID, Operation(K::WaitChild), "wait for a child process"),
     (Op::IORING_OP_FUTEX_WAIT, Operation(K::FutexWait), "wait on a futex"),
     (Op::IORING_OP_FUTEX_WAKE, Operation(K::FutexWake), "wake futex waiters"),
-    (Op::IORING_OP_FUTEX_WAITV, PlannedRoute, "wait on several futexes"),
+    (Op::IORING_OP_FUTEX_WAITV, NotExposed, "wait on several futexes; `FutexWait` names one word"),
     (Op::IORING_OP_FIXED_FD_INSTALL, Internal, "turn a registered file into a descriptor"),
     (Op::IORING_OP_FTRUNCATE, Operation(K::Truncate), "truncate a file"),
     (Op::IORING_OP_BIND, Operation(K::Bind), "bind a socket"),

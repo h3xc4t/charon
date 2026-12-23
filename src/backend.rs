@@ -36,14 +36,11 @@ flat_enum! {
         WinRio,
         /// Windows I/O completion ports with `OVERLAPPED`.
         WinIocp,
-        /// Windows alertable I/O (`ReadFileEx` and APCs).
+        /// Windows alertable I/O (`ReadFileEx` and APCs), behind
+        /// [`Quirks::ALERTABLE_WAITS`](crate::quirks::Quirks::ALERTABLE_WAITS).
         WinApc,
-        /// Windows event waits (`WaitForMultipleObjects`, at most 64 handles).
-        WinEventWait,
         /// Darwin `kqueue`.
         DarwinKqueue,
-        /// Darwin Grand Central Dispatch I/O channels.
-        DarwinDispatchIo,
         /// Darwin kernel POSIX AIO with `EVFILT_AIO` completions (macOS 26
         /// and later): registered regular files.
         DarwinPosixAio,
@@ -54,18 +51,13 @@ flat_enum! {
         BsdKernelAio,
         /// Solaris / illumos event ports.
         SolarisEventPorts,
-        /// Solaris `/dev/poll`.
+        /// Solaris / illumos `/dev/poll`: readiness, for an engine that may
+        /// not use event ports.
         SolarisDevPoll,
         /// Redox OS event-scheme readiness.
         RedoxEvent,
-        /// POSIX AIO as provided by libc (a thread pool on glibc).
-        PosixAio,
         /// `poll` / `ppoll`.
         PosixPoll,
-        /// `select` / `pselect`.
-        PosixSelect,
-        /// Signal-driven I/O (`SIGIO`).
-        PosixSigio,
         /// Rayon's global pool (`rayon` feature): parallel CPU work on
         /// memory the engine holds, which it declines to the blocking pool
         /// when it cannot split it.
@@ -114,12 +106,8 @@ bitflags! {
         const WIN_IOCP = Backend::WinIocp.mask().bits();
         /// See [`Backend::WinApc`].
         const WIN_APC = Backend::WinApc.mask().bits();
-        /// See [`Backend::WinEventWait`].
-        const WIN_EVENT_WAIT = Backend::WinEventWait.mask().bits();
         /// See [`Backend::DarwinKqueue`].
         const DARWIN_KQUEUE = Backend::DarwinKqueue.mask().bits();
-        /// See [`Backend::DarwinDispatchIo`].
-        const DARWIN_DISPATCH_IO = Backend::DarwinDispatchIo.mask().bits();
         /// See [`Backend::DarwinPosixAio`].
         const DARWIN_POSIX_AIO = Backend::DarwinPosixAio.mask().bits();
         /// See [`Backend::BsdKqueue`].
@@ -132,14 +120,8 @@ bitflags! {
         const SOLARIS_DEVPOLL = Backend::SolarisDevPoll.mask().bits();
         /// See [`Backend::RedoxEvent`].
         const REDOX_EVENT = Backend::RedoxEvent.mask().bits();
-        /// See [`Backend::PosixAio`].
-        const POSIX_AIO = Backend::PosixAio.mask().bits();
         /// See [`Backend::PosixPoll`].
         const POSIX_POLL = Backend::PosixPoll.mask().bits();
-        /// See [`Backend::PosixSelect`].
-        const POSIX_SELECT = Backend::PosixSelect.mask().bits();
-        /// See [`Backend::PosixSigio`].
-        const POSIX_SIGIO = Backend::PosixSigio.mask().bits();
         /// See [`Backend::CpuBound`].
         const CPU_BOUND = Backend::CpuBound.mask().bits();
         /// See [`Backend::BlockingPool`].
@@ -152,19 +134,15 @@ bitflags! {
             | Self::SOLARIS_EVENT_PORTS.bits()
             | Self::SOLARIS_DEVPOLL.bits()
             | Self::REDOX_EVENT.bits()
-            | Self::POSIX_POLL.bits()
-            | Self::POSIX_SELECT.bits()
-            | Self::POSIX_SIGIO.bits();
+            | Self::POSIX_POLL.bits();
 
         /// Backends that can transfer file data without blocking the caller.
         const FILE_DATA = Self::LINUX_IO_URING.bits()
             | Self::WIN_IORING.bits()
             | Self::WIN_IOCP.bits()
             | Self::WIN_APC.bits()
-            | Self::DARWIN_DISPATCH_IO.bits()
             | Self::DARWIN_POSIX_AIO.bits()
             | Self::BSD_KERNEL_AIO.bits()
-            | Self::POSIX_AIO.bits()
             | Self::BLOCKING_POOL.bits();
 
         /// Backends that accept pre-registered, pinned buffers.
@@ -189,11 +167,11 @@ impl BackendMask {
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
         } else if cfg!(event_ports) {
-            Self::SOLARIS_EVENT_PORTS
+            Self::SOLARIS_EVENT_PORTS.union(Self::SOLARIS_DEVPOLL)
         } else if cfg!(target_os = "redox") {
             Self::REDOX_EVENT
         } else if cfg!(windows) {
-            Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO)
+            Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO).union(Self::WIN_APC)
         } else {
             Self::empty()
         };
@@ -243,11 +221,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
     use BackendMask as B;
     use SyscallOpKind as K;
 
-    const NET: BackendMask = B::LINUX_IO_URING
-        .union(B::WIN_IOCP)
-        .union(B::WIN_APC)
-        .union(B::WIN_EVENT_WAIT)
-        .union(B::ALL_READINESS);
+    const NET: BackendMask = B::LINUX_IO_URING.union(B::WIN_IOCP).union(B::ALL_READINESS);
     const URING_OR_POOL: BackendMask = B::LINUX_IO_URING.union(B::BLOCKING_POOL);
 
     match kind {
@@ -259,14 +233,14 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
         // libaio only works for O_DIRECT, so it appears only here.
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
-        K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
+        // No scatter or gather call takes a completion routine.
+        K::ReadvDirect | K::WritevDirect => B::FILE_DATA.difference(B::WIN_APC),
         // An IoRing flush finishes inside `SubmitIoRing`, blocking the
         // submitting thread, and `NtFlushBuffersFileEx` takes no event or
         // completion context, so neither IoRing nor the port has a route.
         K::FsSync => B::LINUX_IO_URING
             .union(B::DARWIN_POSIX_AIO)
             .union(B::BSD_KERNEL_AIO)
-            .union(B::POSIX_AIO)
             .union(B::BLOCKING_POOL),
         K::Fallocate => URING_OR_POOL,
         // io_uring has no fcntl opcode. A command that cannot wait runs
@@ -383,7 +357,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
             .union(B::SOLARIS_EVENT_PORTS) // timer queue bounding port_getn
-            .union(B::POSIX_POLL) // timer queue bounding poll
+            .union(B::POSIX_POLL)
+            .union(B::SOLARIS_DEVPOLL) // timer queue bounding poll
             .union(B::REDOX_EVENT) // event-scheme wait timeout
             .union(B::BLOCKING_POOL),
         K::LinkTimeout => B::LINUX_IO_URING,

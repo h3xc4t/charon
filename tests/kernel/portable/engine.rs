@@ -49,9 +49,11 @@ pub(super) const ALL: [BackendMask; 4] =
 #[cfg(event_ports)]
 pub(super) const EVENT_PORTS: BackendMask = BackendMask::SOLARIS_EVENT_PORTS.union(POOL);
 #[cfg(event_ports)]
-pub(super) const POLLERS: [BackendMask; 2] = [EVENT_PORTS, POLL];
+pub(super) const DEVPOLL: BackendMask = BackendMask::SOLARIS_DEVPOLL.union(POOL);
 #[cfg(event_ports)]
-pub(super) const ALL: [BackendMask; 3] = [EVENT_PORTS, POLL, POOL];
+pub(super) const POLLERS: [BackendMask; 3] = [EVENT_PORTS, DEVPOLL, POLL];
+#[cfg(event_ports)]
+pub(super) const ALL: [BackendMask; 4] = [EVENT_PORTS, DEVPOLL, POLL, POOL];
 
 #[cfg(target_os = "redox")]
 pub(super) const REDOX_EVENT: BackendMask = BackendMask::REDOX_EVENT.union(POOL);
@@ -66,6 +68,12 @@ pub(super) const IOCP: BackendMask = BackendMask::WIN_IOCP.union(POOL);
 pub(super) const POLLERS: [BackendMask; 1] = [IOCP];
 #[cfg(windows)]
 pub(super) const ALL: [BackendMask; 2] = [IOCP, POOL];
+
+/// The primaries that wait through `poll(2)` or `/dev/poll`, which need a
+/// non-blocking descriptor and have none that stands for their wait.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(super) const POLL_LIKE: BackendMask =
+    BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL);
 
 pub(super) fn config(backends: BackendMask) -> Config {
     // Run every open disposition here. The default refusal is pinned in limits.rs.
@@ -87,22 +95,6 @@ pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>
         })
         .expect("engine");
     }
-}
-
-#[test]
-fn compatibility_candidates_cannot_activate_by_configuration() {
-    let mut candidates = BackendMask::POSIX_SELECT
-        | BackendMask::POSIX_SIGIO
-        | BackendMask::DARWIN_DISPATCH_IO
-        | BackendMask::WIN_APC
-        | BackendMask::WIN_EVENT_WAIT;
-    if cfg!(target_os = "linux") {
-        candidates |= BackendMask::POSIX_AIO;
-    }
-    Engine::<Heap>::scope(&PCB, &config(POOL | candidates), |engine| {
-        assert_eq!(engine.active_backends(), POOL);
-    })
-    .expect("pool remains available");
 }
 
 pub(super) fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {

@@ -179,7 +179,10 @@ driver by backend. Both `iocp::Driver::poll` and the parked task waiter's
 `receive_packet` record `IORING_KEY` and `RIO_KEY` in a coalescing wake mask
 without emitting user completions, so each collection drains and re-arms only
 the secondary that rang (plus any secondary with unsubmitted or unarmed
-in-flight work).
+in-flight work). [Alertable I/O](coverage.md#alertable-io) (`WinApc`) is a third,
+behind `Quirks::ALERTABLE_WAITS`: its completion routines run on the engine
+thread and touch only per-slot records, which each collection drains while a
+transfer is in flight.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -861,8 +864,6 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   move-on-success ownership, and kqueue
   identity keys for non-IP families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends. Each new
-  route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket

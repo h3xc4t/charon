@@ -297,6 +297,13 @@ bitflags! {
         /// asks for one is refused; a new link reports `ATTRIB`. No effect on
         /// other systems.
         const WATCH_MISSES_TRUNCATION = 1 << 21;
+
+        /// Allow the `WinApc` backend, which needs alertable waits (P10):
+        /// waiting for the engine also runs the asynchronous procedure
+        /// calls (`QueueUserAPC`, `ReadFileEx` routines) the application
+        /// has queued to the engine's thread. By default a wait leaves them
+        /// queued. No effect on other systems.
+        const ALERTABLE_WAITS = 1 << 22;
     }
 }
 

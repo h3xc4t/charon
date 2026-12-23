@@ -61,7 +61,7 @@ pub(crate) const fn size_u8<T>() -> u8 {
 
 /// Narrows a `usize` constant to `u32`. Call it inside `const { }`, where an
 /// out-of-range value fails to compile.
-#[cfg(any(kqueue, windows))]
+#[cfg(any(kqueue, windows, event_ports))]
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,

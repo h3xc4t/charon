@@ -44,10 +44,14 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::{RawMetadata, RawPath};
 
+#[cfg(windows)]
+pub(crate) mod apc;
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports))]
 mod control;
+#[cfg(event_ports)]
+mod devpoll;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 #[cfg(event_ports)]
@@ -1957,6 +1961,13 @@ impl Primary<'_> {
     }
 
     #[cfg(windows)]
+    pub(crate) const fn wait_alertably(&mut self) {
+        if let Self::Iocp(driver) = self {
+            driver.wait_alertably();
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) const fn take_secondary_wakes(&mut self) -> crate::backend::BackendMask {
         if let Self::Iocp(driver) = self {
             driver.take_secondary_wakes()
@@ -2186,7 +2197,8 @@ impl<'env> Primary<'env> {
         Self::None
     }
 
-    /// Opens `poll` where the system's own primary is not allowed.
+    /// Opens `poll`, or `/dev/poll` on illumos and Solaris, where the system's
+    /// own primary is not allowed.
     #[cfg(any(kqueue, event_ports))]
     fn open_poll(
         config: &crate::engine::Config,
@@ -2194,6 +2206,12 @@ impl<'env> Primary<'env> {
         notifier: std::os::fd::BorrowedFd<'env>,
         pcb: &'env ProcessControlBlock,
     ) -> Result<Self, Error> {
+        #[cfg(event_ports)]
+        if config.backends.contains(crate::backend::BackendMask::SOLARIS_DEVPOLL)
+            && let Ok(driver) = poll::Driver::with_devpoll(notifier, capacity, pcb.modes())
+        {
+            return Ok(Self::Poll(driver));
+        }
         if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
             return Ok(Self::None);
         }

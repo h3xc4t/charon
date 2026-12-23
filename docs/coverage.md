@@ -64,8 +64,9 @@ Unix peer descriptors and synchronous Windows pipes. On Linux it also
 supplies the pool's `Splice`, `Tee` and `FutexWait`. Epoll runs `Splice` and
 `Tee` between pipes, and between a pipe and a non-blocking socket; it
 declines a regular file, whose side of a splice can wait for its disk.
-Transfers and fused graph pairs lower to `Splice` on io_uring only. Windows Winsock
-pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
+Transfers and fused graph pairs lower to `Splice` on io_uring only. On Windows it
+also supplies the transfers, accepts and connects of Winsock sockets that no
+completion port holds. Copying sends require `COPY_ZERO_COPY_SEND`
 and retain native priority; a copying pool send also requires
 `POOL_MAY_WAIT`.
 
@@ -74,9 +75,9 @@ allows, clamped) are in `docs/quirks.md` only.
 
 The io_uring `Bind` and `Listen` need Linux 6.11 and `Pipe` needs 6.16;
 each opcode is probed. `Inline` comes first and takes the same sockets and
-every pipe, so io_uring runs them only where `Inline` is off. Planned: the
-io_uring `Bind` to a Unix-domain path, netlink, packet or CAN address, which
-the pool runs today.
+every pipe, so io_uring runs them only where `Inline` is off. The io_uring
+`Bind` takes IP addresses. A Unix-domain path, netlink, packet or CAN address
+binds on the pool.
 
 Bluetooth sockets use the existing socket-operation routes. Unix creation
 requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
@@ -102,30 +103,21 @@ and raw IPv4 socket setup are Linux-only and probed at use.
 not engine operations: POSIX queues on Linux and FreeBSD, System V queues on
 Linux, FreeBSD and macOS, Mach ports on macOS and mailslots on Windows.
 
-## Compatibility backends
+## Mechanisms without a backend
 
-The compatibility candidates below have no active driver. Their names in
-the matrix identify candidate mechanisms, independently of operation
-admission. Shipped AIO routes and their target limits appear below the matrix.
+These system mechanisms can move data or wait, but none is a
+[`Backend`](../src/backend.rs): each lacks something the engine contract needs,
+and a shipped backend covers the same operations on the same system.
 
-| Candidate | Admission or integration constraint |
-|---|---|
-| `PosixAio` on glibc | The libc worker pool has process-wide lifetime. A signal, signalfd or `SIGEV_THREAD` notification only changes delivery, so it does not establish worker teardown. Current Linux routes use native AIO or the scoped pool. |
-| `PosixSigio` | Linux signal delivery requires process coordination and overflow recovery. Setting `O_ASYNC` and signal ownership affects aliases of the open file description. BSD and Darwin already have kqueue readiness. |
-| `DarwinDispatchIo` | Callbacks can wake the primary kqueue. The [Darwin file I/O catalogue](darwin-file-io.md) records the route's buffer and teardown requirements and the shipped kernel AIO path. |
-| `WinApc` and `WinEventWait` | APCs require alertable waits. A direct multiple-object wait is limited to 64 handles. An IOCP integration needs a tested alertable dequeue or a thread-pool event notification, respectively. |
-| `PosixSelect` | A set holds only descriptors below `FD_SETSIZE`, so any other would have to be refused. `PosixPoll` serves the same operations without that limit. |
+| Mechanism | What it lacks | Used instead |
+|---|---|---|
+| glibc and musl POSIX AIO | It runs on a worker pool with process-wide lifetime, which an engine can neither bound nor join (P4, P8). A signal, signalfd or `SIGEV_THREAD` notification changes only how completion is delivered. | io_uring, native AIO, the pool |
+| Signal-driven I/O (`SIGIO`) | `O_ASYNC` and the signal's owner belong to the open file description, so arming one operation changes every alias of the caller's descriptor. A full signal queue loses events, and recovery needs another poller. | epoll, kqueue, event ports, `poll(2)` |
+| Grand Central Dispatch I/O (`dispatch_io`) | A read returns memory the system allocates, not the caller's buffer, so every read adds a copy and an allocation without a bound. Closing a channel stops all its operations, and none can be canceled alone. | kernel AIO on kqueue, the pool |
+| Windows event waits (`WaitForMultipleObjects`) | One wait takes 64 handles, fewer than an engine's capacity, and more need further threads. The same overlapped calls complete through the port without that limit. | IOCP, alertable I/O |
+| `select(2)` | A set holds only descriptors below `FD_SETSIZE`, so any other would have to be refused. | `poll(2)` |
 
-These candidates stay disabled even when explicitly requested alongside the
-pool. `compatibility_candidates_cannot_activate_by_configuration` checks the
-active mask. Linux uses epoll or io_uring, Darwin and the BSDs use kqueue,
-Windows uses IOCP, illumos uses event ports and Redox uses its event scheme.
-On Darwin arm64 Python's fixed-set select wrapper refused fd 1024 before the
-syscall.
-An added driver must demonstrate bounded admission, cancellation, overflow
-recovery and teardown before it can enter the active mask.
-
-A compatibility secondary registers its wakeup with the primary when the
+A secondary registers its wakeup with the primary when the
 platform supports it. The engine drains the secondary's completion queue
 under the [secondary wakeup protocol](architecture.md#engine-and-routing).
 
@@ -148,6 +140,32 @@ matrix shows as `N`. It differs from the other primaries in this:
   `task::Driver::readiness` returns `Unsupported`. `turn` works.
 
 The shared engine tests run on it beside each system's own primary.
+
+### `/dev/poll`
+
+`SolarisDevPoll` is a primary on illumos and Solaris, used where
+`Config::with_backends` does not allow event ports. It comes before `PosixPoll`
+and shares its driver, its operations and the limits above but one: the kernel
+keeps the set of waiting descriptors, so a wait costs time in proportion to those
+that are ready. The set knows an entry by descriptor number, so each operation
+waits on its own duplicate, which leaves the set before it closes. A forked child
+cannot use the set (`EACCES`).
+
+### Alertable I/O
+
+`WinApc` is a secondary beside IOCP. It runs `Read`, `Write`, `ReadDirect` and
+`WriteDirect` with `ReadFileEx` and `WriteFileEx` on overlapped handles that no
+completion port holds: unregistered ones, and files registered for IoRing that
+IoRing did not take. IOCP declines those. Synchronous handles, sockets, handles
+the application bound to its own port, and disk transfers without an offset are
+declined. Scatter and gather calls and socket operations have no route: the first
+take no completion routine, and a socket must be registered, which binds it to the
+port.
+
+It starts only behind `Quirks::ALERTABLE_WAITS`
+([Q16](quirks.md#q16-alertable-waits)). While a readiness adapter is registered
+it takes nothing, since the adapter's helper thread cannot run this thread's
+routines, and registering an adapter with a transfer in flight is `Busy`.
 
 ## Executor readiness
 
@@ -255,16 +273,6 @@ operation's admission and routing as shown in the matrix.
 | `KeyExchange` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricSeal` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricOpen` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
-
-Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
-
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 <!-- matrix:end -->
 
 Linux native AIO is an additional secondary route, not a primary column in
@@ -464,7 +472,7 @@ without it.
 | 50 | `IORING_OP_WAITID` | wait for a child process | Public operation route | `WaitChild` |
 | 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Public operation route | `FutexWait` |
 | 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Public operation route | `FutexWake` |
-| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | Planned route | — |
+| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes; `FutexWait` names one word | Not exposed | — |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | Internal | — |
 | 55 | `IORING_OP_FTRUNCATE` | truncate a file | Public operation route | `Truncate` |
 | 56 | `IORING_OP_BIND` | bind a socket | Public operation route | `Bind` |
@@ -545,9 +553,9 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `PostQueuedCompletionStatus` | Internal wakeup |
 | `CancelIoEx` | Internal cancellation |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
-| `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
+| `ReadDirectoryChangesExW` | Absent: it adds file attributes that `WatchVnode` does not report |
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
-| `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
+| `ReadFileEx`, `WriteFileEx` | `Read`, `Write`, `ReadDirect`, `WriteDirect` on handles no port holds, behind `Quirks::ALERTABLE_WAITS` ([alertable I/O](#alertable-io)) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
 | `LockFileEx` | `LockFile` (waiting on the completion port, failing at once on `Inline`; a cancelled wait takes no lock) |
 | `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
@@ -556,7 +564,7 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
 | `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
 | `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
-| `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
+| `WSARecvFrom`, `WSASendTo` | Absent: `WSARecvMsg` and `WSASendMsg` serve `RecvMsg` and `SendMsg` with control data |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |
 | `LPFN_DISCONNECTEX` | Not exposed: `TF_REUSE_SOCKET` hands a used socket to a later `AcceptEx` or `ConnectEx`, which takes fresh sockets; `Shutdown` and `Close` end a connection |
@@ -625,7 +633,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data |
 | `EVFILT_MACHPORT` | yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract |
 | `EVFILT_VM` | yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner |
-| `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | Absent: `EVFILT_PROC` serves `WaitChild` |
 | `EVFILT_LIO` | verified on macOS 27.3 | yes | no | no | no | Evaluated and not used: XNU consumes per-item jobs on `EVFILT_LIO` (losing byte counts); FreeBSD adds head-of-line blocking and partial-admission ambiguity |
 | `EVFILT_SENDFILE` | no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only) |
 | `EVFILT_EMPTY` | no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes |
@@ -653,21 +661,17 @@ cross-checked with Clippy only.
 | `PORT_SOURCE_FILE` | `WatchVnode`, behind `Quirks::WATCH_MISSES_TRUNCATION` ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
-| `/dev/poll` | Evaluated, no driver (below) |
+| `/dev/poll` | A primary of its own, `SolarisDevPoll` ([below](#devpoll)) |
 
 `SendHandles` and `RecvHandles` are planned on this route. `SignalWait` and `WaitChild` have no
 event-port route.
 
-`/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot
-contract costs a removal write after each event where event ports drop the
-association on delivery. A probe on OmniOS r151060 confirmed level-triggered
-reporting, removal after draining, `POLLHUP` after the writer closes and
-withdrawal after `POLLREMOVE`. A one-shot round trip over non-blocking pipes
-(arm, write one byte each, wait, read, disarm; batched removals) measured
-`/dev/poll` cheaper at 0.76 of the event-port cost per event with 64 pipes and
-0.96 with 8, under QEMU TCG emulation. Because TCG distorts system-call cost,
-the result is inconclusive; the route stays without a driver until a
-measurement on hardware or KVM (deferred to #42) shows a benefit.
+Event ports stay the default over [`/dev/poll`](#devpoll), which costs a removal
+write after each operation where event ports drop the association on delivery.
+One-shot round trips over pipes measured `/dev/poll` at 0.76 of the event-port cost
+per event with 64 pipes and 0.96 with 8, but under QEMU TCG emulation, which
+distorts system-call cost. A measurement on hardware is deferred to
+[#42](https://github.com/h3xc4t/charon/pull/42).
 
 ### Redox
 
@@ -732,5 +736,3 @@ above:
   kqueue), macOS (kqueue; receive requires Q13) and Windows (IOCP over registered
   `AF_UNIX` streams with `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see
   the matrix and [socket catalogue](sockets.md).
-- **Target OS drivers not built yet:** Solaris/illumos `/dev/poll`
-  (`SolarisDevPoll`); see [event ports](#event-ports).

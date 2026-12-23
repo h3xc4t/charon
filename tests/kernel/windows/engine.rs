@@ -2311,6 +2311,8 @@ fn graph_accept_handoff_is_refused_on_windows() {
     });
 }
 
+#[path = "engine/apc.rs"]
+mod apc;
 #[path = "engine/bluetooth.rs"]
 mod bluetooth;
 #[path = "engine/coexistence.rs"]

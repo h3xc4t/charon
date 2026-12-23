@@ -425,10 +425,10 @@ use alloc::collections::VecDeque;
 /// Each wait group can fit every kernel backend of the largest platform.
 /// Common Unix candidates apply to each Unix family, including illumos.
 const DRIVER_CAPACITY: usize = {
-    const UNIX: usize = Backend::PosixSigio.index() - Backend::PosixAio.index() + 1;
+    const UNIX: usize = 1; // `poll(2)`
     let counts = [
         Backend::LinuxLibaio.index() - Backend::LinuxIoUring.index() + 1 + UNIX,
-        Backend::WinEventWait.index() - Backend::WinIoRing.index() + 1,
+        Backend::WinApc.index() - Backend::WinIoRing.index() + 1,
         Backend::DarwinPosixAio.index() - Backend::DarwinKqueue.index() + 1 + UNIX,
         Backend::BsdKernelAio.index() - Backend::BsdKqueue.index() + 1 + UNIX,
         Backend::SolarisDevPoll.index() - Backend::SolarisEventPorts.index() + 1 + UNIX,
@@ -459,6 +459,8 @@ pub(crate) enum DriverEntry<'env> {
     IoRing(Box<super::ioring::Driver<'env>>),
     #[cfg(windows)]
     Rio(Box<super::rio::Driver<'env>>),
+    #[cfg(windows)]
+    Apc(Box<super::apc::Driver>),
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
@@ -477,6 +479,8 @@ impl DriverEntry<'_> {
             Self::IoRing(_) => Some(Backend::WinIoRing),
             #[cfg(windows)]
             Self::Rio(_) => Some(Backend::WinRio),
+            #[cfg(windows)]
+            Self::Apc(_) => Some(Backend::WinApc),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
@@ -495,6 +499,8 @@ impl DriverEntry<'_> {
             Self::IoRing(driver) => driver.supports(kind),
             #[cfg(windows)]
             Self::Rio(driver) => driver.supports(kind),
+            #[cfg(windows)]
+            Self::Apc(driver) => driver.supports(kind),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
@@ -519,6 +525,8 @@ impl DriverEntry<'_> {
             Self::IoRing(driver) => driver.start(cookie, request),
             #[cfg(windows)]
             Self::Rio(driver) => driver.start(cookie, request),
+            #[cfg(windows)]
+            Self::Apc(driver) => driver.start(cookie, request),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
@@ -537,6 +545,8 @@ impl DriverEntry<'_> {
             Self::IoRing(driver) => driver.cancel(cookie),
             #[cfg(windows)]
             Self::Rio(driver) => driver.cancel(cookie),
+            #[cfg(windows)]
+            Self::Apc(driver) => driver.cancel(cookie),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
@@ -555,6 +565,8 @@ impl DriverEntry<'_> {
             Self::IoRing(driver) => driver.poll(out, Wait::No),
             #[cfg(windows)]
             Self::Rio(driver) => driver.poll(out, Wait::No),
+            #[cfg(windows)]
+            Self::Apc(driver) => driver.poll(out, Wait::No),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
@@ -575,7 +587,7 @@ impl DriverEntry<'_> {
             #[cfg(posix_aio)]
             Self::PosixAio(_) => 0,
             #[cfg(windows)]
-            Self::IoRing(_) | Self::Rio(_) => 0,
+            Self::IoRing(_) | Self::Rio(_) | Self::Apc(_) => 0,
         }
     }
 }
@@ -755,6 +767,18 @@ impl<'env> Drivers<'env> {
                 .push(DriverEntry::Rio(crate::fallible::boxed(driver)?))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
+        #[cfg(windows)]
+        if primary_is_port
+            && config.backends.contains(Backend::WinApc.mask())
+            && config.quirks.contains(crate::quirks::Quirks::ALERTABLE_WAITS)
+        {
+            registered
+                .push(DriverEntry::Apc(crate::fallible::boxed(super::apc::Driver::new(capacity)?)?))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+            if let Some(DriverEntry::Primary(primary)) = registered.first_mut() {
+                primary.wait_alertably();
+            }
+        }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
     }
 
@@ -815,6 +839,14 @@ impl<'env> Drivers<'env> {
     pub(crate) fn ioring(&self) -> Option<&super::ioring::Driver<'env>> {
         self.registered.iter().skip(1).find_map(|driver| {
             if let DriverEntry::IoRing(driver) = driver { Some(&**driver) } else { None }
+        })
+    }
+
+    /// The alertable I/O driver, if this engine runs one.
+    #[cfg(windows)]
+    pub(crate) fn apc_mut(&mut self) -> Option<&mut super::apc::Driver> {
+        self.secondaries_mut().find_map(|driver| {
+            if let DriverEntry::Apc(driver) = driver { Some(&mut **driver) } else { None }
         })
     }
 
@@ -906,6 +938,7 @@ impl<'env> Drivers<'env> {
                     wakes.contains(BackendMask::WIN_IORING) || ring.needs_poll()
                 }
                 DriverEntry::Rio(rio) => wakes.contains(BackendMask::WIN_RIO) || rio.needs_poll(),
+                DriverEntry::Apc(apc) => apc.needs_poll(),
                 DriverEntry::Primary(_) => false,
             };
             if !should_poll {

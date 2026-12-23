@@ -230,7 +230,7 @@ fn transfers_complete_short_and_end_at_hangup() {
         POLLERS.iter().map(|backends| backends.union(BackendMask::INLINE)).collect();
     each(&pollers, |engine| {
         let (controller, device, _path) = pty();
-        if engine.active_backends().contains(BackendMask::POSIX_POLL) {
+        if engine.active_backends().intersects(POLL_LIKE) {
             for end in [controller.as_fd(), device.as_fd()] {
                 rustix::io::ioctl_fionbio(end, true).expect("nonblocking");
             }
