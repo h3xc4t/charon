@@ -45,9 +45,8 @@ opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
-FreeBSD, extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD,
-and `FutexWait` and `FutexWake` on NetBSD and OpenBSD; the other BSDs return
-`Unsupported`. The illumos/Solaris column is verified on illumos only. There
+FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
+NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. There
 `Fallocate`, `SetXattr` and `FSetXattr` stay planned for the reasons in the
 [quirks catalogue](quirks.md).
 
@@ -219,8 +218,8 @@ operation's admission and routing as shown in the matrix.
 | `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | R T1 | – | – | P | R T1 | – | – | – | – | R T1 | – | P |
-| `FutexWake` | N | P | N | – | – | N | – | – | P | N | – | – | N | – | N | – | P |
+| `FutexWait` | – | – | N | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
+| `FutexWake` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
@@ -672,8 +671,7 @@ scatters buffers through userspace, including read destinations; the event
 primary does not take them yet. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect
 routes remain planned, subject to scheme-specific nonblocking and descriptor
-ownership checks. `FutexWake` runs inline or on the pool, and `FutexWait` on
-an engine-local worker behind `Quirks::POOL_MAY_WAIT`. `Statx` opens the
+ownership checks. `Statx` opens the
 path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O

@@ -4,8 +4,8 @@
 //! `IP_RECVDSTADDR`) as `bsd_dstaddr` and the systems with kernel AIO as
 //! `posix_aio`, the systems with no direct I/O open mode as `no_direct_io`,
 //! the ones with extended attribute calls as `xattr`, those that can read them
-//! whole as `xattr_read`, the ones whose futex call counts the waiters it
-//! wakes as `futex`, and enables Darwin sends where the macOS deployment ABI supplies `MSG_NOSIGNAL`.
+//! whole as `xattr_read`, and enables Darwin sends where the macOS deployment
+//! ABI supplies `MSG_NOSIGNAL`.
 
 use std::process::Command;
 
@@ -18,7 +18,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(event_ports)");
     println!("cargo::rustc-check-cfg=cfg(xattr)");
     println!("cargo::rustc-check-cfg=cfg(xattr_read)");
-    println!("cargo::rustc-check-cfg=cfg(futex)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -46,9 +45,6 @@ fn main() {
     if vendor == "apple" || ["linux", "freebsd", "netbsd", "windows"].contains(&os.as_str()) {
         println!("cargo::rustc-cfg=xattr");
         println!("cargo::rustc-cfg=xattr_read");
-    }
-    if os == "linux" || os == "netbsd" || os == "openbsd" || os == "redox" {
-        println!("cargo::rustc-cfg=futex");
     }
     // illumos and Solaris offer only the per-file directio(3C) advice.
     if os == "openbsd" || os == "illumos" || os == "solaris" || os == "redox" {

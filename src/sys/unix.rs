@@ -7,7 +7,7 @@
 
 #[cfg(event_ports)]
 mod attributes;
-#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
@@ -17,14 +17,10 @@ use attributes::fgetxattr;
 pub(crate) use attributes::getxattr;
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 use bsd::{fgetxattr, fsetxattr};
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-pub(crate) use bsd::{futex_wait, futex_wake};
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 pub(crate) use bsd::{getxattr, setxattr, validate_get};
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
-#[cfg(target_os = "redox")]
-pub(crate) use redox::{futex_wait, futex_wake};
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -110,10 +110,10 @@ impl Route {
 pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
     use SyscallOpKind as K;
     (matches!(os, Os::Linux) && matches!(kind, K::Splice | K::Tee))
-        || (matches!(os, Os::Linux | Os::Bsd | Os::Redox) && matches!(kind, K::FutexWait))
         || matches!(
             kind,
             K::Timeout
+                | K::FutexWait
                 | K::LockFile
                 | K::Recv
                 | K::Send
@@ -475,13 +475,11 @@ enum Work {
     #[cfg(target_os = "linux")]
     PipeMove(sys::os::PipeMove),
     /// Sleeps until a waker comes, behind `Quirks::POOL_MAY_WAIT`.
-    #[cfg(futex)]
     FutexWait {
         word: crate::process::FutexWord,
         expected: u32,
     },
     /// Never waits.
-    #[cfg(futex)]
     FutexWake {
         word: crate::process::FutexWord,
         max_waiters: u32,
@@ -614,7 +612,6 @@ impl Work {
             Self::Lock { .. } => true,
             #[cfg(target_os = "linux")]
             Self::PipeMove(_) => true,
-            #[cfg(futex)]
             Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
@@ -687,10 +684,8 @@ impl Work {
             }
             #[cfg(target_os = "linux")]
             Self::PipeMove(ref pipes) => pipes.wait(),
-            #[cfg(futex)]
-            Self::FutexWait { ref word, expected } => sys::os::futex_wait(word, expected),
-            #[cfg(futex)]
-            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
+            Self::FutexWait { ref word, expected } => word.wait(expected),
+            Self::FutexWake { ref word, max_waiters } => word.wake(max_waiters),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
             #[cfg(unix)]
@@ -1116,7 +1111,6 @@ impl Work {
             Self::ResolveDns { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
             Self::PipeMove(_) => return Err(invalid()),
-            #[cfg(futex)]
             Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
@@ -1246,12 +1240,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Spawn { command } => Ok(Work::Spawn { command }),
         #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
         Request::Spawn { .. } => return None,
-        #[cfg(futex)]
         Request::FutexWake { word, max_waiters } => {
             Ok(Work::FutexWake { word: word.clone(), max_waiters })
         }
-        #[cfg(not(futex))]
-        Request::FutexWake { .. } => return None,
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -1436,6 +1427,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(Ok(Work::Pipe { setup, out }))
     } else if let Request::Spawn { command } = *request {
         Some(Ok(Work::Spawn { command }))
+    } else if let Request::FutexWake { word, max_waiters } = *request {
+        Some(Ok(Work::FutexWake { word: word.clone(), max_waiters }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
     } else if let Request::Socket { domain, kind, setup: None } = *request {
@@ -1819,9 +1812,8 @@ impl Pool {
         if !self.may_wait() {
             return false;
         }
-        matches!(kind, K::Timeout)
+        matches!(kind, K::Timeout | K::FutexWait)
             || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee))
-            || (cfg!(futex) && matches!(kind, K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1861,7 +1853,6 @@ impl Pool {
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
         }
-        #[cfg(futex)]
         if let Request::FutexWait { word, expected } = *request {
             return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
         }
@@ -2249,7 +2240,6 @@ impl Driver for Pool {
             ) || cfg!(xattr_read))
             && (!matches!(kind, SyscallOpKind::SetXattr | SyscallOpKind::FSetXattr)
                 || cfg!(xattr))
-            && (kind != SyscallOpKind::FutexWake || cfg!(futex))
             && (kind != SyscallOpKind::FileAdvise
                 || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", windows))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())

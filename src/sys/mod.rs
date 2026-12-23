@@ -1354,16 +1354,12 @@ pub(crate) enum Request<'a> {
     },
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         max_waiters: u32,
     },
 }

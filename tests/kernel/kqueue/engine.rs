@@ -60,7 +60,6 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::FileAdvise,
         #[cfg(target_os = "netbsd")]
         K::SyncFileRange,
-        #[cfg(futex)]
         K::FutexWake,
         #[cfg(xattr)]
         K::GetXattr,

@@ -2895,11 +2895,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion. Linux, NetBSD, OpenBSD and Redox
-    /// only: io_uring, or the pool
-    /// behind [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
-    /// where a wait nobody wakes holds the engine's teardown for ever. A
-    /// signal can end a wait on Redox.
+    /// loads after completion. Runs on io_uring, or on the pool behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
+    /// where a wait nobody wakes holds the engine's teardown for ever.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,
@@ -2909,7 +2907,6 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     ///
     /// Completes with the number of waiters woken in the outcome count.
-    /// Available on Linux, NetBSD and OpenBSD, whose calls count them.
     FutexWake {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

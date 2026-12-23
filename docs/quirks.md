@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` on Linux, Redox, NetBSD and OpenBSD (a wait nobody wakes holds teardown for ever), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -843,23 +843,24 @@ check the chain without a link timeout is accepted).
 
 ### Futex words
 
-`FutexWake` completes with the number of waiters it woke, so a system whose
-call does not count them has no route.
+`FutexWake` completes with the number of waiters it woke, on every system.
 
-| System | Call | Count |
-|---|---|---|
-| Linux | `futex(2)` | Exact |
-| NetBSD | `__futex`, through `syscall(2)` | Exact |
-| OpenBSD | [`futex(2)`](https://man.openbsd.org/futex.2) | Exact |
-| macOS 14.4 | [`os_sync_wake_by_address_any`](https://developer.apple.com/documentation/os/os_sync_wake_by_address_any) | None. It also succeeds for a waiter already woken that has not returned yet ([XNU `ulock_wake`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_ulock.c)), so waking one at a time until `ENOENT` counts too many: with four waiters, 999 of 1000 rounds on macOS 27.3 |
-| illumos | None: threads park on a thread, not on an address | – |
-| FreeBSD | [`_umtx_op(2)`](https://man.freebsd.org/cgi/man.cgi?query=_umtx_op&sektion=2) | None: `UMTX_OP_WAKE` returns zero |
+Linux uses `futex(2)`, which counts them, and which io_uring shares. Other
+systems have no such call, or one that does not count: macOS's
+[`os_sync_wake_by_address_any`](https://developer.apple.com/documentation/os/os_sync_wake_by_address_any)
+also succeeds for a waiter that is already awake, FreeBSD's
+[`_umtx_op(2)`](https://man.freebsd.org/cgi/man.cgi?query=_umtx_op&sektion=2)
+and Windows's `WakeByAddressSingle` return no number, and illumos parks on a
+thread. A `FutexWord` is private to the process, so there it carries its own
+list of waiters: a lock, a condition variable and two counters. A wait takes the
+next ticket under the lock, and a wake releases the oldest ones.
 
-On NetBSD and OpenBSD the blocking pool runs both operations. `FutexWait`
-needs `Quirks::POOL_MAY_WAIT`: each wait holds an engine-local worker until
-its wake, a cancel withdraws it only while it is queued, and teardown waits
-for the wake. A `FutexWake` queued behind the last free worker waits with
-it. Apple systems, FreeBSD, DragonFly and illumos return `Unsupported`.
+`FutexWake` never waits for a peer. It runs inline, or on the pool. Outside
+io_uring, `FutexWait` needs `Quirks::POOL_MAY_WAIT`: each wait holds an
+engine-local worker until its wake, a cancel withdraws it only while it is
+queued, and teardown waits for the wake. A `FutexWake` sent to the pool behind
+the last free worker waits with it. `tests/integration/portable/futex.rs` pins
+the count, the refusal, the cancel and the teardown.
 
 ### Extended attributes
 
@@ -998,17 +999,6 @@ primary declines connect until descriptor identity and cancellation can be
 preserved. Accept additionally needs atomic close-on-exec admission.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
-
-Redox's `SYS_FUTEX` has no event-scheme source, so `FutexWait` blocks a
-worker and needs `Quirks::POOL_MAY_WAIT`; `FutexWake` never waits and runs
-inline or on the pool. The kernel returns `EINTR` for a signal even when a
-wake has already counted the waiter, so an interrupted wait fails with that
-code instead of sleeping again. It finds waiters by the word's physical
-address: while a forked child still shares the page, a store that copies the
-page also moves the word, and a wake can then miss the waiter. Tests:
-`futex_wake_counts_waiters_inline_and_on_the_pool`,
-`futex_wait_needs_the_waiting_opt_in` and
-`futex_wait_cancels_only_while_queued_and_teardown_waits`.
 
 ### Calls Redox does not carry out
 

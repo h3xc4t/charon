@@ -223,12 +223,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             let set = set.union(KindSet::of(&[K::Socket, K::Pipe, K::Bind, K::Listen]));
             let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
-            // `FutexWake` on Linux and Redox; I²C queries and selection on Linux.
-            let set = match os {
-                Os::Linux => set.union(KindSet::of(&[K::FutexWake, K::I2cControl])),
-                Os::Redox => set.union(KindSet::of(&[K::FutexWake])),
-                Os::Apple | Os::Bsd | Os::Solaris | Os::Windows | Os::Other => set,
-            };
+            let set = set.union(KindSet::of(&[K::FutexWake]));
+            // I²C queries and selection.
+            let linux = matches!(os, Os::Linux);
+            let set = if linux { set.union(KindSet::of(&[K::I2cControl])) } else { set };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
             // `LockFileEx` failing at once, `UnlockFileEx`) and `DisconnectNamedPipe`.
             let set = match os {
@@ -453,10 +451,9 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::KeyExchange,
         K::AsymmetricSeal,
         K::AsymmetricOpen,
+        K::FutexWake,
     ]);
-    if matches!(os, Os::Redox) {
-        set = set.union(KindSet::of(&[K::FutexWake]));
-    } else {
+    if !matches!(os, Os::Redox) {
         set = set.union(KindSet::of(&[K::ReadDirect, K::WriteDirect]));
     }
     if !matches!(os, Os::Redox)
@@ -512,7 +509,6 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
             K::I2cControl,
-            K::FutexWake,
             K::Fallocate,
             K::CopyFileRange,
             K::MemMap,
@@ -536,7 +532,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         ]));
     }
     // FreeBSD: posix_fadvise and copy_file_range(2). NetBSD: fsync_range(2).
-    // Both: extended attributes. NetBSD and OpenBSD: futexes.
+    // Both: extended attributes.
     if matches!(os, Os::Bsd) {
         set = set.union(KindSet::of(&[
             K::CopyFileRange,
@@ -546,7 +542,6 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::SetXattr,
             K::FGetXattr,
             K::FSetXattr,
-            K::FutexWake,
         ]));
     }
     if os.is_unix() {
@@ -626,16 +621,14 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         // openers are anonymous, and a socket's peer is `Shutdown`'s.
         || (matches!((kind, backend), (SyscallOpKind::PipeDisconnect, Backend::Inline))
             && matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
-        // illumos has no range writeback, no copy in the kernel, no wait on
-        // an address, and a `posix_fadvise(3C)` that does nothing.
+        // illumos has no range writeback, no copy in the kernel, and a
+        // `posix_fadvise(3C)` that does nothing.
         || (matches!(
             (kind, backend),
             (
                 SyscallOpKind::FileAdvise
                     | SyscallOpKind::SyncFileRange
-                    | SyscallOpKind::CopyFileRange
-                    | SyscallOpKind::FutexWait
-                    | SyscallOpKind::FutexWake,
+                    | SyscallOpKind::CopyFileRange,
                 Backend::BlockingPool
             )
         ) && matches!(os, Os::Solaris))
@@ -761,6 +754,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // Q14: Winsock transfer can temporarily create an inheritable
         // socket and strand it after an interrupted transfer (P10).
         // Copying sends on other routes additionally relax P10.
+        // A futex wait holds a scoped, engine-local worker (P8).
         (
             K::SendZeroCopy | K::SendMsgZeroCopy,
             B::LinuxIoUring
@@ -770,6 +764,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | B::WinIocp
             | B::WinRio,
         )
+        | (K::FutexWait, B::BlockingPool)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
         | (K::SendHandles, B::WinIocp)
@@ -809,9 +804,6 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::LockFile, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
-        (K::FutexWait, B::BlockingPool) if matches!(os, Os::Bsd | Os::Redox) => {
-            Some(built(OptInTier::T1))
-        }
         (
             K::Recv
             | K::Send
@@ -827,9 +819,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
         // Waiting on a pipe's peer or a waker, as above (P8); a bounded
         // positional user-space copy after Linux EXDEV (P10).
-        (K::Splice | K::Tee | K::FutexWait | K::CopyFileRange, B::BlockingPool)
-            if matches!(os, Os::Linux) =>
-        {
+        (K::Splice | K::Tee | K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping
