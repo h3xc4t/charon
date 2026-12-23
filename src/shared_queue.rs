@@ -38,6 +38,10 @@ pub(crate) enum End {
 /// Whether the other end sleeps until its doorbell rings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "a peer that waits sleeps on until its doorbell rings"]
+#[cfg_attr(
+    not(feature = "quic"),
+    expect(unreachable_pub, reason = "only the QUIC carrier re-exports it")
+)]
 pub enum Wake {
     /// Ring the peer's doorbell.
     Needed,
@@ -106,6 +110,7 @@ impl<W: Deref<Target = [AtomicU32]>, const SLOT: usize> Queues<W, SLOT> {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the QUIC carrier asks"))]
     pub(crate) const fn slots(&self) -> u32 {
         self.slots
     }

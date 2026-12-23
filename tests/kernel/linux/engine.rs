@@ -261,7 +261,6 @@ fn supported_kinds_follow_the_active_backends() {
         ),
         // fsync and fallocate are not readiness operations; the pool
         // provides them, the path operations and file-range copies.
-        // Splice and tee wait on pipes, which the pool never does.
         (
             EPOLL,
             &[
@@ -304,6 +303,8 @@ fn supported_kinds_follow_the_active_backends() {
                 K::SendHandles,
                 K::RecvHandles,
                 K::Shutdown,
+                K::Splice,
+                K::Tee,
                 K::CopyFileRange,
                 K::MemCopy,
                 K::Transfer,
@@ -317,6 +318,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::Pipe,
                 K::WaitChild,
                 K::Spawn,
+                K::FutexWake,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -388,6 +390,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::MemUnmap,
                 K::Pipe,
                 K::Spawn,
+                K::FutexWake,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -640,28 +643,6 @@ fn cancelled_splice_moves_nothing() {
             core::assert_matches!(done.done, Done::Splice);
         });
     }
-}
-
-#[test]
-fn splice_and_tee_need_io_uring() {
-    each(&[EPOLL, POOL], |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
-        let rejected = engine
-            .submit(splice(reader.as_fd().into(), None, writer.as_fd().into(), None))
-            .expect_err("no backend takes it");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(rejected.op, SyscallOp::Splice { len: 16, .. });
-        let rejected = engine
-            .submit(SyscallOp::Tee {
-                from: reader.as_fd().into(),
-                to: writer.as_fd().into(),
-                len: 16,
-            })
-            .expect_err("no backend takes it");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(rejected.op, SyscallOp::Tee { len: 16, .. });
-        assert_eq!(engine.in_flight(), 0);
-    });
 }
 
 const fn copy<'e, 'fd>(
@@ -917,6 +898,11 @@ fn transfer_splices_where_a_pipe_is_an_end() {
         let kept = file.try_clone().expect("dup");
         let file = engine.register_as::<Seekable>(file).expect("file");
         let (reader, writer) = std::io::pipe().expect("pipe");
+        if engine.active_backends().contains(BackendMask::POSIX_POLL) {
+            // Its driver declines a blocking pipe.
+            rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+            rustix::io::ioctl_fionbio(&writer, true).expect("nonblocking");
+        }
         let reader_kept = reader.try_clone().expect("dup");
         let writer_kept = writer.try_clone().expect("dup");
         let pipe_in = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
@@ -2866,7 +2852,7 @@ fn a_link_timeout_cancels_a_slow_operation() {
     each(&[URING], |engine| {
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let id = engine.register(reader).expect("register");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let tickets = engine
             .submit_chain([
                 SyscallOp::Read {
@@ -2894,7 +2880,7 @@ fn a_link_timeout_is_cancelled_when_its_operation_finishes_first() {
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         std::io::Write::write_all(&mut writer, b"obol").expect("fill");
         let id = engine.register(reader).expect("register");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let tickets = engine
             .submit_chain([
                 SyscallOp::Read {
@@ -3711,6 +3697,8 @@ fn path_operations_link() {
     });
 }
 
+#[path = "engine/pipe_moves.rs"]
+mod pipe_moves;
 #[path = "engine/signals.rs"]
 mod signals;
 

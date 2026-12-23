@@ -2,7 +2,7 @@
 
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZeroU32;
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 use core::ptr::null_mut;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 
@@ -15,13 +15,13 @@ use crate::net::{
 };
 use crate::sys::control::{Header, Record, Values};
 use crate::sys::{Ready, RecvMsg};
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 use crate::{
     net::{SendPacketInfo, SendSegmentation},
     sys::SendMsg,
 };
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
     let family = udp_family(fd)?;
     if let Some(address) = message.destination {
@@ -53,7 +53,7 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 const fn family_of(ip: IpAddr) -> AddressFamily {
     match ip {
         IpAddr::V4(_) => AddressFamily::INET,
@@ -99,15 +99,16 @@ fn offload_available(fd: BorrowedFd<'_>) -> Result<(), Error> {
 }
 
 /// Only Linux has a per-send segment size (`UDP_SEGMENT`).
-#[cfg(any(bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 const fn offload_available(_: BorrowedFd<'_>) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// NetBSD has no `SO_DOMAIN` or `SO_PROTOCOL`, and rustix reads neither
-/// on OpenBSD. Neither kernel has another datagram protocol in the
-/// internet families, so a datagram socket there is UDP.
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+/// on OpenBSD, illumos or Solaris. None of these kernels has another
+/// datagram protocol in the internet families, so a datagram socket there
+/// is UDP.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", event_ports))]
 pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, sockopt};
 
@@ -171,7 +172,7 @@ const SEND_EXTRA_SPACE: u32 = core::cfg_select! {
 const SEND_CONTROL_BYTES: usize = crate::num::usize_from(PACKET_INFO_SEND_SPACE + SEND_EXTRA_SPACE);
 
 /// A send's control records, packed in order at their aligned spaces.
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[repr(C)]
 struct SendControl {
     alignment: [usize; 0],
@@ -180,12 +181,12 @@ struct SendControl {
 
 const _: () = {
     assert!(SEND_CONTROL_BYTES < 256 && SEND_CONTROL_BYTES <= CONTROL_BYTES);
-    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
     assert!(align_of::<SendControl>() >= CONTROL_ALIGN);
 };
 
 /// Copies `data` into `bytes` at `offset`.
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 fn put(bytes: &mut [u8], offset: usize, data: &[u8]) -> Result<(), Errno> {
     let end = offset.checked_add(data.len()).ok_or(Errno::INVAL)?;
     bytes.get_mut(offset..end).ok_or(Errno::INVAL)?.copy_from_slice(data);
@@ -227,7 +228,7 @@ const _: () = {
 
 /// Pushes the packet-info record for `info` at `start` and returns the
 /// aligned offset after it.
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 fn push_packet_info(
     control: &mut SendControl,
     start: usize,
@@ -251,7 +252,7 @@ fn push_packet_info(
     }
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 impl SendControl {
     /// The records `message` needs and the length the kernel reads, or
     /// `None` when it needs none. Admission has validated each field.
@@ -310,7 +311,7 @@ impl SendControl {
     }
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize) {
     // Darwin rejects a datagram with no iovecs. One zero-length iovec
     // sends an empty datagram on all supported kernels.
@@ -321,7 +322,7 @@ fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize)
     })
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 pub(super) fn send(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<u32, Errno> {
     let (mut vectors, count) = send_vectors(message);
     let address = message.destination.map(SocketAddrAny::from);
@@ -575,20 +576,23 @@ fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     Some((next, found))
 }
 
-/// The IPv4 TTL record: Linux reports `IP_TTL`; the BSDs and macOS reuse
-/// the option name. libc lacks `IP_RECVTTL` for NetBSD (23) and OpenBSD
-/// (31, both `netinet/in.h`).
+/// The IPv4 TTL record: Linux reports `IP_TTL`; the other systems reuse
+/// the option name. libc lacks `IP_RECVTTL` for NetBSD (23), OpenBSD
+/// (31) and illumos (11), all from `netinet/in.h`.
 const TTL_KIND: libc::c_int = core::cfg_select! {
     target_os = "linux" => libc::IP_TTL,
     target_os = "netbsd" => 23,
     target_os = "openbsd" => 31,
+    event_ports => 0xb,
     _ => libc::IP_RECVTTL,
 };
 /// The IPv4 TOS record, where the system reports one: Linux `IP_TOS`,
-/// FreeBSD and macOS `IP_RECVTOS`. NetBSD and OpenBSD have none.
+/// FreeBSD, macOS and illumos `IP_RECVTOS` (12 there, not in libc). NetBSD
+/// and OpenBSD have none.
 const TOS_KIND: Option<libc::c_int> = core::cfg_select! {
     target_os = "linux" => Some(libc::IP_TOS),
     any(target_os = "freebsd", target_os = "macos") => Some(libc::IP_RECVTOS),
+    event_ports => Some(0xc),
     _ => None,
 };
 /// RFC 3542's `IPV6_HOPLIMIT` record; libc lacks it for NetBSD and

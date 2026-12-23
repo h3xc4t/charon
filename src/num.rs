@@ -61,7 +61,7 @@ pub(crate) const fn size_u8<T>() -> u8 {
 
 /// Narrows a `usize` constant to `u32`. Call it inside `const { }`, where an
 /// out-of-range value fails to compile.
-#[cfg(any(kqueue, windows))]
+#[cfg(any(kqueue, windows, event_ports))]
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -344,7 +344,7 @@ pub(crate) fn element_index(base: usize, entry: usize, size: usize, len: usize) 
 /// buffer that is not whole pages without `round_out`, or a range past
 /// the address space or `u32::MAX` bytes.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows, test, kani)),
+    not(any(target_os = "linux", kqueue, event_ports, windows, test, kani)),
     expect(dead_code, reason = "no backend advises memory on this target")
 )]
 pub(crate) fn page_span(

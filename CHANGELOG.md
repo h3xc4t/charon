@@ -13,6 +13,26 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows: `Backend::WinApc` runs `Read`, `Write`, `ReadDirect` and `WriteDirect`
+  on overlapped handles no completion port holds, behind
+  `Quirks::ALERTABLE_WAITS`.
+- `Backend::SolarisDevPoll` is a primary on illumos and Solaris.
+- Redox: event queues run `Readv`, `Writev`, `RecvMultishot` and
+  `ReadMultishot`; the pool runs
+  `Statx`, `Readv` and `Writev`, and `VmCommit` and `VmDecommit` behind their
+  opt-ins.
+- illumos: the pool runs `SetXattr` and `FSetXattr`, and event ports run
+  `WatchVnode` behind `Quirks::WATCH_MISSES_TRUNCATION`.
+- Windows: the pool runs `SymlinkAt` for relative targets.
+- Redox: the event-scheme primary runs `Accept` and `AcceptMultishot`.
+- `Backend::PosixPoll` is a primary on Linux, Apple systems, the BSDs and illumos.
+- `FutexWake`, and `FutexWait` on the pool behind `Quirks::POOL_MAY_WAIT`, on
+  every system.
+- Windows: `Inline` runs `LockFile` that fails at once and `SerialControl` on
+  communication ports; the pool runs `LinkAt`, `Socket`, `Shutdown`,
+  `FileAdvise` (`WillNeed`), `SyncFileRange` and extended attributes.
+- Linux: epoll runs `Splice` and `Tee` between pipes and non-blocking sockets;
+  the pool runs `Splice` and `Tee` behind `Quirks::POOL_MAY_WAIT`.
 - `buf::MemfdRange` owns a shrink-sealed anonymous file on Linux and
   FreeBSD, or adopts a checked descriptor range without granting CPU access.
 - Linux `buf::DmaBuf` allocates system and CMA heap buffers or exports memfd
@@ -163,6 +183,15 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
+- `SendMsg` and `RecvMsg` on illumos event ports, and accept, receive and
+  read streams over the one-shot kinds.
+- On illumos, `Statx`, `MemAdvise(WillNeed)`, `GetXattr` and `FGetXattr`, and
+  behind their opt-ins `VmDecommit`, `MemMap` and `MemUnmap`, all on the
+  blocking pool.
+- Extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on NetBSD,
+  all on the blocking pool.
+- `FileAdvise(WillNeed)` on the blocking pool of Apple systems, through
+  `F_RDADVISE`.
 - Kani proofs of the bookkeeping (99 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)

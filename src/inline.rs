@@ -22,6 +22,8 @@ use crate::coverage::{self, Os};
 use crate::cpu::{INLINE_COPY_MAX, MemCopy};
 use crate::op::SyscallOpKind;
 use crate::op::{LockWait, SocketDomain, SocketType};
+#[cfg(windows)]
+use crate::op::{SerialAccess, SerialControl};
 use crate::options::{self, SocketSetup};
 use crate::sys::{self, Driver, Event, Request, Start, Wait};
 
@@ -79,16 +81,13 @@ impl Inline {
             Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Pipe { .. }
-            | Request::Socket { setup: Some(_), .. } => true,
-            #[cfg(target_os = "linux")]
-            Request::FutexWake { .. } => true,
-            #[cfg(not(target_os = "linux"))]
-            Request::FutexWake { .. } => false,
-            // A Unix lock that fails at once and every unlock end without
+            | Request::Socket { setup: Some(_), .. }
+            | Request::FutexWake { .. } => true,
+            // A lock that fails at once and every unlock end without
             // waiting; a waiting lock belongs to the completion port.
-            Request::LockFile { wait, .. } => cfg!(unix) && matches!(wait, LockWait::Fail),
+            Request::LockFile { wait, .. } => matches!(wait, LockWait::Fail),
             Request::UnlockFile { .. } => true,
-            Request::SerialControl { .. } => cfg!(unix),
+            Request::SerialControl { .. } => cfg!(any(unix, windows)),
             // Queries and selection; a transaction drives the bus.
             Request::I2cControl { control, .. } => {
                 cfg!(target_os = "linux") && !control.drives_bus()
@@ -96,7 +95,7 @@ impl Inline {
             Request::PipeDisconnect { .. } => cfg!(windows),
             Request::PipeConnect { .. } => false,
             Request::SetOption { .. } => options::TYPED_TCP_SETUP,
-            // No other Windows backend creates a socket.
+            // Windows creates it during `submit`; the pool does without `Inline`.
             Request::Socket { setup: None, .. } => cfg!(windows),
             Request::LinkTimeout { .. }
             | Request::ReadDirect { .. }
@@ -387,6 +386,16 @@ impl Driver for Inline {
             Request::UnlockFile { target, range } => {
                 return self.lock(cookie, range, || sys::unix::lock_file_now(target.descriptor, None, range));
             }
+            // A synchronous handle would queue the call behind its other I/O.
+            #[cfg(windows)]
+            Request::LockFile { target, mode, range, wait: LockWait::Fail }
+                if target.registered.is_some_and(|registered| registered.calls_inline) =>
+            {
+                let result =
+                    sys::windows::lock_file_now(target.descriptor, mode, range, &self.local);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
             #[cfg(windows)]
             Request::UnlockFile { target, range } => {
                 let result = sys::windows::unlock_file(target.descriptor, range);
@@ -402,6 +411,20 @@ impl Driver for Inline {
             #[cfg(unix)]
             Request::SerialControl { target, control } => {
                 let (result, moved) = sys::unix::serial_control(target.descriptor, control);
+                self.ready.push_back(Event { moved, ..Event::new(cookie, result) });
+                return Start::Accepted;
+            }
+            // A port is always exclusive: refused intact.
+            #[cfg(windows)]
+            Request::SerialControl { control: SerialControl::Access(SerialAccess::Shared), .. } => {
+                return Start::Declined;
+            }
+            #[cfg(windows)]
+            Request::SerialControl { target, control }
+                if target.registered.is_some_and(|registered| registered.calls_inline) =>
+            {
+                let (result, moved) =
+                    sys::windows::serial::serial_control(target.descriptor, control);
                 self.ready.push_back(Event { moved, ..Event::new(cookie, result) });
                 return Start::Accepted;
             }
@@ -431,14 +454,11 @@ impl Driver for Inline {
                 }
                 return Start::Accepted;
             }
-            #[cfg(target_os = "linux")]
             Request::FutexWake { word, max_waiters } => {
-                let result = sys::unix::futex_wake(word, max_waiters);
+                let result = word.wake(max_waiters);
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(not(target_os = "linux"))]
-            Request::FutexWake { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::Socket {
                 domain: SocketDomain::Tipc | SocketDomain::Ieee802154,
@@ -454,7 +474,6 @@ impl Driver for Inline {
             Request::Socket { domain, kind, setup: Some(setup) } => {
                 return self.set_up_socket(cookie, domain, kind, Some(setup));
             }
-            // No other Windows backend creates a socket.
             #[cfg(windows)]
             Request::Socket { domain, kind, setup: None } => {
                 return self.set_up_socket(cookie, domain, kind, None);

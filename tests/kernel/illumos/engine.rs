@@ -1,11 +1,31 @@
 use super::shared_tests::{
-    EVENT_PORTS, PCB, config, filled, only, read_op, transfer, transferred_bytes, vectored_vec,
+    ALL, EVENT_PORTS, PCB, POLLERS, POOL, config, each, filled, only, read_op, transfer,
+    transferred_bytes, vectored_vec,
 };
 use super::*;
+use crate::op::{FileKind, Metadata, Symlinks};
+use crate::path::MetadataBuf;
+use crate::resource::Directory;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+
+#[path = "../unix/engine/datagram_messages.rs"]
+mod datagram_messages;
+#[path = "../../support/unix/files.rs"]
+mod files;
+#[path = "../unix/engine/metadata.rs"]
+mod metadata;
+#[path = "engine/pool.rs"]
+mod pool;
+#[path = "../unix/engine/reservations.rs"]
+mod reservations;
+#[path = "../unix/engine/streams.rs"]
+mod streams;
+#[path = "engine/watch.rs"]
+mod watch;
+use files::*;
 
 fn make_nonblocking(fd: impl AsFd) {
     let flags = rustix::fs::fcntl_getfl(&fd).expect("F_GETFL");

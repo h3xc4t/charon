@@ -8,7 +8,8 @@
 //! Event ports report neither an amount nor a per-call "do not wait" flag
 //! for `read(2)` and `write(2)`, so only transfers that cannot block are
 //! taken: reads and writes on descriptors already in non-blocking mode,
-//! socket receives and sends (`MSG_DONTWAIT`, with `MSG_NOSIGNAL`), and
+//! socket and datagram receives and sends (`MSG_DONTWAIT`, with
+//! `MSG_NOSIGNAL`), and
 //! accepts and connects, which need a non-blocking socket anyway
 //! (`unix::ready_check`). A blocking pipe or terminal, and storage, which
 //! always polls ready and would block on the disk, are declined and go to
@@ -26,19 +27,18 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 
 use rustix::event::Timespec;
 use rustix::event::port::{self, PollFlags};
-use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
-use super::unix::Readiness;
-use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Transfer,
-    Wait,
-};
+mod files;
+
+use super::pending::{Pending, Refusal};
+use super::{Direction, Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
-use crate::op::SyscallOpKind;
+use crate::op::{SyscallOpKind, VnodeEvents};
+use crate::quirks::Quirks;
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -71,49 +71,21 @@ pub(crate) fn notify(port: &OwnedFd) {
     port::send(port, 0, user_data(CompletionCookie::internal(WAKE))).ok();
 }
 
-/// An operation waiting for its descriptor to become ready.
-#[derive(Debug)]
-struct Pending<'env> {
-    descriptor: HeldDescriptor,
-    attempt: Attempt,
-    /// An accept's or connect's share in the socket's non-blocking mode,
-    /// released when the operation ends, however it ends.
-    hold: Option<super::unix::Hold<'env>>,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if let Some(hold) = self.hold.take() {
-            // Should restoring fail, the socket stays non-blocking and
-            // counted, as a registration's failed restore leaves it.
-            hold.release(self.descriptor.borrow()).ok();
-        }
+/// Takes the queued wakeups of a port that `poll(2)` waits on.
+pub(super) fn drain(port: BorrowedFd<'_>) -> Result<(), Error> {
+    let mut buffer = [const { core::mem::MaybeUninit::<port::Event>::uninit() }; EVENTS];
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    match port::getn(port, &mut buffer, 1, Some(&now)) {
+        Ok(_) | Err(Errno::TIME | Errno::INTR) => Ok(()),
+        Err(errno) => Err(errno.into()),
     }
 }
 
-impl Pending<'_> {
-    const fn events(&self) -> PollFlags {
-        match self.attempt.direction() {
-            Direction::Read => PollFlags::IN,
-            Direction::Write => PollFlags::OUT,
-        }
-    }
-
-    fn attempt(&self) -> Result<super::Ready, Errno> {
-        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), None)
-    }
-}
-
-/// Whether `attempt` on `fd` returns without waiting once it is started:
-/// the socket calls pass `MSG_DONTWAIT`, accepts and connects are checked
-/// by `ready_check`, and anything else needs the descriptor non-blocking.
-fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
-    match *attempt {
-        Attempt::Transfer(Transfer::Recv | Transfer::Send, _)
-        | Attempt::Accept
-        | Attempt::Connect => Ok(true),
-        Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
-        | Attempt::Vectored { .. } => super::unix::is_nonblocking(fd),
+/// The poll events that end the wait of `pending`.
+const fn poll_events(pending: &Pending<'_>) -> PollFlags {
+    match pending.direction() {
+        Direction::Read => PollFlags::IN,
+        Direction::Write => PollFlags::OUT,
     }
 }
 
@@ -122,6 +94,9 @@ pub(crate) struct Driver<'env> {
     port: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    watches: BySlot<files::Watch>,
+    /// `Quirks::WATCH_MISSES_TRUNCATION`.
+    watching: bool,
     timers: Timers,
     /// Results known without asking the kernel (cancellations, refusals).
     ready: VecDeque<Event>,
@@ -151,10 +126,14 @@ impl<'env> Driver<'env> {
         port: BorrowedFd<'env>,
         capacity: usize,
         modes: &'env super::modes::Lock,
+        quirks: Quirks,
     ) -> Result<Self, Error> {
+        let watching = quirks.contains(Quirks::WATCH_MISSES_TRUNCATION);
         Ok(Self {
             port,
             pending: BySlot::new(capacity)?,
+            watches: BySlot::new(if watching { capacity } else { 0 })?,
+            watching,
             timers: Timers::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             modes,
@@ -169,7 +148,7 @@ impl<'env> Driver<'env> {
             port::associate_fd(
                 self.port,
                 pending.descriptor.borrow(),
-                pending.events(),
+                poll_events(pending),
                 user_data(cookie),
             )
         }
@@ -201,6 +180,42 @@ impl<'env> Driver<'env> {
         self.ready.push_back(Event::new(cookie, result));
     }
 
+    /// Watches the file `target` refers to, once.
+    fn watch(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        events: VnodeEvents,
+    ) -> Result<(), Error> {
+        let watch = files::Watch::new(target.duplicate()?, events)?;
+        let busy = || Error::new(ErrorKind::Busy);
+        self.watches.insert(cookie, watch).map_err(|_| busy())?;
+        // Associated in its slot, whose address names it.
+        let watch = self.watches.get_mut(cookie).ok_or_else(busy)?;
+        let result = watch.associate(self.port, cookie);
+        if result.is_err() {
+            self.watches.remove(cookie);
+        }
+        result
+    }
+
+    /// Ends a watch the port has not reported.
+    fn unwatch(&mut self, cookie: CompletionCookie) -> bool {
+        let Some(watch) = self.watches.get(cookie) else {
+            return false;
+        };
+        watch.dissociate(self.port);
+        self.watches.remove(cookie).is_some()
+    }
+
+    /// Completes a watch with what the port saw. The event ended the
+    /// association.
+    fn on_change(&mut self, cookie: CompletionCookie, events: i32, out: &mut VecDeque<Event>) {
+        if let Some(watch) = self.watches.remove(cookie) {
+            out.push_back(Event::new(cookie, Ok(watch.seen(events).bits())));
+        }
+    }
+
     /// Runs the attempt an event (readiness, hangup or error) unblocked.
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
         let Some(pending) = self.pending.get(cookie) else {
@@ -227,7 +242,17 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        // The engine serves streams from the one-shot kinds.
+        if matches!(
+            kind,
+            SyscallOpKind::AcceptMultishot
+                | SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+        ) {
+            return false;
+        }
         coverage::native(Backend::SolarisEventPorts, Os::Solaris).contains(kind)
+            || (kind == SyscallOpKind::WatchVnode && self.watching)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -241,39 +266,21 @@ impl DriverTrait for Driver<'_> {
         if !self.supports(request.kind()) {
             return Start::Declined;
         }
-        let Some((target, attempt)) = request.readiness() else {
-            return Start::Declined;
-        };
-        // Storage always polls ready; it belongs to the blocking pool.
-        let stat = match fstat(target.descriptor) {
-            Ok(stat) => stat,
-            Err(error) => return Start::Rejected(error.into()),
-        };
-        let file_type = FileType::from_raw_mode(stat.st_mode);
-        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice | FileType::Directory)
-        {
-            return Start::Declined;
+        if let Request::WatchVnode { target, events } = *request {
+            return match self.watch(cookie, target, events) {
+                Ok(()) => Start::Accepted,
+                Err(error) => Start::Rejected(error),
+            };
         }
-        match bounded(target.descriptor, &attempt) {
-            Ok(true) => {}
-            Ok(false) => return Start::Declined,
-            Err(error) => return Start::Rejected(error),
-        }
-        let descriptor = match target.duplicate() {
-            Ok(descriptor) => descriptor,
-            Err(error) => return Start::Rejected(error),
-        };
-        // On the duplicate the pending operation keeps, which its hold
-        // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, Some(self.modes)) {
-            Ok(Readiness::Ready(hold)) => hold,
-            Ok(Readiness::Forbidden) => {
-                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
+        let pending = match Pending::admit(request, self.modes) {
+            Ok(pending) => pending,
+            Err(Refusal::Declined) => return Start::Declined,
+            Err(Refusal::Rejected(error)) => return Start::Rejected(error),
+            Err(Refusal::Failed(errno)) => {
+                self.ready.push_back(Event::new(cookie, Err(errno.into())));
                 return Start::Accepted;
             }
-            Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt, hold };
         if let Err(errno) = self.associate(&pending, cookie) {
             return Start::Rejected(errno.into());
         }
@@ -295,7 +302,7 @@ impl DriverTrait for Driver<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         // A readiness transfer that has not happened yet, or a timer that
         // has not fired, can be stopped without side effects.
-        if self.finish(cookie).is_some() || self.timers.cancel(cookie) {
+        if self.finish(cookie).is_some() || self.unwatch(cookie) || self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
         }
     }
@@ -329,6 +336,7 @@ impl DriverTrait for Driver<'_> {
             // The wakeup only ends the wait; nothing is left to drain.
             if !cookie.is_internal() {
                 self.on_ready(cookie, out);
+                self.on_change(cookie, event.events(), out);
             }
         }
         self.timers.expire(out);

@@ -3,8 +3,8 @@
 //! sends and receives carry the IPv4 address alone (`IP_SENDSRCADDR`,
 //! `IP_RECVDSTADDR`) as `bsd_dstaddr` and the systems with kernel AIO as
 //! `posix_aio`, the systems with no direct I/O open mode as `no_direct_io`,
-//! enables Darwin sends
-//! where the macOS deployment ABI supplies `MSG_NOSIGNAL`.
+//! the ones with extended attributes as `xattr`, and enables Darwin sends where
+//! the macOS deployment ABI supplies `MSG_NOSIGNAL`.
 
 use std::process::Command;
 
@@ -15,6 +15,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(posix_aio)");
     println!("cargo::rustc-check-cfg=cfg(no_direct_io)");
     println!("cargo::rustc-check-cfg=cfg(event_ports)");
+    println!("cargo::rustc-check-cfg=cfg(xattr)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -31,12 +32,16 @@ fn main() {
     let wide = std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").is_ok_and(|width| width == "64");
     if (os == "illumos" || os == "solaris") && wide {
         println!("cargo::rustc-cfg=event_ports");
+        println!("cargo::rustc-cfg=xattr");
     }
     if os == "freebsd" || os == "netbsd" || os == "openbsd" {
         println!("cargo::rustc-cfg=bsd_dstaddr");
     }
     if os == "freebsd" || os == "netbsd" || os == "macos" {
         println!("cargo::rustc-cfg=posix_aio");
+    }
+    if vendor == "apple" || ["linux", "freebsd", "netbsd", "windows"].contains(&os.as_str()) {
+        println!("cargo::rustc-cfg=xattr");
     }
     // illumos and Solaris offer only the per-file directio(3C) advice.
     if os == "openbsd" || os == "illumos" || os == "solaris" || os == "redox" {

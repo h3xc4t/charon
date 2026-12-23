@@ -4,12 +4,29 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::thread;
 
-use super::shared_tests::{ALL, POLLERS, each};
+use super::shared_tests::{ALL, POLLERS, each as each_backend};
 use super::{BackendMask, Config, Engine, ErrorKind, SyscallOp, TerminalOutcome};
 use crate::buf::{Heap, IoBuf};
 use crate::process::ProcessControlBlock;
 use crate::task::Driver;
 use crate::task::test_support::{local, thread_waker};
+
+/// Runs `test` on the backends an executor can wait on. `poll(2)` and
+/// `/dev/poll` have no descriptor that stands for all they wait on, so their
+/// engines have no readiness.
+#[expect(clippy::expect_used, reason = "test helper fails by panicking")]
+fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
+    each_backend(backends, |engine| {
+        if !engine
+            .active_backends()
+            .intersects(BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL))
+        {
+            return test(engine);
+        }
+        let driver = Driver::try_new(engine).expect("allocate");
+        assert_eq!(driver.readiness().expect_err("refused").kind(), ErrorKind::Unsupported);
+    });
+}
 
 #[test]
 fn completion_survives_slot_reuse_before_first_poll() {

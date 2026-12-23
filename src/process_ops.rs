@@ -17,6 +17,8 @@ use std::os::fd::{AsFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::process::Child;
+#[cfg(not(target_os = "linux"))]
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::error::{Error, ErrorKind};
 
@@ -308,14 +310,51 @@ fn open_pidfd(pid: u32) -> Result<OwnedFd, Error> {
 /// [`SyscallOp::FutexWait`](crate::op::SyscallOp::FutexWait) with [`Ordering::Acquire`].
 #[derive(Debug, Clone)]
 pub struct FutexWord {
+    #[cfg(target_os = "linux")]
     inner: Arc<KernelAtomicU32>,
+    #[cfg(not(target_os = "linux"))]
+    inner: Arc<Watched>,
+}
+
+/// A word and the threads that wait on it, for systems other than Linux.
+///
+/// Their kernels have no such call, or one that does not count the waiters
+/// it wakes. No thread outside this process and no kernel queue sees the word,
+/// so the list can live beside it.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Watched {
+    word: KernelAtomicU32,
+    waiters: Mutex<Waiters>,
+    woken: Condvar,
+}
+
+/// Every waiter takes the next ticket. The waiters below `woken` may go, so
+/// they leave in the order they came, and each wake knows its number.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Default)]
+struct Waiters {
+    next: u64,
+    woken: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl core::ops::Deref for Watched {
+    type Target = KernelAtomicU32;
+
+    fn deref(&self) -> &KernelAtomicU32 {
+        &self.word
+    }
 }
 
 impl FutexWord {
     /// Allocates a new heap-pinned futex word initialised to `initial`.
     #[must_use]
     pub fn new(initial: u32) -> Self {
-        Self { inner: Arc::new(KernelAtomicU32::new(initial)) }
+        let word = KernelAtomicU32::new(initial);
+        #[cfg(not(target_os = "linux"))]
+        let word = Watched { word, waiters: Mutex::default(), woken: Condvar::new() };
+        Self { inner: Arc::new(word) }
     }
 
     /// Loads the current value with `ordering`.
@@ -336,19 +375,68 @@ impl FutexWord {
     }
 
     /// Stable address of the underlying 32-bit word.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux futex drivers read the word pointer")
-    )]
-    #[must_use]
+    #[cfg(target_os = "linux")]
     pub(crate) fn as_ptr(&self) -> *const u32 {
         self.inner.as_ptr().cast_const()
     }
 
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux io_uring retains futex words in flight")
-    )]
+    /// Sleeps while the word equals `expected`, until a wake.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::WouldBlock`] if it already differs.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn wait(&self, expected: u32) -> Result<u32, Error> {
+        let Watched { word, waiters, woken } = &*self.inner;
+        let mut list = waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        // A waker stores before it takes the lock. So either this sees the
+        // new value, or that wake finds the ticket.
+        if word.load(Ordering::Acquire) != expected {
+            return Err(Error::new(ErrorKind::WouldBlock));
+        }
+        let ticket = list.next;
+        list.next = ticket.wrapping_add(1);
+        drop(
+            woken
+                .wait_while(list, |list| list.woken <= ticket)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        Ok(0)
+    }
+
+    /// Wakes the `max_waiters` longest waiters at most, and returns how many.
+    #[cfg(not(target_os = "linux"))]
+    #[expect(clippy::unnecessary_wraps, reason = "the Linux call can fail")]
+    pub(crate) fn wake(&self, max_waiters: u32) -> Result<u32, Error> {
+        let Watched { waiters, woken, .. } = &*self.inner;
+        let mut list = waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = list.next.wrapping_sub(list.woken);
+        let count = u32::try_from(waiting).map_or(max_waiters, |waiting| waiting.min(max_waiters));
+        list.woken = list.woken.wrapping_add(u64::from(count));
+        drop(list);
+        if count > 0 {
+            woken.notify_all();
+        }
+        Ok(count)
+    }
+
+    /// Sleeps while the word equals `expected`, until a wake.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::WouldBlock`] if it already differs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait(&self, expected: u32) -> Result<u32, Error> {
+        crate::sys::os::futex_wait(self, expected)
+    }
+
+    /// Wakes up to `max_waiters` waiters and returns how many.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake(&self, max_waiters: u32) -> Result<u32, Error> {
+        crate::sys::os::futex_wake(self, max_waiters)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn share(&self) -> Arc<KernelAtomicU32> {
         Arc::clone(&self.inner)
     }
