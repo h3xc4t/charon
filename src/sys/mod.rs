@@ -987,22 +987,22 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,

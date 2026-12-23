@@ -57,7 +57,7 @@ use crate::op::{Disposition, FileAccess, UnlinkKind};
 use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
 use crate::sys::RawMetadata;
 #[cfg(any(unix, windows))]
 use crate::sys::RawPath;
@@ -494,7 +494,7 @@ enum Work {
         descriptor: sys::RawDescriptor,
     },
     /// The buffer belongs to the engine's slot, like a read buffer.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox"))]
     Statx {
         dir: Option<HeldDescriptor>,
         path: RawPath,
@@ -709,7 +709,7 @@ impl Work {
                 // It relinquishes ownership when the platform releases it.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox"))]
             Self::Statx { ref dir, path, symlinks, out } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
@@ -1024,7 +1024,7 @@ impl Work {
             }
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
             Self::Statx { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::MemAdvise { .. } => return Err(invalid()),
@@ -1235,11 +1235,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
-        #[cfg(any(target_os = "linux", kqueue))]
+        #[cfg(any(target_os = "linux", kqueue, target_os = "redox"))]
         Request::Statx { dir, path, symlinks, out } => {
             persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
         }
-        #[cfg(not(any(target_os = "linux", kqueue)))]
+        #[cfg(not(any(target_os = "linux", kqueue, target_os = "redox")))]
         Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {

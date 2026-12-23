@@ -2089,8 +2089,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
-    /// (where `dir` is required and `permissions` is `None`).
+    /// [`Done::Statx`]. Available on Linux, kqueue targets, Redox and
+    /// Windows (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,

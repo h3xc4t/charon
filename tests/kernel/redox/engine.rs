@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::buf::Heap;
-use crate::op::{Disposition, FileAccess, Symlinks, UnlinkKind};
+use crate::op::{Disposition, FileAccess, FileKind, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
 use crate::process::FutexWord;
 use portable_atomic::Ordering;
 use std::io::{Seek as _, SeekFrom};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::MetadataExt as _;
 
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -471,4 +472,59 @@ fn futex_wait_cancels_only_while_queued_and_teardown_waits() {
         })
         .expect("teardown");
     });
+}
+
+#[test]
+fn statx_describes_files_links_and_directories() {
+    let path = std::env::temp_dir().join(format!("charon-redox-statx-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("scratch");
+    std::fs::write(path.join("file"), b"abc").expect("file");
+    std::os::unix::fs::symlink("file", path.join("link")).expect("link");
+    let dir = std::fs::File::open(&path).expect("directory");
+    let config = Config::default().with_capacity(1).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let mut statx = |name: &core::ffi::CStr, dir: Option<BorrowedFd<'_>>, symlinks| {
+            let op = SyscallOp::Statx {
+                dir: dir.map(Into::into),
+                path: name.to_owned().into(),
+                symlinks,
+                buf: MetadataBuf::try_new().expect("buffer"),
+            };
+            let _ticket = engine.submit(op).expect("statx");
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Statx { metadata, .. } = done.done else { panic!("another operation") };
+            (done.outcome, metadata)
+        };
+        let anchor = Some(dir.as_fd());
+        let (outcome, metadata) = statx(c"file", anchor, Symlinks::DoNotFollow);
+        assert_eq!(outcome, TerminalOutcome::Completed(0));
+        let file = metadata.expect("metadata");
+        let native = std::fs::metadata(path.join("file")).expect("native");
+        assert_eq!(file.kind, Some(FileKind::File));
+        assert_eq!(file.size, Some(3));
+        assert_eq!(file.inode, Some(native.ino()));
+        assert_eq!(file.links, u32::try_from(native.nlink()).ok());
+        assert_eq!(file.permissions, u16::try_from(native.mode() & 0o7777).ok());
+        assert_eq!(file.modified.map(|time| time.seconds), Some(native.mtime()));
+
+        let (_, metadata) = statx(c"link", anchor, Symlinks::Follow);
+        assert_eq!(metadata, Some(file));
+        let (_, metadata) = statx(c"link", anchor, Symlinks::DoNotFollow);
+        assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
+        let (_, metadata) = statx(c"", anchor, Symlinks::Follow);
+        let directory = metadata.expect("metadata");
+        assert_eq!(directory.kind, Some(FileKind::Directory));
+        assert_eq!(directory.inode, Some(dir.metadata().expect("native").ino()));
+        let (_, metadata) = statx(c"", None, Symlinks::Follow);
+        assert_eq!(metadata.and_then(|cwd| cwd.kind), Some(FileKind::Directory));
+        let (outcome, metadata) = statx(c"missing", anchor, Symlinks::Follow);
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::NotFound
+        );
+        assert_eq!(metadata, None);
+    })
+    .expect("engine");
+    drop(dir);
+    std::fs::remove_dir_all(path).expect("cleanup");
 }

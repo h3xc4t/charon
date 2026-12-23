@@ -31,7 +31,7 @@ use crate::error::{Error, ErrorKind};
 use crate::op::Allocation;
 use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox"))]
 use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
@@ -1822,7 +1822,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox"))]
 const fn file_kind(ty: FileType) -> FileKind {
     match ty {
         FileType::RegularFile => FileKind::File,
@@ -1857,10 +1857,33 @@ pub(crate) fn statx_at(
     Ok(statat(base(dir), path, flags)?)
 }
 
+/// Reports the same basic metadata through a path descriptor, as relibc's
+/// `fstatat` does; the `libc` crate binds no `fstatat` on Redox.
+#[cfg(target_os = "redox")]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Stat, Error> {
+    use rustix::fs::{Mode, OFlags, fstat};
+    let path = match (path.is_empty(), dir) {
+        (true, Some(fd)) => return Ok(fstat(fd)?),
+        (true, None) => c".",
+        (false, _) => path,
+    };
+    let link = match symlinks {
+        Symlinks::Follow => 0,
+        Symlinks::DoNotFollow => libc::O_NOFOLLOW,
+    };
+    let flags = libc::O_PATH | libc::O_CLOEXEC | link;
+    let flags = OFlags::from_bits_retain(flags.cast_unsigned());
+    Ok(fstat(redox::open_at(base(dir), path, flags, Mode::empty())?)?)
+}
+
 /// # Safety
 ///
 /// As for [`MetadataBuf::read`].
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox"))]
 #[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
 pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     // SAFETY: the worker wrote a complete stat before reporting success.
@@ -1868,13 +1891,13 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     Some(Metadata {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
         permissions: core::cfg_select! {
-            // `mode_t` is 32 bits on NetBSD and OpenBSD.
-            any(target_os = "netbsd", target_os = "openbsd") => u16::try_from(stat.st_mode & 0o7777).ok(),
+            // `mode_t` is 32 bits on NetBSD, OpenBSD and Redox.
+            any(target_os = "netbsd", target_os = "openbsd", target_os = "redox") => u16::try_from(stat.st_mode & 0o7777).ok(),
             _ => Some(stat.st_mode & 0o7777),
         },
         size: u64::try_from(stat.st_size).ok(),
         links: core::cfg_select! {
-            target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
+            any(target_os = "freebsd", target_os = "redox") => u32::try_from(stat.st_nlink).ok(),
             target_vendor = "apple" => Some(u32::from(stat.st_nlink)),
             _ => Some(stat.st_nlink),
         },
@@ -1891,7 +1914,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, target_os = "redox")))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }

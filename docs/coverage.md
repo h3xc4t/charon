@@ -150,7 +150,7 @@ operation's admission and routing as shown in the matrix.
 | `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | N | – | N |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
@@ -652,7 +652,8 @@ destinations. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect
 routes remain planned, subject to scheme-specific nonblocking and descriptor
 ownership checks. `FutexWake` runs inline or on the pool, and `FutexWait` on
-an engine-local worker behind `Quirks::POOL_MAY_WAIT`. The pool-only mode remains selectable.
+an engine-local worker behind `Quirks::POOL_MAY_WAIT`. `Statx` opens the
+path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
 

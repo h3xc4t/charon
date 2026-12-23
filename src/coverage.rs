@@ -474,7 +474,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Windows) {
         set = set.union(KindSet::of(&[K::MemMap, K::MemUnmap]));
     }
-    if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Redox) {
         set = set.union(KindSet::of(&[K::Statx]));
     }
     if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows) {
