@@ -129,6 +129,33 @@ fn a_panic_is_an_error_and_the_worker_goes_on() {
     });
 }
 
+/// The room is for closures that have not ended, however the caller learns
+/// of the end: from a result that was there before the join, or not at all.
+#[test]
+fn an_ended_closure_frees_its_room() {
+    fn done<R>(handle: &OffloadHandle<'_, R>) {
+        while !matches!(*handle.packet.lock(), Progress::Done(_)) {
+            thread::yield_now();
+        }
+    }
+    fn dropped(scope: &mut OffloadScope<'_, '_>) {
+        while let Err(rejected) = scope.spawn(LOCAL, || ()) {
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            thread::yield_now();
+        }
+    }
+    each(|host| {
+        scoped(host, |scope| {
+            for round in 0..10 {
+                let handle = scope.spawn(LOCAL, move || round).expect("room after a join");
+                done(&handle);
+                assert_eq!(scope.join(handle), Ok(round));
+            }
+            (0..10).for_each(|_| dropped(scope));
+        });
+    });
+}
+
 /// A result and a panic's payload whose own drops panic leave the worker and
 /// the count of closures intact.
 #[test]
