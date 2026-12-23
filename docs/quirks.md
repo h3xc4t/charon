@@ -847,7 +847,9 @@ check the chain without a link timeout is accepted).
 
 `FutexWake` completes with the number of waiters it woke, on every system.
 
-Linux uses `futex(2)`, which counts them, and which io_uring shares. Other
+Linux uses `futex(2)`, which counts them, and which io_uring shares. Asked to
+wake none, `FUTEX_WAKE` still wakes one waiter, so charon answers 0 without the
+call; io_uring's wake returns 0 by itself. Other
 systems have no such call, or one that does not count: macOS's
 [`os_sync_wake_by_address_any`](https://developer.apple.com/documentation/os/os_sync_wake_by_address_any)
 also succeeds for a waiter that is already awake, FreeBSD's

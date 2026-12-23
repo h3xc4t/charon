@@ -70,6 +70,8 @@ fn sleep(word: &FutexWord) {
 /// but not woken would hang the test.
 fn wake_all(engine: &mut Engine<'_, Heap>, word: &FutexWord) {
     assert!(engine.supports(SyscallOpKind::FutexWake));
+    // Linux's `FUTEX_WAKE` wakes one of the sleepers when asked for none.
+    thread::sleep(Duration::from_millis(50));
     assert_eq!(wake(engine, word, 0), 0);
     let mut woken = 0;
     while woken < WAITERS {

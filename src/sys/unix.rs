@@ -3658,6 +3658,10 @@ pub(crate) fn create_pipe(
 /// Wakes up to `max_waiters` private futex waiters on `word`.
 #[cfg(target_os = "linux")]
 pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> Result<u32, Error> {
+    // `FUTEX_WAKE` counts a waiter before it compares, so 0 would wake one.
+    if max_waiters == 0 {
+        return Ok(0);
+    }
     let val = i32::try_from(max_waiters).unwrap_or(i32::MAX);
     // SAFETY: `word.as_ptr()` points to a live heap-pinned `AtomicU32` and
     // `FUTEX_WAKE_PRIVATE` reads only the address, never dereferencing null

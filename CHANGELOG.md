@@ -196,3 +196,7 @@ pushed (docs/releasing.md).
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
   across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.
+
+### Fixed
+
+- Linux: `FutexWake` with `max_waiters` 0 no longer wakes a waiter.
