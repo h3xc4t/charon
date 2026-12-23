@@ -322,6 +322,12 @@ packets and one or two slots, over every interleaving of up to three preemptions
 packet arrives once, whole and in order, and no end sleeps through a wakeup or the
 peer's close. The negative control rings no doorbell and deadlocks.
 
+The loom models in `crew::model` cover the pool's count of workers and tasks: two tasks
+and one elastic worker over every interleaving, and three tasks and two workers over up
+to three preemptions. A worker that leaves while a submit arrives strands no task. The
+negative control leaves without looking and strands one. The models replace the job queue
+with a lock.
+
 `accepted_messages_are_canonical` covers `quic::netlink` on Linux with packets
 of up to 8 bytes: an accepted datagram is one message that re-encodes to the
 same bytes, with nothing after its zero padding. The negative control assumes

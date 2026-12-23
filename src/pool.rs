@@ -33,17 +33,19 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
+use core::time::Duration;
 use portable_atomic::{AtomicU8, Ordering};
 use std::panic::catch_unwind;
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Scope};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::cpu;
+use crate::crew::Crew;
 use crate::engine::RemoteShared;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
@@ -1564,7 +1566,7 @@ pub(crate) struct ProcessPool {
 
 #[derive(Debug)]
 struct Running {
-    jobs: Sender<Task>,
+    queue: Queue,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -1579,24 +1581,24 @@ impl ProcessPool {
         self.size = Some((workers, jobs));
     }
 
-    /// The queue's sender, starting the workers the first time, or `None`
+    /// The queue, starting the workers the first time, or `None`
     /// without the opt-in.
     ///
     /// # Errors
     ///
     /// If no thread could be spawned; a later call tries again.
-    fn jobs(&self) -> Option<Result<Sender<Task>, Error>> {
+    fn queue(&self) -> Option<Result<Queue, Error>> {
         let (workers, jobs) = self.size?;
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(running) = running.as_ref() {
-            return Some(Ok(running.jobs.clone()));
+            return Some(Ok(running.queue.clone()));
         }
         let mut threads = match crate::fallible::vec(workers.get()) {
             Ok(threads) => threads,
             Err(error) => return Some(Err(error)),
         };
-        let (sender, queue) = crossbeam_channel::bounded::<Task>(jobs.get());
-        let spawned = start_workers(workers.get(), &queue, |builder, worker| {
+        let (queue, tasks) = Queue::new(jobs.get());
+        let spawned = start_workers(workers.get(), &queue, &tasks, |builder, worker| {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "ProcessControlBlock has no enclosing thread::scope; Drop joins every worker"
@@ -1607,8 +1609,8 @@ impl ProcessPool {
         if let Err(error) = spawned {
             return Some(Err(error));
         }
-        *running = Some(Running { jobs: sender.clone(), threads });
-        Some(Ok(sender))
+        *running = Some(Running { queue: queue.clone(), threads });
+        Some(Ok(queue))
     }
 }
 
@@ -1617,8 +1619,8 @@ impl Drop for ProcessPool {
     /// block any more, so every engine's sender is gone too.
     fn drop(&mut self) {
         let running = self.running.get_mut().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(Running { jobs, threads }) = running {
-            drop(jobs);
+        if let Some(Running { queue, threads }) = running {
+            drop(queue);
             for thread in threads {
                 // A job's panic is caught and reported; nothing else can.
                 thread.join().ok();
@@ -1627,10 +1629,108 @@ impl Drop for ProcessPool {
     }
 }
 
+/// The sending end of a set of workers' queue.
+#[derive(Debug, Clone)]
+struct Queue {
+    tasks: Sender<Task>,
+    crew: Arc<Crew>,
+}
+
+impl Queue {
+    fn new(room: usize) -> (Self, Receiver<Task>) {
+        let (tasks, receiver) = crossbeam_channel::bounded(room);
+        (Self { tasks, crew: Arc::new(Crew::new()) }, receiver)
+    }
+
+    /// Queues a task claimed from the crew, or gives it back.
+    #[expect(clippy::result_large_err, reason = "the task moves on to the next queue")]
+    fn send(&self, task: Task) -> Result<(), Task> {
+        self.tasks.try_send(task).map_err(|refused| {
+            self.crew.finish();
+            refused.into_inner()
+        })
+    }
+}
+
 /// One worker's ends of the channels.
-struct Worker {
+#[derive(Debug)]
+pub(crate) struct Worker {
     queue: Receiver<Task>,
-    started: Sender<()>,
+    crew: Arc<Crew>,
+    /// How it reports that it runs, if someone waits for that.
+    started: Option<Sender<()>>,
+    /// How long an elastic worker waits for work before it ends. `None`
+    /// for a fixed one.
+    idle: Option<Duration>,
+}
+
+/// Starts an engine's own workers in its scope. Behind a reference, so that
+/// [`Pool`] can start more later without naming the scope's lifetimes.
+pub(crate) trait Spawner: core::fmt::Debug {
+    fn spawn(&self, builder: thread::Builder, worker: Worker) -> std::io::Result<()>;
+}
+
+impl<'scope> Spawner for &'scope Scope<'scope, '_> {
+    fn spawn(&self, builder: thread::Builder, worker: Worker) -> std::io::Result<()> {
+        builder.spawn_scoped(self, move || worker.run()).map(drop)
+    }
+}
+
+/// How many threads an engine starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Threads {
+    /// Its fixed workers where the process has none.
+    pub(crate) workers: usize,
+    /// Its fixed workers beside the process's.
+    pub(crate) local: usize,
+    /// How many more it may start under load.
+    pub(crate) elastic: usize,
+    /// How long one of those waits for work before it ends.
+    pub(crate) idle: Duration,
+}
+
+/// The elastic part of an engine's own workers.
+#[derive(Debug)]
+struct Elastic<'run> {
+    spawner: &'run dyn Spawner,
+    tasks: Receiver<Task>,
+    /// Most members of the crew, the fixed ones included.
+    most: u64,
+    idle: Duration,
+}
+
+impl Elastic<'_> {
+    /// Counts a task together with a new worker for it. `false` at the
+    /// limit, or if the system refuses the thread.
+    fn claim(&self, crew: &Arc<Crew>) -> bool {
+        if !crew.recruit(self.most) {
+            return false;
+        }
+        let worker = Worker {
+            queue: self.tasks.clone(),
+            crew: Arc::clone(crew),
+            started: None,
+            idle: Some(self.idle),
+        };
+        let spawned = crate::fallible::string("charon-elastic").is_ok_and(|name| {
+            self.spawner.spawn(thread::Builder::new().name(name), worker).is_ok()
+        });
+        if !spawned {
+            crew.dismiss();
+        }
+        spawned
+    }
+}
+
+/// What a task needs of a queue to go there.
+#[derive(Debug, Clone, Copy)]
+enum Need {
+    /// A worker with nothing to do.
+    Idle,
+    /// A new elastic worker, which only the engine's own queue can get.
+    New,
+    /// Any worker, some time.
+    Any,
 }
 
 /// `charon-pool-<index>`, allocated fallibly: room for the prefix and any
@@ -1650,20 +1750,30 @@ fn thread_name(index: usize) -> Result<String, Error> {
 ///
 /// # Errors
 ///
-/// If no thread could be spawned; fewer than `count` is not an error.
+/// If no thread could be spawned; fewer than `count` is not an error, and
+/// returned.
 fn start_workers(
     count: usize,
-    queue: &Receiver<Task>,
+    queue: &Queue,
+    tasks: &Receiver<Task>,
     mut spawn: impl FnMut(thread::Builder, Worker) -> std::io::Result<()>,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let (started, running) = crossbeam_channel::bounded::<()>(0);
     let mut spawned = 0_usize;
     for index in 0..count {
-        let worker = Worker { queue: queue.clone(), started: started.clone() };
+        let worker = Worker {
+            queue: tasks.clone(),
+            crew: Arc::clone(&queue.crew),
+            started: Some(started.clone()),
+            idle: None,
+        };
         let outcome = thread_name(index)
             .and_then(|name| spawn(thread::Builder::new().name(name), worker).map_err(Error::from));
         match outcome {
-            Ok(()) => spawned = spawned.saturating_add(1_usize),
+            Ok(()) => {
+                queue.crew.join();
+                spawned = spawned.saturating_add(1_usize);
+            }
             Err(error) if spawned == 0 => return Err(error),
             Err(_) => break,
         }
@@ -1676,21 +1786,46 @@ fn start_workers(
             break;
         }
     }
-    Ok(())
+    Ok(spawned)
+}
+
+/// An engine's own queue with `room` for tasks, its `fixed` workers, and the
+/// means to start the elastic ones.
+///
+/// # Errors
+///
+/// As for [`start_workers`].
+fn own_workers(
+    spawner: &dyn Spawner,
+    fixed: usize,
+    threads: Threads,
+    room: usize,
+) -> Result<(Queue, Option<Elastic<'_>>), Error> {
+    let (queue, tasks) = Queue::new(room);
+    let started =
+        start_workers(fixed, &queue, &tasks, |builder, worker| spawner.spawn(builder, worker))?;
+    let most = u64::try_from(started.saturating_add(threads.elastic))
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let elastic = Elastic { spawner, tasks, most, idle: threads.idle };
+    Ok((queue, (threads.elastic > 0).then_some(elastic)))
 }
 
 /// The engine's side of the pool.
 #[derive(Debug)]
-pub(crate) struct Pool {
-    jobs: Sender<Task>,
+pub(crate) struct Pool<'run> {
+    /// The process's workers' queue, if it has them.
+    shared: Option<Queue>,
     results: Receiver<Event>,
     route: Arc<Route>,
     /// Jobs queued whose result this side has not received.
     outstanding: usize,
-    /// The engine's own workers' queue, for work that may wait without
-    /// bound: the same as `jobs` without the process's workers, and `None`
-    /// with them but no [`Config::local_workers`](crate::engine::Config::local_workers).
-    local: Option<Sender<Task>>,
+    /// The engine's own workers' queue, the only one for work that may wait
+    /// without bound. `None` beside the process's workers with neither
+    /// [`Config::local_workers`](crate::engine::Config::local_workers) nor
+    /// [`Config::elastic_workers`](crate::engine::Config::elastic_workers).
+    local: Option<Queue>,
+    /// Starts more workers for `local`, if the engine may.
+    elastic: Option<Elastic<'run>>,
     /// The ends of an offload scope's closures.
     offload_ends: Receiver<()>,
     /// How many closures can be on the way at once, beside a job per slot:
@@ -1707,43 +1842,38 @@ pub(crate) struct Pool {
     names: bool,
 }
 
-impl Pool {
+impl<'run> Pool<'run> {
     /// The engine's pool for `capacity` slots: the process's workers if
-    /// `process` was built with them, plus `local` threads of its own in
-    /// `scope` for the work those decline; else `workers` threads of its
-    /// own. An engine's own queue holds one job per slot.
+    /// `process` was built with them, plus `threads.local` of its own for
+    /// the work those decline; else `threads.workers` of its own. An
+    /// engine's own queue holds one job per slot.
     ///
     /// # Errors
     ///
     /// If no thread could be spawned.
-    pub(crate) fn start<'scope>(
-        scope: &'scope Scope<'scope, '_>,
+    pub(crate) fn start(
+        spawner: &'run dyn Spawner,
         process: &ProcessPool,
-        (workers, local): (usize, usize),
+        threads: Threads,
         capacity: usize,
         remote: Arc<RemoteShared>,
         quirks: Quirks,
     ) -> Result<Self, Error> {
         let offload_limit = if quirks.contains(Quirks::OFFLOAD_MAY_BLOCK) { capacity } else { 0 };
-        let own = |count| -> Result<Option<Sender<Task>>, Error> {
-            if count == 0 {
-                return Ok(None);
-            }
+        let shared = process.queue().transpose()?;
+        let fixed = if shared.is_some() { threads.local } else { threads.workers };
+        if shared.is_none() && fixed == 0 {
+            // The engine starts no pool without workers.
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let (local, elastic) = if fixed == 0 && threads.elastic == 0 {
+            (None, None)
+        } else {
             // Room for the closures besides, so a job still always fits.
             let room =
                 capacity.checked_add(offload_limit).ok_or(Error::new(ErrorKind::InvalidInput))?;
-            let (jobs, queue) = crossbeam_channel::bounded::<Task>(room);
-            start_workers(count, &queue, |builder, worker| {
-                builder.spawn_scoped(scope, move || worker.run()).map(drop)
-            })?;
-            Ok(Some(jobs))
-        };
-        let (jobs, local) = if let Some(shared) = process.jobs() {
-            (shared?, own(local)?)
-        } else {
-            // The engine starts no pool without workers.
-            let jobs = own(workers)?.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-            (jobs.clone(), Some(jobs))
+            let (queue, elastic) = own_workers(spawner, fixed, threads, room)?;
+            (Some(queue), elastic)
         };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
         let (offloaded, offload_ends) = crossbeam_channel::bounded::<()>(offload_limit);
@@ -1757,11 +1887,12 @@ impl Pool {
             _ => { (false, false) }
         };
         Ok(Self {
-            jobs,
+            shared,
             results,
             route: Arc::new(Route { states, done, offloaded, remote }),
             outstanding: 0,
             local,
+            elastic,
             offload_ends,
             offload_limit,
             quirks,
@@ -1861,6 +1992,12 @@ impl Pool {
     /// [`resolves`](Self::resolves), only on the engine's own workers.
     const fn raw_may_block(&self) -> bool {
         cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && self.local.is_some()
+    }
+
+    /// The engine's own workers, and the tasks they have.
+    #[cfg(test)]
+    pub(crate) fn crew(&self) -> (u64, u64) {
+        self.local.as_ref().map_or((0, 0), |local| local.crew.count())
     }
 
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
@@ -2017,38 +2154,54 @@ impl Pool {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
         state.store(QUEUED, Ordering::Release);
-        // An engine's own queue holds a job per slot, so it is never full
-        // and fails only if every worker is gone; the process's is full
-        // when the engines on it have queued that many jobs. Work that may
-        // wait goes to the engine's own workers, which the pool accepts it
-        // only with (`resolves`, `raw_may_block`); other work goes to the
-        // process's queue first, and to the engine's own workers, if it
-        // has any beside them, when that queue is full.
-        let may_wait = work.may_wait();
-        let job = Task::Job(Job { cookie, work, route: Arc::clone(&self.route) });
-        let sent = match &self.local {
-            Some(local) if may_wait => local.try_send(job),
-            Some(local) if !local.same_channel(&self.jobs) => match self.jobs.try_send(job) {
-                Err(crossbeam_channel::TrySendError::Full(job)) => local.try_send(job),
-                sent => sent,
-            },
-            _ => self.jobs.try_send(job),
-        };
-        match sent {
-            Ok(()) => {
-                self.outstanding = self.outstanding.saturating_add(1);
-                Start::Accepted
+        // Idle workers first, the process's before the engine's own, then a
+        // new elastic one, then the queues. An engine's own queue holds a
+        // job per slot, so it is never full; the process's is when the
+        // engines on it have queued that many jobs. Work that may wait goes
+        // to the engine's own workers alone, which the pool accepts it only
+        // with (`resolves`, `raw_may_block`).
+        let shared = self.shared.as_ref().filter(|_| !work.may_wait());
+        let local = self.local.as_ref();
+        let mut task = Task::Job(Job { cookie, work, route: Arc::clone(&self.route) });
+        for (queue, need) in [
+            (shared, Need::Idle),
+            (local, Need::Idle),
+            (local, Need::New),
+            (shared, Need::Any),
+            (local, Need::Any),
+        ] {
+            let Some(queue) = queue.filter(|queue| self.claim(queue, need)) else { continue };
+            match queue.send(task) {
+                Ok(()) => {
+                    self.outstanding = self.outstanding.saturating_add(1);
+                    return Start::Accepted;
+                }
+                Err(refused) => task = refused,
             }
-            Err(_) => Start::Rejected(Error::new(ErrorKind::Busy)),
+        }
+        Start::Rejected(Error::new(ErrorKind::Busy))
+    }
+
+    /// Counts a task for `queue` if it has what the task needs; the caller
+    /// then sends it.
+    fn claim(&self, queue: &Queue, need: Need) -> bool {
+        match need {
+            Need::Idle => queue.crew.claim_idle(),
+            Need::New => self.elastic.as_ref().is_some_and(|elastic| elastic.claim(&queue.crew)),
+            Need::Any => queue.crew.claim(),
         }
     }
 
-    /// The way back for one more closure beside the `running` ones.
+    /// The way back for one more closure beside the `running` ones, and a
+    /// worker's claim for it: the caller must [`offload`](Self::offload) it.
     pub(crate) fn offload_route(&self, running: usize) -> Result<OffloadRoute, Error> {
-        if self.offload_limit == 0 || self.local.is_none() {
+        let Some(local) = self.local.as_ref().filter(|_| self.offload_limit > 0) else {
             return Err(Error::new(ErrorKind::Unsupported));
-        }
-        if running >= self.offload_limit {
+        };
+        // Without fixed workers there may be none, and no thread for one.
+        if running >= self.offload_limit
+            || ![Need::Idle, Need::New, Need::Any].into_iter().any(|need| self.claim(local, need))
+        {
             return Err(Error::new(ErrorKind::Busy));
         }
         Ok(OffloadRoute(Arc::clone(&self.route)))
@@ -2059,7 +2212,7 @@ impl Pool {
     /// all gone; it is then dropped, which reports its end.
     pub(crate) fn offload(&self, closure: crate::offload::Closure) {
         if let Some(local) = &self.local {
-            local.try_send(Task::Closure(closure)).ok();
+            local.send(Task::Closure(closure)).ok();
         }
     }
 
@@ -2287,18 +2440,36 @@ fn run_worker_job(cookie: CompletionCookie, work: &Work, local: &sys::os::Local)
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(crate) const fn is_elastic(&self) -> bool {
+        self.idle.is_some()
+    }
+
     fn run(self) {
         // This worker's own, for every job it runs.
         let local = sys::os::Local::new();
         // `start_workers` waits for this; it holds the receiver until every
         // worker has reported, so the send cannot fail.
-        self.started.send(()).ok();
-        drop(self.started);
-        for task in self.queue {
+        if let Some(started) = self.started {
+            started.send(()).ok();
+        }
+        loop {
+            let task = match self.idle {
+                None => self.queue.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(idle) => self.queue.recv_timeout(idle),
+            };
+            let task = match task {
+                Ok(task) => task,
+                Err(RecvTimeoutError::Timeout) if !self.crew.leave() => continue,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
+            };
             let Job { cookie, work, route } = match task {
                 Task::Job(job) => job,
                 Task::Closure(closure) => {
-                    closure.run();
+                    let ended = closure.run();
+                    // Before the end, so that the scope finds it idle.
+                    self.crew.finish();
+                    drop(ended);
                     continue;
                 }
             };
@@ -2313,6 +2484,8 @@ impl Worker {
             // Close the duplicate before reporting, so the descriptor is
             // released by the time the caller sees the completion.
             drop(work);
+            // Before the result, so that the engine finds this worker idle.
+            self.crew.finish();
             // Post, then notify (AGENTS §11). Disconnected cannot happen
             // while the engine's `Pool` waits for this result; a worker
             // the process shares goes on serving the other engines.
@@ -2323,7 +2496,7 @@ impl Worker {
     }
 }
 
-impl Driver for Pool {
+impl Driver for Pool<'_> {
     fn backend(&self) -> Backend {
         Backend::BlockingPool
     }
@@ -2791,7 +2964,7 @@ impl Driver for Pool {
     }
 }
 
-impl Drop for Pool {
+impl Drop for Pool<'_> {
     /// Waits for every job whose result the engine has not taken: only
     /// when its drain failed and it leaks the buffers, which may be
     /// borrowed from memory the scope frees once it returns. A job the

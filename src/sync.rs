@@ -6,14 +6,14 @@
 #[cfg(all(not(loom), any(windows, test, kani)))]
 pub(crate) use portable_atomic::AtomicUsize;
 #[cfg(not(loom))]
-pub(crate) use portable_atomic::{AtomicU32, Ordering};
+pub(crate) use portable_atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(all(not(loom), any(windows, test, kani)))]
 pub(crate) use std::sync::RwLock;
 
 #[cfg(loom)]
 pub(crate) use loom::sync::RwLock;
 #[cfg(loom)]
-pub(crate) use loom::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+pub(crate) use loom::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(all(not(loom), feature = "quic"))]
 pub(crate) use core::sync::atomic::fence;

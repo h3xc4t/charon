@@ -30,7 +30,9 @@ bitflags::bitflags! {
         /// The engine's own pool workers. Needs
         /// [`Quirks::OFFLOAD_MAY_BLOCK`](crate::quirks::Quirks::OFFLOAD_MAY_BLOCK)
         /// and, beside a shared pool,
-        /// [`Config::local_workers`](crate::engine::Config::local_workers).
+        /// [`Config::local_workers`](crate::engine::Config::local_workers)
+        /// or
+        /// [`Config::elastic_workers`](crate::engine::Config::elastic_workers).
         const LOCAL = 1 << 0;
     }
 }
@@ -119,7 +121,8 @@ impl fmt::Debug for Closure {
 
 /// Reports one closure's end when dropped. It owns its way to the engine:
 /// the scope, and what the closure borrowed, may be gone once it reports.
-struct Ended(crate::pool::OffloadRoute);
+#[must_use = "dropping it reports the end"]
+pub(crate) struct Ended(crate::pool::OffloadRoute);
 
 impl Drop for Ended {
     fn drop(&mut self) {
@@ -128,8 +131,9 @@ impl Drop for Ended {
 }
 
 impl Closure {
-    /// Runs the closure, drops it and reports its end. Never unwinds.
-    pub(crate) fn run(self) {
+    /// Runs the closure and drops it. Never unwinds. The caller reports the
+    /// end by dropping what this returns.
+    pub(crate) fn run(self) -> Ended {
         let Self { run, ended } = self;
         // The drop of a capture, a result or a panic's payload may panic, and
         // so may the drop of that panic's own payload: leak what a second
@@ -139,14 +143,14 @@ impl Closure {
         {
             let _leaked = ManuallyDrop::new(panic);
         }
-        drop(ended);
+        ended
     }
 }
 
 /// What a scope needs of its engine. The pool is the same one for as long as
 /// the scope exists.
 pub(crate) trait Host {
-    fn pool(&mut self) -> Option<&mut Pool>;
+    fn pool(&self) -> Option<&Pool<'_>>;
 
     /// Waits until a backend has an event or a worker has notified the
     /// engine, and keeps what finished for the caller to reap. `false` if
@@ -191,8 +195,8 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     /// Queues `closure` for a worker in one of `places`.
     ///
     /// Work the engine queued earlier runs first. A closure may take every
-    /// local worker for as long as it likes, which delays the engine's other
-    /// work there.
+    /// local worker, elastic ones included, for as long as it likes, which
+    /// delays the engine's other work there.
     ///
     /// # Errors
     ///
@@ -201,7 +205,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     /// - [`ErrorKind::InvalidInput`]: `places` is empty.
     /// - [`ErrorKind::Unsupported`]: a place in `places` is not available.
     /// - [`ErrorKind::Busy`]: as many closures as the engine has slots have
-    ///   not ended.
+    ///   not ended, or it has only elastic workers and no thread for one.
     /// - [`ErrorKind::OutOfMemory`]: no memory for the closure.
     pub fn spawn<F, R>(
         &mut self,
@@ -213,11 +217,11 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         R: Send + 'data,
     {
         let running = self.running;
-        let admitted = self.admit(places, running).and_then(|route| {
-            // Before the closure moves, so that a refusal can return it.
-            fallible::uninit_box().map(|room| (route, room))
-        });
-        let (route, room) = match admitted {
+        // Before the closure moves, so that a refusal can return it. The
+        // route comes last: it holds a worker's claim for the closure.
+        let admitted = fallible::uninit_box()
+            .and_then(|room| self.admit(places, running).map(|route| (room, route)));
+        let (room, route) = match admitted {
             Ok(admitted) => admitted,
             Err(error) => return Err(OffloadRejected { error, closure }),
         };
@@ -233,7 +237,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     }
 
     fn admit(
-        &mut self,
+        &self,
         places: OffloadPlaces,
         running: usize,
     ) -> Result<crate::pool::OffloadRoute, Error> {
@@ -294,7 +298,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
 
     /// Waits for a closure to end or for the engine to have an event.
     fn next_end(&mut self) {
-        if self.host.pool().is_some_and(|pool| pool.try_offload_ended()) {
+        if self.host.pool().is_some_and(Pool::try_offload_ended) {
             self.running = self.running.saturating_sub(1);
         } else if !self.host.drive() {
             self.next_end_alone();
