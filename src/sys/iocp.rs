@@ -2180,6 +2180,7 @@ impl DriverTrait for Driver<'_> {
             // Socket creation and path operations would need the pool;
             // a Unix-domain connect has no route here.
             Request::Pipe { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
             | Request::PipeDisconnect { .. }

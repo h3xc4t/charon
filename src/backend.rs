@@ -394,6 +394,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_SIGNAL
             .union(B::BSD_KQUEUE), // EVFILT_SIGNAL
         K::Pipe => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
+        // No system starts a program asynchronously.
+        K::Spawn => B::BLOCKING_POOL,
         K::WaitChild => B::LINUX_IO_URING
             .union(B::LINUX_EPOLL)
             .union(B::WIN_IOCP)

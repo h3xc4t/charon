@@ -114,6 +114,7 @@ fn io_uring_only() {
                 | K::I2cControl
                 | K::PipeConnect
                 | K::PipeDisconnect
+                | K::Spawn
         );
         let expected = (!other_backends).then_some(Backend::LinuxIoUring);
         assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");

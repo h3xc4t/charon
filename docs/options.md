@@ -378,12 +378,12 @@ Planned: io_uring setup flags (`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`,
 independently. A virtual machine's timing does not stand in for one.
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
-### Processes (no operation yet)
+### Processes
 
-Linux `pidfd` and `clone3` (`CLONE_INTO_CGROUP`), FreeBSD `pdfork`,
-Windows job objects (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, windows-sys). They
-are tier 3 and tier 2 mechanisms for one result, a child process the
-engine can wait on, and wait for a spawn operation.
+[`Spawn`](architecture.md#processes-pipes-and-locks) sets no process
+attribute beyond the standard handles, environment and directory. Linux
+cgroup placement (`CLONE_INTO_CGROUP`, which needs `clone3`) and Windows
+job objects (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) have no option.
 
 ## Raw controls
 

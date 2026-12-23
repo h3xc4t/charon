@@ -760,6 +760,26 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
 
+### Child processes
+
+- Windows gives a child one command-line string. `ChildCommand::arg` quotes
+  for `CommandLineToArgvW` and the C runtime. `cmd.exe` splits by other
+  rules, so a quoted argument could run a second command there: `Spawn`
+  refuses `.bat` and `.cmd` programs with `InvalidInput`, trailing dots and
+  spaces included. It also refuses a socket as a standard handle.
+- The Windows handle list limits what `Spawn`'s child inherits. The three
+  duplicates it passes are inheritable while `CreateProcessW` runs, so a
+  thread that starts a process without such a list at that moment leaks
+  them into its child. [CreateProcessW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+- When `posix_spawn` fails on macOS, the kernel reaps the child itself just
+  after the call returns; until then `waitpid(-1)` reports a running child.
+- macOS delivers `NOTE_EXIT`, or refuses the watch with `ESRCH`, before
+  `waitpid` can reap the child. The kqueue driver waits for that step;
+  without it a `WaitMode::Reap` leaves a zombie.
+
+`tests/integration/portable/spawn.rs` pins these on each primary, and
+`a_reaped_child_is_gone` the last one.
+
 ### Vnode watches
 
 `WatchVnode` registers `EVFILT_VNODE` with `EV_ONESHOT`. The kernel

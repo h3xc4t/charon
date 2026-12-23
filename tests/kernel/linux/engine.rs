@@ -225,6 +225,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::SignalWait,
                 K::Pipe,
                 K::WaitChild,
+                K::Spawn,
                 K::FutexWait,
                 K::FutexWake,
                 K::RawFcntl,
@@ -314,6 +315,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::SignalWait,
                 K::Pipe,
                 K::WaitChild,
+                K::Spawn,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -384,6 +386,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::MemMap,
                 K::MemUnmap,
                 K::Pipe,
+                K::Spawn,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,

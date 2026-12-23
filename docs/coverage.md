@@ -203,6 +203,7 @@ operation's admission and routing as shown in the matrix.
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
+| `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
 | `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
 | `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |

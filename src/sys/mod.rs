@@ -1347,6 +1347,10 @@ pub(crate) enum Request<'a> {
         out: RawPipeOut,
     },
     /// Wait for a child process to exit (observing or reaping).
+    Spawn {
+        #[cfg_attr(target_os = "redox", expect(dead_code, reason = "no spawn route"))]
+        command: crate::spawn::RawCommand,
+    },
     WaitChild {
         #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue waits by PID"))]
         pid: u32,
@@ -1537,6 +1541,7 @@ impl<'a> Request<'a> {
             | Self::ResolveDns { .. }
             | Self::Pipe { .. }
             | Self::WaitChild { .. }
+            | Self::Spawn { .. }
             | Self::FutexWait { .. }
             | Self::FutexWake { .. } => return None,
         };
@@ -1633,6 +1638,7 @@ impl<'a> Request<'a> {
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
             Self::Pipe { .. } => SyscallOpKind::Pipe,
             Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::Spawn { .. } => SyscallOpKind::Spawn,
             Self::FutexWait { .. } => SyscallOpKind::FutexWait,
             Self::FutexWake { .. } => SyscallOpKind::FutexWake,
         }

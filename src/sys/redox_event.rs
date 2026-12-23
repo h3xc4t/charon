@@ -287,6 +287,7 @@ impl DriverTrait for Driver<'_> {
             | Request::ResolveDns { .. }
             | Request::Pipe { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. } => return Start::Declined,
             #[cfg(feature = "crypto")]

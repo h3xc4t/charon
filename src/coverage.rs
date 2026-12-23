@@ -460,6 +460,9 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::Writev,
         ]));
     }
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris | Os::Windows) {
+        set = set.union(KindSet::of(&[K::Spawn]));
+    }
     // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));

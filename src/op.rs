@@ -270,6 +270,8 @@ flat_enum! {
         Pipe,
         /// Wait for a child process to exit (observing or reaping).
         WaitChild,
+        /// Start a child process.
+        Spawn,
         /// Wait on a futex.
         FutexWait,
         /// Wake futex waiters.
@@ -2822,6 +2824,27 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Whether to only observe exit or also reap the child.
         mode: crate::process::WaitMode,
     },
+    /// Start a child process on the blocking pool.
+    ///
+    /// The child gets the standard handles, environment and directory the
+    /// [`ChildCommand`](crate::process::ChildCommand) names and nothing else
+    /// of this process. Success means the program is running, and
+    /// [`Done::Spawn`] returns its [`ChildHandle`](crate::process::ChildHandle)
+    /// for [`Self::WaitChild`]. Any failure, that of `execve(2)` included, is
+    /// this operation's error, with no child left.
+    ///
+    /// A cancel before a worker takes the operation starts nothing. After
+    /// that the operation completes as if it had not been cancelled, so a
+    /// child that started is always handed over. A completion nobody can
+    /// take, because the engine or the operation's future was dropped, kills
+    /// and reaps the child.
+    ///
+    /// Every engine on a system without a spawn route returns
+    /// [`ErrorKind::Unsupported`] (Redox).
+    Spawn {
+        /// What to start. Comes back in [`Done::Spawn`].
+        command: crate::process::ChildCommand,
+    },
     /// Wait on a heap-pinned 32-bit futex word while its value equals
     /// `expected`.
     ///
@@ -3568,6 +3591,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SignalWait { buf } => SyscallOp::SignalWait { buf },
             Self::Pipe { setup } => SyscallOp::Pipe { setup },
             Self::WaitChild { child, mode } => SyscallOp::WaitChild { child, mode },
+            Self::Spawn { command } => SyscallOp::Spawn { command },
             Self::FutexWait { word, expected } => SyscallOp::FutexWait { word, expected },
             Self::FutexWake { word, max_waiters } => SyscallOp::FutexWake { word, max_waiters },
             Self::ResolveDns { host, port, family, buf } => {
@@ -3671,6 +3695,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SignalWait { .. }
             | Self::Pipe { .. }
             | Self::WaitChild { .. }
+            | Self::Spawn { .. }
             | Self::FutexWait { .. }
             | Self::FutexWake { .. }
             | Self::ResolveDns { .. } => None,
@@ -3790,6 +3815,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SignalWait { .. }
             | Self::Pipe { .. }
             | Self::WaitChild { .. }
+            | Self::Spawn { .. }
             | Self::FutexWait { .. }
             | Self::FutexWake { .. }
             | Self::ResolveDns { .. } => None,
@@ -3797,6 +3823,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     }
 
     /// The payload-free kind of this operation.
+    #[expect(clippy::too_many_lines, reason = "one kind per operation")]
     #[must_use]
     pub const fn kind(&self) -> SyscallOpKind {
         match self {
@@ -3895,6 +3922,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
             Self::Pipe { .. } => SyscallOpKind::Pipe,
             Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::Spawn { .. } => SyscallOpKind::Spawn,
             Self::FutexWait { .. } => SyscallOpKind::FutexWait,
             Self::FutexWake { .. } => SyscallOpKind::FutexWake,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
@@ -4262,6 +4290,14 @@ pub enum Done<S: KernelSource> {
         /// Decoded exit status when the wait completed.
         status: Option<crate::process::ExitStatus>,
     },
+    /// The child [`SyscallOp::Spawn`] started, or `None` on failure or
+    /// cancellation, and the command.
+    Spawn {
+        /// The running child.
+        child: Option<crate::process::ChildHandle>,
+        /// The command, with its standard handles still open.
+        command: crate::process::ChildCommand,
+    },
     /// Nothing to return; `FutexWait` completed.
     FutexWait,
     /// Nothing to return; the outcome count is the number of waiters woken.
@@ -4418,6 +4454,16 @@ pub struct Completion<S: KernelSource> {
     pub outcome: TerminalOutcome,
     /// Resources returned to the caller.
     pub done: Done<S>,
+}
+
+impl<S: KernelSource> Completion<S> {
+    /// Drops a completion no caller will see, and ends the child of a
+    /// [`SyscallOp::Spawn`] with it.
+    pub(crate) fn discard(self) {
+        if let Done::Spawn { child: Some(child), .. } = self.done {
+            child.end();
+        }
+    }
 }
 
 /// Proof that an operation was submitted to the engine of lifetime `'e`,

@@ -918,6 +918,7 @@ impl DriverTrait for Driver<'_> {
         coverage::native(Backend::WinRio, Os::Windows).contains(kind)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per request kind")]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         match *request {
             Request::Send { target, buf } => {
@@ -1007,6 +1008,7 @@ impl DriverTrait for Driver<'_> {
             | Request::SignalWait { .. }
             | Request::Pipe { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
             | Request::PipeConnect { .. }
