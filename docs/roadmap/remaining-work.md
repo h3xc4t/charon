@@ -74,8 +74,8 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
 ## Language APIs
 
-- [ ] The C ABI and bindings for the entire inventory, with asynchronous forms: C, Zig, Python,
-  Java, Kotlin, Swift, C# and Go
+- [ ] The C ABI and bindings for the entire inventory, with asynchronous forms: C, C++,
+  Zig, Python, Java, Kotlin, Swift, C#, Node, Ruby and Go
   ([language APIs and bindings](language-bindings.md)). They start after the native
   sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware, and
   after the other entries here.

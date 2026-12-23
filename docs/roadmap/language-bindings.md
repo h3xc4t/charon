@@ -70,12 +70,15 @@ offload before adopting it.
 | API | Candidate crate | Asynchronous form | First checks |
 |---|---|---|---|
 | C | [`cbindgen`](https://crates.io/crates/cbindgen) for the header | Completion queue and readiness handle | Compile, link and run a standalone client against the installed artifacts |
+| C++ | [`cxx`](https://crates.io/crates/cxx), with a CMake package | C++20 coroutines. Evaluate [`cxx-async`](https://crates.io/crates/cxx-async) | RAII close, moved-from handles, exceptions stopped at the boundary, destroying a suspended coroutine |
 | Zig | `cbindgen` header through Zig's C translation, with a Zig package over it. [`uniffi-bindgen-zig`](https://crates.io/crates/uniffi-bindgen-zig) is new and little used | `std.Io` | Error unions, allocator and buffer ownership, cancellation through `std.Io`. Pin the Zig version |
 | Python | [`pyo3`](https://crates.io/crates/pyo3), wheels built with [`maturin`](https://crates.io/crates/maturin) | `asyncio` awaitables, through [`pyo3-async-runtimes`](https://crates.io/crates/pyo3-async-runtimes) if it fits an engine on its own thread | Clean install, explicit close, `asyncio` cancellation, runtime-thread handoff. Use `abi3` only if the extension meets the [Limited API](https://docs.python.org/3/c-api/stable.html) |
 | Java | [`jni`](https://crates.io/crates/jni). Compare the [FFM API](https://docs.oracle.com/en/java/javase/25/core/foreign-function-and-memory-api.html) over the C header | `CompletableFuture` | Buffer lifetime, explicit close, thread attachment |
 | Kotlin/JVM | The Java artifact, or [`uniffi`](https://crates.io/crates/uniffi) | `suspend` functions | Coroutine cancellation, run separately from Java |
 | Swift | `uniffi`. Compare [`swift-bridge`](https://crates.io/crates/swift-bridge) | `async` functions | Task cancellation, buffer lifetime and close. Tasks move between threads, engine calls must not |
 | C#/.NET | [`csbindgen`](https://crates.io/crates/csbindgen) or [`interoptopus`](https://crates.io/crates/interoptopus), with `SafeHandle` | `Task` and `ValueTask` | `Dispose` and `CancellationToken` races. Teardown reaches the owner thread even if a release starts elsewhere |
+| Node (JavaScript and TypeScript) | [`napi`](https://crates.io/crates/napi), with generated type definitions and prebuilt npm packages | `Promise`, cancelled through `AbortSignal` | Event loop never blocked, `Buffer` lifetime, worker threads, environment teardown with work in flight |
+| Ruby | [`magnus`](https://crates.io/crates/magnus) over [`rb-sys`](https://crates.io/crates/rb-sys), as a gem | `Fiber::Scheduler`, so a call suspends its fiber | Global VM lock released around waits, garbage collection of wrappers in flight, clean gem installation |
 | Go | No crate chosen. [cgo](https://pkg.go.dev/cmd/cgo) over the C header unless one qualifies | Blocking calls with `context.Context`, which goroutines make concurrent | Context cancellation. The native side keeps no Go pointer |
 
 ### Offload
@@ -84,11 +87,14 @@ offload before adopting it.
 callback in that language, which runs on a charon worker:
 
 - Attach the worker to the runtime where one is needed (Python, JVM), and detach it.
+- Node runs JavaScript only on its own threads, and Ruby calls need a thread the VM created.
+  Settle whether `offload` there accepts only native callbacks, or runs the closure on a
+  thread of the runtime.
 - Report an exception, panic or thrown error as the result. Never unwind across the ABI.
 - Keep the callback and its captures alive until it returns, even after cancellation.
 
 `scoped_offload` is a blocking call. Only Rust checks its borrows, so the other languages
-state the rule in their documentation.
+state the rule in their documentation. Both forms take the set of accepted places.
 
 Choose minimum runtime versions and supported OS/architecture pairs after
 the native verification phase. Publish that matrix per binding. A working C

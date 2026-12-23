@@ -33,31 +33,48 @@ on and its result is discarded, so it owns what it uses or borrows it from outsi
 - **Deadlock:** a closure that waits for its own engine blocks the join for ever, which the
   documentation must say.
 
+## The `Offload` operation
+
+`offload` has its own kind, `SyscallOpKind::Offload`, in the flat operation table. It takes
+an engine slot and a cookie, and submission, cancellation, completion and teardown work as
+for any other operation. The blocking pool is its only backend. Its
+[coverage](../coverage.md) cell there is refused without the opt-in (`R T1`), and every
+other backend is absent. `Engine::supports` answers from the same table.
+
+`scoped_offload` has no kind. Its closures use the same workers, but the scope collects
+their results, so none reaches the completion queue.
+
 ## Where a closure runs
 
-Each step is tried in order at submission. charon's own bounded work keeps the opposite
-order, shared workers first.
+The user chooses twice. Configuration enables places, and each call names the ones it
+accepts.
 
-| Step | Workers | Condition |
+| Place | Enabled by | Scope of the setting |
 |---|---|---|
-| 1 | Engine-local | One is idle |
-| 2 | Shared by the process | No local worker is idle, a shared one is, and the process allows it |
-| 3 | Elastic | Neither is idle, the process allows it and the limit is not reached |
-| 4 | Engine-local queue | The engine has local workers |
+| Local: the engine's own workers | A quirk in `Config` | One engine |
+| Shared: the process's workers | `ProcessControlBlock` | Every engine on the block |
+| Elastic: threads started on demand | `ProcessControlBlock`, with a limit and an idle time | Every engine on the block |
 
-If no step applies, the submit is `Busy` and returns the closure. The local queue has room
-for a job per slot and never fills, so step 2 needs a count of idle workers.
+Each setting is its own T1 opt-in and all are off by default. One engine's closures can
+delay every engine that shares the workers, so an engine cannot enable shared or elastic
+places by itself.
 
-## Separate opt-ins
+A call passes a set of places, or asks for all enabled ones. Naming a place that is not
+enabled is `Unsupported`: the call never moves to a place the caller left out. Among the
+accepted places the order is fixed. charon's own bounded work keeps the opposite order,
+shared workers first.
 
-One engine's closures can delay every engine that shares the workers. The engine's quirk
-therefore covers its own workers only. `ProcessControlBlock` holds two further T1 opt-ins:
+1. An idle local worker.
+2. An idle shared worker. Closures may use all but one, so charon's own work always has a
+   worker. With one shared worker, closures never use it.
+3. A new elastic thread, below the limit.
+4. The local queue, if the call accepts local workers.
 
-- **Shared workers:** closures may use all but one, so charon's own work always has a
-  worker. With one shared worker, closures never use it.
-- **Elastic workers:** the caller sets the largest number and the idle time after which a
-  thread exits. The proposed default idle time is 10 seconds. The rustdoc states the
-  default. Elastic workers run only closures, and dropping the block joins them.
+If none applies, the call is `Busy`. Every refusal returns the closure. The local queue has
+room for a job per slot and never fills, so step 2 needs a count of idle workers.
+
+Elastic threads run only closures. One exits after the idle time, and dropping the block
+joins the rest. The proposed default idle time is 10 seconds, and the rustdoc states it.
 
 ## Open work
 
@@ -65,13 +82,15 @@ therefore covers its own workers only. `ProcessControlBlock` holds two further T
   if the scope joins the closure on every path, including unwinding and a failed drain.
   Test it under Miri.
 - [ ] Settle the lifetime that `offload` needs on `Engine::scope`.
+- [ ] Decide how the untyped `Offload` operation returns a typed output, and whether linked
+  chains and graphs accept it.
 - [ ] Add the `async fn` form of `offload` to the task adapters. Test a dropped future with
   the closure queued and running.
 - [ ] Model the idle count, and an elastic worker that times out while a job arrives, with
   loom.
 - [ ] Decide whether closures may take every local worker. They would then delay name
   lookups, raw controls and `POOL_MAY_WAIT` work.
-- [ ] Test each step with its opt-in on and off, cancellation, panic, exhaustion, failed
+- [ ] Test every set of places with each opt-in on and off, cancellation, panic, exhaustion, failed
   thread creation, idle exit and teardown on every primary.
 - [ ] Add the opt-ins to the [quirks catalogue](../quirks.md) and the routing order to the
   [architecture](../architecture.md), then remove this plan.
