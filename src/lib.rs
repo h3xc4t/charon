@@ -59,6 +59,7 @@ pub mod compression;
 pub mod cookie;
 pub mod coverage;
 mod cpu;
+mod crew;
 #[cfg(feature = "crypto")]
 pub mod crypto;
 pub mod direct;
@@ -71,6 +72,7 @@ pub mod hazmat;
 mod inline;
 pub mod net;
 mod num;
+pub mod offload;
 pub mod op;
 pub mod options;
 pub mod parcel;

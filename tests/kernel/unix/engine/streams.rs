@@ -102,6 +102,45 @@ fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
     });
 }
 
+/// Nothing reaps during an offload scope, so its wait leaves a stream's events in the
+/// kernel once the engine holds as many as it has slots. None is lost.
+#[test]
+fn an_offload_scope_does_not_collect_a_stream_without_bound() {
+    use crate::offload::OffloadPlaces;
+
+    const CLIENTS: usize = 64;
+    for &(backends, emulated) in STREAM_CASES {
+        let config = config(backends).with_quirks(Quirks::OFFLOAD_MAY_BLOCK);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            force_fallback(engine, SyscallOpKind::AcceptMultishot, emulated);
+            let (listener, address) = listener();
+            let ticket =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept stream");
+            let connect = || {
+                let one = |_| {
+                    thread::sleep(Duration::from_millis(2));
+                    TcpStream::connect(address).expect("connect")
+                };
+                (0..CLIENTS).map(one).collect::<Vec<_>>()
+            };
+            let clients = engine.scoped_offload(|scope| {
+                let clients = scope.spawn(OffloadPlaces::LOCAL, connect).expect("spawn");
+                scope.join(clients).expect("join")
+            });
+            let held = engine.stream_ready.len();
+            assert!(held < CLIENTS, "{held} events held for 8 slots");
+            for _ in &clients {
+                let event = engine.wait_stream_event().expect("wait stream").expect("event");
+                core::assert_matches!(event.item, StreamItem::Accept(_));
+            }
+            let _canceling = engine.cancel_stream(ticket);
+            let end = engine.wait_stream_event().expect("wait cancel").expect("terminal event");
+            assert!(end.is_terminal());
+        })
+        .expect("engine");
+    }
+}
+
 #[test]
 fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
     use std::io::Write as _;

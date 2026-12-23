@@ -132,8 +132,8 @@ release builds:
   every input within stated bounds ([`docs/verification.md`](docs/verification.md)).
   The proofs run on development machines, not in CI.
 - [loom](https://github.com/tokio-rs/loom) model-checks the lock-free
-  console signal state (`console::model`), secondary wakeup state
-  (`secondary::model`) and shared packet queues (`shared_queue::model`).
+  console signal state (`console::model`), the pool's worker count
+  (`crew::model`), secondary wakeup state (`secondary::model`) and shared packet queues (`shared_queue::model`).
 
 ## Minimum supported Rust version
 

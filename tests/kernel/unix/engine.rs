@@ -1044,6 +1044,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::WatchVnode(_)
         | Done::PollReady(_)
         | Done::FenceWait
+        | Done::SerialDrain
         | Done::Close(_)
         | Done::Statx { .. }
         | Done::MkdirAt(_)
