@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `PollReady` waits until a descriptor is readable, writable or has priority
+  data, on every Unix primary. The pool runs it behind `Quirks::POOL_MAY_WAIT`.
+- Linux: `FenceWait` waits for the GPU work behind a `sync_file` and fails with
+  `ErrorKind::FenceFailed` if the work did.
 - Windows: `Backend::WinApc` runs `Read`, `Write`, `ReadDirect` and `WriteDirect`
   on overlapped handles no completion port holds, behind
   `Quirks::ALERTABLE_WAITS`.

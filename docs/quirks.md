@@ -823,6 +823,39 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
 
+### Readiness and fences
+
+`PollReady` waits as `poll(2)` does and moves no data, so it needs no
+non-blocking descriptor and takes no opt-in. It refuses regular files,
+directories and block devices at submission (`InvalidInput`): `poll` calls
+them ready whatever their state. The pool can run it on Linux, macOS and the
+BSDs behind `Quirks::POOL_MAY_WAIT`, since the wait holds a worker without a
+bound.
+
+| Kernel behaviour | What charon does |
+|---|---|
+| io_uring leaves `EPOLLPRI` out of the events it compares a wakeup with (`IO_ASYNC_POLL_COMMON`, `io_uring/poll.c`, Linux 6.8 and current), so its poll for TCP out-of-band data never ends | A wait for `PRI` polls an epoll instance that watches the target. If another thread uses the readiness up before the result is read, the operation fails with `WouldBlock` |
+| illumos wakes a waiter for out-of-band data only if it asked for `POLLRDBAND` | `PRI` asks for both, and either is reported as `PRI` |
+| No filter reports priority data on every kqueue system, and Redox has no event for it | `PRI` is `Unsupported` there. The `poll(2)` primary takes it |
+| `epoll_ctl` refuses a character device without poll support (`EPERM`), which `poll` and io_uring call readable and writable | It is ready at once. `PRI` alone, which would never end, is `InvalidInput` on io_uring and epoll |
+| FreeBSD and NetBSD refuse a write filter on a pipe whose reader is gone | The operation completes with what `poll` reports |
+| A missing reader is `POLLERR` on Linux and `POLLHUP` elsewhere | Passed on as `ERR` or `HUP` |
+
+Pinned by `poll_ready.rs` on every Unix primary, and
+`priority_data_wakes_a_blocked_wait` and
+`a_device_without_poll_support_is_ready` on Linux.
+
+`FenceWait` waits for a Linux `sync_file`. A failed fence polls readable like
+a successful one, so the operation reads the fence's status
+(`SYNC_IOC_FILE_INFO`) and fails with `FenceFailed`. A driver may report
+work lost to a reset as `ECANCELED`; the code is kept, but the kind is never
+`Canceled`, which a graph does not count as a failure. A kernel link would
+start what follows a failed fence, so a graph starts it in userspace, and
+`submit_chain` takes only a `LinkTimeout` after `FenceWait`
+(`Unsupported`). Pinned by `a_failed_fence_stops_the_write_after_it` (a
+`sw_sync` timeline closed before its fence signals) and
+`a_failed_fence_is_never_a_cancellation`.
+
 ### Child processes
 
 - Windows gives a child one command-line string. `ChildCommand::arg` quotes

@@ -68,10 +68,16 @@ fn entry(fd: BorrowedFd<'_>, interest: PollInterest) -> libc::pollfd {
     libc::pollfd { fd: fd.as_raw_fd(), events: events(interest), revents: 0 }
 }
 
+/// The events that show priority data, as `unix::PRIORITY`.
+const PRIORITY: libc::c_short = core::cfg_select! {
+    event_ports => { libc::POLLPRI | libc::POLLRDBAND }
+    _ => { libc::POLLPRI }
+};
+
 /// `interest` as an entry's events.
 pub(super) const fn events(interest: PollInterest) -> libc::c_short {
     let read = if interest.contains(PollInterest::IN) { libc::POLLIN } else { 0 };
-    let priority = if interest.contains(PollInterest::PRI) { libc::POLLPRI } else { 0 };
+    let priority = if interest.contains(PollInterest::PRI) { PRIORITY } else { 0 };
     let write = if interest.contains(PollInterest::OUT) { libc::POLLOUT } else { 0 };
     read | priority | write
 }

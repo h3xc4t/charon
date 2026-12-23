@@ -3243,13 +3243,22 @@ pub(crate) fn wait_peer(
     }
 }
 
+/// The `poll(2)` events that show priority data. illumos wakes a waiter for
+/// TCP out-of-band data only if it also asked for `POLLRDBAND`
+/// (`docs/quirks.md`), so there that event counts as priority data.
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
+const PRIORITY: rustix::event::PollFlags = core::cfg_select! {
+    event_ports => { rustix::event::PollFlags::PRI.union(rustix::event::PollFlags::RDBAND) }
+    _ => { rustix::event::PollFlags::PRI }
+};
+
 /// `interest` as the events of a `poll(2)` entry.
 #[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
 pub(crate) fn poll_flags(interest: PollInterest) -> rustix::event::PollFlags {
     use rustix::event::PollFlags;
     [
         (PollInterest::IN, PollFlags::IN),
-        (PollInterest::PRI, PollFlags::PRI),
+        (PollInterest::PRI, PRIORITY),
         (PollInterest::OUT, PollFlags::OUT),
     ]
     .into_iter()
@@ -3281,13 +3290,13 @@ pub(crate) fn poll_now(fd: BorrowedFd<'_>, interest: PollInterest) -> Result<u32
     }
     let events: PollEvents = [
         (PollFlags::IN, PollEvents::IN),
-        (PollFlags::PRI, PollEvents::PRI),
+        (PRIORITY, PollEvents::PRI),
         (PollFlags::OUT, PollEvents::OUT),
         (PollFlags::ERR, PollEvents::ERR),
         (PollFlags::HUP, PollEvents::HUP),
     ]
     .into_iter()
-    .filter(|&(flag, _)| seen.contains(flag))
+    .filter(|&(flag, _)| seen.intersects(flag))
     .map(|(_, event)| event)
     .collect();
     if events.is_empty() { Err(Errno::AGAIN) } else { Ok(events.bits()) }

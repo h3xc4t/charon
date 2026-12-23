@@ -41,7 +41,7 @@ const OPCODES: [(Op, Disposition, &str); 63] = [
     (Op::IORING_OP_FSYNC, Operation(K::FsSync), "flush a file"),
     (Op::IORING_OP_READ_FIXED, Internal, "read into a registered buffer"),
     (Op::IORING_OP_WRITE_FIXED, Internal, "write from a registered buffer"),
-    (Op::IORING_OP_POLL_ADD, Internal, "readiness wait"),
+    (Op::IORING_OP_POLL_ADD, Operation(K::PollReady), "readiness wait; also `FenceWait`"),
     (Op::IORING_OP_POLL_REMOVE, Internal, "remove a readiness wait"),
     (Op::IORING_OP_SYNC_FILE_RANGE, Operation(K::SyncFileRange), "flush part of a file"),
     (Op::IORING_OP_SENDMSG, Operation(K::SendMsg), "send a message (addresses, control data)"),

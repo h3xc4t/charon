@@ -17,6 +17,8 @@ mod datagram_messages;
 mod files;
 #[path = "../unix/engine/metadata.rs"]
 mod metadata;
+#[path = "../unix/engine/poll_ready.rs"]
+mod poll_ready;
 #[path = "engine/pool.rs"]
 mod pool;
 #[path = "../unix/engine/reservations.rs"]

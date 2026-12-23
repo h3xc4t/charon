@@ -1,72 +1,22 @@
 # Operations for GPU consumers
 
 [Styx](https://github.com/h3xc4t/styx) is a GPU platform that will use charon
-for all its I/O. It needs two things charon does not have: waiting for a
-descriptor to become ready, and read-only file views that a device can read.
+for all its I/O. It needs one thing charon does not have: read-only file views
+that a device can read.
 
-Status: planned, no code yet. Work starts after the [remaining
-work](https://github.com/h3xc4t/charon/pull/159) before release is finished.
+Status: planned, no code yet.
 
-Already covered: reads into mapped GPU memory through
+Already covered: [readiness and GPU
+fences](../quirks.md#readiness-and-fences) (`PollReady`, `FenceWait`), reads into mapped GPU memory through
 [`ExternalHostMemory`](../buffer-allocation.md#backings), DMA-BUF import,
 vectored reads, `FsSync` and `RenameAt`.
 
 ## Order
 
-1. Readiness and fences. They depend on nothing below.
-2. The macOS driver test, then read-only views.
-3. V4L2 stays out until a consumer has a decoder.
+1. The macOS driver test, then read-only views.
+2. V4L2 stays out until a consumer has a decoder.
 
-Steps 1 and 2 are separate pull requests. Names of new operations below are
-working names.
-
-## 1. Readiness and fences
-
-Vulkan on Linux exports finished GPU work as a `sync_file`. It can be polled but
-not read, and `IORING_OP_POLL_ADD` is internal today. One loop therefore cannot
-wait for both I/O and the GPU.
-
-**Design**
-
-- `PollReady` is a one-shot operation that completes when a descriptor reports a
-  requested interest: readable, writable or priority. It returns the reported
-  set, including error and hang-up. It moves no data and does not change
-  `O_NONBLOCK`.
-- `FenceWait` (Linux) waits the same way, then reads `sync_file_info.status`
-  with `SYNC_IOC_FILE_INFO`. A negative status completes the operation with that
-  error. This is needed because `poll` reports a failed fence as signalled, so a
-  write that follows `PollReady` could save the output of failed GPU work.
-- In a graph, a write that saves GPU output follows `FenceWait`, never
-  `PollReady`.
-- The engine retains the descriptor until the terminal completion. The intended
-  tier is Native, with no opt-in.
-
-**Backends**
-
-| Backend | Decision |
-|---|---|
-| io_uring | `IORING_OP_POLL_ADD` |
-| epoll | One-shot registration |
-| `poll(2)` primary | Same request, once `feature/planned-rest` has merged |
-| Event ports | One-shot `PORT_SOURCE_FD` association |
-| kqueue | Readable and writable through `EVFILT_READ` and `EVFILT_WRITE`; priority is `Unsupported` |
-| Pool | Absent: the wait would hold a worker without a bound |
-| Redox, Windows | Absent: no consumer needs it |
-
-**Acceptance**
-
-- [ ] Both operations are in the coverage matrix, with the decisions above.
-- [ ] Regular files and directories are refused before admission on every
-  backend. io_uring would otherwise report them ready at once.
-- [ ] Cancellation works, as does `LinkTimeout` on io_uring.
-- [ ] Tests cover success, refusal, stale IDs, exhaustion, cancellation and
-  teardown on each primary that has the operation, with a pipe, and with an
-  `eventfd` on Linux.
-- [ ] Hang-up is reported when the peer closes.
-- [ ] `FenceWait` is tested with a `sync_file` from a real driver, and with a
-  failed fence. The failed fence must cancel the write that follows it.
-
-## 2. Read-only file views
+## 1. Read-only file views
 
 A GPU can read a mapped file without a copy if its driver imports the mapping as
 host memory. In styx's measurement on an Apple M5 this ran at 58 GB/s, against
@@ -116,7 +66,7 @@ that result.
 - [ ] The quirks and coverage catalogues record the tier, the promises and the
   tests.
 
-## 3. V4L2 requests: not part of this plan
+## 2. V4L2 requests: not part of this plan
 
 The Raspberry Pi's HEVC decoder is reachable only through `RawIoctl` (T3). A
 typed form does not fit one operation: `VIDIOC_QBUF` returns at once, while the
@@ -129,7 +79,7 @@ a decoder.
 
 ## Finished when
 
-- [ ] Steps 1 and 2 are merged, each with every command in `AGENTS.md` clean and
+- [ ] Step 1 is merged, with every command in `AGENTS.md` clean and
   native runs recorded.
 - [ ] Device tests that no local machine can run are listed in
   [#42](https://github.com/h3xc4t/charon/pull/42).
@@ -142,7 +92,6 @@ a decoder.
   same way.
 - It is not verified that any macOS driver imports a read-only mapping.
 - The M5 figures come from styx, on MoltenVK with a warm page cache.
-- The backend decisions are design choices. None has been prototyped.
 
 [Coverage](../coverage.md) · [Quirks](../quirks.md) · [Buffer
 allocation](../buffer-allocation.md)

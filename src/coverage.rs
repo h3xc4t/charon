@@ -745,6 +745,7 @@ const fn worse(a: Option<OptIn>, b: Option<OptIn>) -> Option<OptIn> {
 /// The worst opt-in for `kind` on `backend` (`docs/quirks.md`, "Opt-ins").
 /// A [`Transfer`](SyscallOpKind::Transfer)'s is the worst among the
 /// operations it lowers to ([`TRANSFER_ROUTES`]), as its route is.
+#[expect(clippy::too_many_lines, reason = "one arm per opt-in: the whole table in one match")]
 const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
@@ -838,9 +839,15 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendMsgZeroCopy,
             B::BlockingPool,
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
-        // Waiting on a pipe's peer or a waker, as above (P8); a bounded
+        (K::PollReady, B::BlockingPool) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
+        (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
+        // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
         // positional user-space copy after Linux EXDEV (P10).
-        (K::Splice | K::Tee | K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+        (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)
+            if matches!(os, Os::Linux) =>
+        {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping

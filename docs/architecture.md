@@ -501,6 +501,12 @@ so each watch has its own kqueue key and two watches on one file never replace
 each other. It completes with the requested events seen, plus `REVOKE`. This
 route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
+`PollReady` reports readiness and moves nothing. The readiness drivers run it
+like a transfer whose attempt is a `poll(2)` that does not wait. io_uring uses
+`IORING_OP_POLL_ADD`. `FenceWait` waits the same way, then reads the
+`sync_file`'s status, so failed GPU work fails the operation
+([readiness and fences](quirks.md#readiness-and-fences)).
+
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
 flush has uncertain effect. Windows runs `FlushFileBuffers` on a pool worker
 for both sync modes: the flush is synchronous and takes no completion
@@ -686,7 +692,8 @@ functions only.
 A branded builder produces a bounded DAG. Separate its topological shape from
 operands. Sealed ports describe handoff types. Admission reserves slots and
 handoff buffers before any node starts. Start a node only after successful
-predecessors, except where a verified kernel link enforces the same condition.
+predecessors, except where a verified kernel link enforces the same condition. No link
+follows a `FenceWait`, whose failure the kernel cannot see.
 Failed or cancelled nodes end their descendants. Release a buffer only when
 no holder can run. The planner uses actual engine capabilities and descriptor
 properties for copy/splice fusion and compatible vectored chains. Map fused

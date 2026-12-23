@@ -1,11 +1,35 @@
 //! `PollReady` on every Unix primary, and behind the pool's waiting opt-in.
 
+#![expect(
+    clippy::expect_used,
+    clippy::result_large_err,
+    reason = "test helpers panic, and the graph builder returns rejected operations intact"
+)]
+
 use std::io::{Read as _, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use super::*;
+#[cfg(kqueue)]
+use crate::engine::shared_tests::KQUEUE;
+#[cfg(any(target_os = "linux", kqueue))]
+use crate::engine::shared_tests::{PCB, POOL, config};
+use crate::engine::shared_tests::{POLLERS, SKIPPED, each, filled, only};
+use crate::engine::*;
 use crate::op::{PollEvents, PollInterest};
+
+fn temporary() -> std::fs::File {
+    let path = std::env::temp_dir().join(format!("charon-poll-{}", std::process::id()));
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("temporary file");
+    std::fs::remove_file(path).ok();
+    file
+}
 
 pub(super) const fn poll<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
@@ -86,7 +110,7 @@ fn a_poll_reports_the_peer_closing() {
 #[test]
 fn a_poll_refuses_what_is_always_ready() {
     each(&POLLERS, |engine| {
-        let file = scratch_file();
+        let file = temporary();
         let directory = std::fs::File::open(std::env::temp_dir()).expect("directory");
         for fd in [file.as_fd(), directory.as_fd()] {
             let refused = engine.submit(poll(fd.into(), PollInterest::IN)).expect_err("a file");
@@ -150,7 +174,7 @@ fn a_graph_runs_on_after_a_poll() {
     each(&POLLERS, |engine| {
         let (read, mut write) = std::io::pipe().expect("pipe");
         let gate = engine.register(OwnedFd::from(read)).expect("register");
-        let file = std::fs::File::from(scratch_file());
+        let file = temporary();
         let out = engine.register(OwnedFd::from(file.try_clone().expect("dup"))).expect("register");
         let graph = OpGraph::build(|g| {
             let ready = g.add(poll(gate.into(), PollInterest::IN), &[])?;
@@ -165,9 +189,13 @@ fn a_graph_runs_on_after_a_poll() {
         assert!(engine.reap().is_none());
         assert_eq!(file.metadata().expect("metadata").len(), 0, "the write waits");
         write.write_all(b"x").expect("write");
-        let done = graph_done(engine, &tickets);
-        assert!(seen(&done[0]).contains(PollEvents::IN));
-        assert_eq!(done[1].outcome, TerminalOutcome::Completed(2));
+        let (polled, written) = (only(engine), only(engine));
+        assert_eq!(
+            tickets.iter().map(Ticket::cookie).collect::<Vec<_>>(),
+            [polled.cookie, written.cookie]
+        );
+        assert!(seen(&polled).contains(PollEvents::IN));
+        assert_eq!(written.outcome, TerminalOutcome::Completed(2));
     });
 }
 
