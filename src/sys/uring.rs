@@ -29,7 +29,7 @@ use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd
 
 use super::unix::message::{self, ring as udp};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
@@ -56,7 +56,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::Error;
 use crate::num::usize_from;
-use crate::op::{MAX_IOV, SyscallOpKind, UnlinkKind};
+use crate::op::{MAX_IOV, PollInterest, SyscallOpKind, UnlinkKind};
 use crate::slab::Pinning;
 use crate::slots::BySlot;
 
@@ -1401,6 +1401,28 @@ impl<'env> Driver<'env> {
                     u32::try_from(options).map_err(|_| Start::Rejected(Errno::INVAL.into()))?;
                 sqe.off_or_addr2.addr2 = io_uring_ptr::new(cell.get().cast());
             }
+            Request::PollReady { target, interest } => {
+                sqe.opcode = IoringOp::PollAdd;
+                if let Some(watcher) =
+                    priority_watcher(target, interest).map_err(Start::Rejected)?
+                {
+                    sqe.fd = watcher.as_raw_fd();
+                    sqe.op_flags.poll32_events = PollInterest::IN.bits();
+                    let watcher =
+                        HeldDescriptor::Owned { descriptor: watcher, _registration: None };
+                    dirs = [Some(watcher), None];
+                } else {
+                    set_target(&mut sqe, target);
+                    sqe.op_flags.poll32_events = interest.bits();
+                }
+            }
+            // `terminal` asks the descriptor it holds for the result.
+            Request::FenceWait { target } => {
+                sqe.opcode = IoringOp::PollAdd;
+                set_target(&mut sqe, target);
+                sqe.op_flags.poll32_events = PollInterest::IN.bits();
+                dirs = [Some(target.duplicate().map_err(Start::Rejected)?), None];
+            }
             Request::FutexWait { word, expected } => {
                 sqe.opcode = IoringOp::FutexWait;
                 sqe.fd = FUTEX2_U32_PRIVATE;
@@ -2385,6 +2407,20 @@ impl Driver<'_> {
             // cancelled one is stored too: the engine closes what it drops.
             unsafe { out.write((read, write)) };
         }
+        if cookie.kind() == Some(SyscallOpKind::PollReady)
+            && result.is_ok()
+            && let Some(watcher) = held.as_ref().and_then(|[watcher, _]| watcher.as_ref())
+        {
+            return Some(Event::new(cookie, priority_seen(watcher.borrow())));
+        }
+        if cookie.kind() == Some(SyscallOpKind::FenceWait)
+            && result.is_ok()
+            && let Some(fence) = held.as_ref().and_then(|[fence, _]| fence.as_ref())
+        {
+            let ready =
+                super::unix::attempt_ready(&super::Attempt::FenceWait, fence.borrow(), None);
+            return Some(Event::readiness(cookie, ready.map_err(Error::from)));
+        }
         if cookie.kind() == Some(SyscallOpKind::WaitChild)
             && held.is_some()
             && result.is_ok()
@@ -2434,6 +2470,47 @@ const _: () = {
     assert!(core::mem::offset_of!(iovec, iov_base) == core::mem::offset_of!(libc::iovec, iov_base));
     assert!(core::mem::offset_of!(iovec, iov_len) == core::mem::offset_of!(libc::iovec, iov_len));
 };
+
+/// An epoll instance that polls readable once `target` is ready for
+/// `interest`. io_uring drops `EPOLLPRI` from the events it compares a
+/// wakeup with (`IO_ASYNC_POLL_COMMON`, `io_uring/poll.c`), so its own poll
+/// for priority data sleeps through the data's arrival (`docs/quirks.md`).
+/// `None` if `interest` has no priority data, or if the target is a device
+/// without poll support, which is readable and writable at once.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::error::ErrorKind::InvalidInput) for priority data
+/// alone from such a device, which never has any.
+fn priority_watcher(target: Target<'_>, interest: PollInterest) -> Result<Option<OwnedFd>, Error> {
+    if !interest.contains(PollInterest::PRI) {
+        return Ok(None);
+    }
+    let watcher = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+    let events = epoll::EventFlags::from_bits_truncate(interest.bits());
+    match epoll::add(&watcher, target.descriptor, epoll::EventData::new_u64(0), events) {
+        Ok(()) => Ok(Some(watcher)),
+        Err(Errno::PERM) if interest == PollInterest::PRI => Err(Errno::INVAL.into()),
+        Err(Errno::PERM) => Ok(None),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// What the target of a [`priority_watcher`] that polled readable is ready
+/// for, as [`PollEvents`](crate::op::PollEvents) bits.
+///
+/// # Errors
+///
+/// [`WouldBlock`](crate::error::ErrorKind::WouldBlock) if another thread used the readiness up.
+fn priority_seen(watcher: BorrowedFd<'_>) -> Result<u32, Error> {
+    let mut buffer = [const { MaybeUninit::<epoll::Event>::uninit() }; 1];
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let (events, _) = epoll::wait(watcher, &mut buffer, Some(&now))?;
+    let event = events.first().ok_or(Error::new(crate::error::ErrorKind::WouldBlock))?;
+    // The kernel gives `EPOLL*` the values of `POLL*`.
+    let flags = event.flags;
+    Ok(crate::op::PollEvents::from_bits_truncate(flags.bits()).bits())
+}
 
 /// The largest completion queue the kernel creates (`IORING_MAX_CQ_ENTRIES`).
 const MAX_CQ_ENTRIES: u32 = 65536;
@@ -2505,7 +2582,9 @@ const _: () = {
 pub(crate) const fn bounds(request: &Request<'_>) -> bool {
     match request {
         // Polled or retried from a worker after `EAGAIN`: armed at once.
-        Request::Read { .. }
+        Request::PollReady { .. }
+        | Request::FenceWait { .. }
+        | Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
@@ -2636,7 +2715,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Timeout => Some(IoringOp::Timeout),
         K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
-        K::WatchVnode => Some(IoringOp::PollAdd),
+        K::WatchVnode | K::PollReady | K::FenceWait => Some(IoringOp::PollAdd),
         K::WaitChild => Some(IoringOp::Waitid),
         K::FutexWait => Some(IoringOp::FutexWait),
         K::FutexWake => Some(IoringOp::FutexWake),
@@ -2855,6 +2934,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::SerialControl { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
@@ -2972,6 +3053,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::SerialControl { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)

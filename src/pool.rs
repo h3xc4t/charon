@@ -123,6 +123,8 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
                 | K::RecvHandles
                 | K::Accept
                 | K::Connect
+                | K::PollReady
+                | K::FenceWait
         )
 }
 
@@ -1420,6 +1422,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. } => return None,
     };
     Some(work)
@@ -1843,6 +1847,8 @@ impl Pool {
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
+            || (cfg!(any(target_os = "linux", kqueue)) && matches!(kind, K::PollReady))
+            || (cfg!(target_os = "linux") && matches!(kind, K::FenceWait))
             || (cfg!(windows)
                 && matches!(
                     kind,
@@ -2487,6 +2493,8 @@ impl Driver for Pool {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::ResolveDns { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
@@ -2654,6 +2662,8 @@ impl Driver for Pool {
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }

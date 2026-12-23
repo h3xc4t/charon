@@ -43,6 +43,23 @@ fn plain(local: NonZeroU32, peer: Option<NonZeroU32>) -> OwnedFd {
     socket
 }
 
+/// Closes `channel` and waits until `port` is free: a child that another test
+/// forks holds a copy of the socket until it calls `exec`.
+fn close(channel: Netlink, port: NonZeroU32) {
+    drop(channel);
+    let port = port.to_string();
+    let closed = std::time::Instant::now();
+    loop {
+        let sockets = std::fs::read_to_string("/proc/net/netlink").expect("socket table");
+        // The third column is the port.
+        if !sockets.lines().any(|line| line.split_whitespace().nth(2) == Some(port.as_str())) {
+            return;
+        }
+        assert!(closed.elapsed().as_secs() < 10, "port {port} is still open");
+        std::thread::yield_now();
+    }
+}
+
 fn read(channel: &mut Netlink) -> Result<Vec<u8>, Error> {
     channel.recv(&mut [0; Netlink::MESSAGE_LIMIT]).map(<[u8]>::to_vec)
 }
@@ -89,7 +106,7 @@ fn a_closed_peer_ends_the_path() {
     let mut near = Netlink::open(a, b).expect("near");
     let mut far = Netlink::open(b, a).expect("far");
     far.send(b"last words").expect("send");
-    drop(far);
+    close(far, b);
     assert_eq!(kind(near.send(b"x")), ErrorKind::ConnectionRefused);
     let mut next = Netlink::open(b, a).expect("the port is free");
     assert_eq!(kind(near.send(b"x")), ErrorKind::NotConnected);
@@ -106,7 +123,7 @@ fn a_new_socket_on_the_peers_port_is_not_the_peer() {
     let mut far = Netlink::open(b, a).expect("far");
     far.send(b"one").expect("send");
     assert_eq!(read(&mut near), Ok(b"one".to_vec()));
-    drop(far);
+    close(far, b);
     let mut next = Netlink::open(b, a).expect("next");
     near.send(b"stray").expect("the kernel sees only the port");
     assert_eq!(read(&mut next), Ok(b"stray".to_vec()));

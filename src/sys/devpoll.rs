@@ -14,9 +14,9 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 use rustix::io::Errno;
 
-use super::Direction;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::op::PollInterest;
 
 /// `DPIOC | 1` from `<sys/devpoll.h>`.
 const DP_POLL: libc::c_int = 0xD001;
@@ -82,7 +82,7 @@ impl Set {
     pub(super) fn add(
         &mut self,
         fd: BorrowedFd<'_>,
-        direction: Direction,
+        interest: PollInterest,
         cookie: CompletionCookie,
     ) -> Result<(), Error> {
         let fd = fd.as_raw_fd();
@@ -92,7 +92,7 @@ impl Set {
         if self.waiting.len() == self.waiting.capacity() {
             return Err(Error::new(ErrorKind::Busy));
         }
-        self.write(fd, super::poll::events(direction))?;
+        self.write(fd, super::poll::events(interest))?;
         self.waiting.insert(at, (fd, cookie));
         Ok(())
     }

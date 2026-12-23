@@ -196,6 +196,10 @@ flat_enum! {
         I2cControl,
         /// Watch a file or directory for changes.
         WatchVnode,
+        /// Wait until a descriptor is readable, writable or has priority data.
+        PollReady,
+        /// Wait for the GPU work behind a `sync_file`.
+        FenceWait,
         /// Create a socket.
         Socket,
         /// Accept a connection.
@@ -2050,6 +2054,48 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The events that end the watch.
         events: VnodeEvents,
     },
+    /// Wait once until `target` is ready for any of `interest`, as `poll(2)`
+    /// defines it. Moves no data and leaves `O_NONBLOCK` alone. Completes
+    /// with the conditions seen, as bits of [`PollEvents`], which
+    /// [`Done::PollReady`] decodes: the requested ones, plus
+    /// [`PollEvents::ERR`] and [`PollEvents::HUP`], which end every wait.
+    ///
+    /// The result is a snapshot. Another reader or writer can use the
+    /// readiness up before the caller acts on it, so a transfer that
+    /// follows must still be prepared to wait. If that happens before the
+    /// result is read, io_uring can end a wait for
+    /// [`PollInterest::PRI`] with [`ErrorKind::WouldBlock`].
+    ///
+    /// An empty `interest` is rejected with [`ErrorKind::InvalidInput`], as
+    /// is a regular file, a directory or a block device, which `poll`
+    /// always calls ready. A character device whose driver has no poll
+    /// support (`/dev/null`) is ready at once; io_uring and epoll refuse to
+    /// wait for priority data alone from it, which never comes. A GPU fence needs
+    /// [`FenceWait`](Self::FenceWait): a failed one also polls readable.
+    /// [`PollInterest::PRI`] is [`ErrorKind::Unsupported`] on kqueue and
+    /// Redox.
+    PollReady {
+        /// The descriptor to wait for.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The conditions that end the wait.
+        interest: PollInterest,
+    },
+    /// Wait for the work behind `target`, a Linux `sync_file`
+    /// (`VK_KHR_external_semaphore_fd`, `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`),
+    /// and complete only if it succeeded. Failed work ends the operation
+    /// with [`ErrorKind::FenceFailed`] and the driver's code
+    /// ([`Error::os_code`](crate::error::Error::os_code)), so in a graph
+    /// what depends on it does not run. A write that saves GPU output must
+    /// follow this and not [`PollReady`](Self::PollReady), which reports
+    /// failed work as ready.
+    ///
+    /// Anything but a `sync_file` is rejected with
+    /// [`ErrorKind::InvalidInput`]. Cancelling the wait does not affect the
+    /// work.
+    FenceWait {
+        /// The `sync_file`.
+        target: TargetDescriptor<'e, 'fd>,
+    },
     /// Open the file at `path`. The new descriptor comes back in
     /// [`Done::OpenAt`]. It is closed on `exec`, never becomes a
     /// controlling terminal, and is non-blocking: opening never waits (for
@@ -3449,6 +3495,18 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::WatchVnode { target: t, events }
             }
+            Self::PollReady { target, interest } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::PollReady { target, interest });
+                };
+                SyscallOp::PollReady { target: t, interest }
+            }
+            Self::FenceWait { target } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::FenceWait { target });
+                };
+                SyscallOp::FenceWait { target: t }
+            }
             Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
@@ -3725,6 +3783,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
             | Self::I2cControl { .. }
+            | Self::PollReady { .. }
+            | Self::FenceWait { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3799,6 +3859,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::UnlockFile { target, .. }
             | Self::SerialControl { target, .. }
             | Self::I2cControl { target, .. }
+            | Self::PollReady { target, .. }
+            | Self::FenceWait { target }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -3937,6 +3999,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
+            Self::PollReady { .. } => SyscallOpKind::PollReady,
+            Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -4006,6 +4070,40 @@ bitflags::bitflags! {
         /// The file system was unmounted or access revoked
         /// (`NOTE_REVOKE`).
         const REVOKE = 0x40;
+    }
+}
+
+bitflags::bitflags! {
+    /// The conditions a [`SyscallOp::PollReady`] waits for. The bits are
+    /// those of `poll(2)`'s `events`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PollInterest: u32 {
+        /// A read would not wait (`POLLIN`).
+        const IN = 0x1;
+        /// Priority data, such as TCP out-of-band data or a changed sysfs
+        /// attribute (`POLLPRI`).
+        const PRI = 0x2;
+        /// A write would not wait (`POLLOUT`).
+        const OUT = 0x4;
+    }
+}
+
+bitflags::bitflags! {
+    /// What a [`SyscallOp::PollReady`] saw. The bits are those of
+    /// `poll(2)`'s `revents`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PollEvents: u32 {
+        /// A read would not wait (`POLLIN`).
+        const IN = 0x1;
+        /// Priority data (`POLLPRI`).
+        const PRI = 0x2;
+        /// A write would not wait (`POLLOUT`).
+        const OUT = 0x4;
+        /// The descriptor has an error (`POLLERR`), such as a pipe whose
+        /// reader is gone.
+        const ERR = 0x8;
+        /// The other end hung up (`POLLHUP`). Data may be left to read.
+        const HUP = 0x10;
     }
 }
 
@@ -4086,6 +4184,10 @@ pub enum Done<S: KernelSource> {
     /// failed or was cancelled. Only requested events and
     /// [`VnodeEvents::REVOKE`] appear.
     WatchVnode(Option<VnodeEvents>),
+    /// The conditions seen, on success.
+    PollReady(Option<PollEvents>),
+    /// The fence signalled, if the outcome is success.
+    FenceWait,
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {

@@ -96,6 +96,11 @@ pub enum ErrorKind {
     /// Unix kTLS receive, or software AEAD / TLS record authentication
     /// failure).
     InvalidData,
+    /// The GPU work behind a [`FenceWait`](crate::op::SyscallOp::FenceWait)
+    /// failed. [`Error::os_code`] is the driver's code: some use
+    /// `ECANCELED` for work lost to a reset, which is still this kind and
+    /// never [`Canceled`](Self::Canceled).
+    FenceFailed,
     /// Anything else; see [`Error::os_code`].
     Other,
 }

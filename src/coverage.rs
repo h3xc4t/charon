@@ -266,6 +266,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendHandles,
             K::RecvHandles,
             K::WatchVnode,
+            K::PollReady,
+            K::FenceWait,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,
@@ -313,29 +315,38 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::SignalWait,
                 K::WaitChild,
             ]));
-            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::Splice, K::Tee])) } else { set }
+            if matches!(os, Os::Linux) {
+                set.union(KindSet::of(&[K::Splice, K::Tee, K::FenceWait]))
+            } else {
+                set
+            }
         }
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
         // accepts and connects on non-blocking sockets.
         (Backend::SolarisEventPorts | Backend::SolarisDevPoll, Os::Solaris)
-        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => KindSet::of(&[
-            K::Read,
-            K::Write,
-            K::Readv,
-            K::Writev,
-            K::Recv,
-            K::Send,
-            K::RecvMultishot,
-            K::ReadMultishot,
-            K::SendMsg,
-            K::RecvMsg,
-            K::Accept,
-            K::AcceptMultishot,
-            K::Connect,
-            K::Timeout,
-        ]),
+        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => {
+            let set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::Readv,
+                K::Writev,
+                K::Recv,
+                K::Send,
+                K::RecvMultishot,
+                K::ReadMultishot,
+                K::SendMsg,
+                K::RecvMsg,
+                K::Accept,
+                K::AcceptMultishot,
+                K::Connect,
+                K::Timeout,
+                K::PollReady,
+            ]);
+            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FenceWait])) } else { set }
+        }
         (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
+            K::PollReady,
             K::Read,
             K::Write,
             K::Readv,
@@ -575,6 +586,7 @@ const fn lowered_pool(os: Os) -> KindSet {
 /// where `MSG_NOSIGNAL` suppresses `SIGPIPE`. The Darwin driver checks the
 /// build's deployment ABI before advertising this route.
 const READINESS: KindSet = KindSet::of(&[
+    SyscallOpKind::PollReady,
     SyscallOpKind::Read,
     SyscallOpKind::Write,
     SyscallOpKind::Readv,
@@ -630,6 +642,8 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         // XNU's one range writeback, `msync`, drops the write's error.
         || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple))
+        // `sync_file` is a Linux object.
+        || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -731,6 +745,7 @@ const fn worse(a: Option<OptIn>, b: Option<OptIn>) -> Option<OptIn> {
 /// The worst opt-in for `kind` on `backend` (`docs/quirks.md`, "Opt-ins").
 /// A [`Transfer`](SyscallOpKind::Transfer)'s is the worst among the
 /// operations it lowers to ([`TRANSFER_ROUTES`]), as its route is.
+#[expect(clippy::too_many_lines, reason = "one arm per opt-in: the whole table in one match")]
 const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
@@ -824,9 +839,15 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendMsgZeroCopy,
             B::BlockingPool,
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
-        // Waiting on a pipe's peer or a waker, as above (P8); a bounded
+        (K::PollReady, B::BlockingPool) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
+        (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
+        // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
         // positional user-space copy after Linux EXDEV (P10).
-        (K::Splice | K::Tee | K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+        (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)
+            if matches!(os, Os::Linux) =>
+        {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping

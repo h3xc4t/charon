@@ -46,7 +46,10 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
-NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. There
+NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` is
+planned on IOCP for sockets (`IOCTL_AFD_POLL`), and `FenceWait` exists only
+on Linux, which has `sync_file`
+([readiness and fences](quirks.md#readiness-and-fences)). On illumos
 `Fallocate` has no route ([hole punching](quirks.md#hole-punching-on-illumos)).
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
@@ -217,6 +220,8 @@ operation's admission and routing as shown in the matrix.
 | `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | – | – | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
+| `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | P | – |
+| `FenceWait` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
@@ -425,7 +430,7 @@ without it.
 | 3 | `IORING_OP_FSYNC` | flush a file | Public operation route | `FsSync` |
 | 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | — |
 | 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | — |
-| 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
+| 6 | `IORING_OP_POLL_ADD` | readiness wait; also `FenceWait` | Public operation route | `PollReady` |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Public operation route | `SyncFileRange` |
 | 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | Public operation route | `SendMsg` |
@@ -621,8 +626,8 @@ macOS kernel support for the filter in addition to the ABI constant.
 <!-- kqueue:begin -->
 | Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
 |---|---|---|---|---|---|---|
-| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
-| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
+| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`, `PollReady` |
+| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`, `PollReady` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal) |
@@ -656,7 +661,7 @@ cross-checked with Clippy only.
 
 | Source or mechanism | Use |
 |---|---|
-| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
+| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`, `PollReady`: one-shot associations carrying the completion cookie |
 | `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
 | `PORT_SOURCE_FILE` | `WatchVnode`, behind `Quirks::WATCH_MISSES_TRUNCATION` ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |

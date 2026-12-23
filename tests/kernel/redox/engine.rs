@@ -9,6 +9,9 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 
+#[path = "../unix/engine/poll_ready.rs"]
+mod poll_ready;
+
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
 #[test]

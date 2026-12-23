@@ -296,6 +296,8 @@ impl DriverTrait for Driver {
             | Request::Listen { .. }
             | Request::SetOption { .. }
             | Request::Shutdown { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }

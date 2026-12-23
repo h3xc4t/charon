@@ -22,8 +22,8 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
-    BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
-    Symlinks, SyscallOpKind, UnlinkKind,
+    BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, PollInterest, SocketDomain,
+    SocketType, Symlinks, SyscallOpKind, UnlinkKind,
 };
 use crate::process::ProcessControlBlock;
 use crate::resource::ResourceKind;
@@ -355,6 +355,11 @@ pub(crate) enum Attempt {
     /// Receive one TLS record payload over a kTLS RX socket with record-type control data.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     TlsRecv { buf: RawBuf },
+    /// Report the conditions `poll(2)` sees.
+    PollReady(PollInterest),
+    /// Collect the result of the work behind a `sync_file`.
+    #[cfg(target_os = "linux")]
+    FenceWait,
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -366,10 +371,13 @@ pub(crate) enum Attempt {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 impl Attempt {
-    /// The readiness the attempt waits for: a connection to accept is
-    /// readable, a finished connect writable.
-    pub(crate) const fn direction(self) -> Direction {
-        match self {
+    /// The readiness the attempt waits for: a connection to accept and a
+    /// signalled fence are readable, a finished connect writable.
+    pub(crate) const fn interest(self) -> PollInterest {
+        let direction = match self {
+            Self::PollReady(interest) => return interest,
+            #[cfg(target_os = "linux")]
+            Self::FenceWait => Direction::Read,
             Self::Transfer(transfer, _) => transfer.direction(),
             Self::Vectored { direction, .. } => direction,
             #[cfg(any(
@@ -394,6 +402,10 @@ impl Attempt {
             Self::SendMsg(_) => Direction::Write,
             #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
             Self::RecvMsg(_) => Direction::Read,
+        };
+        match direction {
+            Direction::Read => PollInterest::IN,
+            Direction::Write => PollInterest::OUT,
         }
     }
 }
@@ -989,6 +1001,14 @@ pub(crate) enum Request<'a> {
         )]
         events: crate::op::VnodeEvents,
     },
+    PollReady {
+        target: Target<'a>,
+        #[cfg_attr(windows, expect(dead_code, reason = "no readiness poll on this target"))]
+        interest: PollInterest,
+    },
+    FenceWait {
+        target: Target<'a>,
+    },
     OpenAt {
         dir: Option<Target<'a>>,
         path: RawPath,
@@ -1457,6 +1477,11 @@ impl<'a> Request<'a> {
             #[cfg(windows)]
             Self::SendHandles { .. } | Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
+            Self::PollReady { target, interest } => (target, Attempt::PollReady(interest)),
+            #[cfg(target_os = "linux")]
+            Self::FenceWait { target } => (target, Attempt::FenceWait),
+            #[cfg(not(target_os = "linux"))]
+            Self::FenceWait { .. } => return None,
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
             Self::SignalWait { target, out, .. } => {
@@ -1579,6 +1604,8 @@ impl<'a> Request<'a> {
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
+            Self::PollReady { .. } => SyscallOpKind::PollReady,
+            Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1737,8 +1764,16 @@ impl Event {
     }
 
     #[cfg(any(target_os = "linux", kqueue, event_ports))]
-    pub(crate) const fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "reading a fence's kind is not const")
+    )]
+    pub(crate) fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
         match result {
+            #[cfg(target_os = "linux")]
+            Ok(ready) if matches!(cookie.kind(), Some(SyscallOpKind::FenceWait)) => {
+                Self::new(cookie, fence_result(ready.bytes))
+            }
             Ok(ready) => Self {
                 message: ready.message,
                 tls_record_type: ready.tls_record_type,
@@ -1747,6 +1782,18 @@ impl Event {
             Err(error) => Self::new(cookie, Err(error)),
         }
     }
+}
+
+/// The result of a fence whose work ended with the errno `code`, or zero if
+/// it succeeded. A driver may use `ECANCELED` for work a reset dropped, which
+/// must not read as a cancelled operation: the graph would then not count it
+/// as a failure.
+#[cfg(target_os = "linux")]
+const fn fence_result(code: u32) -> Result<u32, Error> {
+    if code == 0 {
+        return Ok(0);
+    }
+    Err(Error::with_os_code(ErrorKind::FenceFailed, code.cast_signed()))
 }
 
 /// A successful readiness attempt.

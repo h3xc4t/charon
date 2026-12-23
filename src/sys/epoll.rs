@@ -37,7 +37,7 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
-use crate::op::SyscallOpKind;
+use crate::op::{PollInterest, SyscallOpKind};
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -103,7 +103,11 @@ impl Moving<'_> {
             Err(errno) => return Some(Err(errno.into())),
         };
         let data = EventData::new_u64(cookie.raw_value());
-        epoll::add(epoll, self.pipes.end(self.armed), data, one_shot(self.armed))
+        let interest = match self.armed {
+            Direction::Read => PollInterest::IN,
+            Direction::Write => PollInterest::OUT,
+        };
+        epoll::add(epoll, self.pipes.end(self.armed), data, one_shot(interest))
             .err()
             .map(|errno| Err(errno.into()))
     }
@@ -113,17 +117,20 @@ impl Moving<'_> {
     }
 }
 
-fn one_shot(direction: Direction) -> EventFlags {
-    let interest = match direction {
-        Direction::Read => EventFlags::IN,
-        Direction::Write => EventFlags::OUT,
-    };
-    interest | EventFlags::ONESHOT
+fn one_shot(interest: PollInterest) -> EventFlags {
+    // The kernel gives `EPOLL*` the values of `POLL*`.
+    EventFlags::from_bits_truncate(interest.bits()) | EventFlags::ONESHOT
 }
+
+const _: () = {
+    assert!(EventFlags::IN.bits() == PollInterest::IN.bits());
+    assert!(EventFlags::PRI.bits() == PollInterest::PRI.bits());
+    assert!(EventFlags::OUT.bits() == PollInterest::OUT.bits());
+};
 
 impl Pending<'_> {
     fn flags(&self) -> EventFlags {
-        one_shot(self.attempt.direction())
+        one_shot(self.attempt.interest())
     }
 
     fn attempt(&self) -> Result<super::Ready, Errno> {
@@ -465,6 +472,18 @@ impl DriverTrait for Driver<'_> {
                     Start::Rejected(Error::new(ErrorKind::Busy))
                 }
             },
+            // A character device without poll support is always ready, as
+            // `poll` and io_uring report it, but never for priority data.
+            Err(Errno::PERM) if matches!(pending.attempt, Attempt::PollReady(_)) => {
+                match pending.attempt() {
+                    Err(Errno::AGAIN) => Start::Rejected(Errno::INVAL.into()),
+                    result => {
+                        let event = Event::readiness(cookie, result.map_err(Error::from));
+                        self.ready.push_back(event);
+                        Start::Accepted
+                    }
+                }
+            }
             // Not pollable (a regular file): someone else's job.
             Err(Errno::PERM) => Start::Declined,
             Err(errno) => Start::Rejected(errno.into()),

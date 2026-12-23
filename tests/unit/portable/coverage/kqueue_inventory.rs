@@ -17,8 +17,8 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
     // The Rust binding checks cover filter constants. The availability cells
     // also report where a kernel implements the corresponding filter.
     let filters = filters![
-        EVFILT_READ => "yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`",
-        EVFILT_WRITE => "yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`",
+        EVFILT_READ => "yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`, `PollReady`",
+        EVFILT_WRITE => "yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`, `PollReady`",
         EVFILT_TIMER => "yes | yes | yes | yes | yes | `Timeout`",
         EVFILT_VNODE => "yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets",
         EVFILT_SIGNAL => "yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal)",

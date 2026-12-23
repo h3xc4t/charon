@@ -42,5 +42,8 @@ device capabilities before enabling a backend.
 
 Verify remote memory permissions before one-sided RDMA.
 
+The [GPU consumer plan](gpu-consumers.md) adds read-only
+file views that a device can read.
+
 Collect [native evidence](../native-kernel-verification.md) with each
 implementation. Complete native sign-off before freezing the C ABI.

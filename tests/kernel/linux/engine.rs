@@ -196,6 +196,8 @@ fn supported_kinds_follow_the_active_backends() {
                 K::FSetXattr,
                 K::I2cControl,
                 K::WatchVnode,
+                K::PollReady,
+                K::FenceWait,
                 K::Socket,
                 K::Accept,
                 K::AcceptMultishot,
@@ -291,6 +293,8 @@ fn supported_kinds_follow_the_active_backends() {
                 K::FSetXattr,
                 K::I2cControl,
                 K::WatchVnode,
+                K::PollReady,
+                K::FenceWait,
                 K::Socket,
                 K::Accept,
                 K::AcceptMultishot,
@@ -3261,6 +3265,8 @@ fn slabs_beyond_one_buffer_are_refused() {
 fn sending_to_a_closed_peer_is_a_broken_pipe() {
     each(&POLLERS, |engine| {
         let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        // A child that another test forks holds a copy until it calls `exec`.
+        right.shutdown(std::net::Shutdown::Both).expect("shutdown");
         drop(right);
         let _ticket = engine
             .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"x") })
