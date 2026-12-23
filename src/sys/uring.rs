@@ -1418,6 +1418,7 @@ impl<'env> Driver<'env> {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
+            | Request::Spawn { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
@@ -2454,6 +2455,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Connect { .. }
         | Request::Close { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
@@ -2562,6 +2564,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::FutexWake => Some(IoringOp::FutexWake),
         K::RecvZeroCopy
         | K::Pipe
+        | K::Spawn
         | K::ResolveDns
         // No opcode for changing protection; the pool does it.
         | K::VmCommit
@@ -2766,6 +2769,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::SignalWait { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
@@ -2882,6 +2886,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::SignalWait { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::PipeConnect { .. }

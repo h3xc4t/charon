@@ -1186,6 +1186,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::SignalWait { .. }
         | Done::Pipe(_)
         | Done::WaitChild { .. }
+        | Done::Spawn { .. }
         | Done::FutexWait
         | Done::FutexWake
         | Done::PipeConnect

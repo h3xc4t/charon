@@ -2,6 +2,7 @@
 //!
 //! * [`ChildHandle`]: owned child-process identity separating non-reaping exit
 //!   observation ([`WaitMode::Observe`]) from reaping ([`WaitMode::Reap`]).
+//!   [`SyscallOp::Spawn`](crate::op::SyscallOp::Spawn) makes one.
 //! * [`PipeSetup`]: explicit inheritance policy for [`SyscallOp::Pipe`](crate::op::SyscallOp::Pipe).
 //! * [`FutexWord`]: heap-pinned 32-bit atomic word with a stable address owned
 //!   across in-flight [`SyscallOp::FutexWait`](crate::op::SyscallOp::FutexWait)
@@ -9,10 +10,12 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
+#[cfg(target_os = "freebsd")]
+use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 #[cfg(windows)]
-use std::os::windows::io::{AsHandle as _, BorrowedHandle};
+use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::process::Child;
 
 use crate::error::{Error, ErrorKind};
@@ -67,24 +70,7 @@ pub enum ExitStatus {
 }
 
 impl ExitStatus {
-    #[cfg(unix)]
-    pub(crate) fn from_std(status: std::process::ExitStatus) -> Self {
-        use std::os::unix::process::ExitStatusExt as _;
-        if let Some(code) = status.code() {
-            Self::Exited(code)
-        } else if let Some(sig) = status.signal() {
-            Self::Signaled(sig)
-        } else {
-            Self::Exited(status.into_raw())
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn from_std(status: std::process::ExitStatus) -> Self {
-        Self::Exited(status.code().unwrap_or(0))
-    }
-
-    #[cfg(kqueue)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) const fn from_wait_status(raw: i32) -> Self {
         let sig = raw & 0x7f;
         if sig == 0 { Self::Exited((raw >> 8) & 0xff) } else { Self::Signaled(sig) }
@@ -105,6 +91,10 @@ impl ExitStatus {
     )]
     pub(crate) const fn encode(self) -> u32 {
         match self {
+            // All 32 bits: a crash reports an NTSTATUS with the top bit set.
+            #[cfg(windows)]
+            Self::Exited(code) => code.cast_unsigned(),
+            #[cfg(unix)]
             Self::Exited(code) => code.cast_unsigned() & 0x7fff_ffff,
             #[cfg(unix)]
             Self::Signaled(sig) => 0x8000_0000 | (sig.cast_unsigned() & 0x7fff_ffff),
@@ -118,22 +108,35 @@ impl ExitStatus {
         if raw & 0x8000_0000 != 0 {
             return Self::Signaled((raw & 0x7fff_ffff).cast_signed());
         }
-        Self::Exited((raw & 0x7fff_ffff).cast_signed())
+        Self::Exited(raw.cast_signed())
     }
 }
 
 /// Owned handle to a child process.
 ///
 /// Linear authority: neither `Copy` nor `Clone`, so only one wait can act on a
-/// child at a time. On Linux, holds a `pidfd` opened from the child so PID
-/// reuse cannot redirect a wait to an unrelated process.
+/// child at a time. On Linux it holds a pidfd, on FreeBSD the process
+/// descriptor of a child [`SyscallOp::Spawn`](crate::op::SyscallOp::Spawn)
+/// started, and on Windows the process handle. Elsewhere, and for a child
+/// adopted on FreeBSD, it holds the PID alone. The system keeps that PID for
+/// the child until it is reaped, so it names another process only if the
+/// program ignores `SIGCHLD` or waits for children outside this handle.
+///
+/// Dropping the handle neither ends nor reaps the child, as for
+/// [`std::process::Child`].
 #[derive(Debug)]
 pub struct ChildHandle {
-    child: Child,
     pid: u32,
     #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
+    /// `None` for an adopted child, which has none.
+    #[cfg(target_os = "freebsd")]
+    descriptor: Option<OwnedFd>,
+    #[cfg(windows)]
+    process: OwnedHandle,
     reaped: bool,
+    /// Keeps the piped standard handles of an adopted child open.
+    _adopted: Option<Child>,
 }
 
 impl ChildHandle {
@@ -144,18 +147,42 @@ impl ChildHandle {
     ///
     /// # Errors
     ///
-    /// On Linux, returns an OS error if `pidfd_open(2)` fails.
+    /// On Linux, returns an OS error if `pidfd_open(2)` fails; on Windows,
+    /// if the process handle cannot be duplicated.
     pub fn from_child(child: Child) -> Result<Self, Error> {
         let pid = child.id();
-        #[cfg(target_os = "linux")]
-        let pidfd = open_pidfd(pid)?;
         Ok(Self {
-            child,
+            pid,
+            #[cfg(target_os = "linux")]
+            pidfd: open_pidfd(pid)?,
+            #[cfg(target_os = "freebsd")]
+            descriptor: None,
+            #[cfg(windows)]
+            process: child.as_handle().try_clone_to_owned()?,
+            reaped: false,
+            _adopted: Some(child),
+        })
+    }
+
+    /// The child `sys::os::spawn` just started.
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+    pub(crate) const fn spawned(
+        pid: u32,
+        #[cfg(target_os = "linux")] pidfd: OwnedFd,
+        #[cfg(target_os = "freebsd")] descriptor: OwnedFd,
+        #[cfg(windows)] process: OwnedHandle,
+    ) -> Self {
+        Self {
             pid,
             #[cfg(target_os = "linux")]
             pidfd,
+            #[cfg(target_os = "freebsd")]
+            descriptor: Some(descriptor),
+            #[cfg(windows)]
+            process,
             reaped: false,
-        })
+            _adopted: None,
+        }
     }
 
     /// OS process identifier of this child.
@@ -181,7 +208,7 @@ impl ChildHandle {
     #[cfg(windows)]
     #[must_use]
     pub fn as_handle(&self) -> BorrowedHandle<'_> {
-        self.child.as_handle()
+        self.process.as_handle()
     }
 
     /// Non-blocking synchronous reap, useful after [`WaitMode::Observe`].
@@ -194,14 +221,61 @@ impl ChildHandle {
         if self.reaped {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                self.reaped = true;
-                Ok(Some(ExitStatus::from_std(status)))
-            }
-            Ok(None) => Ok(None),
-            Err(err) => Err(err.into()),
+        let status = crate::sys::os::reap_child(self, false)?;
+        self.reaped = status.is_some();
+        Ok(status)
+    }
+
+    /// Ends the child at once: `SIGKILL`, or `TerminateProcess` with exit
+    /// code 1. Succeeds if the child has ended but is not reaped yet. The
+    /// child still has to be reaped.
+    ///
+    /// [`SyscallOp::WaitChild`](crate::op::SyscallOp::WaitChild) owns the
+    /// handle while it waits. To end a child then, cancel the wait, which
+    /// returns the handle.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::InvalidInput`] if the child was already reaped.
+    /// * OS error if the system refuses, as for a child that changed user.
+    pub fn kill(&self) -> Result<(), Error> {
+        if self.reaped {
+            return Err(Error::new(ErrorKind::InvalidInput));
         }
+        #[cfg(unix)]
+        return crate::sys::os::signal_child(self, libc::SIGKILL);
+        #[cfg(windows)]
+        crate::sys::os::terminate_child(self)
+    }
+
+    /// Sends `signal` to the child.
+    ///
+    /// # Errors
+    ///
+    /// As for [`kill`](Self::kill).
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub fn signal(&self, signal: crate::op::Signal) -> Result<(), Error> {
+        if self.reaped {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        crate::sys::os::signal_child(self, crate::sys::signal::standard_number(signal))
+    }
+
+    /// Kills and reaps a child nobody will get the handle of. Waits for its
+    /// end, which `SIGKILL` and `TerminateProcess` bring about.
+    pub(crate) fn end(self) {
+        if !self.reaped {
+            // Nobody is left to tell. The wait fails if the kill did not
+            // reach a child of ours.
+            if self.kill().is_ok() {
+                crate::sys::os::reap_child(&self, true).ok();
+            }
+        }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub(crate) const fn descriptor(&self) -> Option<&OwnedFd> {
+        self.descriptor.as_ref()
     }
 
     pub(crate) const fn mark_reaped(&mut self) {

@@ -679,6 +679,7 @@ enum Held<S: KernelSource, P: Phase> {
         child: crate::process::ChildHandle,
         mode: crate::process::WaitMode,
     },
+    Spawn(crate::process::ChildCommand),
     FutexWait(crate::process::FutexWord),
     FutexWake(crate::process::FutexWord),
     ResolveDns {
@@ -797,6 +798,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
             SyscallOp::Pipe { .. } => Self::Pipe,
             SyscallOp::WaitChild { child, mode } => Self::WaitChild { child, mode },
+            SyscallOp::Spawn { command } => Self::Spawn(command),
             SyscallOp::FutexWait { word, .. } => Self::FutexWait(word),
             SyscallOp::FutexWake { word, .. } => Self::FutexWake(word),
             SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
@@ -980,6 +982,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::SignalWait { .. }
             | SyscallOp::Pipe { .. }
             | SyscallOp::WaitChild { .. }
+            | SyscallOp::Spawn { .. }
             | SyscallOp::FutexWait { .. }
             | SyscallOp::FutexWake { .. }
             | SyscallOp::ResolveDns { .. }) => Self::submit(other),
@@ -1125,6 +1128,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SignalWait(buf) => Held::SignalWait(buf),
             Self::Pipe => Held::Pipe,
             Self::WaitChild { child, mode } => Held::WaitChild { child, mode },
+            Self::Spawn(command) => Held::Spawn(command),
             Self::FutexWait(word) => Held::FutexWait(word),
             Self::FutexWake(word) => Held::FutexWake(word),
             Self::ResolveDns { host, buf } => Held::ResolveDns { host, buf },
@@ -1231,12 +1235,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SignalWait(_)
             | Self::Pipe
             | Self::WaitChild { .. }
+            | Self::Spawn(_)
             | Self::FutexWait(_)
             | Self::FutexWake(_)
             | Self::ResolveDns { .. } => None,
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one kind per held operation")]
     const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read(_) | Self::HandoffRead => SyscallOpKind::Read,
@@ -1334,6 +1340,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SignalWait(_) => SyscallOpKind::SignalWait,
             Self::Pipe => SyscallOpKind::Pipe,
             Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::Spawn(_) => SyscallOpKind::Spawn,
             Self::FutexWait(_) => SyscallOpKind::FutexWait,
             Self::FutexWake(_) => SyscallOpKind::FutexWake,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
@@ -1436,6 +1443,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SignalWait(_)
             | Self::Pipe
             | Self::WaitChild { .. }
+            | Self::Spawn(_)
             | Self::FutexWait(_)
             | Self::FutexWake(_)
             | Self::ResolveDns { .. } => false,
@@ -1531,6 +1539,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SignalWait(_)
             | Self::Pipe
             | Self::WaitChild { .. }
+            | Self::Spawn(_)
             | Self::FutexWait(_)
             | Self::FutexWake(_)
             | Self::ResolveDns { .. }
@@ -1686,6 +1695,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SignalWait(_)
             | Self::Pipe
             | Self::WaitChild { .. }
+            | Self::Spawn(_)
             | Self::FutexWait(_)
             | Self::FutexWake(_)
             | Self::ResolveDns { .. } => CancelEffect::NoEffect,
@@ -1989,6 +1999,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 let status = finish_wait_child(&mut child, mode, outcome);
                 Done::WaitChild { child, status }
             }
+            Self::Spawn(mut command) => Done::Spawn { child: command.take_child(), command },
             Self::FutexWait(_) => Done::FutexWait,
             Self::FutexWake(_) => Done::FutexWake,
             Self::ResolveDns { host, mut buf } => {
@@ -2377,6 +2388,7 @@ impl Expect {
             | Request::SignalWait { .. }
             | Request::Pipe { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
             | Request::ResolveDns { .. } => Self::Success,
@@ -2927,6 +2939,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SignalWait { buf } => Done::SignalWait { info: None, buf },
         SyscallOp::Pipe { .. } => Done::Pipe(None),
         SyscallOp::WaitChild { child, .. } => Done::WaitChild { child, status: None },
+        SyscallOp::Spawn { command } => Done::Spawn { child: None, command },
         SyscallOp::FutexWait { .. } => Done::FutexWait,
         SyscallOp::FutexWake { .. } => Done::FutexWake,
         SyscallOp::ResolveDns { host, mut buf, .. } => {
@@ -8746,6 +8759,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::SignalWait { .. }
             | Done::Pipe(_)
             | Done::WaitChild { .. }
+            | Done::Spawn { .. }
             | Done::FutexWait
             | Done::FutexWake
             | Done::ResolveDns { .. }) => return (outcome, other),
@@ -8871,7 +8885,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .then(|| Instant::now().checked_add(self.release_grace))
             .flatten();
         loop {
-            while self.reap().is_some() {}
+            while let Some(completion) = self.reap() {
+                completion.discard();
+            }
             while let Some(output) = self.next_stream_output() {
                 self.discard_stream_output(output);
             }
@@ -8885,7 +8901,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 Some(deadline) => self.wait_held(deadline)?,
                 // A completion drained is dropped; `None` means the table is
                 // empty, which the next round reports.
-                None if self.slots.len() > usize_from(self.active_streams) => drop(self.wait()?),
+                None if self.slots.len() > usize_from(self.active_streams) => {
+                    self.wait()?.into_iter().for_each(Completion::discard);
+                }
                 None => self.wait_and_discard_stream_output()?,
             }
         }
@@ -9627,6 +9645,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::SignalWait { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::ResolveDns { .. } => [None, None],
@@ -10058,6 +10077,10 @@ fn describe<'a, S: KernelSource>(
                 handle: child.as_handle(),
                 mode,
             }
+        }
+        SyscallOp::Spawn { ref command } => {
+            command.check()?;
+            Request::Spawn { command: command.raw() }
         }
         SyscallOp::FutexWait { ref word, expected } => Request::FutexWait { word, expected },
         SyscallOp::FutexWake { ref word, max_waiters } => Request::FutexWake { word, max_waiters },
@@ -11276,6 +11299,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::SignalWait { .. }
             | SyscallOp::Pipe { .. }
             | SyscallOp::WaitChild { .. }
+            | SyscallOp::Spawn { .. }
             | SyscallOp::FutexWait { .. }
             | SyscallOp::FutexWake { .. }
             | SyscallOp::ResolveDns { .. },

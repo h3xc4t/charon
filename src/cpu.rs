@@ -149,6 +149,7 @@ pub(crate) const fn supports_feature(kind: crate::op::SyscallOpKind) -> bool {
         | K::SignalWait
         | K::Pipe
         | K::WaitChild
+        | K::Spawn
         | K::FutexWait
         | K::FutexWake
         | K::ResolveDns

@@ -53,6 +53,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::MemAdvise,
         K::RawFcntl,
         K::Pipe,
+        K::Spawn,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,
         #[cfg(target_os = "freebsd")]

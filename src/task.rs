@@ -50,6 +50,15 @@ struct Watch<S: KernelSource> {
     result: Option<Completion<S>>,
 }
 
+impl<S: KernelSource> Drop for Watch<S> {
+    fn drop(&mut self) {
+        // The future went away before it took the result.
+        if let Some(completion) = self.result.take() {
+            completion.discard();
+        }
+    }
+}
+
 /// What [`Shared::next`] found.
 enum Next {
     /// Nothing finished.
@@ -70,7 +79,10 @@ impl<S: KernelSource> Shared<'_, '_, S> {
     /// Routes one completion to its watcher. Returns a waker to call once
     /// the `RefCell` borrow has ended.
     fn dispatch(&mut self, completion: Completion<S>) -> Option<Waker> {
-        let watch = self.watches.remove(completion.cookie)?;
+        let Some(watch) = self.watches.remove(completion.cookie) else {
+            completion.discard();
+            return None;
+        };
         let mut watch = watch.borrow_mut();
         debug_assert!(watch.result.is_none(), "an operation completes once");
         watch.result = Some(completion);

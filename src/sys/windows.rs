@@ -27,6 +27,7 @@ use crate::num::usize_from;
 use crate::resource::ResourceKind;
 pub(crate) mod handles;
 pub(crate) mod message;
+pub(crate) mod spawn;
 use crate::slab::PageSize;
 
 /// Commits `len` zeroed, readable and writable bytes for a slab.
@@ -1367,6 +1368,7 @@ pub(crate) fn perform_blocking(
         | Request::SignalWait { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
@@ -2723,6 +2725,50 @@ pub(crate) unsafe fn issue_scatter_gather(
             WriteFileGather(handle, segments, total_bytes, ptr::null(), overlapped)
         },
     }
+}
+
+/// The exit code of `child` if it has ended, or once it ends with `block`.
+///
+/// # Errors
+///
+/// The system's.
+pub(crate) fn reap_child(
+    child: &crate::process::ChildHandle,
+    block: bool,
+) -> Result<Option<crate::process::ExitStatus>, Error> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+
+    let process = child.as_handle().as_raw_handle();
+    // SAFETY: `child` keeps the process handle open.
+    match unsafe { WaitForSingleObject(process, if block { INFINITE } else { 0 }) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        _ => return Err(Error::from_win32(last_error())),
+    }
+    let mut code = 0_u32;
+    // SAFETY: as above, and `code` is writable storage.
+    check(unsafe { GetExitCodeProcess(process, &raw mut code) }).map_err(Error::from_win32)?;
+    Ok(Some(crate::process::ExitStatus::Exited(code.cast_signed())))
+}
+
+/// Ends `child` with exit code 1, unless it has ended.
+///
+/// # Errors
+///
+/// The system's.
+pub(crate) fn terminate_child(child: &crate::process::ChildHandle) -> Result<(), Error> {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    // SAFETY: `child` keeps the process handle open.
+    let ended = check(unsafe { TerminateProcess(child.as_handle().as_raw_handle(), 1) });
+    ended.or_else(|code| match reap_child(child, false) {
+        // Windows refuses to end a process twice.
+        Ok(Some(_)) => Ok(()),
+        _ => Err(Error::from_win32(code)),
+    })
 }
 
 /// Creates an anonymous pipe `(read, write)` with explicit inheritance.

@@ -443,9 +443,9 @@ impl<'env> Driver<'env> {
         match self.register(filter, cookie) {
             Ok(()) => Start::Accepted,
             Err(Errno::SRCH) => {
-                // Child already exited before registration: poll non-blocking.
+                // The child ended before the registration.
                 self.proc_waits.remove(cookie);
-                match super::unix::wait_pid_nonblocking(pid, mode) {
+                match super::unix::wait_ended_pid(pid, mode) {
                     Ok(Some(status)) => {
                         self.ready.push_back(Event::new(cookie, Ok(status.encode())));
                         Start::Accepted
@@ -470,7 +470,7 @@ impl<'env> Driver<'env> {
         let Some((cookie, (pid, mode))) = self.proc_waits.remove_slot(index) else {
             return;
         };
-        let result = match super::unix::wait_pid_nonblocking(pid, mode) {
+        let result = match super::unix::wait_ended_pid(pid, mode) {
             Ok(Some(status)) => Ok(status.encode()),
             Ok(None) => {
                 let raw = i32::try_from(event.data()).unwrap_or(0);

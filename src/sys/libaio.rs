@@ -351,6 +351,7 @@ impl DriverTrait for Driver<'_> {
             | Request::SignalWait { .. }
             | Request::Pipe { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
             | Request::PipeConnect { .. }

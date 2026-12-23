@@ -111,6 +111,7 @@ pub mod resource;
 mod shared_queue;
 pub mod slab;
 mod slots;
+mod spawn;
 pub mod state;
 pub mod stream;
 mod sync;

@@ -107,6 +107,7 @@ impl Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
@@ -481,6 +482,7 @@ impl Driver for Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::WaitChild { .. }
+            | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }

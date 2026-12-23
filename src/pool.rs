@@ -434,6 +434,12 @@ enum Work {
         setup: crate::process::PipeSetup,
         out: sys::RawPipeOut,
     },
+    /// The command belongs to the engine's slot. Starting a program reads
+    /// its file, as opening one does, and never waits for the child to end.
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+    Spawn {
+        command: crate::spawn::RawCommand,
+    },
     /// `bind(2)` to a Unix-domain path creates the socket file, as
     /// `mknod` would, and Netlink binds on the pool under P6.
     Bind {
@@ -657,6 +663,12 @@ impl Work {
                 // SAFETY: `out` belongs exclusively to this in-flight `Pipe` job.
                 unsafe { out.write(pair) };
                 Ok(0)
+            }
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            Self::Spawn { command } => {
+                // SAFETY: the command belongs exclusively to this job until
+                // its result has been reported.
+                unsafe { command.run() }
             }
             #[cfg(unix)]
             Self::OpenAt { ref dir, path, access, disposition, setup } => {
@@ -981,6 +993,8 @@ impl Work {
             | Self::RenameAt { .. } => {
                 return Err(invalid());
             }
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+            Self::Spawn { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
                 return Err(invalid());
@@ -1142,6 +1156,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::SendHandles { .. } | Request::RecvHandles { .. } => return None,
         Request::Socket { domain, kind, setup: None } => Ok(Work::Socket { domain, kind }),
         Request::Pipe { setup, out } => Ok(Work::Pipe { setup, out }),
+        #[cfg(any(target_os = "linux", kqueue, event_ports))]
+        Request::Spawn { command } => Ok(Work::Spawn { command }),
+        #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
+        Request::Spawn { .. } => return None,
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -1323,6 +1341,8 @@ fn copy_work(
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     if let Request::Pipe { setup, out } = *request {
         Some(Ok(Work::Pipe { setup, out }))
+    } else if let Request::Spawn { command } = *request {
+        Some(Ok(Work::Spawn { command }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
@@ -2278,7 +2298,8 @@ impl Driver for Pool {
             | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
-            | Request::Pipe { .. } => return self.offer(cookie, bounded_work(request)),
+            | Request::Pipe { .. }
+            | Request::Spawn { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
@@ -2471,7 +2492,8 @@ impl Driver for Pool {
             | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
-            | Request::Pipe { .. } => {
+            | Request::Pipe { .. }
+            | Request::Spawn { .. } => {
                 return Start::Declined;
             }
         };

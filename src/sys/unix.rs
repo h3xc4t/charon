@@ -9,6 +9,8 @@
 pub(crate) mod message;
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) mod tls;
 
@@ -1312,6 +1314,7 @@ pub(crate) fn perform_blocking(
         | Request::WatchVnode { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
@@ -3398,6 +3401,7 @@ pub(crate) fn perform_ready(
         | Request::SignalWait { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
+        | Request::Spawn { .. }
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::PipeConnect { .. }
@@ -3508,9 +3512,137 @@ pub(crate) fn waitid_pidfd(
     Ok(crate::process::ExitStatus::from_siginfo(info.si_code, si_status))
 }
 
-/// Non-blocking `waitpid` / `waitid(WNOWAIT)` on kqueue targets.
+/// Reaps `child` if it has ended, or once it ends with `block`.
+///
+/// # Errors
+///
+/// The system's, as `ECHILD` for a child already reaped elsewhere.
+pub(crate) fn reap_child(
+    child: &crate::process::ChildHandle,
+    block: bool,
+) -> Result<Option<crate::process::ExitStatus>, Error> {
+    use crate::process::ExitStatus;
+
+    let options = if block { 0 } else { libc::WNOHANG };
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+        let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+        let id = u32::try_from(std::os::fd::AsRawFd::as_raw_fd(&child.pidfd()))
+            .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        let options = options | libc::WEXITED;
+        rustix::io::retry_on_intr(|| {
+            // SAFETY: `info` is valid writable storage and the pidfd is live.
+            let res = unsafe { libc::waitid(libc::P_PIDFD, id, &raw mut info, options) };
+            if res == 0 { Ok(()) } else { Err(last_errno()) }
+        })?;
+        // SAFETY: `waitid` succeeded, so `info` is a child's or still zero.
+        let pid = unsafe { info.si_pid() };
+        // SAFETY: as above.
+        let status = unsafe { info.si_status() };
+        Ok((pid != 0).then(|| ExitStatus::from_siginfo(info.si_code, status)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid =
+            libc::pid_t::try_from(child.id()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        let mut status = 0_i32;
+        let reaped = rustix::io::retry_on_intr(|| {
+            // SAFETY: `status` is valid writable storage.
+            let reaped = unsafe { libc::waitpid(pid, &raw mut status, options) };
+            if reaped < 0 { Err(last_errno()) } else { Ok(reaped) }
+        })?;
+        Ok((reaped != 0).then(|| ExitStatus::from_wait_status(status)))
+    }
+}
+
+/// `errno` after a failed C library call.
+fn last_errno() -> Errno {
+    Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)
+}
+
+/// Sends `signal` through the child's pidfd or process descriptor, else to
+/// its PID, which the unreaped child still holds.
+///
+/// # Errors
+///
+/// The system's.
+pub(crate) fn signal_child(
+    child: &crate::process::ChildHandle,
+    signal: libc::c_int,
+) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: the pidfd is live; a null `info` asks for what `kill` sends.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            std::os::fd::AsRawFd::as_raw_fd(&child.pidfd()),
+            signal,
+            core::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let sent = {
+        let pid =
+            libc::pid_t::try_from(child.id()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        #[cfg(target_os = "freebsd")]
+        let sent = if let Some(descriptor) = child.descriptor() {
+            // SAFETY: the process descriptor is live.
+            unsafe { libc::pdkill(std::os::fd::AsRawFd::as_raw_fd(descriptor), signal) }
+        } else {
+            // SAFETY: takes no pointer.
+            unsafe { libc::kill(pid, signal) }
+        };
+        #[cfg(not(target_os = "freebsd"))]
+        // SAFETY: takes no pointer.
+        let sent = unsafe { libc::kill(pid, signal) };
+        sent
+    };
+    if sent < 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }
+}
+
+/// `si_status` of a `SIGCHLD` record. The accessor of `libc` 0.2.191 reads
+/// past the kernel's field.
+#[cfg(target_os = "openbsd")]
+const fn openbsd_status(info: &libc::siginfo_t) -> i32 {
+    /// `siginfo_t` in `<sys/siginfo.h>`, up to the last field read.
+    #[repr(C)]
+    struct Record {
+        _signal_code_error: [libc::c_int; 3],
+        child: Child,
+    }
+    #[repr(C)]
+    struct Child {
+        _pid: libc::pid_t,
+        _uid: libc::uid_t,
+        _user_time: i64,
+        _system_time: i64,
+        status: libc::c_int,
+    }
+    const _: () = {
+        assert!(size_of::<Record>() <= size_of::<libc::siginfo_t>());
+        assert!(align_of::<Record>() <= align_of::<libc::siginfo_t>());
+        assert!(
+            cfg!(target_pointer_width = "32")
+                || core::mem::offset_of!(Record, child) + core::mem::offset_of!(Child, status)
+                    == 40
+        );
+    };
+    // SAFETY: the record is initialised, larger and as strictly aligned, and
+    // every field is an integer.
+    let record = unsafe { &*core::ptr::from_ref(info).cast::<Record>() };
+    record.child.status
+}
+
+/// `waitpid` or `waitid(WNOWAIT)` for a child kqueue says has ended
+/// (`NOTE_EXIT`, or `ESRCH` when the watch is registered).
+///
+/// The kernel reports the end shortly before it lets the parent reap the
+/// child, so this waits for that step of the exit instead of missing it.
+/// `None` where the system cannot observe a child without reaping it.
 #[cfg(kqueue)]
-pub(crate) fn wait_pid_nonblocking(
+pub(crate) fn wait_ended_pid(
     pid: u32,
     mode: crate::process::WaitMode,
 ) -> Result<Option<crate::process::ExitStatus>, Error> {
@@ -3518,55 +3650,51 @@ pub(crate) fn wait_pid_nonblocking(
     match mode {
         crate::process::WaitMode::Reap => {
             let mut status = 0_i32;
-            // SAFETY: `status` is valid writable storage.
-            let res = unsafe { libc::waitpid(pid_t, &raw mut status, libc::WNOHANG) };
-            if res < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            if res == 0 {
-                return Ok(None);
-            }
+            rustix::io::retry_on_intr(|| {
+                // SAFETY: `status` is valid writable storage.
+                let res = unsafe { libc::waitpid(pid_t, &raw mut status, 0) };
+                if res < 0 { Err(last_errno()) } else { Ok(()) }
+            })?;
             Ok(Some(crate::process::ExitStatus::from_wait_status(status)))
         }
         crate::process::WaitMode::Observe => {
-            #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
             {
                 // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
                 let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
                 let id = libc::id_t::from(pid);
-                // SAFETY: `info` is valid writable storage.
-                let res = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        id,
-                        &raw mut info,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
-                };
-                if res != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+                rustix::io::retry_on_intr(|| {
+                    let options = libc::WEXITED | libc::WNOWAIT;
+                    // SAFETY: `info` is valid writable storage.
+                    let res = unsafe { libc::waitid(libc::P_PID, id, &raw mut info, options) };
+                    (res == 0).then_some(()).ok_or_else(last_errno)
+                })?;
                 #[cfg(target_vendor = "apple")]
-                let (si_pid, si_status) = (info.si_pid, info.si_status);
+                let si_status = info.si_status;
+                // SAFETY: `waitid` succeeded, so it filled in `info`.
                 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-                let (si_pid, si_status) = {
-                    // SAFETY: `waitid` populated `siginfo_t`.
-                    let si_pid = unsafe { info.si_pid() };
-                    // SAFETY: `waitid` populated `siginfo_t`.
-                    let si_status = unsafe { info.si_status() };
-                    (si_pid, si_status)
-                };
-                if si_pid == 0 {
-                    return Ok(None);
-                }
-                // On Apple/BSD, `si_code == CLD_EXITED (1)` has exit code in `si_status`.
-                if info.si_code == libc::CLD_EXITED {
+                let si_status = unsafe { info.si_status() };
+                #[cfg(target_os = "openbsd")]
+                let si_status = openbsd_status(&info);
+                // `CLD_EXITED`, 1 on each of them, has the exit code in
+                // `si_status`. `libc` has no constant for OpenBSD.
+                if info.si_code == 1 {
                     Ok(Some(crate::process::ExitStatus::Exited(si_status)))
                 } else {
                     Ok(Some(crate::process::ExitStatus::Signaled(si_status)))
                 }
             }
-            #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd")))]
+            #[cfg(not(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )))]
             {
                 let _ = pid_t;
                 Ok(None)

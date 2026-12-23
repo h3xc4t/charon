@@ -92,6 +92,7 @@ fn sockets_send_and_receive() {
                 | Done::SignalWait { .. }
                 | Done::Pipe(_)
                 | Done::WaitChild { .. }
+                | Done::Spawn { .. }
                 | Done::FutexWait
                 | Done::FutexWake
                 | Done::PipeConnect

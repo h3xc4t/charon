@@ -559,10 +559,59 @@ reaps once, and a later wait on that handle is refused. On Linux the
 handle holds a pidfd opened at adoption, so PID reuse cannot redirect a
 wait. io_uring waits with `IORING_OP_WAITID`, epoll polls the pidfd,
 kqueue uses `EVFILT_PROC` with `NOTE_EXIT`, and IOCP uses a registered
-wait on the process handle. `FutexWait` and `FutexWake` act on a
+wait on the process handle. kqueue reports the end shortly before the
+kernel lets the parent reap the child, so the driver waits for that last
+step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
 heap-pinned `FutexWord`; the engine keeps a clone until terminal
 completion, so the address outlives a cancelled wait. Wakers store with
 `Release` and waiters load with `Acquire` after completion.
+
+`Spawn` starts the program of a `ChildCommand` on the blocking pool; no
+system starts one asynchronously. The engine owns the command (program
+path, arguments, environment, directory and standard handles) until the
+terminal completion, and `Done::Spawn` returns it with a `ChildHandle` for
+`WaitChild`. The child gets duplicates of the named standard handles, the
+null device for each one not named, and no other descriptor. On Unix its
+signals have their default action and none is blocked. `PATH` is never
+searched, and a relative program is refused with `InvalidInput` when the
+command names a directory.
+
+| System | Route | Handle |
+|---|---|---|
+| Linux 5.9 and later | `clone(2)` with `CLONE_VM`, `CLONE_VFORK` and `CLONE_PIDFD` | pidfd, made with the child |
+| FreeBSD | `pdfork(2)` | process descriptor, made with the child |
+| NetBSD, OpenBSD, DragonFly, illumos, Solaris | `fork(2)` | PID |
+| macOS | `posix_spawn(2)` with `POSIX_SPAWN_CLOEXEC_DEFAULT` | PID |
+| Windows | `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | process handle |
+| Redox | none: `Unsupported` | – |
+
+The Linux child shares this process's memory until it runs the program,
+as in the C libraries' `posix_spawn`, so nothing is copied or
+write-protected however much memory the engines hold. It has its own
+stack, and the worker is suspended with every signal blocked. `posix_spawn`
+itself is not used there: glibc can return a pidfd only since 2.39 and
+musl cannot, and `pidfd_open` on the returned PID names another process if
+the program ignores `SIGCHLD`. Forked children make only
+async-signal-safe calls and report a failure through a close-on-exec pipe.
+
+Success means the program is running. Any failure before that, `execve`
+included, is the operation's one error, with the child reaped. A cancel
+before a worker takes the operation starts nothing; after that it has no
+effect, so a child that started is handed over. A completion nobody can
+take kills and reaps the child: the engine drops with it undelivered, or
+the operation's future is gone. If the engine's drain itself fails, it
+leaks the command and the child runs on.
+
+The caller must reap. Dropping a `ChildHandle` leaves the child running,
+and it stays a zombie once it ends, until this process ends (FreeBSD hands
+a child from `Spawn` to init instead). Charon never changes `SIGCHLD`. If the program ignores
+it, the kernel reaps children itself and waits end with `ECHILD`; where the
+handle is only a PID, a signal could then reach another process. The same
+holds if other code waits for any child. `ChildHandle::kill` and, on Linux
+and kqueue systems, `ChildHandle::signal` go through the pidfd, process
+descriptor or process handle where there is one, and are refused after a
+reap. A running `WaitChild` owns the handle: cancel it to get the handle
+back before signalling.
 
 `LockFile` and `UnlockFile` take each system's own lock. Unix locks that
 fail at once run inline: `flock(2)` for the whole file, and Linux open

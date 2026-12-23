@@ -15,13 +15,12 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
-| 2 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
-| 3 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
-| 4 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-| 5 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 6 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 7 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+| 1 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
+| 2 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| 3 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 4 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
+| 5 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
+| 6 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack
 
