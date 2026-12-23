@@ -519,7 +519,7 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
 | `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx` | `LockFile` (waiting or failing at once; a cancelled wait takes no lock) |
+| `LockFileEx` | `LockFile` (waiting on the completion port, failing at once on `Inline`; a cancelled wait takes no lock) |
 | `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |

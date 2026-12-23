@@ -419,8 +419,9 @@ pub(crate) struct RegisteredFile {
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
     /// Whether `Inline` may try a lock on it or control it: an overlapped
-    /// handle to a file on a local disk or to a character device. Found at registration, before any transfer
-    /// through a synchronous handle could hold up the probe.
+    /// handle to a file on a local disk or to a character device. Found at
+    /// registration, before any transfer through a synchronous handle could
+    /// hold up the probe.
     #[cfg(windows)]
     pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the

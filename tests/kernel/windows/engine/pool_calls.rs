@@ -70,8 +70,85 @@ fn the_pool_shuts_a_stream_down() {
     });
 }
 
-/// A cancel ends each job once, before or after it ran, and teardown closes
-/// the sockets of jobs nobody reaped.
+/// Only a connected kind of socket shuts down: a file and a datagram socket
+/// come back intact, from the port as from the pool.
+#[test]
+fn shutdown_refuses_files_and_datagrams() {
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("shutdown");
+        let path = scratch.0.join("file");
+        std::fs::write(&path, b"kept").expect("file");
+        let file = engine.register(overlapped(&path, GENERIC_READ, 0)).expect("file").id();
+        let socket = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("bind");
+        let socket =
+            engine.register_as::<crate::resource::Datagram>(socket).expect("datagram").id();
+        let how = std::net::Shutdown::Both;
+        for op in [
+            SyscallOp::Shutdown { target: file.into(), how },
+            SyscallOp::Shutdown { target: socket.into(), how },
+        ] {
+            let rejected = engine.submit(op).expect_err("not a stream");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            core::assert_matches!(rejected.op, SyscallOp::Shutdown { .. });
+        }
+    });
+}
+
+fn open_handles() -> u32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0;
+    // SAFETY: returns the constant pseudo-handle of this process.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the pseudo-handle is always valid, and `count` is writable.
+    let ok = unsafe { GetProcessHandleCount(process, &raw mut count) };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    count
+}
+
+/// Teardown closes the sockets of jobs that ran and nobody reaped. The test
+/// runs itself again, since other tests open handles in this process.
+#[test]
+fn teardown_closes_unreaped_sockets() {
+    const CHILD: &str = "CHARON_TEST_UNREAPED_SOCKETS_CHILD";
+    const NAME: &str = "engine::windows_tests::pool_calls::teardown_closes_unreaped_sockets";
+    const ROUNDS: u32 = 8;
+    const JOBS: u32 = 4;
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run child");
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{out}{}", String::from_utf8_lossy(&child.stderr));
+        assert!(out.contains("1 passed"), "the child ran this test: {out}");
+        return;
+    }
+    let round = || {
+        each(&ALL, |engine| {
+            let before = open_handles();
+            for _ in 0..JOBS {
+                let _t = engine.submit(socket_op(SocketDomain::Ipv4, None)).expect("socket");
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while open_handles() < before + JOBS {
+                assert!(Instant::now() < deadline, "the workers made the sockets");
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    };
+    round();
+    let before = open_handles();
+    for _ in 0..ROUNDS {
+        round();
+    }
+    let after = open_handles();
+    // A leak would add at least `JOBS` handles each round.
+    assert!(after < before + ROUNDS, "{before} handles became {after}");
+}
+
+/// A cancel ends each job once, before or after it ran, and teardown takes
+/// jobs nobody reaped.
 #[test]
 fn pool_sockets_cancel_and_tear_down() {
     each(&ALL, |engine| {

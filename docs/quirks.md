@@ -922,11 +922,12 @@ another party in [opt-ins](#opt-ins). Windows waits on the completion port;
 cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
 a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
 packet. `Inline` makes that call for a registered overlapped handle to a
-file on a local disk, on every primary. It declines a synchronous handle,
-whose calls the kernel queues behind each other, and a remote file, whose
-server the call waits for. Should a try pend all the same, `Inline` cancels
-it and reports a conflict, or the lock if it was granted first. Native tests cover conflicts, shared holders, cancellation, a
-granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
+file on a local disk or to a character device, on every primary. It declines
+a synchronous handle, whose calls the kernel queues behind each other, and a
+remote file, whose server the call waits for. Should a try pend all the same,
+`Inline` cancels it and reports a conflict, or the lock if it was granted
+first; no test has seen one pend. Native tests cover conflicts, shared
+holders, cancellation, a granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
 io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
@@ -939,15 +940,20 @@ part each native call keeps exactly and refuses the rest intact.
 | Operation | Native call | What differs |
 | --- | --- | --- |
 | `SyncFileRange` | `NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_ONLY` | No range: every step writes the whole file's dirty data back and waits, without metadata or a device flush. A write error outside the range is reported too. The handle needs write or append access. NTFS, FAT and exFAT only |
-| `FileAdvise` | Cached reads into a scratch buffer | `WillNeed` only, up to the first 64 MiB of the range. A synchronous handle (its file pointer would move) and an unbuffered one (nothing would be cached) are declined. A range another handle locked ends the hint |
+| `FileAdvise` | Cached reads into a scratch buffer | `WillNeed` only, up to the first 64 MiB of the range, so that one hint does not hold a worker for a whole large file. A synchronous handle (its file pointer would move) and an unbuffered one (nothing would be cached) are declined. A range another handle locked ends the hint |
 | `GetXattr`, `FGetXattr` | `NtQueryEaFile` | A missing attribute is `NotFound`. The value passes through a buffer of this process, so memory only the kernel reaches is refused |
 | `SetXattr`, `FSetXattr` | `NtSetEaFile` | Always replaces or creates: `Create` and `Replace` have no atomic form and are `Unsupported`. An empty value would delete the attribute and is `Unsupported` |
+
+`FsSync` runs on the pool too: `NtFlushBuffersFileEx` returns only once the
+flush is done and takes no event or completion context, so the completion
+port has no route for it.
 
 A mapping with `PrefetchVirtualMemory` would read ahead without a copy, but
 while it exists other users cannot truncate the file
 (`ERROR_USER_MAPPED_FILE`). Attribute names are 1 to 254 printable ASCII
 characters without `\ / : * ? " < > | , + = [ ] ;`, and NTFS ignores their
-case. Paths start with a drive letter: any other form names a server, a
+case. `GetXattr` and `SetXattr` take a plain path without a directory
+handle, as on Unix. Here it starts with a drive letter: any other form names a server, a
 device or the process's current directory. The pool opens the rest relative
 to the drive's root without following a reparse point, and refuses a remote
 drive. `write_back_covers_every_step`, `read_ahead_takes_will_need_only` and

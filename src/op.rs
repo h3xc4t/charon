@@ -2003,9 +2003,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. On Windows the completion port runs it at once, or the
-    /// pool, on a registered IPv4 or IPv6 stream socket; any other target is
-    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
-    /// intact.
+    /// pool, on a registered stream socket (IPv4, IPv6, Unix-domain, RFCOMM
+    /// or Hyper-V); any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -2292,6 +2292,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`SerialAccess::Exclusive`] always holds and
     /// [`SerialAccess::Shared`] is [`Unsupported`](ErrorKind::Unsupported),
     /// intact.
+    /// [`SerialControl::Configure`] also sets the port's timeouts: a read ends
+    /// with the first bytes to arrive, and with none after 49 days.
     SerialControl {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,

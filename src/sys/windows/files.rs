@@ -95,6 +95,8 @@ pub(crate) fn will_need(
 ) -> Result<(), Error> {
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     let event = local.event().ok_or(Error::new(ErrorKind::Other))?;
+    // Allocated for the job: a hint is rare, and a buffer kept for each
+    // worker would stay idle.
     let mut scratch = crate::fallible::boxed_slice(usize_from(READ_AHEAD_CHUNK), |_| 0_u8)?;
     let ptr = NonNull::from(&mut *scratch).cast::<u8>();
     let mut left = if len == 0 { READ_AHEAD_MAX } else { len.min(READ_AHEAD_MAX) };
@@ -148,7 +150,9 @@ const _: () = {
 
 /// The longest name [MS-FSCC] 2.4.16 allows.
 const EA_NAME_MAX: usize = 254;
-/// One entry of any size, in the words its alignment asks for.
+/// One entry of any size, in the words its alignment asks for. Allocated
+/// for each call: at 64 KiB it is too large for a worker's stack, and
+/// attribute calls are too rare to keep one for each worker.
 const EA_ENTRY_WORDS: usize = (EA_NAME + EA_NAME_MAX + 1 + 0xFFFF).div_ceil(4);
 
 /// The name's bytes and length, if [MS-FSCC] 2.4.16 allows them.

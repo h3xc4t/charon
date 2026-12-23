@@ -1387,6 +1387,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     } else if let Request::Socket { domain, kind, setup: None } = *request {
         sys::os::creatable(domain, kind).map(|_| Ok(Work::Socket { domain, kind }))
     } else if let Request::Shutdown { target, how } = *request {
+        // The same sockets as the completion port.
+        if target.registered.is_none() || sys::os::stream_domain(target.descriptor).is_none() {
+            return None;
+        }
         Some(target.persist().map(|descriptor| Work::Shutdown { descriptor, how }))
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
         *request
@@ -2452,7 +2456,6 @@ impl Driver for Pool {
             }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
-            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             #[cfg(windows)]
             Request::FileAdvise { .. } if !sys::os::files::reads_ahead(target.descriptor) => {
                 return Start::Declined;
