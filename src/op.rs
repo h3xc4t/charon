@@ -2170,6 +2170,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Advise the kernel about expected access to `[offset, offset + len)`
     /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    /// Available on Linux, FreeBSD and Apple systems, where only
+    /// [`FileAdvice::WillNeed`] is (`F_RDADVISE`); other advice is rejected
+    /// with [`ErrorKind::Unsupported`].
     FileAdvise {
         /// The file to advise on.
         target: TargetDescriptor<'e, 'fd>,

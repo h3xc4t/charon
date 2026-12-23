@@ -1049,18 +1049,18 @@ pub(crate) enum Request<'a> {
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "no range advice here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "no range advice here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "no range advice here")
         )]
         advice: crate::op::FileAdvice,
     },

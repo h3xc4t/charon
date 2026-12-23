@@ -56,7 +56,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::Spawn,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,
-        #[cfg(target_os = "freebsd")]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         K::FileAdvise,
         #[cfg(target_vendor = "apple")]
         K::GetXattr,

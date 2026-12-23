@@ -9938,6 +9938,12 @@ fn describe<'a, S: KernelSource>(
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            // `F_RDADVISE` reads ahead a range; Apple's other advice is
+            // about the whole file.
+            #[cfg(target_vendor = "apple")]
+            if !matches!(advice, crate::op::FileAdvice::WillNeed) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
             Request::FileAdvise { target: resolve(files, target)?, offset, len, advice }
         }
         SyscallOp::SyncFileRange { target, offset, len, flags } => {

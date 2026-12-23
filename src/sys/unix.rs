@@ -1228,12 +1228,12 @@ pub(crate) fn perform_blocking(
             rustix::fs::ftruncate(fd, len)?;
             0
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
         Request::FileAdvise { offset, len, advice, .. } => {
             fadvise(fd, offset, len, advice)?;
             0
         }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
         Request::FileAdvise { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(target_os = "linux")]
         Request::SyncFileRange { offset, len, flags, .. } => {
@@ -1991,6 +1991,45 @@ fn fadvise(
     let rc = unsafe { libc::posix_fadvise(fd.as_raw_fd(), off, length, fadvise_code(advice)) };
     if rc != 0 {
         return Err(Errno::from_raw_os_error(rc).into());
+    }
+    Ok(())
+}
+
+/// Reads ahead (`F_RDADVISE`), in the steps its `int` count allows. The
+/// system refuses an offset past the end; there is nothing to read there.
+#[cfg(target_vendor = "apple")]
+fn fadvise(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+    advice: crate::op::FileAdvice,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    if advice != crate::op::FileAdvice::WillNeed {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let size = u64::try_from(rustix::fs::fstat(fd)?.st_size).map_err(|_| Errno::IO)?;
+    let end = if len == 0 { size } else { size.min(offset.saturating_add(len)) };
+    let mut at = offset;
+    while at < end {
+        let count = i32::try_from(end.saturating_sub(at)).unwrap_or(i32::MAX);
+        let range = libc::radvisory {
+            ra_offset: libc::off_t::try_from(at).map_err(|_| Errno::INVAL)?,
+            ra_count: count,
+        };
+        // SAFETY: `fd` is borrowed for the call, and `F_RDADVISE` reads a
+        // live `radvisory`.
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_RDADVISE, &raw const range) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            // The file shrank since `fstat`.
+            return if error.raw_os_error() == Some(libc::EFBIG) {
+                Ok(())
+            } else {
+                Err(error.into())
+            };
+        }
+        at = at.saturating_add(u64::from(count.unsigned_abs()));
     }
     Ok(())
 }

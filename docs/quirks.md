@@ -839,6 +839,28 @@ check the chain without a link timeout is accepted).
 `tests/integration/portable/spawn.rs` pins these on each primary, and
 `a_reaped_child_is_gone` the last one.
 
+### File access advice and range writeback
+
+`FileAdvise` is `posix_fadvise(2)` on Linux and FreeBSD. Apple systems have
+no such call. `F_RDADVISE` reads a range ahead, so `FileAdvice::WillNeed`
+uses it; a range past the end of the file completes without a call, as
+`posix_fadvise` does, where `F_RDADVISE` reports `EFBIG`. `F_RDAHEAD` and
+`F_NOCACHE` change the whole file for every descriptor or for one, not a
+range, so the other advice is `Unsupported`
+([`fcntl(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)).
+Pinned by `will_need_reads_ahead_a_file_range`.
+
+`SyncFileRange` starts or waits for writeback of a range without a durable
+flush. Apple systems have no such call either. `msync(2)` on a temporary
+mapping would write the range, but `vm_map_msync` discards the result of the
+write, so a wait could not report a failure
+([XNU `vm_object_sync`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/memory_object.c));
+use `FsSync` there.
+
+`PipeDisconnect` names a client of a Windows named pipe. A FIFO's openers are
+anonymous and leave only by closing it, and `Shutdown` ends a socket
+connection, so no Unix backend has a mechanism for it.
+
 ### Vnode watches
 
 `WatchVnode` registers `EVFILT_VNODE` with `EV_ONESHOT`. The kernel

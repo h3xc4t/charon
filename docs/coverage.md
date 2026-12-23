@@ -157,8 +157,8 @@ operation's admission and routing as shown in the matrix.
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | – | P | – | P | – | – | P | – | P |
 | `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
 | `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
@@ -187,7 +187,7 @@ operation's admission and routing as shown in the matrix.
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
+| `PipeDisconnect` | – | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
 | `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |

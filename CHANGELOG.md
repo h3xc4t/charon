@@ -163,6 +163,8 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
+- `FileAdvise(WillNeed)` on the blocking pool of Apple systems, through
+  `F_RDADVISE`.
 - Kani proofs of the bookkeeping (99 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)

@@ -1,5 +1,44 @@
 use super::*;
 
+/// Only advice about a range has a range call; the rest is refused.
+#[test]
+fn will_need_reads_ahead_a_file_range() {
+    use crate::op::FileAdvice;
+
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::FileAdvise));
+        let file = scratch_file();
+        put(&file, b"obol");
+        let advise = |offset, len, advice| SyscallOp::FileAdvise {
+            target: file.as_fd().into(),
+            offset,
+            len,
+            advice,
+        };
+        // To the end, a part, past the end, and longer than one call takes.
+        for (offset, len) in [(0, 0), (1, 2), (4096, 0), (4096, 1), (0, 1 << 40)] {
+            let ticket =
+                engine.submit(advise(offset, len, FileAdvice::WillNeed)).expect("will need");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+        for advice in [
+            FileAdvice::Normal,
+            FileAdvice::Random,
+            FileAdvice::Sequential,
+            FileAdvice::DontNeed,
+            FileAdvice::NoReuse,
+        ] {
+            let rejected = engine.submit(advise(0, 0, advice)).expect_err("whole-file advice");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        }
+        let rejected =
+            engine.submit(advise(u64::MAX, 0, FileAdvice::WillNeed)).expect_err("signed range");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn punch_hole_preserves_length_and_neighbouring_blocks() {

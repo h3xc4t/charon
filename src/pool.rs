@@ -297,7 +297,7 @@ enum Work {
         descriptor: HeldDescriptor,
         len: u64,
     },
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
     FileAdvise {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -873,7 +873,7 @@ impl Work {
             | Self::WritevDirect { .. }
             | Self::FsSync { .. }
             | Self::Truncate { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
@@ -940,7 +940,7 @@ impl Work {
             Self::Truncate { ref descriptor, len } => {
                 (descriptor, Request::Truncate { target: target(descriptor), len })
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::FileAdvise { ref descriptor, offset, len, advice } => (
                 descriptor,
                 Request::FileAdvise { target: target(descriptor), offset, len, advice },
@@ -2108,7 +2108,7 @@ impl Driver for Pool {
             && (kind != SyscallOpKind::CopyFileRange
                 || cfg!(any(target_os = "linux", target_os = "freebsd")))
             && (kind != SyscallOpKind::FileAdvise
-                || cfg!(any(target_os = "linux", target_os = "freebsd"))))
+                || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
@@ -2156,9 +2156,9 @@ impl Driver for Pool {
             }
             // No position involved.
             Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Request::FileAdvise { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::FileAdvise { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::SyncFileRange { target, .. } => (target, Some(0)),
@@ -2393,11 +2393,11 @@ impl Driver for Pool {
             }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Request::FileAdvise { offset, len, advice, .. } => {
                 Work::FileAdvise { descriptor, offset, len, advice }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::FileAdvise { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::SyncFileRange { offset, len, flags, .. } => {

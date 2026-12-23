@@ -496,6 +496,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Apple) {
         set = set.union(KindSet::of(&[
             K::Fallocate,
+            K::FileAdvise,
             K::GetXattr,
             K::SetXattr,
             K::FGetXattr,
@@ -582,6 +583,13 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         || (matches!(os, Os::Redox)
             && matches!(kind, SyscallOpKind::LockFile | SyscallOpKind::UnlockFile)
             && matches!(backend, Backend::Inline | Backend::BlockingPool))
+        // Only a Windows named pipe has a client to disconnect: a FIFO's
+        // openers are anonymous, and a socket's peer is `Shutdown`'s.
+        || (matches!((kind, backend), (SyscallOpKind::PipeDisconnect, Backend::Inline))
+            && matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
+        // XNU's one range writeback, `msync`, drops the write's error.
+        || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
+            && matches!(os, Os::Apple))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
