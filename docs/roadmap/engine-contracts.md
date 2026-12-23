@@ -4,8 +4,7 @@ Remaining engine contracts need native verification.
 
 ## Implementation and acceptance
 
-- [ ] **Setup hooks:** add the remaining connect fields, post-creation
-  options and non-IP family options listed as planned in the
+- [ ] **Setup hooks:** add the non-IP family options listed as planned in the
   [option catalogue](../options.md). Each option is validated before the
   socket is created or connected, and refused intact where the target
   lacks it. Benchmark the io_uring setup flags (`IORING_SETUP_SQPOLL`,

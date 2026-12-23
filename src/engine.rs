@@ -144,12 +144,30 @@ pub struct Config {
     /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), threads
     /// this engine starts for itself besides the process's (default zero).
     /// They take the work the process's workers decline, which may wait
-    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
+    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5),
     /// raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), peer
-    /// work under [`Quirks::POOL_MAY_WAIT`], and any other pool work the process's queue rejects because it is full.
-    /// Other pool work goes to the process's queue first. Ignored on other
-    /// blocks, where [`workers`](Self::workers) are the engine's own.
+    /// work under [`Quirks::POOL_MAY_WAIT`] and the closures of
+    /// [`Engine::scoped_offload`]. They also take any other pool work while
+    /// no worker of the process is idle. Ignored on other blocks, where
+    /// [`workers`](Self::workers) are the engine's own.
     pub local_workers: usize,
+    /// Threads the engine may add to its own workers under load (default
+    /// zero: none). A submit that finds no idle worker starts one, which
+    /// takes a system call, and the thread ends after
+    /// [`elastic_idle`](Self::elastic_idle) without work, or with the
+    /// engine. At the limit, or if the system refuses a thread, work is
+    /// queued as without this. Unused while [`workers`](Self::workers) is
+    /// zero.
+    ///
+    /// On a block built
+    /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool) they can
+    /// be the engine's only own workers. Work the process's workers decline
+    /// is then refused with [`ErrorKind::Busy`] if there is no thread for
+    /// it.
+    pub elastic_workers: usize,
+    /// How long one of the [`elastic_workers`](Self::elastic_workers) waits
+    /// for work before it ends (default 10 seconds).
+    pub elastic_idle: Duration,
     /// Backends the engine may use. Each one is used only if this build has
     /// a driver for it and its runtime probe passes.
     pub backends: BackendMask,
@@ -212,6 +230,8 @@ impl Default for Config {
             ring_entries: 256,
             workers: 4,
             local_workers: 0,
+            elastic_workers: 0,
+            elastic_idle: Duration::from_secs(10),
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
@@ -256,6 +276,15 @@ impl Config {
     #[must_use]
     pub const fn with_local_workers(mut self, workers: usize) -> Self {
         self.local_workers = workers;
+        self
+    }
+
+    /// Sets [`elastic_workers`](Self::elastic_workers) and
+    /// [`elastic_idle`](Self::elastic_idle).
+    #[must_use]
+    pub const fn with_elastic_workers(mut self, workers: usize, idle: Duration) -> Self {
+        self.elastic_workers = workers;
+        self.elastic_idle = idle;
         self
     }
 
@@ -519,6 +548,7 @@ enum Held<S: KernelSource, P: Phase> {
     WatchVnode,
     PollReady,
     FenceWait,
+    SerialDrain,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -756,6 +786,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::PollReady { .. } => Self::PollReady,
             SyscallOp::FenceWait { .. } => Self::FenceWait,
+            SyscallOp::SerialDrain { .. } => Self::SerialDrain,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -953,6 +984,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::I2cControl { .. }
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
+            | SyscallOp::SerialDrain { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -1046,6 +1078,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::WatchVnode => Held::WatchVnode,
             Self::PollReady => Held::PollReady,
             Self::FenceWait => Held::FenceWait,
+            Self::SerialDrain => Held::SerialDrain,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1205,6 +1238,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1291,6 +1325,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::PollReady => SyscallOpKind::PollReady,
             Self::FenceWait => SyscallOpKind::FenceWait,
+            Self::SerialDrain => SyscallOpKind::SerialDrain,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1362,6 +1397,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
 
     /// Whether a successful result is a descriptor the operation created,
     /// rather than a byte count.
+    #[expect(clippy::too_many_lines, reason = "one line per kind of operation")]
     const fn creates_descriptor(&self) -> bool {
         match self {
             #[cfg(any(unix, windows))]
@@ -1414,6 +1450,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1537,6 +1574,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SerialControl
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1668,6 +1706,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::I2cControl { .. }
             | Self::PollReady
             | Self::FenceWait
+            | Self::SerialDrain
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1831,6 +1870,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Some(PollEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
             Self::FenceWait => Done::FenceWait,
+            Self::SerialDrain => Done::SerialDrain,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -2385,6 +2425,7 @@ impl Expect {
             | Request::I2cControl { .. }
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
+            | Request::SerialDrain { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2922,6 +2963,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::PollReady { .. } => Done::PollReady(None),
         SyscallOp::FenceWait { .. } => Done::FenceWait,
+        SyscallOp::SerialDrain { .. } => Done::SerialDrain,
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -3316,9 +3358,11 @@ pub struct Engine<'env, S: KernelSource> {
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     drivers: Drivers<'env>,
-    pool: Option<Pool>,
+    pool: Option<Pool<'env>>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool<'env>>,
+    /// Present if closures have a place to run.
+    ends: Option<crate::offload::Ends>,
     /// Scratch staging queue populated by driver polls and sorted by
     /// [`sort_incoming`](Self::sort_incoming).
     incoming: VecDeque<Event>,
@@ -3523,11 +3567,19 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_buffer_size: config.stream_buffer_size,
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
-            workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
-            local_workers: config.local_workers,
+            threads: pool::Threads {
+                workers: if allowed.contains(BackendMask::BLOCKING_POOL) {
+                    config.workers
+                } else {
+                    0
+                },
+                local: config.local_workers,
+                elastic: config.elastic_workers,
+                idle: config.elastic_idle,
+            },
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
-            quirks: config.quirks,
+            quirks: granted(config.quirks),
             release_grace: config.release_grace,
             shared: &shared,
             task_waker: &task_waker,
@@ -3555,8 +3607,7 @@ struct Parts<'env> {
     stream_buffer_size: usize,
     stream_cq_reserve: u32,
     repeaters: u32,
-    workers: usize,
-    local_workers: usize,
+    threads: pool::Threads,
     /// Whether `CpuBound` is allowed.
     #[cfg(feature = "rayon")]
     cpu: bool,
@@ -3583,17 +3634,16 @@ impl<'env> Parts<'env> {
         // behind Q5. Should Winsock not start, each `Socket` or lookup
         // fails with `WSANOTINITIALISED` instead.
         #[cfg(windows)]
-        if inline.is_some() || self.workers > 0 {
+        if inline.is_some() || self.threads.workers > 0 {
             self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
-        let pool = if self.workers > 0 {
+        let pool = if self.threads.workers > 0 {
             let remote = Arc::clone(&remote);
             let process = self.pcb.blocking_pool();
-            let workers = (self.workers, self.local_workers);
-            Some(Pool::start(scope, process, workers, cap_usize, remote, self.quirks)?)
+            Some(Pool::start(&scope, process, self.threads, cap_usize, remote, self.quirks)?)
         } else {
             None
         };
@@ -3605,8 +3655,10 @@ impl<'env> Parts<'env> {
         if self.cpu {
             let (done, results) = crossbeam_channel::bounded(cap_usize);
             let cpu_remote = Arc::clone(&remote);
+            let closures = self.pcb.rayon_closures().and_then(crate::cpu::Closures::new);
             return rayon::in_place_scope(|rayon_scope| {
-                let cpu_spawner = crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote);
+                let cpu_spawner =
+                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures);
                 let cpu = Some(CpuPool::new(&cpu_spawner, results));
                 let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
                 self.finish(active, inline, drivers, pool, cpu, remote, wake, task_scope, f)
@@ -3622,7 +3674,7 @@ impl<'env> Parts<'env> {
         mut active: BackendMask,
         inline: Option<Inline>,
         drivers: Drivers<'run>,
-        pool: Option<Pool>,
+        pool: Option<Pool<'run>>,
         cpu: Option<CpuPool<'run>>,
         remote: Arc<RemoteShared>,
         wake: Receiver<()>,
@@ -3637,6 +3689,13 @@ impl<'env> Parts<'env> {
         if cpu.is_some() {
             active |= BackendMask::CPU_BOUND;
         }
+        #[cfg_attr(not(feature = "rayon"), expect(unused_mut, reason = "rayon is a place too"))]
+        let mut offloads = pool.as_ref().is_some_and(Pool::takes_closures);
+        #[cfg(feature = "rayon")]
+        {
+            offloads |= cpu.as_ref().is_some_and(CpuPool::takes_closures);
+        }
+        let ends = offloads.then(|| crate::offload::Ends::new(cap_usize, Arc::clone(&remote)));
         let mut engine = Engine {
             slots: Slots::new(self.capacity)?,
             files: Slots::new(self.files)?,
@@ -3657,6 +3716,7 @@ impl<'env> Parts<'env> {
             drivers,
             pool,
             cpu,
+            ends,
             incoming: crate::fallible::deque(cap_usize)?,
             ready: crate::fallible::deque(cap_usize)?,
             stream_ready: crate::fallible::deque(cap_usize)?,
@@ -7270,6 +7330,35 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    /// Runs `body`, which can hand blocking closures to other threads, and
+    /// waits for all of them before it returns, as
+    /// [`std::thread::scope`] does for threads. A closure can so borrow
+    /// anything that outlives this call.
+    ///
+    /// Each call names the [places](crate::offload::OffloadPlaces) a closure
+    /// may run in, and each place needs its own opt-in: the engine's own
+    /// pool workers [`Quirks::OFFLOAD_MAY_BLOCK`], and rayon's threads
+    /// `ProcessControlBlock::with_rayon_offload`. While it waits, the engine's
+    /// operations go on and their completions are kept for
+    /// [`reap`](Self::reap); a [`Remote`] wakeup is kept too. Once multishot
+    /// streams have as many events waiting as the engine has slots, it only
+    /// waits for the closures. A closure that waits for this engine to do
+    /// more than that blocks the call for ever.
+    ///
+    #[doc = include_str!("../tests/doctest/examples/portable/engine/scoped_offload.md")]
+    ///
+    /// A closure cannot borrow what lives only inside `body`:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/scoped_offload_borrow.md")]
+    ///
+    /// Nor can a handle leave it:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/scoped_offload_handle.md")]
+    pub fn scoped_offload<'data, T>(
+        &mut self,
+        body: impl for<'scope> FnOnce(&mut crate::offload::OffloadScope<'scope, 'data>) -> T,
+    ) -> T {
+        crate::offload::scoped(self, body)
+    }
+
     /// Blocks until a backend has an event or a [`Remote`] wakes the
     /// engine: in the primary, or, with none, on the channels of the pool
     /// and `CpuBound` and the wakeup channel. `false` if no backend could
@@ -8792,6 +8881,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::I2cControl
             | Done::PollReady(_)
             | Done::FenceWait
+            | Done::SerialDrain
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -9150,6 +9240,27 @@ impl<S: KernelSource> Engine<'_, S> {
     }
 }
 
+impl<S: KernelSource> crate::offload::Host for Engine<'_, S> {
+    fn ends(&self) -> Option<&crate::offload::Ends> {
+        self.ends.as_ref()
+    }
+
+    fn pool(&self) -> Option<&Pool<'_>> {
+        self.pool.as_ref()
+    }
+
+    #[cfg(feature = "rayon")]
+    fn cpu(&self) -> Option<&CpuPool<'_>> {
+        self.cpu.as_ref()
+    }
+
+    fn drive(&mut self) -> bool {
+        // Nothing reaps meanwhile, and a stream's events have no bound of
+        // their own: past a slot's worth each, leave them in the kernel.
+        self.stream_ready.len() < self.capacity() && self.wait_any().unwrap_or(false)
+    }
+}
+
 impl<S: KernelSource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
         self.stop_task_waiter();
@@ -9218,7 +9329,7 @@ fn take_pipe_out<S: KernelSource>(
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     drivers: &'a mut Drivers<'env>,
-    pool: Option<&'a mut Pool>,
+    pool: Option<&'a mut Pool<'env>>,
     cpu: Option<&'a mut CpuPool<'env>>,
     quirks: Quirks,
     pipe_outs: &'a [PipeOutSlot],
@@ -9408,11 +9519,27 @@ const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
-/// Whether macOS must refuse descriptor receives: received descriptors
-/// become close-on-exec only after `recvmsg` returns, unless
-/// [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] accepts that (Q13, P10).
+/// The caller's quirks, with [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] added
+/// where the kernel has nothing for it to accept: a current illumos kernel
+/// delivers descriptors close-on-exec.
+#[cfg_attr(
+    not(target_os = "illumos"),
+    expect(clippy::missing_const_for_fn, reason = "probes the kernel on illumos")
+)]
+fn granted(quirks: Quirks) -> Quirks {
+    #[cfg(target_os = "illumos")]
+    if crate::sys::unix::rights::arrive_closed_on_exec() {
+        return quirks.union(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+    }
+    quirks
+}
+
+/// Whether descriptor receives need [`Quirks::RECV_HANDLES_LATE_CLOEXEC`]
+/// and lack it: received descriptors become close-on-exec only after
+/// `recvmsg` returns (Q13, P10).
 const fn late_cloexec_refused(quirks: Quirks) -> bool {
-    cfg!(target_vendor = "apple") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
+    cfg!(any(target_vendor = "apple", event_ports))
+        && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.
@@ -9681,6 +9808,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::WatchVnode { target, .. }
         | Request::PollReady { target, .. }
         | Request::FenceWait { target }
+        | Request::SerialDrain { target }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
         | Request::FileAdvise { target, .. }
@@ -9957,6 +10085,9 @@ fn describe<'a, S: KernelSource>(
             #[cfg(target_os = "linux")]
             crate::sys::os::validate_fence(target.descriptor)?;
             Request::FenceWait { target }
+        }
+        SyscallOp::SerialDrain { target } => {
+            Request::SerialDrain { target: resolve(files, target)? }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             let dir = resolve_dir(files, dir)?;
@@ -11420,6 +11551,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::I2cControl { .. }
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
+            | SyscallOp::SerialDrain { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -11746,6 +11878,7 @@ fn chain_candidate<'a, S: KernelSource>(
                 | Request::SendMsgZeroCopy { .. }
                 // The kernel would start what follows a failed fence.
                 | Request::FenceWait { .. }
+                | Request::SerialDrain { .. }
         );
     let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
         Some((node, len))

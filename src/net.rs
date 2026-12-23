@@ -41,8 +41,8 @@ pub use hyperv::HyperVId;
 pub use packet_can::*;
 #[cfg(target_os = "linux")]
 pub use packet_ring::{
-    PacketBlock, PacketReceiveConfig, PacketReceiveRing, PacketRingStatistics, PacketTransmitRing,
-    RingPacket, TransmitFrame,
+    PacketBlock, PacketFanout, PacketReceiveConfig, PacketReceiveRing, PacketRingStatistics,
+    PacketTransmitRing, RingPacket, TransmitFrame,
 };
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 pub use rdma::{RdmaAddress, RdmaConfig, RdmaConnection, RdmaEndpoint, RdmaMessage, RdmaReceived};

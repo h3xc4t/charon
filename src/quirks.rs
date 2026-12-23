@@ -211,18 +211,19 @@ bitflags! {
         /// Q13: received descriptors may be marked close-on-exec only after
         /// `recvmsg` returns (`docs/quirks.md`).
         ///
-        /// macOS has no `MSG_CMSG_CLOEXEC`, so descriptors arrive without
+        /// macOS and Solaris have no `MSG_CMSG_CLOEXEC`, nor do older illumos
+        /// kernels, which charon probes. There, descriptors arrive without
         /// `FD_CLOEXEC` and a concurrent `fork` + `exec` can inherit them
         /// before `fcntl` marks them. A peer that sends more descriptors
         /// than fit in the control buffer may also leave the excess open in
         /// this process. Every received descriptor is promised close-on-exec
         /// (P10), so by default
         /// [`RecvHandles`](crate::op::SyscallOp::RecvHandles) is refused on
-        /// macOS with
+        /// these systems with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
         /// before any message is read.
         ///
-        /// With this flag macOS kqueue receives descriptors and marks each
+        /// With this flag they receive descriptors and mark each
         /// one close-on-exec straight after `recvmsg`. If marking fails,
         /// the receipt is truncated and every delivered descriptor closed.
         /// The local QUIC receive helper also requires this flag on macOS
@@ -305,6 +306,13 @@ bitflags! {
         /// has queued to the engine's thread. By default a wait leaves them
         /// queued. No effect on other systems.
         const ALERTABLE_WAITS = 1 << 22;
+
+        /// Allow [`scoped_offload`](crate::engine::Engine::scoped_offload)
+        /// to run the caller's closures on engine-local pool workers (P8).
+        /// Nothing bounds a closure: it can hold a worker for ever, delay
+        /// the engine's other work there, and the scope waits for it. By
+        /// default the workers refuse closures.
+        const OFFLOAD_MAY_BLOCK = 1 << 23;
     }
 }
 

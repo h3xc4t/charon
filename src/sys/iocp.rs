@@ -2432,6 +2432,7 @@ impl DriverTrait for Driver<'_> {
             | Request::PipeDisconnect { .. }
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
+            | Request::SerialDrain { .. }
             | Request::I2cControl { .. }
             | Request::FsSync { .. }
             | Request::RawFcntl { .. }

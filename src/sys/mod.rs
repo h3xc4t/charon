@@ -339,14 +339,16 @@ pub(crate) enum Attempt {
     #[cfg(any(
         target_os = "linux",
         all(kqueue, not(target_vendor = "apple")),
-        darwin_msg_nosignal
+        darwin_msg_nosignal,
+        event_ports
     ))]
     SendHandles(unix::rights::Send),
     /// Receive owned descriptors over a Unix socket.
     #[cfg(any(
         target_os = "linux",
         all(kqueue, not(target_vendor = "apple")),
-        darwin_msg_nosignal
+        darwin_msg_nosignal,
+        event_ports
     ))]
     RecvHandles(crate::net::RawHandleBuf),
     /// Send one TLS record payload over a kTLS TX socket with `TLS_SET_RECORD_TYPE`.
@@ -383,13 +385,15 @@ impl Attempt {
             #[cfg(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             ))]
             Self::SendHandles(_) => Direction::Write,
             #[cfg(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             ))]
             Self::RecvHandles(_) => Direction::Read,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -886,7 +890,8 @@ pub(crate) enum Request<'a> {
             not(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             )),
             expect(dead_code, reason = "this target has no handle send route")
         )]
@@ -902,7 +907,8 @@ pub(crate) enum Request<'a> {
                 windows,
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             )),
             expect(dead_code, reason = "this target has no rights receive route")
         )]
@@ -1010,6 +1016,9 @@ pub(crate) enum Request<'a> {
         interest: PollInterest,
     },
     FenceWait {
+        target: Target<'a>,
+    },
+    SerialDrain {
         target: Target<'a>,
     },
     OpenAt {
@@ -1450,7 +1459,8 @@ impl<'a> Request<'a> {
             #[cfg(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             ))]
             Self::SendHandles { target, rights } => (target, Attempt::SendHandles(rights)),
             #[cfg(all(
@@ -1458,14 +1468,16 @@ impl<'a> Request<'a> {
                 not(any(
                     target_os = "linux",
                     all(kqueue, not(target_vendor = "apple")),
-                    darwin_msg_nosignal
+                    darwin_msg_nosignal,
+                    event_ports
                 ))
             ))]
             Self::SendHandles { .. } => return None,
             #[cfg(any(
                 target_os = "linux",
                 all(kqueue, not(target_vendor = "apple")),
-                darwin_msg_nosignal
+                darwin_msg_nosignal,
+                event_ports
             ))]
             Self::RecvHandles { target, buf } => (target, Attempt::RecvHandles(buf)),
             #[cfg(all(
@@ -1473,7 +1485,8 @@ impl<'a> Request<'a> {
                 not(any(
                     target_os = "linux",
                     all(kqueue, not(target_vendor = "apple")),
-                    darwin_msg_nosignal
+                    darwin_msg_nosignal,
+                    event_ports
                 ))
             ))]
             Self::RecvHandles { .. } => return None,
@@ -1508,6 +1521,7 @@ impl<'a> Request<'a> {
             | Self::PipeConnect { .. }
             | Self::PipeDisconnect { .. }
             | Self::LockFile { .. }
+            | Self::SerialDrain { .. }
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
             | Self::I2cControl { .. }
@@ -1609,6 +1623,7 @@ impl<'a> Request<'a> {
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::PollReady { .. } => SyscallOpKind::PollReady,
             Self::FenceWait { .. } => SyscallOpKind::FenceWait,
+            Self::SerialDrain { .. } => SyscallOpKind::SerialDrain,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,

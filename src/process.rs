@@ -41,6 +41,13 @@ pub struct ProcessControlBlock {
     /// Whether rayon's global pool runs for `CpuBound` (`cpu::start_pool`).
     #[cfg(feature = "rayon")]
     cpu_pool: portable_atomic::AtomicBool,
+    /// Whether rayon's threads take closures
+    /// ([`with_rayon_offload`](Self::with_rayon_offload)), and how many
+    /// have not ended.
+    #[cfg(feature = "rayon")]
+    rayon_offload: bool,
+    #[cfg(feature = "rayon")]
+    rayon_closures: portable_atomic::AtomicUsize,
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
@@ -85,6 +92,10 @@ impl ProcessControlBlock {
             blocking_pool: crate::pool::ProcessPool::new(),
             #[cfg(feature = "rayon")]
             cpu_pool: portable_atomic::AtomicBool::new(false),
+            #[cfg(feature = "rayon")]
+            rayon_offload: false,
+            #[cfg(feature = "rayon")]
+            rayon_closures: portable_atomic::AtomicUsize::new(0),
             #[cfg(windows)]
             console: crate::sys::console::Block::new(),
             #[cfg(windows)]
@@ -115,18 +126,20 @@ impl ProcessControlBlock {
     /// - A full queue rejects a submit with
     ///   [`ErrorKind::Busy`](crate::error::ErrorKind::Busy), also when the
     ///   engine has free slots: the other engines' jobs fill it too. An
-    ///   engine with [`Config::local_workers`](crate::engine::Config::local_workers)
-    ///   runs the job on those instead.
+    ///   engine with workers of its own beside these
+    ///   ([`Config::local_workers`](crate::engine::Config::local_workers),
+    ///   [`Config::elastic_workers`](crate::engine::Config::elastic_workers))
+    ///   runs the job there while all of these are busy, and queues it there
+    ///   when this queue is full.
     /// - Jobs of one engine wait behind those of the others.
     /// - The shared workers never run work that may wait without bound,
     ///   even under
-    ///   [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
+    ///   [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK),
     ///   [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK),
     ///   or [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT):
     ///   it would hold a thread the engines that did not opt in rely on.
     ///   An engine can keep threads of its own for it beside the shared
-    ///   ones ([`Config::local_workers`](crate::engine::Config::local_workers));
-    ///   without them it declines such work.
+    ///   ones, fixed or elastic; without them it declines such work.
     ///
     /// The threads keep the signal mask of the thread that started them,
     /// for as long as they run: start the first engine after
@@ -141,6 +154,29 @@ impl ProcessControlBlock {
     ) -> Self {
         self.blocking_pool.share(workers, jobs);
         self
+    }
+
+    /// This block with rayon's global pool as a place for the closures of
+    /// [`Engine::scoped_offload`](crate::engine::Engine::scoped_offload)
+    /// ([`OffloadPlaces::RAYON`](crate::offload::OffloadPlaces::RAYON)), for
+    /// every engine on it (P8).
+    ///
+    /// Nothing bounds a closure. The engines on the block keep one of
+    /// rayon's threads free of them, and closures can hold all the others:
+    /// this delays the `CpuBound` work of every engine and the program's
+    /// own use of rayon. Rayon does not replace a thread that waits, so
+    /// give it closures that compute.
+    #[cfg(feature = "rayon")]
+    #[must_use]
+    pub const fn with_rayon_offload(mut self) -> Self {
+        self.rayon_offload = true;
+        self
+    }
+
+    /// The count of closures on rayon's threads, if they take any.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn rayon_closures(&self) -> Option<&portable_atomic::AtomicUsize> {
+        self.rayon_offload.then_some(&self.rayon_closures)
     }
 
     /// The blocking pool's workers every engine shares, if any.

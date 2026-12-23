@@ -194,6 +194,84 @@ fn limits_and_outages_are_reported() {
 }
 
 /// A frame above the interface's limit blocks the ring with an error.
+/// The tags in every block that is ready now.
+fn drain(ring: &mut PacketReceiveRing) -> Vec<u32> {
+    let mut tags = Vec::new();
+    while let Some(mut block) = ring.next_block().expect("block") {
+        while let Some(packet) = block.next_packet().expect("packet") {
+            tags.push(tag(&packet));
+        }
+    }
+    tags
+}
+
+/// Every frame reaches one ring of the group, and a ring that leaves takes no more.
+#[test]
+#[ignore = "requires root"]
+fn a_fanout_group_shares_the_frames() {
+    const COUNT: u32 = 30;
+    isolated(|| {
+        let mut transmit =
+            PacketTransmitRing::open("chring0", nonzero(1), nonzero(1514)).expect("ring");
+        let mut deliver = |rings: &mut [PacketReceiveRing]| {
+            for tag in 0..COUNT {
+                assert!(queue(&mut transmit, tag, 60));
+            }
+            transmit.send().expect("send");
+            let mut shares = vec![Vec::new(); rings.len()];
+            let start = Instant::now();
+            while shares.iter().map(Vec::len).sum::<usize>() < usize_from(COUNT) {
+                assert!(start.elapsed().as_secs() < 10, "missing frames: {shares:?}");
+                let both = shares.iter_mut().zip(&mut *rings);
+                both.for_each(|(share, ring)| share.extend(drain(ring)));
+            }
+            // A second copy would arrive within the retire time.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(rings.iter_mut().all(|ring| drain(ring).is_empty()));
+            let mut all = shares.concat();
+            all.sort_unstable();
+            assert!(all.into_iter().eq(0..COUNT));
+            shares.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        for (group, mode) in (0..).zip([
+            PacketFanout::Hash,
+            PacketFanout::RoundRobin,
+            PacketFanout::Cpu,
+            PacketFanout::Rollover,
+            PacketFanout::Random,
+            PacketFanout::Queue,
+        ]) {
+            let mut rings: Vec<_> = (0..3).map(|_| receiver("chring1", 4, 10)).collect();
+            for ring in &rings {
+                ring.join_fanout(group, mode).expect("join");
+            }
+            let shares = deliver(&mut rings);
+            match mode {
+                PacketFanout::RoundRobin => assert_eq!(shares, [10, 10, 10]),
+                PacketFanout::Hash => assert!(shares.contains(&30), "one flow: {shares:?}"),
+                PacketFanout::Cpu
+                | PacketFanout::Rollover
+                | PacketFanout::Random
+                | PacketFanout::Queue => {}
+            }
+            let again = rings[0].join_fanout(group, mode).expect_err("joined twice");
+            assert_eq!(again.os_code(), libc::EALREADY);
+            rings.pop();
+            assert_eq!(deliver(&mut rings).len(), 2);
+        }
+
+        let first = receiver("chring1", 4, 10);
+        first.join_fanout(7, PacketFanout::Hash).expect("join");
+        let other = receiver("chring1", 4, 10);
+        let refused = other.join_fanout(7, PacketFanout::Cpu).expect_err("another mode");
+        assert_eq!(refused.os_code(), libc::EINVAL);
+        let elsewhere = receiver("chring0", 4, 10);
+        let refused = elsewhere.join_fanout(7, PacketFanout::Hash).expect_err("another link");
+        assert_eq!(refused.os_code(), libc::EINVAL);
+        other.join_fanout(7, PacketFanout::Hash).expect("a refusal changes nothing");
+    });
+}
+
 #[test]
 #[ignore = "requires root"]
 fn an_overlong_frame_is_an_error() {

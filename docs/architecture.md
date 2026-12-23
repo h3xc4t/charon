@@ -295,12 +295,36 @@ starts, and joins them when it drops. Each job carries its engine's route:
 slot states, results channel and wakeup. An engine's `Pool` waits in `Drop`
 for every result it has not received, so buffers outlive the job either way.
 The shared workers never run work that may wait without bound (Q5, Q11,
-`Quirks::POOL_MAY_WAIT`).
+`Quirks::POOL_MAY_WAIT`, `Quirks::OFFLOAD_MAY_BLOCK`).
+
+`Engine::scoped_offload` runs a caller's closures in the places each call allows: rayon's
+threads while closures hold fewer than all but one of them, else the engine's own workers.
+Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures. An
+engine on a rayon thread does not use that place, since its wait may hold the free thread.
+
+A closure has no slot, cookie or completion. The engine's own queue has room for as many of
+them as the engine has slots, beside a job per slot, so a job still always fits. The scope
+admits no more, counts the closures it handed over and waits for that many ends before it
+returns. A thread drops the closure, posts its result and only then its end, through a
+channel that the closure's way back keeps alive. While the scope waits it drives the
+engine, and events stay queued for `reap`. A scope that unwinds, or an engine that cannot
+wait, leaves the join to those threads alone.
+
 `Config::local_workers` gives an engine scoped threads of its own beside
-them, which take that work. All other pool work goes to the shared queue
-first; when it is full, the job goes to the engine's own threads, and only
-when there are none, or their queue is full too, is it rejected with
-`Busy`. Hardware capability probes
+them, which take that work. All other pool work goes to an idle shared
+worker, else to an idle one of the engine's own, else to the shared queue,
+and to the engine's own queue when that is full. Only when neither takes
+it is it rejected with `Busy`.
+
+With `Config::elastic_workers` above zero, a submit that finds no idle
+worker starts one more of the engine's own, up to that number, before it
+queues. This is the one thread and allocation that a submit can cost; it
+happens only when a thread is missing, and a refused thread leaves the
+queues. An elastic worker ends after `Config::elastic_idle` without work.
+Each queue has a `Crew`: its live workers and its unfinished tasks in one
+atomic word. A submit counts its task there before it queues it, and a
+worker leaves only while workers outnumber tasks, so none is left behind.
+Hardware capability probes
 record actual support. Protocol offloads also require per-descriptor checks.
 
 `Quirks::COPY_ZERO_COPY_SEND` allows ordinary sends when the native
@@ -665,7 +689,8 @@ bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
 pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
 engine-local workers (P8). Windows communication ports take the same
 controls through `SetCommState` and move bytes on the completion port.
-Output drain (`tcdrain`) and line events are planned; see [serial devices](quirks.md#serial-devices).
+`SerialDrain` (`tcdrain`) waits on an engine-local pool worker behind
+`Quirks::POOL_MAY_WAIT`. Line events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`
 (`I2C_FUNCS`) and `Select` (`I2C_SLAVE`) never touch the bus and run on
@@ -875,7 +900,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   [typed socket families](roadmap/typed-socket-families.md)).
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket
+- Implement graph handoffs from socket
   and pipe creation, hardware sparse memory driver bindings and operation
   routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

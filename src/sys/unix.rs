@@ -1347,6 +1347,7 @@ pub(crate) fn perform_blocking(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::SerialDrain { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -2682,13 +2683,15 @@ pub(crate) fn ready_check<'m>(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3411,7 +3414,8 @@ pub(crate) fn attempt_ready(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::SendHandles(ref rights) => {
             // SAFETY: the engine holds the sent descriptors until this attempt ends.
@@ -3420,7 +3424,8 @@ pub(crate) fn attempt_ready(
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
         Attempt::RecvHandles(buf) => {
             // SAFETY: the engine holds the output buffer through the terminal event.
@@ -3757,6 +3762,7 @@ pub(crate) fn perform_ready(
         | Request::LockFile { .. }
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
+        | Request::SerialDrain { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }
@@ -4575,6 +4581,13 @@ fn i2c_control(fd: BorrowedFd<'_>, control: crate::op::I2cControl) -> Result<u32
         }
         _ => 0,
     })
+}
+
+/// Waits until terminal device `fd` has sent what was written to it.
+#[cfg(not(target_os = "redox"))]
+pub(crate) fn drain_serial(fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    rustix::io::retry_on_intr(|| rustix::termios::tcdrain(fd))?;
+    Ok(0)
 }
 
 /// Runs a `SerialControl` on terminal device `fd` at once. A configuration
