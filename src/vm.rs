@@ -495,6 +495,8 @@ impl Reservation<crate::state::KernelOnly> {
     ///   and nothing writes the span's bytes, by any path, while the device
     ///   may read them. A page taken away is a fault in the device, whose
     ///   effect is the driver's.
+    ///
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/vm/lend.md")]
     pub unsafe fn lend(&self, first: u32, count: NonZeroU32) -> Result<DeviceLease<'_>, Error> {
         let (address, len) = self.core.take(first, count)?;
         Ok(DeviceLease { core: &self.core, first, count, address, len })
