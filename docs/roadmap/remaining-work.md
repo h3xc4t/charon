@@ -23,7 +23,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).
 - [ ] Graph ports that produce descriptors
   ([engine contracts](engine-contracts.md)).
-- [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
+- [ ] `offload`, and more places for `scoped_offload`, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
 
 ## Sockets and packets

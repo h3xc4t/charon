@@ -71,6 +71,7 @@ pub mod hazmat;
 mod inline;
 pub mod net;
 mod num;
+pub mod offload;
 pub mod op;
 pub mod options;
 pub mod parcel;

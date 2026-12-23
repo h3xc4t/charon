@@ -36,7 +36,7 @@ fn a_full_process_queue_retries_on_local_workers() {
     let mut process = ProcessPool::new();
     process.share(NonZeroUsize::MIN, NonZeroUsize::MIN);
     // No shared worker runs yet: the test holds the queue's receiver.
-    let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+    let (jobs, queue) = crossbeam_channel::bounded::<Task>(1);
     *process.running.get_mut().expect("unpoisoned") = Some(Running { jobs, threads: Vec::new() });
     let mut from = IoBuf::try_heap(4).expect("heap");
     from.fill_from(b"styx");

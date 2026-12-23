@@ -306,6 +306,13 @@ bitflags! {
         /// has queued to the engine's thread. By default a wait leaves them
         /// queued. No effect on other systems.
         const ALERTABLE_WAITS = 1 << 22;
+
+        /// Allow [`scoped_offload`](crate::engine::Engine::scoped_offload)
+        /// to run the caller's closures on engine-local pool workers (P8).
+        /// Nothing bounds a closure: it can hold a worker for ever, delay
+        /// the engine's other work there, and the scope waits for it. By
+        /// default the workers refuse closures.
+        const OFFLOAD_MAY_BLOCK = 1 << 23;
     }
 }
 

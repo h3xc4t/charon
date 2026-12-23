@@ -13,7 +13,7 @@ fn a_full_process_queue_is_busy() {
     let mut process = ProcessPool::new();
     process.share(one, one);
     // No worker runs yet: the test holds the queue's receiver.
-    let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+    let (jobs, queue) = crossbeam_channel::bounded::<Task>(1);
     *process.running.get_mut().expect("unpoisoned") = Some(Running { jobs, threads: Vec::new() });
     thread::scope(|scope| {
         let mut pool =
@@ -52,7 +52,7 @@ fn dropping_waits_for_outstanding_jobs() {
     let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
     let mut process = ProcessPool::new();
     process.share(NonZeroUsize::MIN, NonZeroUsize::MIN);
-    let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+    let (jobs, queue) = crossbeam_channel::bounded::<Task>(1);
     *process.running.get_mut().expect("unpoisoned") = Some(Running { jobs, threads: Vec::new() });
     let spawn = |builder: thread::Builder, worker: Worker| {
         #[expect(
