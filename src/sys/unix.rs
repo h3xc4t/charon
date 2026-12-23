@@ -1261,8 +1261,7 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         Request::FSetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        // Pipes can wait forever; the pool takes neither. It copies file
-        // ranges with `copy_file_range`, which takes two descriptors.
+        // Two descriptors: the pool runs each through its own call.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
             return Err(Errno::INVAL.into());
         }
@@ -1379,6 +1378,101 @@ pub(crate) fn copy_file_range(
     }
     // At most `len`, which is a `u32`.
     Ok(u32::try_from(copied?).unwrap_or(u32::MAX))
+}
+
+/// A `Splice` or `Tee` and the two descriptors it holds.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct PipeMove {
+    from: super::HeldDescriptor,
+    to: super::HeldDescriptor,
+    len: u32,
+    /// Where a splice reads and writes; `None` for a tee.
+    offsets: Option<(Option<u64>, Option<u64>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl PipeMove {
+    /// The move `request` asks for, its descriptors kept with `keep`, or
+    /// `None` if it asks for something else.
+    ///
+    /// # Errors
+    ///
+    /// If `keep` fails.
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only two requests move through a pipe")]
+    pub(crate) fn of<'a>(
+        request: &Request<'a>,
+        keep: fn(&Target<'a>) -> Result<super::HeldDescriptor, Error>,
+    ) -> Result<Option<Self>, Error> {
+        let (from, to, len, offsets) = match request {
+            Request::Splice { from, from_offset, to, to_offset, len } => {
+                (from, to, *len, Some((*from_offset, *to_offset)))
+            }
+            Request::Tee { from, to, len } => (from, to, *len, None),
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { from: keep(from)?, to: keep(to)?, len, offsets }))
+    }
+
+    /// The input for [`Direction::Read`], the output for
+    /// [`Direction::Write`].
+    pub(crate) fn end(&self, direction: Direction) -> BorrowedFd<'_> {
+        match direction {
+            Direction::Read => self.from.borrow(),
+            Direction::Write => self.to.borrow(),
+        }
+    }
+
+    /// One `splice(2)` or `tee(2)`. The flag keeps pipes from waiting, not
+    /// sockets: those follow their own `O_NONBLOCK`.
+    pub(crate) fn attempt(&self, flags: rustix::pipe::SpliceFlags) -> Result<u32, Errno> {
+        let (from, to) = (self.from.borrow(), self.to.borrow());
+        let len = crate::num::usize_from(self.len);
+        let moved = rustix::io::retry_on_intr(|| match self.offsets {
+            Some((mut input, mut output)) => {
+                rustix::pipe::splice(from, input.as_mut(), to, output.as_mut(), len, flags)
+            }
+            None => rustix::pipe::tee(from, to, len, flags),
+        })?;
+        u32::try_from(moved).map_err(|_| Errno::IO)
+    }
+
+    /// Runs the move on a local worker, waiting as long as it takes.
+    ///
+    /// # Errors
+    ///
+    /// The system's, never `EAGAIN`.
+    pub(crate) fn wait(&self) -> Result<u32, Error> {
+        loop {
+            match self.attempt(rustix::pipe::SpliceFlags::empty()) {
+                // An end is in non-blocking mode: wait for one, then the other.
+                Err(Errno::AGAIN) => {
+                    self.ready(Direction::Read, None)?;
+                    self.ready(Direction::Write, None)?;
+                }
+                result => return result.map_err(Error::from),
+            }
+        }
+    }
+
+    /// Whether that end is ready, waiting for it up to `timeout`.
+    pub(crate) fn ready(
+        &self,
+        direction: Direction,
+        timeout: Option<&rustix::event::Timespec>,
+    ) -> Result<bool, Errno> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let events = match direction {
+            Direction::Read => PollFlags::IN,
+            Direction::Write => PollFlags::OUT,
+        };
+        let end = self.end(direction);
+        match poll(&mut [PollFd::new(&end, events)], timeout) {
+            Ok(ready) => Ok(ready > 0),
+            Err(Errno::INTR) => Ok(false),
+            Err(errno) => Err(errno),
+        }
+    }
 }
 
 /// One bounded positional read and write. A short result is valid for
@@ -2549,7 +2643,7 @@ impl Hold<'_> {
 /// Checks that `fd` is non-blocking, under the lock of `modes`, and
 /// counts a hold if a registration made it so.
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
-fn hold_nonblocking<'m>(
+pub(super) fn hold_nonblocking<'m>(
     fd: BorrowedFd<'_>,
     modes: &'m super::modes::Lock,
 ) -> Result<Option<Hold<'m>>, Error> {
@@ -3495,6 +3589,32 @@ pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> 
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(u32::try_from(woken).unwrap_or(u32::MAX))
+}
+
+/// Waits on `word`, for the process's own wakers, while it holds
+/// `expected`; [`ErrorKind::WouldBlock`] if it holds something else.
+#[cfg(target_os = "linux")]
+pub(crate) fn futex_wait(word: &crate::process::FutexWord, expected: u32) -> Result<u32, Error> {
+    loop {
+        // SAFETY: `word.as_ptr()` points to a live heap-pinned `AtomicU32`;
+        // a null timeout waits without a deadline.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word.as_ptr(),
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                expected,
+                core::ptr::null::<libc::timespec>(),
+            )
+        };
+        if result == 0 {
+            return Ok(0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
 }
 
 /// Non-blocking `waitid(P_PIDFD, ...)` on Linux, observing (`WNOWAIT`) or

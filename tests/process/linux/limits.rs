@@ -188,6 +188,12 @@ fn fate_in_child(backends: BackendMask, transfer: Transfer, ignore: bool) -> Fat
     }
 }
 
+/// Only io_uring splices into a file by default: epoll takes pipes and
+/// sockets.
+fn splices_files(backends: BackendMask) -> bool {
+    backends.contains(BackendMask::LINUX_IO_URING)
+}
+
 /// The child's half of `fate_in_child`: its exit code.
 fn at_limit(backends: BackendMask, transfer: Transfer, ignore: bool) -> i32 {
     if ignore {
@@ -205,7 +211,8 @@ fn at_limit(backends: BackendMask, transfer: Transfer, ignore: bool) -> i32 {
             Transfer::Fallocate => SyscallOpKind::Fallocate,
             Transfer::CopyFileRange => SyscallOpKind::CopyFileRange,
             Transfer::Splice => SyscallOpKind::Splice,
-        }) {
+        }) || (transfer == Transfer::Splice && !splices_files(backends))
+        {
             return NOT_ROUTED;
         }
         set_limit(libc::RLIMIT_FSIZE, 4);
@@ -304,7 +311,7 @@ fn file_size(name: &str, backends: BackendMask) {
         assert!(limited(done.outcome), "{name} copy at limit: {:?}", done.outcome);
         assert_eq!(copy_dst.metadata().expect("meta").len(), 4, "{name} limited copy len");
 
-        if engine.supports(SyscallOpKind::Splice) {
+        if splices_files(backends) {
             let (rx, mut tx) = std::io::pipe().expect("pipe");
             tx.write_all(b"abcdefgh").expect("seed pipe");
             let _ticket = engine

@@ -13,6 +13,9 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux: epoll runs `Splice` and `Tee` between pipes and non-blocking sockets;
+  the pool runs `FutexWake`, and `Splice`, `Tee` and `FutexWait` behind
+  `Quirks::POOL_MAY_WAIT`.
 - `buf::MemfdRange` owns a shrink-sealed anonymous file on Linux and
   FreeBSD, or adopts a checked descriptor range without granting CPU access.
 - Linux `buf::DmaBuf` allocates system and CMA heap buffers or exports memfd

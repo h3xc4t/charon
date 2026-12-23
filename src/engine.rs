@@ -3759,7 +3759,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return true;
         }
-        candidates(kind, self.active).any(|backend| {
+        self.runs_on(kind, self.active)
+    }
+
+    /// Whether transfers and fused graph pairs may lower to `Splice`. Epoll
+    /// refuses regular files and the pool only splices behind an opt-in, so
+    /// there they keep bouncing.
+    fn plans_splice(&self) -> bool {
+        let bouncing = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
+        self.runs_on(SyscallOpKind::Splice, self.active.difference(bouncing))
+    }
+
+    /// Whether a driver among `backends` runs `kind`.
+    fn runs_on(&self, kind: SyscallOpKind, backends: BackendMask) -> bool {
+        candidates(kind, backends).any(|backend| {
             match Lane::of(backend, self.drivers.has_secondary(backend)) {
                 Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
                 Lane::Primary => self.drivers.primary().supports(kind),
@@ -3806,7 +3819,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub fn plan_caps(&self) -> PlanCaps {
         PlanCaps {
-            has_splice: self.supports(SyscallOpKind::Splice),
+            has_splice: self.plans_splice(),
             has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
             cpu_bound: false,
             vectored_read: self.supports(SyscallOpKind::Readv),
@@ -5131,7 +5144,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
@@ -5517,7 +5530,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.slots.release(len);
         self.graphs.release(1);
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(vacant) = self.graphs.vacant() else {
             // Released just now, so a record is free.
             return;
@@ -6190,7 +6203,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn has_candidate(&self, kind: SyscallOpKind) -> bool {
-        let active = if pool::waiting_kind(kind)
+        let active = if pool::waiting_kind(kind, crate::coverage::Os::CURRENT)
             && !self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
         {
             self.active.difference(BackendMask::BLOCKING_POOL)
@@ -6289,7 +6302,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         len: u32,
     ) -> Result<TransferRoute<'_>, Error> {
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         transfer_route(&self.files, from, to, len, has_copy, has_splice)
     }
 
@@ -6688,7 +6701,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let has_inline = self.inline.is_some();
         let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
@@ -6858,7 +6871,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let (member, maybe_bounce) = {
             let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
                 self.slots.get(index, generation)
