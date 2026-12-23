@@ -43,7 +43,9 @@ before sending, FreeBSD and macOS refuse it
 ([quirks](quirks.md#socket-families-and-privileges)). The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
-support is determined by the operation's completion. `WatchVnode` runs on
+support is determined by the operation's completion. `MemMap` maps
+read-only into a reservation made with `with_read_only_files`, on every route
+that maps files ([views](quirks.md#files-mapped-into-a-reservation)). `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
 NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` is

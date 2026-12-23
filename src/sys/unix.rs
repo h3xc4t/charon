@@ -588,7 +588,7 @@ pub(crate) unsafe fn map_file(
     };
     let flags = match view {
         crate::vm::View::Dax => MapFlags::SHARED_VALIDATE | MapFlags::SYNC,
-        crate::vm::View::Kernel | crate::vm::View::Cpu(_) => MapFlags::SHARED,
+        crate::vm::View::Kernel(_) | crate::vm::View::Cpu(_) => MapFlags::SHARED,
     };
     // SAFETY: a new mapping at an address the kernel chooses replaces
     // nothing that exists.
@@ -641,15 +641,20 @@ pub(crate) unsafe fn map_file(
 
 /// Checks the predictable refusals for a fixed shared file mapping.
 #[cfg(any(kqueue, event_ports))]
-pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+pub(crate) fn fixed_file_mapping(
+    fd: BorrowedFd<'_>,
+    protection: crate::buf::Protection,
+) -> Result<bool, Error> {
     use rustix::fs::OFlags;
     if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
         return Ok(false);
     }
     let access = rustix::fs::fcntl_getfl(fd)? & OFlags::RWMODE;
-    if access != OFlags::RDWR {
-        return Err(Errno::ACCESS.into());
-    }
+    let allowed = match protection {
+        crate::buf::Protection::ReadWrite => access == OFlags::RDWR,
+        crate::buf::Protection::ReadOnly => access != OFlags::WRONLY,
+    };
+    allowed.ok_or(Errno::ACCESS)?;
     Ok(true)
 }
 
@@ -690,7 +695,7 @@ pub(crate) unsafe fn map_file(
         rustix::mm::mmap(target, len, access, MapFlags::FIXED | MapFlags::SHARED, fd, offset)
     }
     .map_err(|errno| (errno.into(), Left::Unknown))?;
-    if matches!(view, crate::vm::View::Kernel) {
+    if matches!(view, crate::vm::View::Kernel(_)) {
         return Ok(0);
     }
     // SAFETY: the mapping just made, which nothing refers to; wiring

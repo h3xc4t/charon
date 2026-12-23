@@ -404,6 +404,9 @@ fn portable_chain_cancels_pending_suffix() {
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows))]
 #[path = "net_ops.rs"]
 mod net_ops;
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+#[path = "read_only_views.rs"]
+mod read_only_views;
 
 #[cfg(all(
     feature = "quic",

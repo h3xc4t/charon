@@ -46,6 +46,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems and illumos, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD, DragonFly and illumos; a refused wiring reports `LimitReached`, or `PermissionDenied` without the privilege, and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
+| A span of a `KernelOnly` reservation lent to a device | T2 | P1 (a device may still use the span after its granules change, or fault on a page a truncation took away; the caller vouches that the device has finished before the lease drops and that the file neither changes nor shrinks) | `Reservation::lend` (an `unsafe fn`); a leaked lease leaves the file mapped |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages, the range rounded out to the pages it touches | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | `op::AdviseVouch` (an `unsafe fn`) on `SyscallOp::MemAdvise`; tested on Linux io_uring, epoll and pool (`vouched_dont_need_empties_the_whole_page`); on Windows behind `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES` as well; range proven by `page_span_covers_the_buffer_in_whole_pages` |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | `op::AdviseVouch`; tested on Linux io_uring (`vouched_dont_need_runs_on_pinned_slabs`) |
 | `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
@@ -665,6 +666,24 @@ splits at 4 KiB, a 4 KiB file offset accepted, an exact-size split
 refused (`ERROR_INVALID_ADDRESS`), and a view past the end of the file
 refused (`ERROR_ACCESS_DENIED`). Pinned by
 `windows_placeholder_reservations_split_commit_and_map`.
+
+A reservation made with `Reservation<KernelOnly>::with_read_only_files` maps
+files with read access only, on every system above and under the same rules.
+So a file opened read-only maps, where the writable mode fails with
+`PermissionDenied`: at submission on kqueue systems and illumos, which check
+the descriptor first, and on the worker on Linux and Windows. A transfer into
+such a granule, and a `VmCommit` of one, fails with `InvalidInput` before
+anything starts. Pages are neither populated nor wired. `MemAdvise(WillNeed)`
+on a slice asks for them early; one call advises one buffer of at most
+`u32::MAX` bytes, so a larger file takes a call per granule.
+
+`Reservation::lend` hands contiguous granules to a device as one address and
+length, which `VK_EXT_external_memory_host` can import. Until the
+`DeviceLease` drops, taking, lending, unmapping or decommitting any of them is
+refused. Pinned by `tests/kernel/portable/read_only_views.rs`. On an Apple M5
+with 16 KiB pages, a GPU copy out of a lent 4 MiB view of a file opened
+read-only matched the file on MoltenVK 1.4.2 and on Mesa 26.3.3 KosmicKrisp.
+Other drivers are not verified.
 
 ### Sparse CPU memory (Linux)
 

@@ -1153,7 +1153,7 @@ fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let Request::MemMap { target, offset, range, view } = *request else { return None };
     let eligible = core::cfg_select! {
         any(target_os = "linux", windows) => sys::os::is_disk(target.descriptor),
-        _ => sys::os::fixed_file_mapping(target.descriptor),
+        _ => sys::os::fixed_file_mapping(target.descriptor, view.protection()),
     };
     match eligible {
         Ok(true) => Some(target.persist().map(|descriptor| Work::MemMap {
