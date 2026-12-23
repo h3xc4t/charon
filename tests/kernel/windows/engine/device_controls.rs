@@ -160,6 +160,153 @@ fn locks_need_the_port_or_inline() {
     .expect("engine");
 }
 
+/// The outcome of `op`, which finishes during `submit`.
+fn done_at_once<'e>(
+    engine: &mut Engine<'e, Heap>,
+    op: SyscallOp<'e, 'static, Heap>,
+) -> TerminalOutcome {
+    let _ticket = engine.submit(op).expect("submit");
+    engine.reap().expect("finished during submit").outcome
+}
+
+/// `Inline` tries locks on any primary, and leaves no packet on a port.
+#[test]
+fn inline_tries_locks_during_submit() {
+    use std::os::windows::io::AsHandle as _;
+
+    each(&with_inline(), |engine| {
+        assert!(engine.supports(SyscallOpKind::LockFile));
+        let (file, path) = scratch_file_and_path("lock-inline", FILE_FLAG_OVERLAPPED);
+        let other = reopen(&path);
+        let sync = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .open(&path)
+            .expect("synchronous handle");
+        let first = engine.register(file).expect("register").id();
+        let second = engine.register(other).expect("register").id();
+        let (ex, sh) = (LockMode::Exclusive, LockMode::Shared);
+        let conflict = |outcome| {
+            core::assert_matches!(
+                outcome,
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                    if error.kind() == ErrorKind::WouldBlock
+            );
+        };
+        for range in [bytes(0, 10), LockRange::WholeFile] {
+            assert_eq!(
+                done_at_once(engine, lock_op(first.into(), ex, range, LockWait::Fail)),
+                TerminalOutcome::Completed(0)
+            );
+            conflict(done_at_once(engine, lock_op(second.into(), sh, range, LockWait::Fail)));
+            let _t = engine
+                .submit(SyscallOp::UnlockFile { target: first.into(), range })
+                .expect("unlock");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            // Two shared locks agree; an exclusive one conflicts with both.
+            assert_eq!(
+                done_at_once(engine, lock_op(first.into(), sh, range, LockWait::Fail)),
+                TerminalOutcome::Completed(0)
+            );
+            assert_eq!(
+                done_at_once(engine, lock_op(second.into(), sh, range, LockWait::Fail)),
+                TerminalOutcome::Completed(0)
+            );
+            for id in [first, second] {
+                let _t = engine
+                    .submit(SyscallOp::UnlockFile { target: id.into(), range })
+                    .expect("unlock");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            }
+        }
+        assert!(engine.wait().expect("wait").is_none(), "no stray packet");
+
+        // A synchronous handle queues calls behind its other I/O, and a
+        // borrowed one was never probed: both come back intact.
+        let borrowed = reopen(&path);
+        let sync = engine.register(sync).expect("register").id();
+        let (mode, range, wait) = (ex, bytes(0, 1), LockWait::Fail);
+        let rejected = engine.submit(lock_op(sync.into(), mode, range, wait)).expect_err("sync");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::LockFile { .. });
+        let target = borrowed.as_handle().into();
+        let rejected =
+            engine.submit(SyscallOp::LockFile { target, mode, range, wait }).expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// `OpenAt` does not wait for the holder of an oplock to acknowledge its
+/// break, so a lock on the new handle can meet the break still in
+/// progress. The try must end without waiting for the holder.
+#[test]
+fn a_lock_try_does_not_wait_for_an_oplock_break() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult};
+    use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_BATCH_OPLOCK;
+
+    use crate::op::{Disposition, FileAccess};
+    use crate::options::OpenSetup;
+
+    each(&with_inline(), |engine| {
+        let (holder, path) = scratch_file_and_path("lock-oplock", FILE_FLAG_OVERLAPPED);
+        let mut request = OVERLAPPED::default();
+        // SAFETY: the control takes no buffers; `request` outlives it (below).
+        let ok = unsafe {
+            DeviceIoControl(
+                holder.as_raw_handle(),
+                FSCTL_REQUEST_BATCH_OPLOCK,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                &raw mut request,
+            )
+        };
+        assert_eq!(ok, 0, "an oplock request pends until the break");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(997),
+            "ERROR_IO_PENDING: the oplock was granted"
+        );
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path.parent().expect("parent"))
+            .expect("directory");
+        let name = path.file_name().and_then(|name| name.to_str()).expect("name");
+        let _t = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(dir.as_handle().into()),
+                path: KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL")),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::OpenExisting,
+                setup: OpenSetup::default(),
+            })
+            .expect("open");
+        let Done::OpenAt { file: Some(opened), .. } = only(engine).done else {
+            panic!("the open completes during the break")
+        };
+        let mut moved = 0;
+        // SAFETY: polls the request without waiting.
+        let broken = unsafe {
+            GetOverlappedResult(holder.as_raw_handle(), &raw const request, &raw mut moved, 0)
+        };
+        assert_ne!(broken, 0, "the open started the break, not yet acknowledged");
+
+        let id = engine.register(opened).expect("register").id();
+        let started = Instant::now();
+        let _t = engine
+            .submit(lock_op(id.into(), LockMode::Exclusive, bytes(0, 1), LockWait::Fail))
+            .expect("try");
+        let outcome = engine.reap().expect("finished during submit").outcome;
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert_eq!(outcome, TerminalOutcome::Completed(0));
+    });
+}
+
 /// An overlapped single-instance named pipe server with no client yet.
 fn pipe_server() -> (OwnedHandle, String) {
     static NEXT: AtomicU32 = AtomicU32::new(0);

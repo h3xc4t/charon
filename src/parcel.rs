@@ -154,6 +154,10 @@ pub(crate) struct Contents {
     /// Whether the `Inline` backend may run transfers on it, as found at
     /// registration.
     pub(crate) inline: bool,
+    /// Whether the `Inline` backend may try locks on it or control
+    /// it, as found at registration.
+    #[cfg(windows)]
+    pub(crate) calls_inline: bool,
     /// What carries its bytes, as found at registration.
     pub(crate) medium: crate::sys::Medium,
     /// Direct I/O alignment constraints if the descriptor was opened in
@@ -174,6 +178,8 @@ impl Contents {
         };
         RegisteredFile {
             inline: self.inline,
+            #[cfg(windows)]
+            calls_inline: self.calls_inline,
             medium: self.medium,
             direct: self.direct,
             tls,

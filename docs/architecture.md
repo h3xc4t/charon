@@ -106,7 +106,9 @@ Unix-domain, supported Bluetooth, Linux/Apple VM (`AF_VSOCK`) and
 Windows/FreeBSD Hyper-V (`AF_HYPERV`) sockets; Windows Bluetooth supports
 RFCOMM only. A bind to a Unix-domain path
 creates a file and a bind to a Linux `NetlinkAddress` runs on the pool
-under P6. [Netlink reply decoding](sockets.md) validates error codes before OS error conversion.
+under P6. Where `Inline` is off, io_uring binds and listens on the same
+sockets (`IORING_OP_BIND`, `IORING_OP_LISTEN`, Linux 6.11) and declines the
+rest, as `bounded_socket_call` decides for both. [Netlink reply decoding](sockets.md) validates error codes before OS error conversion.
 Linux packet and CAN binds also decline Inline under P6 and run
 on the pool. The typed Linux `PacketAddress` and `CanAddress` and NetBSD
 raw `CanAddress` share the socket bind/connect and name-decoding paths;
@@ -496,7 +498,8 @@ route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
 flush has uncertain effect. Windows runs `FlushFileBuffers` on a pool worker
-for both sync modes. Windows also closes owned disk handles on that pool.
+for both sync modes: the flush is synchronous and takes no completion
+context, so the completion port has no route for it. Windows also closes owned disk handles on that pool.
 A refused close keeps the input intact, and a failed native close returns
 the open handle in `Done::Close`. Kqueue targets obtain basic metadata through
 `fstatat`, or `fstat` for an empty path naming the descriptor. Linux `Statx`
@@ -553,7 +556,10 @@ after a cancel request. See [raw controls](options.md#raw-controls).
 ## Processes, pipes and locks
 
 `Pipe` creates two owned endpoints, close-on-exec (non-inheritable) unless
-`PipeSetup` asks otherwise. `WaitChild` takes the `ChildHandle` for the
+`PipeSetup` asks otherwise. `Inline` runs it; without `Inline`, io_uring
+(`IORING_OP_PIPE`, Linux 6.16) or the pool does. The io_uring driver owns
+the pair the kernel stored from the completion entry on, so a cancelled or
+abandoned `Pipe` closes both ends. A kernel chain does not take a `Pipe`. `WaitChild` takes the `ChildHandle` for the
 flight and returns it in `Done::WaitChild`. `WaitMode::Observe` waits
 without reaping, so a later wait or reap still works. `WaitMode::Reap`
 reaps once, and a later wait on that handle is refused. On Linux the
@@ -563,7 +569,8 @@ kqueue uses `EVFILT_PROC` with `NOTE_EXIT`, and IOCP uses a registered
 wait on the process handle. kqueue reports the end shortly before the
 kernel lets the parent reap the child, so the driver waits for that last
 step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
-heap-pinned `FutexWord`; the engine keeps a clone until terminal
+heap-pinned `FutexWord` (a wait runs on io_uring, or on the Linux pool behind
+`Quirks::POOL_MAY_WAIT`); the engine keeps a clone until terminal
 completion, so the address outlives a cancelled wait. Wakers store with
 `Release` and waiters load with `Acquire` after completion. Linux waits on
 io_uring; Redox waits on an engine-local pool worker behind
@@ -644,9 +651,9 @@ on a mismatch it restores the saved settings and fails with
 `Unsupported`, or with an uncertain effect if the restore fails. Terminal
 bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
 pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
-engine-local workers (P8). Windows communication ports, output drain
-(`tcdrain`) and line
-events are planned; see [serial devices](quirks.md#serial-devices).
+engine-local workers (P8). Windows communication ports take the same
+controls through `SetCommState` and move bytes on the completion port.
+Output drain (`tcdrain`) and line events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`
 (`I2C_FUNCS`) and `Select` (`I2C_SLAVE`) never touch the bus and run on

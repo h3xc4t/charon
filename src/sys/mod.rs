@@ -418,6 +418,12 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// Whether `Inline` may try a lock on it or control it: an overlapped
+    /// handle to a file on a local disk or to a character device. Found at
+    /// registration, before any transfer through a synchronous handle could
+    /// hold up the probe.
+    #[cfg(windows)]
+    pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -955,10 +961,6 @@ pub(crate) enum Request<'a> {
     },
     SerialControl {
         target: Target<'a>,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "Windows communication ports are not routed yet")
-        )]
         control: crate::op::SerialControl,
     },
     I2cControl {
@@ -1035,111 +1037,115 @@ pub(crate) enum Request<'a> {
         link: RawPath,
     },
     LinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         symlinks: Symlinks,
     },
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         advice: crate::op::FileAdvice,
     },
     SyncFileRange {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         len: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         buf: RawBuf,
     },
     SetXattr {
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         value: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         flags: crate::op::XattrFlags,
     },
     FGetXattr {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         buf: RawBuf,
     },
     FSetXattr {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         value: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         flags: crate::op::XattrFlags,
     },
@@ -1371,12 +1377,12 @@ pub(crate) enum Request<'a> {
     FutexWait {
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "redox")),
-            expect(dead_code, reason = "only io_uring and the Redox pool implement FutexWait")
+            expect(dead_code, reason = "only Linux and Redox implement FutexWait")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "redox")),
-            expect(dead_code, reason = "only io_uring and the Redox pool implement FutexWait")
+            expect(dead_code, reason = "only Linux and Redox implement FutexWait")
         )]
         expected: u32,
     },

@@ -1,0 +1,182 @@
+//! Communication ports: controls on `Inline`, transfers on the port driver.
+
+use core::num::NonZeroU32;
+use core::time::Duration;
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+use std::time::Instant;
+
+use windows_sys::Win32::Devices::Communication::{DCB, GetCommState};
+
+use super::*;
+use crate::op::{
+    DataBits, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl, SerialQueue, StopBits,
+};
+
+fn dcb(port: &File) -> DCB {
+    let mut dcb = DCB::default();
+    // SAFETY: the handle is open for the call, and `dcb` is writable.
+    assert_ne!(unsafe { GetCommState(port.as_raw_handle(), &raw mut dcb) }, 0);
+    dcb
+}
+
+const fn config(baud: u32) -> SerialConfig {
+    SerialConfig {
+        baud: NonZeroU32::new(baud).expect("nonzero"),
+        data_bits: DataBits::Eight,
+        parity: Parity::None,
+        stop_bits: StopBits::One,
+        flow: FlowControl::None,
+    }
+}
+
+/// A device that is no communication port fails with nothing done, and a
+/// file, a borrowed handle and shared access come back intact.
+#[test]
+fn serial_controls_need_a_port() {
+    each(&with_inline(), |engine| {
+        assert!(engine.supports(SyscallOpKind::SerialControl));
+        let nul = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open("NUL")
+            .expect("NUL");
+        let borrowed = nul.try_clone().expect("clone");
+        let nul = engine.register(nul).expect("register").id();
+        let file = engine.register(scratch_file("serial", 0)).expect("register").id();
+        for control in [
+            SerialControl::Configure(config(9600)),
+            SerialControl::Discard(SerialQueue::Both),
+            SerialControl::Access(SerialAccess::Exclusive),
+        ] {
+            let _t = engine
+                .submit(SyscallOp::SerialControl { target: nul.into(), control })
+                .expect("submit");
+            let done = engine.reap().expect("finished during submit");
+            core::assert_matches!(done.done, Done::SerialControl);
+            core::assert_matches!(
+                done.outcome,
+                TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+            );
+        }
+        let control = SerialControl::Access(SerialAccess::Shared);
+        let shared = SyscallOp::SerialControl { target: nul.into(), control };
+        let rejected = engine.submit(shared).expect_err("always exclusive");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let control = SerialControl::Discard(SerialQueue::Both);
+        let borrowed = SyscallOp::SerialControl { target: borrowed.as_handle().into(), control };
+        let rejected = engine.submit(borrowed).expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let _t = engine
+            .submit(SyscallOp::SerialControl { target: file.into(), control })
+            .expect("submit");
+        assert!(only(engine).outcome.to_result().is_err(), "a file has no line");
+    });
+}
+
+/// The outcome of `control`, which finishes during `submit`.
+fn run<'e>(
+    engine: &mut Engine<'e, Heap>,
+    port: ResourceId<'e>,
+    control: SerialControl,
+) -> TerminalOutcome {
+    let _t =
+        engine.submit(SyscallOp::SerialControl { target: port.into(), control }).expect("submit");
+    engine.reap().expect("finished during submit").outcome
+}
+
+/// `CHARON_TEST_SERIAL` names a port nobody uses, whose other end sends
+/// back what it receives.
+#[test]
+#[ignore = "needs a communication port with an echoing peer"]
+fn serial_ports_are_configured_and_transfer() {
+    let name = std::env::var("CHARON_TEST_SERIAL").expect("CHARON_TEST_SERIAL");
+    let path = format!(r"\\.\{name}");
+    let open = |flags| {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .share_mode(0)
+            .custom_flags(flags)
+            .open(&path)
+    };
+    each(&with_inline(), |engine| {
+        let port = open(FILE_FLAG_OVERLAPPED).expect("port");
+        assert!(open(FILE_FLAG_OVERLAPPED).is_err(), "one handle at a time");
+        let probe = port.try_clone().expect("clone");
+        let id = engine.register(port).expect("register").id();
+        let odd = SerialConfig {
+            data_bits: DataBits::Seven,
+            parity: Parity::Odd,
+            stop_bits: StopBits::Two,
+            flow: FlowControl::Hardware,
+            ..config(9600)
+        };
+        let done = run(engine, id, SerialControl::Configure(odd));
+        assert_eq!(done, TerminalOutcome::Completed(0));
+        let now = dcb(&probe);
+        assert_eq!((now.BaudRate, now.ByteSize, now.Parity, now.StopBits), (9600, 7, 1, 2));
+        // Refused by the driver, with the settings before it left in place.
+        let refused = SerialConfig { data_bits: DataBits::Five, baud: odd.baud, ..odd };
+        core::assert_matches!(
+            run(engine, id, SerialControl::Configure(refused)),
+            TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+        );
+        let now = dcb(&probe);
+        assert_eq!((now.BaudRate, now.ByteSize, now.Parity, now.StopBits), (9600, 7, 1, 2));
+        for action in [
+            SerialControl::Configure(config(115_200)),
+            SerialControl::Discard(SerialQueue::Input),
+            SerialControl::Discard(SerialQueue::Output),
+            SerialControl::Discard(SerialQueue::Both),
+            SerialControl::Access(SerialAccess::Exclusive),
+        ] {
+            assert_eq!(run(engine, id, action), TerminalOutcome::Completed(0), "{action:?}");
+        }
+        assert_eq!((dcb(&probe).BaudRate, dcb(&probe).ByteSize), (115_200, 8));
+        drop(probe);
+
+        let read = || SyscallOp::Read {
+            target: id.into(),
+            buf: IoBuf::try_heap(64).expect("heap"),
+            offset: None,
+        };
+        let mut send = IoBuf::try_heap(4).expect("heap");
+        send.fill_from(b"ping");
+        let write = SyscallOp::Write { target: id.into(), buf: send, offset: None };
+        if !engine.active.contains(BackendMask::WIN_IOCP) {
+            engine.submit(write).expect_err("the pool moves no serial data");
+            return;
+        }
+        let _t = engine.submit(write).expect("write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        // A read ends with the bytes there are, not with a full buffer.
+        let started = Instant::now();
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            let _t = engine.submit(read()).expect("read");
+            let done = only(engine);
+            core::assert_matches!(done.outcome, TerminalOutcome::Completed(1..=4));
+            let Done::Read(buf) = done.done else { panic!("{:?}", done.done) };
+            got.extend_from_slice(buf.as_slice());
+        }
+        assert_eq!(got, b"ping");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        // A control does not wait for a pending read, which cancel ends.
+        let ticket = engine.submit(read()).expect("read");
+        assert!(engine.reap().is_none(), "nothing to read");
+        let done = run(engine, id, SerialControl::Configure(config(57_600)));
+        assert_eq!(done, TerminalOutcome::Completed(0));
+        let _canceling = engine.cancel(ticket);
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+        // Teardown ends one nobody cancelled.
+        let _t = engine.submit(read()).expect("read");
+    });
+    each(&with_inline(), |engine| {
+        let port = engine.register(open(0).expect("port reopened")).expect("register").id();
+        let control = SerialControl::Discard(SerialQueue::Both);
+        let rejected = engine
+            .submit(SyscallOp::SerialControl { target: port.into(), control })
+            .expect_err("synchronous");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+}

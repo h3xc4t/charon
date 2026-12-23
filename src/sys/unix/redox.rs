@@ -121,10 +121,10 @@ pub(crate) fn futex_wake(word: &FutexWord, max_waiters: u32) -> Result<u32, Erro
 /// Blocks while `word` holds `expected`, until a wake or a signal
 /// (`EINTR`). `EAGAIN` reports another value. An interrupted wait is not
 /// retried: the kernel may have counted it as woken.
-pub(crate) fn futex_wait(word: &FutexWord, expected: u32) -> Result<(), Error> {
+pub(crate) fn futex_wait(word: &FutexWord, expected: u32) -> Result<u32, Error> {
     // SAFETY: the word is live and aligned, and the null fourth argument
     // means no deadline.
-    unsafe { futex(word, syscall::FUTEX_WAIT, expected) }.map(drop)
+    unsafe { futex(word, syscall::FUTEX_WAIT, expected) }.map(|_| 0)
 }
 
 /// # Safety

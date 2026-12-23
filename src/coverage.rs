@@ -230,12 +230,14 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 Os::Apple | Os::Bsd | Os::Solaris | Os::Windows | Os::Other => set,
             };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
-            // `UnlockFileEx`) and `DisconnectNamedPipe`.
+            // `LockFileEx` failing at once, `UnlockFileEx`) and `DisconnectNamedPipe`.
             let set = match os {
                 Os::Linux | Os::Apple | Os::Bsd => {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
-                Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
+                Os::Windows => set.union({
+                    KindSet::of(&[K::LockFile, K::UnlockFile, K::PipeDisconnect, K::SerialControl])
+                }),
                 Os::Solaris | Os::Redox | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.
@@ -270,6 +272,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Accept,
             K::AcceptMultishot,
             K::Connect,
+            K::Bind,
+            K::Listen,
+            K::Pipe,
             K::Shutdown,
             K::OpenAt,
             K::Close,
@@ -300,7 +305,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[
+            let set = READINESS.union(KindSet::of(&[
                 K::Send,
                 K::SendMsg,
                 K::RecvMsg,
@@ -309,7 +314,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::WatchVnode,
                 K::SignalWait,
                 K::WaitChild,
-            ]))
+            ]));
+            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::Splice, K::Tee])) } else { set }
         }
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
@@ -457,12 +463,21 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[
             K::Bind,
             K::Close,
+            K::FGetXattr,
+            K::FSetXattr,
             K::Fallocate,
+            K::FileAdvise,
+            K::GetXattr,
+            K::LinkAt,
             K::MkdirAt,
             K::OpenAt,
             K::Readv,
             K::RenameAt,
+            K::SetXattr,
+            K::Shutdown,
+            K::Socket,
             K::Statx,
+            K::SyncFileRange,
             K::Truncate,
             K::UnlinkAt,
             K::Writev,
@@ -489,6 +504,7 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
             K::I2cControl,
+            K::FutexWake,
             K::Fallocate,
             K::CopyFileRange,
             K::MemMap,
@@ -766,8 +782,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendMsgZeroCopy,
             B::BlockingPool,
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
-        // A bounded positional user-space copy after Linux EXDEV (P10).
-        (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+        // Waiting on a pipe's peer or a waker, as above (P8); a bounded
+        // positional user-space copy after Linux EXDEV (P10).
+        (K::Splice | K::Tee | K::FutexWait | K::CopyFileRange, B::BlockingPool)
+            if matches!(os, Os::Linux) =>
+        {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping

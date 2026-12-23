@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames), Redox futex waits. Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` on Linux and Redox (a wait nobody wakes holds teardown for ever), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -455,8 +455,8 @@ it, or a `Fallocate` reaching past it, fails with `EFBIG`
 and its default action ends the process.
 
 - **Default:** charon leaves `SIGXFSZ` alone. Where the kernel raises it
-  the process ends. Observed on Linux 7.3: every such transfer on the
-  epoll and pool primaries, and `CopyFileRange` behind io_uring (it runs
+  the process ends. Observed on Linux 7.3: every such `Write`, `Fallocate`
+  and `CopyFileRange` on the epoll and pool primaries, and `CopyFileRange` behind io_uring (it runs
   on the pool); io_uring's own `Write`, `Fallocate` and `Splice` fail with
   `LimitReached` and nothing ends the process. That split is the kernel's,
   not a promise.
@@ -963,11 +963,46 @@ there (`Unsupported`); see the planned opt-in for operations that wait on
 another party in [opt-ins](#opt-ins). Windows waits on the completion port;
 cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
 a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
-packet. Native tests cover conflicts, shared holders, cancellation, a
-granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
+packet. `Inline` makes that call for a registered overlapped handle to a
+file on a local disk or to a character device, on every primary. It declines
+a synchronous handle, whose calls the kernel queues behind each other, and a
+remote file, whose server the call waits for. Should a try pend all the same,
+`Inline` cancels it and reports a conflict, or the lock if it was granted
+first; no test has seen one pend. Native tests cover conflicts, shared
+holders, cancellation, a granted wait and refusals on macOS arm64 (APFS), Linux 6.8 arm64 (ext4,
 io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
+
+### File data hints and extended attributes on Windows
+
+Windows has no call with the shape of these Unix ones. The pool takes the
+part each native call keeps exactly and refuses the rest intact.
+
+| Operation | Native call | What differs |
+| --- | --- | --- |
+| `SyncFileRange` | `NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_ONLY` | No range: every step writes the whole file's dirty data back and waits, without metadata or a device flush. A write error outside the range is reported too. The handle needs write or append access. NTFS, FAT and exFAT only |
+| `FileAdvise` | Cached reads into a scratch buffer | `WillNeed` only, up to the first 64 MiB of the range, so that one hint does not hold a worker for a whole large file. A synchronous handle (its file pointer would move) and an unbuffered one (nothing would be cached) are declined. A range another handle locked ends the hint |
+| `GetXattr`, `FGetXattr` | `NtQueryEaFile` | A missing attribute is `NotFound`. The value passes through a buffer of this process, so memory only the kernel reaches is refused |
+| `SetXattr`, `FSetXattr` | `NtSetEaFile` | Always replaces or creates: `Create` and `Replace` have no atomic form and are `Unsupported`. An empty value would delete the attribute and is `Unsupported` |
+
+`FsSync` runs on the pool too: `NtFlushBuffersFileEx` returns only once the
+flush is done and takes no event or completion context, so the completion
+port has no route for it.
+
+A mapping with `PrefetchVirtualMemory` would read ahead without a copy, but
+while it exists other users cannot truncate the file
+(`ERROR_USER_MAPPED_FILE`). Attribute names are 1 to 254 printable ASCII
+characters without `\ / : * ? " < > | , + = [ ] ;`, and NTFS ignores their
+case. `GetXattr` and `SetXattr` take a plain path without a directory
+handle, as on Unix. Here it starts with a drive letter: any other form names a server, a
+device or the process's current directory. The pool opens the rest relative
+to the drive's root without following a reparse point, and refuses a remote
+drive. `write_back_covers_every_step`, `read_ahead_takes_will_need_only` and
+`extended_attributes_round_trip` cover IOCP and pool-only engines on
+Windows 11 arm64 and Windows Server 2025 x64 (NTFS).
+[`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex) ·
+[MS-FSCC extended attributes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0eb94f48-6aac-41df-a878-79f4dcfd8989).
 
 ### Serial devices
 
@@ -1002,16 +1037,28 @@ last close as the driver keeps them; charon does not restore them.
 belong to the planned opt-in for operations that wait on another party in
 [opt-ins](#opt-ins). Break, parity and framing errors arrive in-band on
 Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
-planned with a physical fixture. Windows communication ports
-(`SetCommState`, `WaitCommEvent`) are planned; the local Windows 11 arm64
-guest binds its PL011 UART as a SerCx2 controller without a
-communication port. The error a pending transfer and later controls see
+planned with a physical fixture. The error a pending transfer and later controls see
 when a USB serial adapter is unplugged is planned with such an adapter.
 Native tests cover configuration, rollback,
 discarding, exclusive access, transfers, short writes, hangup, stale ids
 and refusals on pseudoterminals.
 [POSIX `tcsetattr`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tcsetattr.html) ·
 [Linux `tty_ioctl(4)`](https://man7.org/linux/man-pages/man4/tty_ioctl.4.html).
+
+On Windows, `Inline` controls a communication port through a registered
+overlapped handle; a synchronous one is declined, since a pending read on it
+would hold the control up. `SetCommState` sends several device requests, so
+`Configure` puts the previous settings and timeouts back after any failure.
+It also sets the timeouts so that a read ends with the first bytes to
+arrive, as on Unix. A port left with its default timeouts completes a read
+only once the whole buffer is full. `COMMTIMEOUTS` has no endless wait of
+this kind: a read that gets nothing for 49 days completes with 0 bytes. A
+port opens for one handle at a time, so exclusive access always holds and
+shared access is refused. `serial_ports_are_configured_and_transfer` covers
+the inbox driver on an emulated 16550 in Windows Server 2025 x64; USB
+adapters are not tested. Port events (`WaitCommEvent`) are planned.
+[`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
+[`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 
 ### Socket families and privileges
 

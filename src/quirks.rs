@@ -261,7 +261,9 @@ bitflags! {
 
         /// Allow selected peer-dependent operations on engine-local pool
         /// workers (P8). Running work cannot be interrupted and scope
-        /// teardown waits for it; queued work can still be canceled.
+        /// teardown waits for it; queued work can still be canceled. On
+        /// Linux that includes `Splice`, `Tee` and `FutexWait`: a futex
+        /// wait nobody wakes holds teardown for ever.
         const POOL_MAY_WAIT = 1 << 17;
 
         /// Allow [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)

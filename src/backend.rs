@@ -256,9 +256,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
         K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
         // An IoRing flush finishes inside `SubmitIoRing`, blocking the
-        // submitting thread, so IoRing has no usable route.
+        // submitting thread, and `NtFlushBuffersFileEx` takes no event or
+        // completion context, so neither IoRing nor the port has a route.
         K::FsSync => B::LINUX_IO_URING
-            .union(B::WIN_IOCP)
             .union(B::DARWIN_POSIX_AIO)
             .union(B::BSD_KERNEL_AIO)
             .union(B::POSIX_AIO)
@@ -313,7 +313,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // `bind` and `listen` on an IP or Unix-domain socket never wait,
         // so `Inline` runs them, except a bind that creates a socket file,
         // which the pool runs; `IORING_OP_BIND` and `IORING_OP_LISTEN`
-        // (Linux 6.11) are planned, for the sockets `Inline` declines.
+        // (Linux 6.11) take the same sockets where `Inline` is off, and are
+        // planned for the sockets it declines.
         K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::SetOption => B::INLINE,

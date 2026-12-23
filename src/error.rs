@@ -255,7 +255,9 @@ impl Error {
             F::ERROR_TOO_MANY_OPEN_FILES | F::ERROR_FILE_TOO_LARGE | WSAEMFILE => {
                 ErrorKind::LimitReached
             }
-            F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
+            F::ERROR_NOT_SUPPORTED | F::ERROR_EAS_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => {
+                ErrorKind::Unsupported
+            }
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             F::ERROR_CONNECTION_REFUSED | WSAECONNREFUSED => ErrorKind::ConnectionRefused,
             F::ERROR_NETNAME_DELETED | WSAECONNRESET => ErrorKind::ConnectionReset,

@@ -1784,7 +1784,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Options to apply after connect. Copied into the engine at submission.
         setup: &'fd ConnectSetup,
     },
-    /// Give a socket its local address (`bind(2)`). Runs during `submit`
+    /// Give a socket its local address (`bind(2)`). Runs during `submit`,
+    /// or on io_uring (Linux 6.11) where `Inline` is off,
     /// on an IP, Unix-domain (abstract name) or VM socket unless the
     /// address is a Unix-domain path (whose socket file the blocking pool
     /// creates) or a Linux `NetlinkAddress` (bound on the blocking pool under
@@ -1805,7 +1806,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Make a stream socket accept connections (`listen(2)`), queueing up
     /// to `backlog` of them; the system lowers a larger backlog to its own
-    /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
+    /// limit (`net.core.somaxconn` on Linux). Runs during `submit`, or on
+    /// io_uring (Linux 6.11) where `Inline` is off, on an
     /// IP or Unix-domain socket. A listening socket can then
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
@@ -2002,10 +2004,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         dst: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. On Windows the completion port runs it at once on a
-    /// registered IPv4 or IPv6 stream socket; any other target is
-    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
-    /// intact.
+    /// connection. On Windows the completion port runs it at once, or the
+    /// pool, on a registered stream socket (IPv4, IPv6, Unix-domain, RFCOMM
+    /// or Hyper-V); any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -2156,6 +2158,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         link: KernelPath,
     },
     /// Create a hard link at `new_path` referring to `old_path` (`linkat(2)`).
+    /// An existing `new_path` fails with
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists). On Windows both need a
+    /// directory on a local disk and a single child name.
     LinkAt {
         /// Directory for resolving a relative `old_path`, or `None` for cwd.
         old_dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2170,6 +2175,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Advise the kernel about expected access to `[offset, offset + len)`
     /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    /// Windows takes [`FileAdvice::WillNeed`] on an overlapped, buffered
+    /// handle and reads up to the first 64 MiB of the range into the cache;
+    /// anything else is [`Unsupported`](ErrorKind::Unsupported), intact.
     FileAdvise {
         /// The file to advise on.
         target: TargetDescriptor<'e, 'fd>,
@@ -2183,7 +2191,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
     /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
     /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
-    /// or metadata barriers. Linux only.
+    /// or metadata barriers. Linux and Windows only. Windows has no range:
+    /// any step writes the whole file's dirty data back and waits, on a
+    /// handle open for writing.
     SyncFileRange {
         /// The file whose dirty pages to write back.
         target: TargetDescriptor<'e, 'fd>,
@@ -2194,7 +2204,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Writeback control flags.
         flags: SyncRangeFlags,
     },
-    /// Read extended attribute `name` on `path` into `buf`.
+    /// Read extended attribute `name` on `path` into `buf`. An empty `buf`
+    /// asks for the value's length alone.
+    ///
+    /// On Windows `path` starts with a drive letter and a separator and
+    /// passes no reparse point on a local disk, names are ASCII in any
+    /// case, and the CPU must be able to store to `buf`.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2204,6 +2219,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
     },
     /// Set extended attribute `name` on `path` to `value`.
+    ///
+    /// On Windows `path` and `name` are as for
+    /// [`GetXattr`](Self::GetXattr), and only a value of 1 to 65,535 bytes
+    /// the CPU can load is taken, with [`XattrFlags::ReplaceOrCreate`].
     SetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2214,7 +2233,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Create/replace policy.
         flags: XattrFlags,
     },
-    /// Read extended attribute `name` on open descriptor `target` into `buf`.
+    /// Read extended attribute `name` on open descriptor `target` into
+    /// `buf`, otherwise as [`GetXattr`](Self::GetXattr).
     FGetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2223,7 +2243,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Buffer receiving the attribute value.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Set extended attribute `name` on open descriptor `target` to `value`.
+    /// Set extended attribute `name` on open descriptor `target` to
+    /// `value`, otherwise as [`SetXattr`](Self::SetXattr).
     FSetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2262,12 +2283,19 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         range: LockRange,
     },
     /// Configure a terminal device, discard its queues, or set its
-    /// exclusive access. Runs at once on Unix (`Inline`); none of the
-    /// controls waits for the line. Windows communication ports are not
-    /// routed yet. Transfers use [`Read`](Self::Read) and
+    /// exclusive access. Runs at once (`Inline`); none of the controls
+    /// waits for the line. Transfers use [`Read`](Self::Read) and
     /// [`Write`](Self::Write) on a readiness or completion primary; the pool
     /// refuses them. A descriptor that is not a terminal fails (`ENOTTY`)
     /// with no effect.
+    ///
+    /// Windows takes a registered overlapped handle to a communication
+    /// port. A port opens for one handle at a time, so
+    /// [`SerialAccess::Exclusive`] always holds and
+    /// [`SerialAccess::Shared`] is [`Unsupported`](ErrorKind::Unsupported),
+    /// intact.
+    /// [`SerialControl::Configure`] also sets the port's timeouts: a read ends
+    /// with the first bytes to arrive, and with none after 49 days.
     SerialControl {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,
@@ -2405,7 +2433,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`], its bytes left in the pipe, or may end
     /// the process with `SIGXFSZ`, as for [`Write`](Self::Write). Waits
     /// while the input is empty or
-    /// the output full. Linux only so far.
+    /// the output full. Into a pipe or socket nobody reads it fails with
+    /// [`ErrorKind::BrokenPipe`], and the kernel may also raise
+    /// `SIGPIPE`. Linux only: io_uring takes every pair; epoll two pipes, or
+    /// a pipe and a non-blocking socket; the pool every pair, behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT).
     Splice {
         /// The input.
         from: TargetDescriptor<'e, 'fd>,
@@ -2420,7 +2452,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Copy up to `len` bytes from the pipe `from` to the pipe `to`
     /// without consuming them (`tee(2)`). Completes with the bytes copied.
-    /// Linux only so far.
+    /// Waits and fails as [`Splice`](Self::Splice) does, on the same backends.
     Tee {
         /// The pipe to copy from; its bytes stay there.
         from: TargetDescriptor<'e, 'fd>,
@@ -2808,6 +2840,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Create a pipe with two owned endpoints (read end, write end) and an
     /// explicit inheritance policy (`O_CLOEXEC` / `bInheritHandle`).
+    /// A linked chain does not take it on io_uring.
     Pipe {
         /// Whether the created endpoints may be inherited by child processes.
         setup: crate::process::PipeSetup,
@@ -2852,12 +2885,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion.
-    ///
-    /// Redox waits on an engine-local pool worker and needs
-    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT):
-    /// a running wait ends only by a wake or a signal, and teardown waits
-    /// for it.
+    /// loads after completion. Linux and Redox only: io_uring, or the pool
+    /// behind [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
+    /// where a wait nobody wakes holds the engine's teardown for ever. A
+    /// signal can end a wait on Redox.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

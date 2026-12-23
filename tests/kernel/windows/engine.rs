@@ -2325,8 +2325,12 @@ mod hyperv;
 mod ioring;
 #[path = "engine/placeholders.rs"]
 mod placeholders;
+#[path = "engine/pool_calls.rs"]
+mod pool_calls;
 #[path = "engine/rio.rs"]
 mod rio;
+#[path = "engine/serial.rs"]
+mod serial;
 #[path = "engine/tcp_setup.rs"]
 mod tcp_setup;
 #[path = "engine/unix_domain.rs"]

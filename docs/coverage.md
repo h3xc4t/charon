@@ -57,13 +57,23 @@ descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
 also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
-Unix peer descriptors and synchronous Windows pipes. Windows Winsock
+Unix peer descriptors and synchronous Windows pipes. On Linux it also
+supplies the pool's `Splice`, `Tee` and `FutexWait`. Epoll runs `Splice` and
+`Tee` between pipes, and between a pipe and a non-blocking socket; it
+declines a regular file, whose side of a splice can wait for its disk.
+Transfers and fused graph pairs lower to `Splice` on io_uring only. Windows Winsock
 pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
 and retain native priority; a copying pool send also requires
 `POOL_MAY_WAIT`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
+
+The io_uring `Bind` and `Listen` need Linux 6.11 and `Pipe` needs 6.16;
+each opcode is probed. `Inline` comes first and takes the same sockets and
+every pipe, so io_uring runs them only where `Inline` is off. Planned: the
+io_uring `Bind` to a Unix-domain path, netlink, packet or CAN address, which
+the pool runs today.
 
 Bluetooth sockets use the existing socket-operation routes. Unix creation
 requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
@@ -146,7 +156,7 @@ operation's admission and routing as shown in the matrix.
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | – | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
@@ -156,24 +166,24 @@ operation's admission and routing as shown in the matrix.
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | – | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | – | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | – | – | N |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | – | – | N |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | N |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | N |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | N |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | N |
+| `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
@@ -185,11 +195,11 @@ operation's admission and routing as shown in the matrix.
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
 | `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
+| `Splice` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `Tee` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | – | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
@@ -201,11 +211,11 @@ operation's admission and routing as shown in the matrix.
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
-| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | R T1 | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | N | – | N | – | P |
+| `FutexWait` | – | – | N | – | – | R T1 | – | – | P | P | – | P | – | – | R T1 | – | P |
+| `FutexWake` | N | P | N | – | – | N | – | – | P | P | – | P | N | – | N | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
@@ -519,12 +529,12 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
 | `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx` | `LockFile` (waiting or failing at once; a cancelled wait takes no lock) |
+| `LockFileEx` | `LockFile` (waiting on the completion port, failing at once on `Inline`; a cancelled wait takes no lock) |
 | `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
-| `SetCommState`, `PurgeComm` | Planned `SerialControl` on Windows ([serial devices](quirks.md#serial-devices)) |
+| `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
 | `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
 | `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |

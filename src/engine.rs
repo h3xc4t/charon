@@ -3550,15 +3550,12 @@ impl<'env> Parts<'env> {
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
         if inline.is_some() {
             active |= BackendMask::INLINE;
-            // `Inline` creates Windows sockets. Should Winsock not start,
-            // each `Socket` fails with `WSANOTINITIALISED` instead.
-            #[cfg(windows)]
-            self.pcb.winsock().start().ok();
         }
-        // The pool resolves names behind Q5 through Winsock; should it not
-        // start, each lookup fails with `WSANOTINITIALISED` instead.
+        // `Inline` and the pool create sockets, and the pool resolves names
+        // behind Q5. Should Winsock not start, each `Socket` or lookup
+        // fails with `WSANOTINITIALISED` instead.
         #[cfg(windows)]
-        if self.workers > 0 && self.quirks.contains(Quirks::DNS_MAY_BLOCK) {
+        if inline.is_some() || self.workers > 0 {
             self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
@@ -3759,7 +3756,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return true;
         }
-        candidates(kind, self.active).any(|backend| {
+        self.runs_on(kind, self.active)
+    }
+
+    /// Whether transfers and fused graph pairs may lower to `Splice`. Epoll
+    /// refuses regular files and the pool only splices behind an opt-in, so
+    /// there they keep bouncing.
+    fn plans_splice(&self) -> bool {
+        let bouncing = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
+        self.runs_on(SyscallOpKind::Splice, self.active.difference(bouncing))
+    }
+
+    /// Whether a driver among `backends` runs `kind`.
+    fn runs_on(&self, kind: SyscallOpKind, backends: BackendMask) -> bool {
+        candidates(kind, backends).any(|backend| {
             match Lane::of(backend, self.drivers.has_secondary(backend)) {
                 Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
                 Lane::Primary => self.drivers.primary().supports(kind),
@@ -3806,7 +3816,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub fn plan_caps(&self) -> PlanCaps {
         PlanCaps {
-            has_splice: self.supports(SyscallOpKind::Splice),
+            has_splice: self.plans_splice(),
             has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
             cpu_bound: false,
             vectored_read: self.supports(SyscallOpKind::Readv),
@@ -4190,11 +4200,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         let inline = RegisteredFile::classify(&descriptor);
+        #[cfg(windows)]
+        let calls_inline = crate::sys::os::calls_inline(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
+            #[cfg(windows)]
+            calls_inline,
             medium,
             direct,
             tls,
@@ -4721,6 +4735,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor,
             mode: file.mode,
             inline: file.inline,
+            #[cfg(windows)]
+            calls_inline: file.calls_inline,
             medium: file.medium,
             direct: file.direct,
         }
@@ -5131,7 +5147,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
@@ -5517,7 +5533,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.slots.release(len);
         self.graphs.release(1);
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(vacant) = self.graphs.vacant() else {
             // Released just now, so a record is free.
             return;
@@ -6289,7 +6305,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         len: u32,
     ) -> Result<TransferRoute<'_>, Error> {
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         transfer_route(&self.files, from, to, len, has_copy, has_splice)
     }
 
@@ -6688,7 +6704,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let has_inline = self.inline.is_some();
         let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
@@ -6858,7 +6874,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let (member, maybe_bounce) = {
             let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
                 self.slots.get(index, generation)
@@ -9926,10 +9942,17 @@ fn describe<'a, S: KernelSource>(
             link: RawPath::new(link),
         },
         SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
+            let old_dir = resolve_dir(files, old_dir)?;
+            let new_dir = resolve_dir(files, new_dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(old_dir, old_path)?;
+                crate::sys::os::validate_child(new_dir, new_path)?;
+            }
             Request::LinkAt {
-                old_dir: resolve_dir(files, old_dir)?,
+                old_dir,
                 old_path: RawPath::new(old_path),
-                new_dir: resolve_dir(files, new_dir)?,
+                new_dir,
                 new_path: RawPath::new(new_path),
                 symlinks,
             }
@@ -9938,6 +9961,8 @@ fn describe<'a, S: KernelSource>(
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            #[cfg(windows)]
+            crate::sys::os::files::validate_advice(advice)?;
             Request::FileAdvise { target: resolve(files, target)?, offset, len, advice }
         }
         SyscallOp::SyncFileRange { target, offset, len, flags } => {
@@ -9946,28 +9971,52 @@ fn describe<'a, S: KernelSource>(
             }
             Request::SyncFileRange { target: resolve(files, target)?, offset, len, flags }
         }
-        SyscallOp::GetXattr { ref path, ref name, ref buf } => Request::GetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => Request::SetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
-        SyscallOp::FGetXattr { target, ref name, ref buf } => Request::FGetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::FSetXattr { target, ref name, ref value, flags } => Request::FSetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
+        SyscallOp::GetXattr { ref path, ref name, ref buf } => {
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            }
+            Request::GetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            }
+            Request::SetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
+        SyscallOp::FGetXattr { target, ref name, ref buf } => {
+            #[cfg(windows)]
+            crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            Request::FGetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        SyscallOp::FSetXattr { target, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            Request::FSetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
         SyscallOp::RawFcntl { target, ref call } => {
             let call = call.0;
             let may_block =

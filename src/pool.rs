@@ -20,7 +20,8 @@
 //! sockets and terminals are declined: a worker blocked on one forever
 //! would keep the engine's scope from ever ending. The exceptions are
 //! socket calls that never wait (Unix only): creating a socket and
-//! shutting one down. Path operations that create, remove or rename an
+//! shutting one down. Behind `Quirks::POOL_MAY_WAIT` an engine's own
+//! workers also take work that waits for a peer. Path operations that create, remove or rename an
 //! entry (Unix only) touch no file's contents and end in bounded time.
 //!
 //! Cancellation withdraws a job no worker has started. A job already
@@ -53,7 +54,7 @@ use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(any(unix, windows))]
 use crate::op::{Disposition, FileAccess, UnlinkKind};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
@@ -108,19 +109,21 @@ impl Route {
 /// Kinds whose only pool route is behind the waiting opt-in.
 pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
     use SyscallOpKind as K;
-    matches!(
-        kind,
-        K::Timeout
-            | K::LockFile
-            | K::Recv
-            | K::Send
-            | K::SendMsg
-            | K::RecvMsg
-            | K::SendHandles
-            | K::RecvHandles
-            | K::Accept
-            | K::Connect
-    ) || (matches!(os, Os::Redox) && matches!(kind, K::FutexWait))
+    (matches!(os, Os::Linux) && matches!(kind, K::Splice | K::Tee))
+        || (matches!(os, Os::Linux | Os::Redox) && matches!(kind, K::FutexWait))
+        || matches!(
+            kind,
+            K::Timeout
+                | K::LockFile
+                | K::Recv
+                | K::Send
+                | K::SendMsg
+                | K::RecvMsg
+                | K::SendHandles
+                | K::RecvHandles
+                | K::Accept
+                | K::Connect
+        )
 }
 
 /// The address of a connect must outlive the submission's borrow.
@@ -214,16 +217,6 @@ impl BindAddress {
 #[derive(Debug)]
 enum Work {
     Sleep(std::time::Instant),
-    #[cfg(target_os = "redox")]
-    FutexWait {
-        word: crate::process::FutexWord,
-        expected: u32,
-    },
-    #[cfg(target_os = "redox")]
-    FutexWake {
-        word: crate::process::FutexWord,
-        max_waiters: u32,
-    },
     #[cfg(any(target_os = "linux", kqueue))]
     Peer {
         descriptor: HeldDescriptor,
@@ -307,27 +300,27 @@ enum Work {
         descriptor: HeldDescriptor,
         len: u64,
     },
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
     FileAdvise {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         advice: crate::op::FileAdvice,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     SyncFileRange {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         flags: crate::op::SyncRangeFlags,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     FGetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     FSetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
@@ -434,8 +427,8 @@ enum Work {
     MemUnmap {
         range: sys::RawRange,
     },
-    /// `socket(2)` returns at once.
-    #[cfg(unix)]
+    /// `socket(2)` and `WSASocketW` return at once.
+    #[cfg(any(unix, windows))]
     Socket {
         domain: SocketDomain,
         kind: SocketType,
@@ -464,10 +457,34 @@ enum Work {
         control: crate::op::I2cControl,
     },
     /// `shutdown(2)` returns at once; lingering applies to `close`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Shutdown {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
+    },
+    #[cfg(windows)]
+    LinkAt {
+        old_dir: HeldDescriptor,
+        old_path: RawPath,
+        new_dir: HeldDescriptor,
+        new_path: RawPath,
+        symlinks: Symlinks,
+    },
+    /// `splice(2)` or `tee(2)`, which wait for either pipe's peer, behind
+    /// `Quirks::POOL_MAY_WAIT`.
+    #[cfg(target_os = "linux")]
+    PipeMove(sys::os::PipeMove),
+    /// Sleeps until a waker comes, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(any(target_os = "linux", target_os = "redox"))]
+    FutexWait {
+        word: crate::process::FutexWord,
+        expected: u32,
+    },
+    /// Never waits.
+    #[cfg(any(target_os = "linux", target_os = "redox"))]
+    FutexWake {
+        word: crate::process::FutexWord,
+        max_waiters: u32,
     },
     /// The path belongs to the engine's slot, like a buffer. Opening is
     /// non-blocking, so it never waits for a FIFO's other end.
@@ -558,13 +575,13 @@ enum Work {
         new_path: RawPath,
         symlinks: Symlinks,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     GetXattr {
         path: RawPath,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     SetXattr {
         path: RawPath,
         name: RawPath,
@@ -589,16 +606,16 @@ impl Work {
     const fn may_wait(&self) -> bool {
         match *self {
             Self::Sleep(_) => true,
-            #[cfg(target_os = "redox")]
-            Self::FutexWait { .. } => true,
-            #[cfg(target_os = "redox")]
-            Self::FutexWake { .. } => false,
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => true,
             #[cfg(windows)]
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) => true,
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
+            Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
             | Self::Readv { may_wait, .. }
@@ -664,21 +681,24 @@ impl Work {
                 thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
                 Ok(0)
             }
-            #[cfg(target_os = "redox")]
-            Self::FutexWait { ref word, expected } => {
-                sys::os::futex_wait(word, expected)?;
-                Ok(0)
-            }
-            #[cfg(target_os = "redox")]
-            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(unix)]
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
             }
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(ref pipes) => pipes.wait(),
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
+            Self::FutexWait { ref word, expected } => sys::os::futex_wait(word, expected),
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
+            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
+            #[cfg(windows)]
+            Self::Socket { domain, kind } => sys::os::new_socket(domain, kind)
+                .ok_or(Error::new(ErrorKind::Unsupported))?
+                .and_then(sys::os::release),
             Self::Pipe { setup, out } => {
                 let pair = sys::os::create_pipe(setup)?;
                 // SAFETY: `out` belongs exclusively to this in-flight `Pipe` job.
@@ -852,24 +872,49 @@ impl Work {
                 )
                 .map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(windows)]
+            Self::LinkAt { ref old_dir, old_path, ref new_dir, new_path, symlinks } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let old_path = unsafe { old_path.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let new_path = unsafe { new_path.as_c_str() };
+                let (old_dir, new_dir) = (old_dir.borrow(), new_dir.borrow());
+                sys::os::link_at(old_dir, old_path, new_dir, new_path, symlinks).map(|()| 0)
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `buf` exclusively until this job reports its result.
+                #[cfg(unix)]
                 let n = unsafe { sys::os::getxattr(path, name, buf)? };
-                Ok(u32::try_from(n).unwrap_or(u32::MAX))
+                #[cfg(unix)]
+                let n = u32::try_from(n).unwrap_or(u32::MAX);
+                // SAFETY: as above; the engine admitted memory the CPU may store to.
+                #[cfg(windows)]
+                let n = unsafe { sys::os::files::getxattr(path, name, buf)? };
+                Ok(n)
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::SetXattr { path, name, value, flags } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `value` exclusively until this job reports its result.
-                unsafe { sys::os::setxattr(path, name, value, flags)? };
+                #[cfg(unix)]
+                unsafe {
+                    sys::os::setxattr(path, name, value, flags)?;
+                };
+                #[cfg(windows)]
+                debug_assert!(matches!(flags, crate::op::XattrFlags::ReplaceOrCreate));
+                // SAFETY: as above; the engine admitted memory the CPU may load.
+                #[cfg(windows)]
+                unsafe {
+                    sys::os::files::setxattr(path, name, value)?;
+                };
                 Ok(0)
             }
             #[cfg(any(target_os = "linux", kqueue, windows))]
@@ -894,11 +939,11 @@ impl Work {
             | Self::WritevDirect { .. }
             | Self::FsSync { .. }
             | Self::Truncate { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FGetXattr { .. } | Self::FSetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(any(
                 target_os = "linux",
@@ -909,7 +954,7 @@ impl Work {
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             Self::Readv { .. } | Self::Writev { .. } => self.run_on_descriptor(local),
             Self::Bind { .. } => self.run_on_descriptor(local),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::I2cControl { .. } => self.run_on_descriptor(local),
@@ -925,8 +970,6 @@ impl Work {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (descriptor, request) = match *self {
             Self::Sleep(_) => return Err(invalid()),
-            #[cfg(target_os = "redox")]
-            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::Lock { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
@@ -963,21 +1006,21 @@ impl Work {
             Self::Truncate { ref descriptor, len } => {
                 (descriptor, Request::Truncate { target: target(descriptor), len })
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Self::FileAdvise { ref descriptor, offset, len, advice } => (
                 descriptor,
                 Request::FileAdvise { target: target(descriptor), offset, len, advice },
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::SyncFileRange { ref descriptor, offset, len, flags } => (
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
             ),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FGetXattr { ref descriptor, name, buf } => {
                 (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FSetXattr { ref descriptor, name, value, flags } => {
                 (descriptor, Request::FSetXattr { target: target(descriptor), name, value, flags })
             }
@@ -994,7 +1037,7 @@ impl Work {
                 descriptor,
                 Request::Bind { target: target(descriptor), address: address.borrow() },
             ),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
             }
@@ -1018,11 +1061,13 @@ impl Work {
             }
             #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::Spawn { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::Socket { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::LinkAt { .. } => return Err(invalid()),
             #[cfg(unix)]
-            Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
-                return Err(invalid());
-            }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::SymlinkAt { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
             Self::Statx { .. } => return Err(invalid()),
@@ -1055,6 +1100,10 @@ impl Work {
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
+            #[cfg(target_os = "linux")]
+            Self::PipeMove(_) => return Err(invalid()),
+            #[cfg(any(target_os = "linux", target_os = "redox"))]
+            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
@@ -1183,6 +1232,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Spawn { command } => Ok(Work::Spawn { command }),
         #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
         Request::Spawn { .. } => return None,
+        #[cfg(any(target_os = "linux", target_os = "redox"))]
+        Request::FutexWake { word, max_waiters } => {
+            Ok(Work::FutexWake { word: word.clone(), max_waiters })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "redox")))]
+        Request::FutexWake { .. } => return None,
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -1272,12 +1327,6 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         Request::GetXattr { .. } | Request::SetXattr { .. } => return None,
-        #[cfg(target_os = "redox")]
-        Request::FutexWake { word, max_waiters } => {
-            Ok(Work::FutexWake { word: word.clone(), max_waiters })
-        }
-        #[cfg(not(target_os = "redox"))]
-        Request::FutexWake { .. } => return None,
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
         #[cfg(feature = "crypto")]
@@ -1373,6 +1422,14 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(Ok(Work::Spawn { command }))
     } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
+    } else if let Request::Socket { domain, kind, setup: None } = *request {
+        sys::os::creatable(domain, kind).map(|_| Ok(Work::Socket { domain, kind }))
+    } else if let Request::Shutdown { target, how } = *request {
+        // The same sockets as the completion port.
+        if target.registered.is_none() || sys::os::stream_domain(target.descriptor).is_none() {
+            return None;
+        }
+        Some(target.persist().map(|descriptor| Work::Shutdown { descriptor, how }))
     } else if let Request::Bind { target, address: crate::net::SocketAddress::Unix(address) } =
         *request
     {
@@ -1395,6 +1452,22 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(from_dir.persist().and_then(|from_dir| {
             to_dir.persist().map(|to_dir| Work::RenameAt { from_dir, from, to_dir, to })
         }))
+    } else if let Request::LinkAt {
+        old_dir: Some(old_dir),
+        old_path,
+        new_dir: Some(new_dir),
+        new_path,
+        symlinks,
+    } = *request
+    {
+        Some(old_dir.persist().and_then(|old_dir| {
+            let new_dir = new_dir.persist()?;
+            Ok(Work::LinkAt { old_dir, old_path, new_dir, new_path, symlinks })
+        }))
+    } else if let Request::GetXattr { path, name, buf } = *request {
+        Some(Ok(Work::GetXattr { path, name, buf }))
+    } else if let Request::SetXattr { path, name, value, flags } = *request {
+        Some(Ok(Work::SetXattr { path, name, value, flags }))
     } else {
         None
     }
@@ -1725,7 +1798,8 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
-            || (cfg!(target_os = "redox") && matches!(kind, K::FutexWait))
+            || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee))
+            || (cfg!(any(target_os = "linux", target_os = "redox")) && matches!(kind, K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1756,10 +1830,6 @@ impl Pool {
                 .ok_or(Error::new(ErrorKind::InvalidInput))?;
             return Ok(Some(Work::Sleep(deadline)));
         }
-        #[cfg(target_os = "redox")]
-        if let Request::FutexWait { word, expected } = *request {
-            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
-        }
         #[cfg(unix)]
         if let Request::LockFile { target, mode, range, wait: crate::op::LockWait::Wait } = *request
         {
@@ -1768,6 +1838,14 @@ impl Pool {
             }
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
+        }
+        #[cfg(any(target_os = "linux", target_os = "redox"))]
+        if let Request::FutexWait { word, expected } = *request {
+            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pipes) = sys::os::PipeMove::of(request, Target::persist)? {
+            return Ok(Some(Work::PipeMove(pipes)));
         }
         #[cfg(any(target_os = "linux", kqueue))]
         if !matches!(request.kind(), SyscallOpKind::LockFile) {
@@ -2142,7 +2220,7 @@ impl Driver for Pool {
             && (kind != SyscallOpKind::CopyFileRange
                 || cfg!(any(target_os = "linux", target_os = "freebsd")))
             && (kind != SyscallOpKind::FileAdvise
-                || cfg!(any(target_os = "linux", target_os = "freebsd"))))
+                || cfg!(any(target_os = "linux", target_os = "freebsd", windows))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
@@ -2186,19 +2264,19 @@ impl Driver for Pool {
             }
             // No position involved.
             Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Request::FileAdvise { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Request::SyncFileRange { target, .. } => (target, Some(0)),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FGetXattr { target, .. } | Request::FSetXattr { target, .. } => {
                 (target, Some(0))
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
@@ -2222,7 +2300,7 @@ impl Driver for Pool {
                 windows
             )))]
             Request::Fallocate { .. } => return Start::Declined,
-            // A pipe end can wait forever for its peer.
+            // Only Linux has them, as waiting work (`waiting_kind`).
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
@@ -2329,10 +2407,8 @@ impl Driver for Pool {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::Pipe { .. }
-            | Request::Spawn { .. } => return self.offer(cookie, bounded_work(request)),
-            Request::FutexWake { .. } if cfg!(target_os = "redox") => {
-                return self.offer(cookie, bounded_work(request));
-            }
+            | Request::Spawn { .. }
+            | Request::FutexWake { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
@@ -2346,7 +2422,6 @@ impl Driver for Pool {
             | Request::SignalWait { .. }
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
-            | Request::FutexWake { .. }
             | Request::PipeConnect { .. }
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
@@ -2432,25 +2507,29 @@ impl Driver for Pool {
             }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(windows)]
+            Request::FileAdvise { .. } if !sys::os::files::reads_ahead(target.descriptor) => {
+                return Start::Declined;
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Request::FileAdvise { offset, len, advice, .. } => {
                 Work::FileAdvise { descriptor, offset, len, advice }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Request::SyncFileRange { offset, len, flags, .. } => {
                 Work::SyncFileRange { descriptor, offset, len, flags }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FSetXattr { name, value, flags, .. } => {
                 Work::FSetXattr { descriptor, name, value, flags }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             #[cfg(any(
                 target_os = "linux",

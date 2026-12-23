@@ -16,7 +16,8 @@ fn an_abstract_name_connects_without_q12() {
 }
 
 /// An abstract name has no file, so `Inline` binds it during `submit`;
-/// without `Inline` nothing does, and the operation comes back intact.
+/// without `Inline` only io_uring does (`setup_opcodes.rs`), and elsewhere
+/// the operation comes back intact.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_abstract_name_binds_inline() {
@@ -38,6 +39,7 @@ fn an_abstract_name_binds_inline() {
     let name = format!("charon-abstract-{}", std::process::id());
     let address = UnixAddress::abstract_name(name.as_bytes()).expect("name");
     each(&ALL, |engine| {
+        engine.decline_on_uring(SyscallOpKind::Bind);
         let fd = unix_socket(engine, SocketType::Stream);
         let rejected = engine
             .submit(SyscallOp::Bind { target: fd.as_fd().into(), address: (&address).into() })

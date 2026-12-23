@@ -1609,8 +1609,7 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// `shutdown` on a registered IP or Unix-domain stream socket, which
-    /// never waits.
+    /// `shutdown` on a registered stream socket, which never waits.
     fn shutdown(
         &mut self,
         cookie: CompletionCookie,
