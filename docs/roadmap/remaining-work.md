@@ -18,8 +18,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] The option families that the [option catalogue](../options.md) lists as
   planned.
 - [ ] io_uring setup flags listed there, each probed by attempt.
-- [ ] `RecvHandles` on event ports, behind the planned opt-in in the
-  [quirks catalogue](../quirks.md).
 - [ ] Terminal output drain and modem-line waits on the pool, behind
   `Quirks::POOL_MAY_WAIT`.
 - [ ] Graph ports that produce descriptors

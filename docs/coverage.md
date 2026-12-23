@@ -62,7 +62,9 @@ the active completion backend.
 The `Connect` T1 on io_uring, epoll, kqueue and IOCP is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
 The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
-descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
+descriptors close-on-exec after `recvmsg`. It also covers `poll` on Apple systems and
+every primary on Solaris. A current illumos kernel delivers them close-on-exec
+and needs no flag, although it shares the Solaris column. On macOS `quic::recv_unix`
 also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
@@ -239,8 +241,8 @@ operation's admission and routing as shown in the matrix.
 | `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
-| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
-| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
+| `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N T1 | R T1 |
+| `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | R T1 | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
@@ -671,8 +673,7 @@ cross-checked with Clippy only.
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | A primary of its own, `SolarisDevPoll` ([below](#devpoll)) |
 
-`SendHandles` and `RecvHandles` are planned on this route. `SignalWait` and `WaitChild` have no
-event-port route.
+`SignalWait` and `WaitChild` have no event-port route.
 
 Event ports stay the default over [`/dev/poll`](#devpoll), which costs a removal
 write after each operation where event ports drop the association on delivery.
@@ -741,6 +742,7 @@ above:
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
   shipped on Linux (io_uring/epoll), BSDs (FreeBSD, NetBSD, OpenBSD and DragonFly
-  kqueue), macOS (kqueue; receive requires Q13) and Windows (IOCP over registered
+  kqueue), macOS (kqueue; receive requires Q13), illumos and Solaris (event ports and
+  `/dev/poll`; receive requires Q13 on Solaris), `poll` on each of them, and Windows (IOCP over registered
   `AF_UNIX` streams with `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see
   the matrix and [socket catalogue](sockets.md).

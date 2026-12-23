@@ -8,8 +8,27 @@ use rustix::io::Errno;
 
 use super::unix::Readiness;
 use super::{Attempt, HeldDescriptor, Request, Transfer};
+use crate::coverage::KindSet;
 use crate::error::Error;
-use crate::op::PollInterest;
+use crate::op::{PollInterest, SyscallOpKind};
+
+/// Whether a driver that waits through poll runs `kind`, one the coverage
+/// table calls `native` for it or one behind an engine gate.
+pub(super) const fn takes(native: KindSet, kind: SyscallOpKind) -> bool {
+    use SyscallOpKind as K;
+    // The engine serves streams from the one-shot kinds.
+    if matches!(kind, K::AcceptMultishot | K::RecvMultishot | K::ReadMultishot) {
+        return false;
+    }
+    // Older Apple deployment ABIs cannot suppress SIGPIPE on a send.
+    if cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))
+        && matches!(kind, K::Send | K::SendMsg | K::SendHandles | K::RecvHandles)
+    {
+        return false;
+    }
+    // Received behind the engine's Q13 gate on Apple systems and Solaris.
+    matches!(kind, K::RecvHandles) || native.contains(kind)
+}
 
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
@@ -97,12 +116,12 @@ fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
         Attempt::TlsSend { .. } | Attempt::TlsRecv { .. } => Ok(true),
         Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
         | Attempt::Vectored { .. } => super::unix::is_nonblocking(fd),
-        // No driver that shares this code lists them.
         #[cfg(any(
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         ))]
-        Attempt::SendHandles(_) | Attempt::RecvHandles(_) => Ok(false),
+        Attempt::SendHandles(_) | Attempt::RecvHandles(_) => Ok(true),
     }
 }

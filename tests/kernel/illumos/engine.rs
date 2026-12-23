@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream;
 mod datagram_messages;
 #[path = "../../support/unix/files.rs"]
 mod files;
+#[path = "../unix/engine/handle_messages.rs"]
+mod handle_messages;
 #[path = "../unix/engine/metadata.rs"]
 mod metadata;
 #[path = "../unix/engine/poll_ready.rs"]

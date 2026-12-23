@@ -20,8 +20,8 @@ pub enum HandleReceipt {
     Message {
         /// The marker byte sent by the peer.
         marker: u8,
-        /// Owned descriptors. Unix copies close on exec (on macOS, marked
-        /// after receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
+        /// Owned descriptors. Unix copies close on exec (on macOS
+        /// and Solaris, marked after receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
         /// Windows ordinary copies are non-inheritable. Sockets have
         /// inheritance cleared during adoption under Q14.
         handles: HandleList,
@@ -129,7 +129,8 @@ pub(crate) struct RawHandleBuf(
             windows,
             target_os = "linux",
             all(kqueue, not(target_vendor = "apple")),
-            darwin_msg_nosignal
+            darwin_msg_nosignal,
+            event_ports
         )),
         expect(dead_code, reason = "only Unix readiness drivers receive rights")
     )]
@@ -147,7 +148,8 @@ impl RawHandleBuf {
         windows,
         target_os = "linux",
         all(kqueue, not(target_vendor = "apple")),
-        darwin_msg_nosignal
+        darwin_msg_nosignal,
+        event_ports
     ))]
     pub(crate) unsafe fn publish(mut self, receipt: HandleReceipt) {
         // SAFETY: the driver receives exclusive access until the terminal event.

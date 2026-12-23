@@ -458,7 +458,8 @@ BSD kqueue (FreeBSD, NetBSD, OpenBSD and DragonFly), and uses `MSG_CMSG_CLOEXEC`
 macOS kqueue (deployment target 11 or newer) refuses reception before
 reading unless `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) accepts marking
 each descriptor close-on-exec after `recvmsg`; a failed mark truncates
-the receipt.
+the receipt. Event ports, `/dev/poll` and `poll` take both operations too.
+illumos adopts atomically, and Solaris needs Q13.
 `HandleBuf::take` returns the receipt. A truncated message reports the
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no

@@ -62,7 +62,7 @@ fn q13_truncation_closes_every_reported_descriptor() {
     assert!((MAX_HANDLES..MAX_HANDLES + 2).contains(&reported));
     let kernel_excess = descriptor_count().checked_sub(before).expect("kernel descriptor delta");
 
-    each_q13(&ROUTES, |engine| {
+    each_q13(ROUTES, |engine| {
         let before = descriptor_count();
         oversized(&sender);
         let _ticket = engine
@@ -86,7 +86,7 @@ fn q13_truncation_closes_every_reported_descriptor() {
 #[cfg(target_os = "macos")]
 #[test]
 fn receive_without_q13_refuses_before_reading() {
-    each(&ROUTES, |engine| {
+    each(ROUTES, |engine| {
         assert!(!engine.supports(SyscallOpKind::RecvHandles));
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
