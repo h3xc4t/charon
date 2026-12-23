@@ -22,8 +22,8 @@ use rustix::fs::FileType;
 use rustix::io::Errno;
 
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
-use super::{Attempt, Ready, Target};
-use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request};
+use super::{Attempt, Ready};
+use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;

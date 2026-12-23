@@ -313,7 +313,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // `bind` and `listen` on an IP or Unix-domain socket never wait,
         // so `Inline` runs them, except a bind that creates a socket file,
         // which the pool runs; `IORING_OP_BIND` and `IORING_OP_LISTEN`
-        // (Linux 6.11) take the same sockets where `Inline` is off.
+        // (Linux 6.11) take the same sockets where `Inline` is off, and are
+        // planned for the sockets it declines.
         K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::SetOption => B::INLINE,

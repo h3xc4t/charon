@@ -32,6 +32,12 @@ fn run<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) -> 
     only(engine)
 }
 
+fn run_inline<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) {
+    let ticket = engine.submit(op).expect("submit");
+    assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
+    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+}
+
 fn assert_unsupported<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) {
     let kind = op.kind();
     let rejected = engine.submit(op).expect_err("no route");
@@ -180,12 +186,85 @@ fn a_chain_refuses_a_pipe() {
     });
 }
 
-/// Without the opcodes `Inline` runs the operations, as it does with them.
+/// A cancelled bind or listen reports its real result or never ran, and
+/// one nobody reaped ends with the engine.
+#[test]
+fn a_cancelled_or_abandoned_bind_and_listen_end_once() {
+    let bound = |fd: &OwnedFd| {
+        let name = rustix::net::getsockname(fd).expect("name");
+        core::net::SocketAddr::try_from(name).expect("an IP address").port() != 0
+    };
+    let listens = |fd: &OwnedFd| rustix::net::sockopt::socket_acceptconn(fd).expect("option");
+    let kinds = [SyscallOpKind::Bind, SyscallOpKind::Listen];
+    on_ring(&kinds, |engine| {
+        let fd = tcp_socket();
+        let bind = SyscallOp::Bind { target: fd.as_fd().into(), address: any_port() };
+        let ticket = engine.submit(bind).expect("submit");
+        let _canceling = engine.cancel(ticket);
+        let outcome = only(engine).outcome;
+        assert_eq!(bound(&fd), outcome == TerminalOutcome::Completed(0), "{outcome:?}");
+
+        let listen = SyscallOp::Listen { target: fd.as_fd().into(), backlog: 1 };
+        let ticket = engine.submit(listen).expect("submit");
+        let _canceling = engine.cancel(ticket);
+        let outcome = only(engine).outcome;
+        assert_eq!(listens(&fd), outcome == TerminalOutcome::Completed(0), "{outcome:?}");
+        assert_eq!(engine.in_flight(), 0);
+    });
+    let (binding, listening) = (tcp_socket(), tcp_socket());
+    on_ring(&kinds, |engine| {
+        let bind = SyscallOp::Bind { target: binding.as_fd().into(), address: any_port() };
+        let _bind = engine.submit(bind).expect("submit");
+        let listen = SyscallOp::Listen { target: listening.as_fd().into(), backlog: 1 };
+        let _listen = engine.submit(listen).expect("submit");
+        assert_eq!(engine.in_flight(), 2);
+    });
+    assert_eq!(bound(&binding), listens(&listening), "both ran, or the test was skipped");
+}
+
+/// The kernel starts a linked listen once the bind before it succeeded,
+/// and cancels it once that failed.
+#[test]
+fn a_chain_binds_and_listens() {
+    on_ring(&[SyscallOpKind::Bind, SyscallOpKind::Listen], |engine| {
+        for address in ["127.0.0.1:0", "192.0.2.1:0"] {
+            let address = address.parse::<core::net::SocketAddr>().expect("address");
+            let fd = tcp_socket();
+            // SAFETY: `fd` outlives the chain, which is reaped below.
+            let target = unsafe { BorrowedFd::borrow_raw(std::os::fd::AsRawFd::as_raw_fd(&fd)) };
+            let chain = [
+                SyscallOp::Bind { target: target.into(), address: address.into() },
+                SyscallOp::Listen { target: target.into(), backlog: 1 },
+            ];
+            let [bind, listen] = engine.submit_chain(chain).expect("chain");
+            for ticket in [bind, listen] {
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
+            }
+            let mut completed = 0_usize;
+            while let Some(done) = engine.wait().expect("wait") {
+                completed += usize::from(done.outcome == TerminalOutcome::Completed(0));
+            }
+            let expected = if address.ip().is_loopback() { 2 } else { 0 };
+            assert_eq!(completed, expected);
+            let listens = rustix::net::sockopt::socket_acceptconn(&fd).expect("option");
+            assert_eq!(listens, address.ip().is_loopback());
+        }
+    });
+}
+
+/// `Inline` runs the operations with the opcodes and without them.
 #[test]
 fn a_kernel_without_the_opcodes_keeps_the_inline_route() {
+    let kinds = [SyscallOpKind::Bind, SyscallOpKind::Listen, SyscallOpKind::Pipe];
+    each(&[RING | BackendMask::INLINE], |engine| {
+        let fd = tcp_socket();
+        run_inline(engine, SyscallOp::Bind { target: fd.as_fd().into(), address: any_port() });
+        run_inline(engine, SyscallOp::Listen { target: fd.as_fd().into(), backlog: 1 });
+        run_inline(engine, SyscallOp::Pipe { setup: PipeSetup::new() });
+    });
     each(&[RING, RING | BackendMask::INLINE], |engine| {
         engine.forget_setup_opcodes_on_uring();
-        for kind in [SyscallOpKind::Bind, SyscallOpKind::Listen, SyscallOpKind::Pipe] {
+        for kind in kinds {
             assert!(!engine.uring_runs(kind));
         }
         let fd = tcp_socket();
@@ -201,9 +280,7 @@ fn a_kernel_without_the_opcodes_keeps_the_inline_route() {
                 assert_unsupported(engine, op);
                 continue;
             }
-            let ticket = engine.submit(op).expect("submit");
-            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
-            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            run_inline(engine, op);
         }
     });
 }

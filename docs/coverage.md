@@ -67,7 +67,9 @@ allows, clamped) are in `docs/quirks.md` only.
 
 The io_uring `Bind` and `Listen` need Linux 6.11 and `Pipe` needs 6.16;
 each opcode is probed. `Inline` comes first and takes the same sockets and
-every pipe, so io_uring runs them only where `Inline` is off.
+every pipe, so io_uring runs them only where `Inline` is off. Planned: the
+io_uring `Bind` to a Unix-domain path, netlink, packet or CAN address, which
+the pool runs today.
 
 Bluetooth sockets use the existing socket-operation routes. Unix creation
 requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
