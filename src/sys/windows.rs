@@ -27,6 +27,7 @@ use crate::num::usize_from;
 use crate::resource::ResourceKind;
 pub(crate) mod files;
 pub(crate) mod handles;
+pub(crate) mod links;
 pub(crate) mod message;
 pub(crate) mod serial;
 pub(crate) mod spawn;
@@ -479,16 +480,35 @@ fn require_local_volume(directory: BorrowedHandle<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// How an entry is opened beside its access.
+#[derive(Debug, Clone, Copy)]
+struct Opening {
+    /// Whether reparse points are traversed (without `OBJ_DONT_REPARSE`).
+    follow_reparse: bool,
+    /// What others may do with the entry meanwhile (`FILE_SHARE_*`).
+    share: u32,
+}
+
+impl Opening {
+    const SHARED: Self = Self {
+        follow_reparse: false,
+        share: windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+    };
+    const FOLLOWING: Self = Self { follow_reparse: true, ..Self::SHARED };
+    const EXCLUSIVE: Self = Self { share: 0, ..Self::SHARED };
+}
+
 /// Opens a child on a local disk without waiting for an oplock owner to
-/// acknowledge a break. When `follow_reparse` is false, reparse points are
-/// not traversed (`OBJ_DONT_REPARSE`).
+/// acknowledge a break.
 fn open_child_mode(
     directory: BorrowedHandle<'_>,
     path: &core::ffi::CStr,
     access: u32,
     disposition: u32,
     options: u32,
-    follow_reparse: bool,
+    opening: Opening,
 ) -> Result<OwnedHandle, Error> {
     let name = child_name(path)?;
     let mut wide = [0; 255];
@@ -497,7 +517,7 @@ fn open_child_mode(
     }
     let units = name.encode_utf16().count();
     let wide = wide.get_mut(..units).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    open_relative(directory, wide, access, disposition, options, follow_reparse)
+    open_relative(directory, wide, access, disposition, options, opening)
 }
 
 /// [`open_child_mode`] for checked names joined by backslashes.
@@ -507,29 +527,40 @@ fn open_relative(
     access: u32,
     disposition: u32,
     options: u32,
-    follow_reparse: bool,
+    opening: Opening,
+) -> Result<OwnedHandle, Error> {
+    require_local_volume(directory)?;
+    open_named(Some(directory), path, access, disposition, options, opening)
+}
+
+/// Opens `path` from `directory`, or from the root of the NT namespace.
+fn open_named(
+    directory: Option<BorrowedHandle<'_>>,
+    path: &mut [u16],
+    access: u32,
+    disposition: u32,
+    options: u32,
+    opening: Opening,
 ) -> Result<OwnedHandle, Error> {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{FILE_COMPLETE_IF_OPLOCKED, NtCreateFile};
     use windows_sys::Win32::Foundation::{
         OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-    require_local_volume(directory)?;
     let len = u16::try_from(path.len())
         .ok()
         .and_then(|len| len.checked_mul(2))
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
     let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: path.as_mut_ptr() };
-    let obj_flags = OBJ_CASE_INSENSITIVE | if follow_reparse { 0 } else { OBJ_DONT_REPARSE };
+    let obj_flags =
+        OBJ_CASE_INSENSITIVE | if opening.follow_reparse { 0 } else { OBJ_DONT_REPARSE };
     let attributes = OBJECT_ATTRIBUTES {
         Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
             .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
-        RootDirectory: directory.as_raw_handle(),
+        RootDirectory: directory.map_or(ptr::null_mut(), |directory| directory.as_raw_handle()),
         ObjectName: &raw const name,
         Attributes: obj_flags,
         ..OBJECT_ATTRIBUTES::default()
@@ -547,7 +578,7 @@ fn open_relative(
             &raw mut status,
             ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            opening.share,
             disposition,
             options | FILE_COMPLETE_IF_OPLOCKED,
             ptr::null(),
@@ -571,7 +602,7 @@ fn open_child(
     disposition: u32,
     options: u32,
 ) -> Result<OwnedHandle, Error> {
-    open_child_mode(directory, path, access, disposition, options, false)
+    open_child_mode(directory, path, access, disposition, options, Opening::SHARED)
 }
 
 /// Creates a directory with inherited security. `FILE_CREATE` makes an
@@ -751,15 +782,17 @@ pub(crate) fn statx(
     if path.to_bytes().is_empty() {
         return query_win_stat(directory);
     }
-    let follow = matches!(symlinks, crate::op::Symlinks::Follow);
-    let options = if follow { 0 } else { FILE_OPEN_REPARSE_POINT };
+    let (opening, options) = match symlinks {
+        crate::op::Symlinks::Follow => (Opening::FOLLOWING, 0),
+        crate::op::Symlinks::DoNotFollow => (Opening::SHARED, FILE_OPEN_REPARSE_POINT),
+    };
     let handle = open_child_mode(
         directory,
         path,
         FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         FILE_OPEN,
         options,
-        follow,
+        opening,
     )?;
     query_win_stat(handle.as_handle())
 }
@@ -771,16 +804,11 @@ pub(crate) fn unlink_at(
     kind: crate::op::UnlinkKind,
 ) -> Result<(), Error> {
     use std::os::windows::io::AsHandle as _;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_DISPOSITION_DELETE, FILE_DISPOSITION_INFORMATION_EX, FILE_DISPOSITION_POSIX_SEMANTICS,
-        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FileDispositionInformationEx, NtSetInformationFile,
-    };
-    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         SYNCHRONIZE,
     };
-    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     let handle = open_child(
         directory,
@@ -801,6 +829,18 @@ pub(crate) fn unlink_at(
         }
         crate::op::UnlinkKind::Directory | crate::op::UnlinkKind::File => {}
     }
+    delete(handle.as_handle())
+}
+
+/// Removes the name of the entry `handle`, which has `DELETE` access.
+fn delete(handle: BorrowedHandle<'_>) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DISPOSITION_DELETE, FILE_DISPOSITION_INFORMATION_EX, FILE_DISPOSITION_POSIX_SEMANTICS,
+        FileDispositionInformationEx, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
     let info = FILE_DISPOSITION_INFORMATION_EX {
         Flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
     };
@@ -868,8 +908,8 @@ pub(crate) fn link_at(
 
     require_local_volume(new_dir)?;
     let (follow, options) = match symlinks {
-        crate::op::Symlinks::Follow => (true, 0),
-        crate::op::Symlinks::DoNotFollow => (false, FILE_OPEN_REPARSE_POINT),
+        crate::op::Symlinks::Follow => (Opening::FOLLOWING, 0),
+        crate::op::Symlinks::DoNotFollow => (Opening::SHARED, FILE_OPEN_REPARSE_POINT),
     };
     let access = FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
     let handle = open_child_mode(old_dir, old, access, FILE_OPEN, options, follow)?;

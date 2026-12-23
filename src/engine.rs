@@ -9936,11 +9936,15 @@ fn describe<'a, S: KernelSource>(
             }
             Request::Truncate { target: resolve(files, target)?, len }
         }
-        SyscallOp::SymlinkAt { ref target, dir, ref link } => Request::SymlinkAt {
-            target: RawPath::new(target),
-            dir: resolve_dir(files, dir)?,
-            link: RawPath::new(link),
-        },
+        SyscallOp::SymlinkAt { ref target, dir, ref link } => {
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(dir, link)?;
+                crate::sys::os::links::validate_target(target.as_c_str())?;
+            }
+            Request::SymlinkAt { target: RawPath::new(target), dir, link: RawPath::new(link) }
+        }
         SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
             let old_dir = resolve_dir(files, old_dir)?;
             let new_dir = resolve_dir(files, new_dir)?;

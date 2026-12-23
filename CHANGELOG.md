@@ -19,6 +19,7 @@ pushed (docs/releasing.md).
   opt-ins.
 - illumos: the pool runs `SetXattr` and `FSetXattr`, and event ports run
   `WatchVnode` behind `Quirks::WATCH_MISSES_TRUNCATION`.
+- Windows: the pool runs `SymlinkAt` for relative targets.
 - `FutexWake`, and `FutexWait` on the pool behind `Quirks::POOL_MAY_WAIT`, on
   every system.
 - Windows: `Inline` runs `LockFile` that fails at once and `SerialControl` on

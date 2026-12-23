@@ -1035,11 +1035,8 @@ pub(crate) enum Request<'a> {
         len: u64,
     },
     SymlinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         target: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         link: RawPath,
     },
     LinkAt {

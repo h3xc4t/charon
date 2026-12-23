@@ -2152,6 +2152,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         len: u64,
     },
     /// Create a symbolic link at `link` pointing to `target` (`symlinkat(2)`).
+    /// On Windows `target` is relative, else
+    /// [`Unsupported`](ErrorKind::Unsupported), `dir` is required, and the
+    /// link leads to a directory only if `target` is one by then. It takes a
+    /// privilege that administrators hold, else
+    /// [`PermissionDenied`](ErrorKind::PermissionDenied).
     SymlinkAt {
         /// Link target text stored in the symlink.
         target: KernelPath,

@@ -1061,6 +1061,28 @@ io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
 
+### Symbolic links on Windows
+
+`SymlinkAt` makes a new entry and turns it into a link with
+`FSCTL_SET_REPARSE_POINT`. Nobody else can open the entry before it is a link:
+an open in between fails with a sharing violation. If the second step fails the
+entry is removed, and the failure reports uncertain effects only if the removal
+fails too.
+
+- A link is made for a file or for a directory, and does not work for the other.
+  The pool looks at the target first: a directory, or a link to one, gives a
+  directory link. Anything else, and a target that does not exist yet, gives a
+  file link. The look follows no link on the way to the target and fails the
+  operation if it meets one.
+- The target is relative and made of plain names, `.` and `..`, with `/` stored
+  as `\`. A target from a root or a drive is `Unsupported` at submit.
+- Windows asks for `SeCreateSymbolicLinkPrivilege`, which administrators hold
+  disabled. The worker enables it for its own thread while it makes the entry
+  and the link: enabling it only for the control call is refused. Without it the
+  operation fails with `PermissionDenied`.
+
+Pinned by `symbolic_links_are_created_relative_to_directory_handles`.
+
 ### File data hints and extended attributes on Windows
 
 Windows has no call with the shape of these Unix ones. The pool takes the

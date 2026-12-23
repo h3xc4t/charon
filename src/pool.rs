@@ -565,6 +565,12 @@ enum Work {
         dir: Option<HeldDescriptor>,
         link: RawPath,
     },
+    #[cfg(windows)]
+    SymlinkAt {
+        target: RawPath,
+        dir: HeldDescriptor,
+        link: RawPath,
+    },
     #[cfg(unix)]
     LinkAt {
         old_dir: Option<HeldDescriptor>,
@@ -642,6 +648,10 @@ impl Work {
         #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
+        }
+        #[cfg(windows)]
+        if let Self::SymlinkAt { target, ref dir, link } = *self {
+            return symlink(target, dir, link);
         }
         let result = self.run(local);
         #[cfg(target_os = "freebsd")]
@@ -852,6 +862,8 @@ impl Work {
                 let link = unsafe { link.as_c_str() };
                 sys::os::symlink_at(target, borrow(dir.as_ref()), link).map(|()| 0)
             }
+            #[cfg(windows)]
+            Self::SymlinkAt { target, ref dir, link } => symlink(target, dir, link).0,
             #[cfg(unix)]
             Self::LinkAt { ref old_dir, old_path, ref new_dir, new_path, symlinks } => {
                 // SAFETY: the engine holds both paths until this job reports its result.
@@ -1072,7 +1084,7 @@ impl Work {
             Self::Socket { .. } => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::LinkAt { .. } => return Err(invalid()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::SymlinkAt { .. } => return Err(invalid()),
             #[cfg(xattr)]
             Self::GetXattr { .. } => return Err(invalid()),
@@ -1157,6 +1169,17 @@ fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
 #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
 const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
     None
+}
+
+/// Creates a symbolic link and tells whether a failure left an empty entry.
+#[cfg(windows)]
+fn symlink(target: RawPath, dir: &HeldDescriptor, link: RawPath) -> (Result<u32, Error>, Moved) {
+    // SAFETY: the engine holds both paths until this job reports its result.
+    let target = unsafe { target.as_c_str() };
+    // SAFETY: the engine holds both paths until this job reports its result.
+    let link = unsafe { link.as_c_str() };
+    let (result, left) = sys::os::links::symlink_at(target, dir.borrow(), link);
+    (result.map(|()| 0), left)
 }
 
 /// Maps the file a [`Work::MemMap`] holds: a failure that left the
@@ -1461,6 +1484,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Some(from_dir.persist().and_then(|from_dir| {
             to_dir.persist().map(|to_dir| Work::RenameAt { from_dir, from, to_dir, to })
         }))
+    } else if let Request::SymlinkAt { target, dir: Some(dir), link } = *request {
+        Some(dir.persist().map(|dir| Work::SymlinkAt { target, dir, link }))
     } else if let Request::LinkAt {
         old_dir: Some(old_dir),
         old_path,

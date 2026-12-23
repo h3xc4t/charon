@@ -168,7 +168,7 @@ operation's admission and routing as shown in the matrix.
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
+| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | – | – | – | – | – | N |
 | `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | – | – | – | – | – | N |

@@ -475,6 +475,7 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::LinkAt,
             K::MkdirAt,
             K::OpenAt,
+            K::SymlinkAt,
             K::Readv,
             K::RenameAt,
             K::SetXattr,
