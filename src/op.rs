@@ -1175,6 +1175,8 @@ bitflags::bitflags! {
 }
 
 /// Creation policy for [`SyscallOp::SetXattr`] and [`SyscallOp::FSetXattr`].
+/// FreeBSD takes only [`ReplaceOrCreate`](Self::ReplaceOrCreate); the others
+/// are rejected there with [`ErrorKind::Unsupported`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum XattrFlags {
     /// Create the attribute if absent, or replace it if present.
@@ -2004,10 +2006,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         dst: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. On Windows the completion port runs it at once on a
-    /// registered IPv4 or IPv6 stream socket; any other target is
-    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
-    /// intact.
+    /// connection. On Windows the completion port runs it at once, or the
+    /// pool, on a registered stream socket (IPv4, IPv6, Unix-domain, RFCOMM
+    /// or Hyper-V); any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -2091,8 +2093,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
-    /// (where `dir` is required and `permissions` is `None`).
+    /// [`Done::Statx`]. Available on Linux, kqueue targets, illumos, Redox and
+    /// Windows (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2158,6 +2160,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         link: KernelPath,
     },
     /// Create a hard link at `new_path` referring to `old_path` (`linkat(2)`).
+    /// An existing `new_path` fails with
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists). On Windows both need a
+    /// directory on a local disk and a single child name.
     LinkAt {
         /// Directory for resolving a relative `old_path`, or `None` for cwd.
         old_dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2172,6 +2177,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Advise the kernel about expected access to `[offset, offset + len)`
     /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    /// Available on Linux, FreeBSD, Apple systems and Windows. The last two
+    /// take only [`FileAdvice::WillNeed`]; other advice is
+    /// [`Unsupported`](ErrorKind::Unsupported), intact. Windows needs an
+    /// overlapped, buffered handle and reads up to the first 64 MiB of the
+    /// range into the cache.
     FileAdvise {
         /// The file to advise on.
         target: TargetDescriptor<'e, 'fd>,
@@ -2185,7 +2195,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
     /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
     /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
-    /// or metadata barriers. Linux only.
+    /// or metadata barriers. Linux, NetBSD and Windows only. On NetBSD
+    /// (`fsync_range(2)`) `flags` must hold [`SyncRangeFlags::WRITE`] and
+    /// [`SyncRangeFlags::WAIT_AFTER`]; other flags are rejected with
+    /// [`ErrorKind::Unsupported`]. Windows has no range: any step writes the
+    /// whole file's dirty data back and waits, on a handle open for writing.
     SyncFileRange {
         /// The file whose dirty pages to write back.
         target: TargetDescriptor<'e, 'fd>,
@@ -2196,7 +2210,16 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Writeback control flags.
         flags: SyncRangeFlags,
     },
-    /// Read extended attribute `name` on `path` into `buf`.
+    /// Read extended attribute `name` on `path` into `buf`. An empty `buf`
+    /// asks for the value's length alone; a value longer than any other
+    /// buffer fails. The four attribute operations are available on Linux,
+    /// Apple systems, NetBSD, FreeBSD, whose names start with `user.` or
+    /// `system.`, and Windows; the two reads also on illumos. On FreeBSD,
+    /// NetBSD and Windows the CPU must be able to store to `buf`.
+    ///
+    /// On Windows `path` starts with a drive letter and a separator and
+    /// passes no reparse point on a local disk, and names are ASCII in any
+    /// case.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2206,6 +2229,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
     },
     /// Set extended attribute `name` on `path` to `value`.
+    ///
+    /// On Windows `path` and `name` are as for
+    /// [`GetXattr`](Self::GetXattr), and only a value of 1 to 65,535 bytes
+    /// the CPU can load is taken, with [`XattrFlags::ReplaceOrCreate`].
     SetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2216,7 +2243,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Create/replace policy.
         flags: XattrFlags,
     },
-    /// Read extended attribute `name` on open descriptor `target` into `buf`.
+    /// Read extended attribute `name` on open descriptor `target` into
+    /// `buf`, otherwise as [`GetXattr`](Self::GetXattr).
     FGetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2225,7 +2253,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Buffer receiving the attribute value.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Set extended attribute `name` on open descriptor `target` to `value`.
+    /// Set extended attribute `name` on open descriptor `target` to
+    /// `value`, otherwise as [`SetXattr`](Self::SetXattr).
     FSetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2264,12 +2293,19 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         range: LockRange,
     },
     /// Configure a terminal device, discard its queues, or set its
-    /// exclusive access. Runs at once on Unix (`Inline`); none of the
-    /// controls waits for the line. Windows communication ports are not
-    /// routed yet. Transfers use [`Read`](Self::Read) and
+    /// exclusive access. Runs at once (`Inline`); none of the controls
+    /// waits for the line. Transfers use [`Read`](Self::Read) and
     /// [`Write`](Self::Write) on a readiness or completion primary; the pool
     /// refuses them. A descriptor that is not a terminal fails (`ENOTTY`)
     /// with no effect.
+    ///
+    /// Windows takes a registered overlapped handle to a communication
+    /// port. A port opens for one handle at a time, so
+    /// [`SerialAccess::Exclusive`] always holds and
+    /// [`SerialAccess::Shared`] is [`Unsupported`](ErrorKind::Unsupported),
+    /// intact.
+    /// [`SerialControl::Configure`] also sets the port's timeouts: a read ends
+    /// with the first bytes to arrive, and with none after 49 days.
     SerialControl {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,
@@ -2533,8 +2569,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
-    /// io_uring or the blocking pool. On kqueue systems the pool supports
-    /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// io_uring or the blocking pool. On kqueue systems and illumos the pool
+    /// supports [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
     /// The Windows pool accepts `WillNeed`, and with
     /// [`Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`](crate::quirks::Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES)
     /// `DontNeed`, and with
@@ -2603,7 +2639,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the commit charge until the reservation is dropped, though the
     /// pages are freed (Q6).
     ///
-    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// Linux and Windows use the blocking pool. On kqueue systems, illumos and Redox,
     /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
     /// allows fixed anonymous replacement (Q15). A failed replacement
     /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
@@ -2859,9 +2895,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion. Linux only: io_uring, or the pool behind
-    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT), where
-    /// a wait nobody wakes holds the engine's teardown for ever.
+    /// loads after completion. Linux, NetBSD, OpenBSD and Redox
+    /// only: io_uring, or the pool
+    /// behind [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
+    /// where a wait nobody wakes holds the engine's teardown for ever. A
+    /// signal can end a wait on Redox.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,
@@ -2871,6 +2909,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     ///
     /// Completes with the number of waiters woken in the outcome count.
+    /// Available on Linux, NetBSD and OpenBSD, whose calls count them.
     FutexWake {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

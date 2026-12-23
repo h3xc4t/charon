@@ -5,10 +5,26 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+#[cfg(event_ports)]
+mod attributes;
+#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+mod bsd;
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
+#[cfg(event_ports)]
+use attributes::fgetxattr;
+#[cfg(event_ports)]
+pub(crate) use attributes::getxattr;
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+use bsd::{fgetxattr, fsetxattr};
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+pub(crate) use bsd::{futex_wait, futex_wake};
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+pub(crate) use bsd::{getxattr, setxattr, validate_get};
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
+#[cfg(target_os = "redox")]
+pub(crate) use redox::{futex_wait, futex_wake};
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) mod spawn;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -29,7 +45,7 @@ use crate::error::{Error, ErrorKind};
 use crate::op::Allocation;
 use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
 use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
@@ -490,7 +506,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 ///
 /// The caller owns the entire range, and its granules are marked
 /// changing. No references into the old mapping exist.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     // SAFETY: the caller owns the changing range exclusively.
     unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
@@ -499,7 +515,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 /// As for `decommit`, for a range mapped from a file. A view wired by
 /// [`map_file`] is unwired first; one never wired makes `munlock` fail,
 /// which changes nothing.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     // SAFETY: the range is the reservation's own; unwiring keeps the
     // mapping.
@@ -508,7 +524,7 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     unsafe { replace_with_reservation(range) }
 }
 
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
     use rustix::mm::MapFlags;
 
@@ -527,7 +543,7 @@ unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
 
 /// What a failed [`map_file`] or [`unmap_file`] left where the granules
 /// are.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Left {
     /// Reserved again, as [`reserve`] left it: no access, nothing else
@@ -626,7 +642,7 @@ pub(crate) unsafe fn map_file(
 }
 
 /// Checks the predictable refusals for a fixed shared file mapping.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     use rustix::fs::OFlags;
     if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
@@ -658,7 +674,7 @@ pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 /// The caller owns the aligned reservation span while it changes. No
 /// references into the range exist. The checked offset and held
 /// descriptor remain valid throughout the call.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) unsafe fn map_file(
     range: RawRange,
     fd: BorrowedFd<'_>,
@@ -835,7 +851,7 @@ pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Err
 ///
 /// [`ErrorKind::InvalidInput`] if it is not, or the system's error from
 /// `fstat`.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
     let stat = rustix::fs::fstat(fd)?;
     let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
@@ -847,7 +863,7 @@ pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
 }
 
 /// See the Linux version: nothing is mapped here.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
 pub(crate) const fn reaches(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -1228,30 +1244,35 @@ pub(crate) fn perform_blocking(
             rustix::fs::ftruncate(fd, len)?;
             0
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
         Request::FileAdvise { offset, len, advice, .. } => {
             fadvise(fd, offset, len, advice)?;
             0
         }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
         Request::FileAdvise { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(target_os = "linux")]
         Request::SyncFileRange { offset, len, flags, .. } => {
             sync_file_range(fd, offset, len, flags)?;
             0
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "netbsd")]
+        Request::SyncFileRange { offset, len, .. } => {
+            bsd::sync_file_range(fd, offset, len)?;
+            0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
         Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr_read)]
         Request::FGetXattr { name, buf, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
             // SAFETY: the engine holds `buf` exclusively until terminal completion.
             unsafe { fgetxattr(fd, name, buf)? }
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(xattr_read))]
         Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr)]
         Request::FSetXattr { name, value, flags, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
@@ -1259,7 +1280,7 @@ pub(crate) fn perform_blocking(
             unsafe { fsetxattr(fd, name, value, flags)? };
             0
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(xattr))]
         Request::FSetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         // Two descriptors: the pool runs each through its own call.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
@@ -1573,7 +1594,7 @@ pub(crate) const fn advice(advice: crate::op::Advice) -> rustix::mm::Advice {
 /// beside the buffer must be the caller's to advise:
 /// [`Advice::DontNeed`](crate::op::Advice) empties it, which needs
 /// [`AdviseVouch`](crate::op::AdviseVouch).
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<u32, Error> {
     // SAFETY: the caller's contract; the range is the one the engine
     // admitted for the buffer.
@@ -1914,7 +1935,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
 const fn file_kind(ty: FileType) -> FileKind {
     match ty {
         FileType::RegularFile => FileKind::File,
@@ -1928,8 +1949,8 @@ const fn file_kind(ty: FileType) -> FileKind {
     }
 }
 
-/// Reports the same basic metadata through the BSD stat family.
-#[cfg(kqueue)]
+/// Reports the same basic metadata through `fstatat(2)`.
+#[cfg(any(kqueue, event_ports))]
 pub(crate) fn statx_at(
     dir: Option<BorrowedFd<'_>>,
     path: &CStr,
@@ -1949,10 +1970,33 @@ pub(crate) fn statx_at(
     Ok(statat(base(dir), path, flags)?)
 }
 
+/// Reports the same basic metadata through a path descriptor, as relibc's
+/// `fstatat` does; the `libc` crate binds no `fstatat` on Redox.
+#[cfg(target_os = "redox")]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Stat, Error> {
+    use rustix::fs::{Mode, OFlags, fstat};
+    let path = match (path.is_empty(), dir) {
+        (true, Some(fd)) => return Ok(fstat(fd)?),
+        (true, None) => c".",
+        (false, _) => path,
+    };
+    let link = match symlinks {
+        Symlinks::Follow => 0,
+        Symlinks::DoNotFollow => libc::O_NOFOLLOW,
+    };
+    let flags = libc::O_PATH | libc::O_CLOEXEC | link;
+    let flags = OFlags::from_bits_retain(flags.cast_unsigned());
+    Ok(fstat(redox::open_at(base(dir), path, flags, Mode::empty())?)?)
+}
+
 /// # Safety
 ///
 /// As for [`MetadataBuf::read`].
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox", event_ports))]
 #[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
 pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     // SAFETY: the worker wrote a complete stat before reporting success.
@@ -1960,13 +2004,15 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     Some(Metadata {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
         permissions: core::cfg_select! {
-            // `mode_t` is 32 bits on NetBSD and OpenBSD.
-            any(target_os = "netbsd", target_os = "openbsd") => u16::try_from(stat.st_mode & 0o7777).ok(),
+            // `mode_t` is 32 bits here.
+            any(target_os = "netbsd", target_os = "openbsd", target_os = "redox", event_ports) => {
+                u16::try_from(stat.st_mode & 0o7777).ok()
+            }
             _ => Some(stat.st_mode & 0o7777),
         },
         size: u64::try_from(stat.st_size).ok(),
         links: core::cfg_select! {
-            target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
+            any(target_os = "freebsd", target_os = "redox") => u32::try_from(stat.st_nlink).ok(),
             target_vendor = "apple" => Some(u32::from(stat.st_nlink)),
             _ => Some(stat.st_nlink),
         },
@@ -1983,7 +2029,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, target_os = "redox", event_ports)))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }
@@ -2085,6 +2131,45 @@ fn fadvise(
     let rc = unsafe { libc::posix_fadvise(fd.as_raw_fd(), off, length, fadvise_code(advice)) };
     if rc != 0 {
         return Err(Errno::from_raw_os_error(rc).into());
+    }
+    Ok(())
+}
+
+/// Reads ahead (`F_RDADVISE`), in the steps its `int` count allows. The
+/// system refuses an offset past the end; there is nothing to read there.
+#[cfg(target_vendor = "apple")]
+fn fadvise(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+    advice: crate::op::FileAdvice,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    if advice != crate::op::FileAdvice::WillNeed {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let size = u64::try_from(rustix::fs::fstat(fd)?.st_size).map_err(|_| Errno::IO)?;
+    let end = if len == 0 { size } else { size.min(offset.saturating_add(len)) };
+    let mut at = offset;
+    while at < end {
+        let count = i32::try_from(end.saturating_sub(at)).unwrap_or(i32::MAX);
+        let range = libc::radvisory {
+            ra_offset: libc::off_t::try_from(at).map_err(|_| Errno::INVAL)?,
+            ra_count: count,
+        };
+        // SAFETY: `fd` is borrowed for the call, and `F_RDADVISE` reads a
+        // live `radvisory`.
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_RDADVISE, &raw const range) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            // The file shrank since `fstat`.
+            return if error.raw_os_error() == Some(libc::EFBIG) {
+                Ok(())
+            } else {
+                Err(error.into())
+            };
+        }
+        at = at.saturating_add(u64::from(count.unsigned_abs()));
     }
     Ok(())
 }
@@ -2576,12 +2661,12 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(ref msg) => {
             message::check(fd, msg)?;
             Ok(Readiness::Ready(None))
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(_) => {
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
@@ -3171,9 +3256,9 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
-        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
         #[cfg(any(
             target_os = "linux",
@@ -3339,17 +3424,34 @@ fn vectored_transfer_once(
     counted(result)
 }
 
-// relibc gathers the destination iovecs before reading and scatters them
-// afterwards. Kernel-only or uninitialized destinations cannot be read.
+/// One transfer per segment: relibc's vectored calls read the destinations,
+/// which kernel-only or uninitialized memory forbids. Ends at the first short
+/// segment; an error after some bytes moved reports those bytes.
 #[cfg(target_os = "redox")]
-const fn vectored_transfer_once(
-    _fd: BorrowedFd<'_>,
-    _bufs: &RawBufs,
-    _offset: Option<u64>,
-    _direction: Direction,
-    _limit: Option<usize>,
+fn vectored_transfer_once(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    limit: Option<usize>,
 ) -> Result<usize, Errno> {
-    Err(Errno::OPNOTSUPP)
+    let mut total = 0_usize;
+    for &buf in bufs.iter() {
+        let buf = buf.prefix(limit.map(|limit| limit.saturating_sub(total)));
+        let moved = crate::num::u64_from_usize(total);
+        let offset = offset.map(|base| base.checked_add(moved).ok_or(Errno::INVAL)).transpose()?;
+        match redox::transfer(fd, buf, offset, direction) {
+            Ok(count) => {
+                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
+                if count < crate::num::usize_from(buf.len) {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 /// Repeats `call` while a signal interrupts it.

@@ -46,7 +46,7 @@ pub(crate) use crate::path::{RawMetadata, RawPath};
 
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
-#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports))]
 mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -304,7 +304,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr)),
+    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports)),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -316,10 +316,10 @@ pub(crate) enum Attempt {
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Send a UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
     SendMsg(SendMsg),
     /// Receive one UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
     RecvMsg(RecvMsg),
     /// Send owned descriptors over a Unix socket.
     #[cfg(any(
@@ -376,9 +376,9 @@ impl Attempt {
             Self::TlsRecv { .. } => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
             Self::SendMsg(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
             Self::RecvMsg(_) => Direction::Read,
         }
     }
@@ -387,7 +387,7 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, windows)),
+    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports, windows)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
@@ -403,7 +403,7 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, windows)),
+        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports, windows)),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
@@ -418,6 +418,12 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// Whether `Inline` may try a lock on it or control it: an overlapped
+    /// handle to a file on a local disk or to a character device. Found at
+    /// registration, before any transfer through a synchronous handle could
+    /// hold up the probe.
+    #[cfg(windows)]
+    pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -955,10 +961,6 @@ pub(crate) enum Request<'a> {
     },
     SerialControl {
         target: Target<'a>,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "Windows communication ports are not routed yet")
-        )]
         control: crate::op::SerialControl,
     },
     I2cControl {
@@ -987,22 +989,22 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,
@@ -1035,112 +1037,95 @@ pub(crate) enum Request<'a> {
         link: RawPath,
     },
     LinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         symlinks: Symlinks,
     },
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         advice: crate::op::FileAdvice,
     },
     SyncFileRange {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         len: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FsSync {
@@ -1257,12 +1242,12 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,
@@ -1282,22 +1267,22 @@ pub(crate) enum Request<'a> {
     /// long enough on the caller's word; populated for user code).
     MemMap {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         range: RawRange,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         view: crate::vm::View,
@@ -1369,28 +1354,16 @@ pub(crate) enum Request<'a> {
     },
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWait")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWait")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here waits on a futex"))]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
-        )]
+        #[cfg_attr(not(futex), expect(dead_code, reason = "no driver here wakes a futex"))]
         max_waiters: u32,
     },
 }
@@ -1422,13 +1395,13 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
-            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
-            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal)))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports)))]
             Self::SendMsg { .. } => return None,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
-            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports)))]
             Self::RecvMsg { .. } => return None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::TlsSend { target, buf, content_type } => {

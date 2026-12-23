@@ -256,9 +256,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
         K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
         // An IoRing flush finishes inside `SubmitIoRing`, blocking the
-        // submitting thread, so IoRing has no usable route.
+        // submitting thread, and `NtFlushBuffersFileEx` takes no event or
+        // completion context, so neither IoRing nor the port has a route.
         K::FsSync => B::LINUX_IO_URING
-            .union(B::WIN_IOCP)
             .union(B::DARWIN_POSIX_AIO)
             .union(B::BSD_KERNEL_AIO)
             .union(B::POSIX_AIO)

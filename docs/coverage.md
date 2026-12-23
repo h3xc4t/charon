@@ -44,7 +44,12 @@ before sending, FreeBSD and macOS refuse it
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
-macOS and FreeBSD.
+macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
+FreeBSD, extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD,
+and `FutexWait` and `FutexWake` on NetBSD and OpenBSD; the other BSDs return
+`Unsupported`. The illumos/Solaris column is verified on illumos only. There
+`Fallocate`, `SetXattr` and `FSetXattr` stay planned for the reasons in the
+[quirks catalogue](quirks.md).
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
 platform allocation, ownership and registration support independently of
@@ -150,77 +155,77 @@ operation's admission and routing as shown in the matrix.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
 | `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | N | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | N | – | N T1 |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | – | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | – | – | – | – | – | N |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | – | – | – | – | – | N |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | – | – | N |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | – | – | N |
+| `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
 | `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
 | `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
+| `PipeDisconnect` | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `Splice` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `Tee` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – | – | – | – | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | P | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | P T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | – | P T2? | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T1 | – | – | – | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | R T2 | – | – | P T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | P | – | N |
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | R T1 | – | – | P | P | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
+| `FutexWait` | – | – | N | – | – | R T1 | – | – | P | R T1 | – | – | – | – | R T1 | – | P |
+| `FutexWake` | N | P | N | – | – | N | – | – | P | N | – | – | N | – | N | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | P | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -529,12 +534,12 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
 | `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx` | `LockFile` (waiting or failing at once; a cancelled wait takes no lock) |
+| `LockFileEx` | `LockFile` (waiting on the completion port, failing at once on `Inline`; a cancelled wait takes no lock) |
 | `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
-| `SetCommState`, `PurgeComm` | Planned `SerialControl` on Windows ([serial devices](quirks.md#serial-devices)) |
+| `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
 | `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
 | `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
@@ -617,8 +622,10 @@ macOS kernel support for the filter in addition to the ABI constant.
 illumos and Solaris use event ports as the primary (`SolarisEventPorts`,
 `src/sys/event_ports.rs`). The driver takes `Read`, `Write`, `Readv` and
 `Writev` on descriptors already non-blocking, `Recv` and `Send` on sockets
-(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `Accept` and `Connect` on non-blocking
-sockets, and `Timeout`. It declines storage, and blocking pipes and
+(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `SendMsg` and `RecvMsg` on datagram
+sockets (`MSG_DONTWAIT`), `Accept` and `Connect` on non-blocking
+sockets, and `Timeout`. Accept, receive and read streams run on the engine's
+loop over `Accept`, `Recv` and `Read`. It declines storage, and blocking pipes and
 terminals, which the pool takes only behind `POOL_MAY_WAIT`. Native runs
 cover OmniOS r151060 amd64 under QEMU emulation
 ([native runs](native-runs.md#recorded-runs)). Oracle Solaris is
@@ -626,15 +633,14 @@ cross-checked with Clippy only.
 
 | Source or mechanism | Use |
 |---|---|
-| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
+| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
 | `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
-| `PORT_SOURCE_FILE` | Planned `WatchVnode` route |
+| `PORT_SOURCE_FILE` | Planned `WatchVnode` route; its events are coarser than kqueue's ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | Evaluated, no driver (below) |
 
-`SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, the multishot kinds and
-`WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
+`SendHandles`, `RecvHandles` and `WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
 event-port route.
 
 `/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot
@@ -652,16 +658,23 @@ measurement on hardware or KVM (deferred to #42) shows a benefit.
 
 Redox uses `/scheme/event` (`RedoxEvent`) for sequential `Read`/`Write`
 on nonblocking pipes and connected stream sockets, `Send`/`Recv` on those
-sockets, and `Timeout`. It routes regular files and namespace work through
+sockets, and `Timeout`. The engine builds `RecvMultishot` and
+`ReadMultishot` streams from single shots. It routes regular files and namespace work through
 the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
 for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
 changing the descriptor's mode. Task adapters monitor the event queue fd.
-Direct I/O has no mechanism. Vectored transfers await a kernel-safe route:
-relibc gathers and scatters buffers through userspace, including read
-destinations. File locks are unavailable because relibc's `flock` reports
+Direct I/O and several other calls [have no working
+mechanism](quirks.md#calls-redox-does-not-carry-out). `VmCommit` needs
+`Quirks::LAZY_COMMIT` and `VmDecommit` needs
+`Quirks::DECOMMIT_MAY_LOSE_GRANULES`. The pool runs vectored transfers on
+regular files with one system call per segment, because relibc gathers and
+scatters buffers through userspace, including read destinations; the event
+primary does not take them yet. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect
 routes remain planned, subject to scheme-specific nonblocking and descriptor
-ownership checks. The pool-only mode remains selectable.
+ownership checks. `FutexWake` runs inline or on the pool, and `FutexWait` on
+an engine-local worker behind `Quirks::POOL_MAY_WAIT`. `Statx` opens the
+path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
 

@@ -206,7 +206,9 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        coverage::native(Backend::RedoxEvent, Os::Redox).contains(kind)
+        // The engine re-arms single shots for the streams.
+        !matches!(kind, SyscallOpKind::RecvMultishot | SyscallOpKind::ReadMultishot)
+            && coverage::native(Backend::RedoxEvent, Os::Redox).contains(kind)
     }
 
     #[expect(clippy::too_many_lines, reason = "exhaustive request admission")]

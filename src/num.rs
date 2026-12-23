@@ -344,7 +344,7 @@ pub(crate) fn element_index(base: usize, entry: usize, size: usize, len: usize) 
 /// buffer that is not whole pages without `round_out`, or a range past
 /// the address space or `u32::MAX` bytes.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows, test, kani)),
+    not(any(target_os = "linux", kqueue, event_ports, windows, test, kani)),
     expect(dead_code, reason = "no backend advises memory on this target")
 )]
 pub(crate) fn page_span(

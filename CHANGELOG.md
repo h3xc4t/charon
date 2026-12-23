@@ -13,6 +13,13 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Redox: event queues run `RecvMultishot` and `ReadMultishot`; the pool runs
+  `Statx`, `Readv`, `Writev` and `FutexWake`, `FutexWait` behind
+  `Quirks::POOL_MAY_WAIT`, and `VmCommit` and `VmDecommit` behind their
+  opt-ins.
+- Windows: `Inline` runs `LockFile` that fails at once and `SerialControl` on
+  communication ports; the pool runs `LinkAt`, `Socket`, `Shutdown`,
+  `FileAdvise` (`WillNeed`), `SyncFileRange` and extended attributes.
 - Linux: epoll runs `Splice` and `Tee` between pipes and non-blocking sockets;
   the pool runs `FutexWake`, and `Splice`, `Tee` and `FutexWait` behind
   `Quirks::POOL_MAY_WAIT`.
@@ -166,6 +173,16 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
+- `SendMsg` and `RecvMsg` on illumos event ports, and accept, receive and
+  read streams over the one-shot kinds.
+- On illumos, `Statx`, `MemAdvise(WillNeed)`, `GetXattr` and `FGetXattr`, and
+  behind their opt-ins `VmDecommit`, `MemMap` and `MemUnmap`, all on the
+  blocking pool.
+- Extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD, and
+  `FutexWake` and (behind `Quirks::POOL_MAY_WAIT`) `FutexWait` on NetBSD and
+  OpenBSD, all on the blocking pool.
+- `FileAdvise(WillNeed)` on the blocking pool of Apple systems, through
+  `F_RDADVISE`.
 - Kani proofs of the bookkeeping (99 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)

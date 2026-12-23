@@ -336,10 +336,7 @@ impl FutexWord {
     }
 
     /// Stable address of the underlying 32-bit word.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only Linux futex drivers read the word pointer")
-    )]
+    #[cfg_attr(not(futex), expect(dead_code, reason = "only futex drivers read the word pointer"))]
     #[must_use]
     pub(crate) fn as_ptr(&self) -> *const u32 {
         self.inner.as_ptr().cast_const()

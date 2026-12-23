@@ -471,7 +471,8 @@ when it delivers the event, and a transfer that would still block associates
 again. The port reports no byte count, and `read(2)` and `write(2)` take no
 per-call non-blocking flag, so the driver takes only transfers that cannot
 block: reads and writes on descriptors already non-blocking, socket `Recv` and
-`Send` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), and `Accept` and `Connect` on sockets
+`Send` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), datagram `SendMsg` and `RecvMsg`
+(`MSG_DONTWAIT`), and `Accept` and `Connect` on sockets
 that registration made non-blocking (Q8). A blocking pipe or terminal goes to
 the pool. Each association carries the whole completion cookie, so an event for
 an ended operation finds no slot with its generation; cancellation dissociates,
@@ -488,7 +489,8 @@ and pool wakeups, and the event queue's relative millisecond timeout bounds
 the wait to the next timer. The queue fd also drives task readiness.
 Scalar reads and writes pass raw addresses directly to the kernel and the
 readiness path forces per-call nonblocking mode. Relibc supplies directory-relative
-namespace operations. Direct I/O, vectored transfers and locks are unavailable.
+namespace operations. Direct I/O and locks are unavailable, and vectored
+transfers run on the pool only.
 
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace
@@ -497,7 +499,8 @@ route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
 flush has uncertain effect. Windows runs `FlushFileBuffers` on a pool worker
-for both sync modes. Windows also closes owned disk handles on that pool.
+for both sync modes: the flush is synchronous and takes no completion
+context, so the completion port has no route for it. Windows also closes owned disk handles on that pool.
 A refused close keeps the input intact, and a failed native close returns
 the open handle in `Done::Close`. Kqueue targets obtain basic metadata through
 `fstatat`, or `fstat` for an empty path naming the descriptor. Linux `Statx`
@@ -570,7 +573,9 @@ step of the exit on the engine thread. `FutexWait` and `FutexWake` act on a
 heap-pinned `FutexWord` (a wait runs on io_uring, or on the Linux pool behind
 `Quirks::POOL_MAY_WAIT`); the engine keeps a clone until terminal
 completion, so the address outlives a cancelled wait. Wakers store with
-`Release` and waiters load with `Acquire` after completion.
+`Release` and waiters load with `Acquire` after completion. Linux waits on
+io_uring; Redox waits on an engine-local pool worker behind
+`Quirks::POOL_MAY_WAIT`, where cancellation reaches only a queued wait.
 
 `Spawn` starts the program of a `ChildCommand` on the blocking pool; no
 system starts one asynchronously. The engine owns the command (program
@@ -647,9 +652,9 @@ on a mismatch it restores the saved settings and fails with
 `Unsupported`, or with an uncertain effect if the restore fails. Terminal
 bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
 pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
-engine-local workers (P8). Windows communication ports, output drain
-(`tcdrain`) and line
-events are planned; see [serial devices](quirks.md#serial-devices).
+engine-local workers (P8). Windows communication ports take the same
+controls through `SetCommState` and move bytes on the completion port.
+Output drain (`tcdrain`) and line events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`
 (`I2C_FUNCS`) and `Select` (`I2C_SLAVE`) never touch the bus and run on

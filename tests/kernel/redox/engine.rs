@@ -2,10 +2,14 @@
 
 use super::*;
 use crate::buf::Heap;
-use crate::op::{Disposition, FileAccess, Symlinks, UnlinkKind};
+use crate::op::{Disposition, FileAccess, FileKind, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
+use crate::process::FutexWord;
+use portable_atomic::Ordering;
 use std::io::{Seek as _, SeekFrom};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -114,7 +118,7 @@ fn event_scheme_reports_pipe_and_socket_readiness() {
     .expect("open event scheme");
     let mut queue = std::fs::File::from(queue);
     let (mut reader, mut writer) = std::io::pipe().expect("pipe");
-    let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let (mut socket, mut peer) = UnixStream::pair().expect("socket pair");
     let read = syscall::EventFlags::EVENT_READ.bits();
     let pipe = usize::try_from(reader.as_raw_fd()).expect("pipe fd");
     let stream = usize::try_from(socket.as_raw_fd()).expect("socket fd");
@@ -229,7 +233,6 @@ fn readiness_pipe_write_and_access_error() {
 
 #[test]
 fn readiness_unix_stream_send_receive_and_peer_close() {
-    use std::os::unix::net::UnixStream;
     let (socket, peer) = UnixStream::pair().expect("socket pair");
     socket.set_nonblocking(true).expect("nonblocking");
     exercise_stream(socket, peer, drop);
@@ -352,4 +355,348 @@ fn pool_symlink_failure_preserves_uncertain_effect() {
     .expect("engine");
     drop(dir);
     std::fs::remove_dir(path).expect("cleanup");
+}
+
+/// Wakes one waiter, giving it time to sleep first.
+fn wake_one(word: &FutexWord) {
+    while !matches!(crate::sys::unix::futex_wake(word, 1), Ok(1)) {
+        thread::yield_now();
+    }
+}
+
+/// Sleeps on `word` again after every wake until its value changes.
+fn sleep_while_one(word: &FutexWord) {
+    while word.load(Ordering::Acquire) == 1 {
+        crate::sys::unix::futex_wait(word, 1).ok();
+    }
+}
+
+#[expect(clippy::expect_used, clippy::panic, reason = "test helper")]
+fn completed<'env>(engine: &mut Engine<'env, Heap>, op: SyscallOp<'env, '_, Heap>) -> u32 {
+    let ticket = engine.submit(op).expect("submit");
+    let done = engine.wait().expect("wait").expect("completion");
+    assert_eq!(done.cookie, ticket.cookie());
+    match done.outcome {
+        TerminalOutcome::Completed(count) => count,
+        other @ (TerminalOutcome::Canceled(_) | TerminalOutcome::Failed { .. }) => {
+            panic!("unexpected outcome {other:?}")
+        }
+    }
+}
+
+fn futex_wake_op<'e, 'fd>(word: &FutexWord, max_waiters: u32) -> SyscallOp<'e, 'fd, Heap> {
+    SyscallOp::FutexWake { word: word.clone(), max_waiters }
+}
+
+#[expect(clippy::expect_used, clippy::arithmetic_side_effects, reason = "test helper")]
+fn check_futex_wake(backend: BackendMask) {
+    let config = Config::default().with_capacity(1).with_backends(backend);
+    let word = FutexWord::new(1);
+    thread::scope(|scope| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            assert_eq!(completed(engine, futex_wake_op(&word, u32::MAX)), 0);
+            let waiter = || sleep_while_one(&word);
+            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
+            thread::Builder::new().spawn_scoped(scope, waiter).expect("waiter");
+            let mut woken = 0;
+            while woken < 2 {
+                let one = completed(engine, futex_wake_op(&word, 1));
+                assert!(one <= 1);
+                woken += one;
+            }
+            word.store(2, Ordering::Release);
+            completed(engine, futex_wake_op(&word, u32::MAX));
+        })
+        .expect("engine");
+    });
+}
+
+#[test]
+fn futex_wake_counts_waiters_inline_and_on_the_pool() {
+    check_futex_wake(BackendMask::INLINE);
+    check_futex_wake(BackendMask::BLOCKING_POOL);
+}
+
+fn futex_wait_op<'e, 'fd>(word: &FutexWord, expected: u32) -> SyscallOp<'e, 'fd, Heap> {
+    SyscallOp::FutexWait { word: word.clone(), expected }
+}
+
+#[test]
+fn futex_wait_needs_the_waiting_opt_in() {
+    let word = FutexWord::new(1);
+    let config = Config::default().with_capacity(2).with_workers(1);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let rejected = engine.submit(futex_wait_op(&word, 1)).expect_err("default refuses");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::FutexWait { expected: 1, .. });
+    })
+    .expect("engine");
+    let config = config.with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let _mismatch = engine.submit(futex_wait_op(&word, 0)).expect("mismatch");
+        let done = engine.wait().expect("wait").expect("completion");
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::WouldBlock
+        );
+    })
+    .expect("engine");
+}
+
+/// One worker: the first wait runs and cannot be interrupted, the second is
+/// still queued and is withdrawn. The third is left to teardown.
+#[test]
+fn futex_wait_cancels_only_while_queued_and_teardown_waits() {
+    let word = FutexWord::new(1);
+    let config =
+        Config::default().with_capacity(2).with_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
+    thread::scope(|scope| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            let running = engine.submit(futex_wait_op(&word, 1)).expect("running");
+            let queued = engine.submit(futex_wait_op(&word, 1)).expect("queued");
+            let cookie = running.cookie();
+            thread::sleep(Duration::from_millis(20));
+            let _running = engine.cancel(running);
+            let _queued = engine.cancel(queued);
+            let waker = || wake_one(&word);
+            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
+            let mut outcomes = [None; 2];
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes[usize::from(done.cookie != cookie)] = Some(done.outcome);
+            }
+            assert_eq!(outcomes[0], Some(TerminalOutcome::Completed(0)));
+            core::assert_matches!(outcomes[1], Some(TerminalOutcome::Canceled(_)));
+            let _pending = engine.submit(futex_wait_op(&word, 1)).expect("pending");
+            thread::sleep(Duration::from_millis(20));
+            thread::Builder::new().spawn_scoped(scope, waker).expect("waker");
+        })
+        .expect("teardown");
+    });
+}
+
+#[test]
+fn statx_describes_files_links_and_directories() {
+    let path = std::env::temp_dir().join(format!("charon-redox-statx-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("scratch");
+    std::fs::write(path.join("file"), b"abc").expect("file");
+    std::os::unix::fs::symlink("file", path.join("link")).expect("link");
+    let dir = std::fs::File::open(&path).expect("directory");
+    let config = Config::default().with_capacity(1).with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let mut statx = |name: &core::ffi::CStr, dir: Option<BorrowedFd<'_>>, symlinks| {
+            let op = SyscallOp::Statx {
+                dir: dir.map(Into::into),
+                path: name.to_owned().into(),
+                symlinks,
+                buf: MetadataBuf::try_new().expect("buffer"),
+            };
+            let _ticket = engine.submit(op).expect("statx");
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Statx { metadata, .. } = done.done else { panic!("another operation") };
+            (done.outcome, metadata)
+        };
+        let anchor = Some(dir.as_fd());
+        let (outcome, metadata) = statx(c"file", anchor, Symlinks::DoNotFollow);
+        assert_eq!(outcome, TerminalOutcome::Completed(0));
+        let file = metadata.expect("metadata");
+        let native = std::fs::metadata(path.join("file")).expect("native");
+        assert_eq!(file.kind, Some(FileKind::File));
+        assert_eq!(file.size, Some(3));
+        assert_eq!(file.inode, Some(native.ino()));
+        assert_eq!(file.links, u32::try_from(native.nlink()).ok());
+        assert_eq!(file.permissions, u16::try_from(native.mode() & 0o7777).ok());
+        assert_eq!(file.modified.map(|time| time.seconds), Some(native.mtime()));
+
+        let (_, metadata) = statx(c"link", anchor, Symlinks::Follow);
+        assert_eq!(metadata, Some(file));
+        let (_, metadata) = statx(c"link", anchor, Symlinks::DoNotFollow);
+        assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
+        let (_, metadata) = statx(c"", anchor, Symlinks::Follow);
+        let directory = metadata.expect("metadata");
+        assert_eq!(directory.kind, Some(FileKind::Directory));
+        assert_eq!(directory.inode, Some(dir.metadata().expect("native").ino()));
+        let (_, metadata) = statx(c"", None, Symlinks::Follow);
+        assert_eq!(metadata.and_then(|cwd| cwd.kind), Some(FileKind::Directory));
+        let (outcome, metadata) = statx(c"missing", anchor, Symlinks::Follow);
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::NotFound
+        );
+        assert_eq!(metadata, None);
+    })
+    .expect("engine");
+    drop(dir);
+    std::fs::remove_dir_all(path).expect("cleanup");
+}
+
+/// Ten chunks through four buffers, then the end of the stream.
+#[expect(clippy::expect_used, clippy::panic, reason = "test helper")]
+fn drain_stream(engine: &mut Engine<'_, Heap>, id: StreamId, mut tx: impl std::io::Write) {
+    for seq in b'a'..=b'j' {
+        tx.write_all(&[seq; 17]).expect("write");
+        let event = engine.wait_stream_event().expect("wait").expect("event");
+        assert_eq!(event.id, id);
+        assert!(event.more);
+        let StreamItem::Recv(buf) = event.item else { panic!("expected bytes") };
+        assert_eq!(buf.as_slice(), [seq; 17]);
+    }
+    drop(tx);
+    let end = engine.wait_stream_event().expect("wait").expect("end");
+    core::assert_matches!(end.item, StreamItem::Ended);
+    assert_eq!(end.terminal, Some(TerminalOutcome::Completed(0)));
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn cancel_stream<'env>(engine: &mut Engine<'env, Heap>, ticket: StreamTicket<'env, StreamRunning>) {
+    let _canceling = engine.cancel_stream(ticket);
+    let end = engine.wait_stream_event().expect("wait").expect("end");
+    core::assert_matches!(end.item, StreamItem::Ended);
+    core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+}
+
+#[test]
+fn streams_recycle_buffers_end_cancel_and_tear_down() {
+    let config = Config::default()
+        .with_capacity(4)
+        .with_backends(BackendMask::REDOX_EVENT)
+        .with_stream_buffers(4)
+        .with_stream_buffer_size(64);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (rx, tx) = UnixStream::pair().expect("pair");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+        drain_stream(engine, ticket.id(), tx);
+        let (rx, _tx) = UnixStream::pair().expect("pair");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+        cancel_stream(engine, ticket);
+
+        let (rx, tx) = std::io::pipe().expect("pipe");
+        rustix::io::ioctl_fionbio(&rx, true).expect("nonblocking");
+        let ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        drain_stream(engine, ticket.id(), tx);
+        let (rx, mut tx) = std::io::pipe().expect("pipe");
+        rustix::io::ioctl_fionbio(&rx, true).expect("nonblocking");
+        let ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        cancel_stream(engine, ticket);
+
+        // Bytes nobody collects go back to the pool.
+        let _ticket = engine.submit_read_stream(rx.as_fd().into()).expect("read stream");
+        std::io::Write::write_all(&mut tx, b"unread").expect("write");
+        assert!(engine.reap().is_none(), "no single-shot work");
+        engine.drain().expect("drain");
+        let free = engine.stream_pool.as_ref().map(StreamBufPool::available_count);
+        assert_eq!(free, Some(4), "every buffer returned");
+    })
+    .expect("engine");
+    let config = config.with_backends(BackendMask::BLOCKING_POOL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let (rx, _tx) = std::io::pipe().expect("pipe");
+        let error = engine.submit_read_stream(rx.as_fd().into()).expect_err("pool");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+const fn first_granules(region: VmId<'_>, count: u32) -> VmRange<'_> {
+    VmRange { region, first: 0, count: core::num::NonZeroU32::new(count).expect("count") }
+}
+
+#[test]
+fn reservations_commit_and_decommit_only_behind_their_opt_ins() {
+    let order = crate::slab::GranuleOrder::new(16).expect("order");
+    let reservation = Reservation::new(order, 2).expect("reserve");
+    let config = Config::default().with_capacity(1);
+    Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let refused =
+            engine.submit(SyscallOp::VmCommit { range: first_granules(id, 1) }).expect_err("Q6");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        assert!(!engine.supports(SyscallOpKind::VmDecommit));
+    })
+    .expect("engine");
+
+    let quirks = Quirks::LAZY_COMMIT | Quirks::DECOMMIT_MAY_LOSE_GRANULES;
+    Engine::<VmSlice<'_>>::scope(&PCB, &config.with_quirks(quirks), |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let mut change = |op| {
+            let _ticket = engine.submit(op).expect("change");
+            engine.wait().expect("wait").expect("completion").outcome
+        };
+        let commit = SyscallOp::VmCommit { range: first_granules(id, 2) };
+        assert_eq!(change(commit), TerminalOutcome::Completed(0));
+        let mut first = IoBuf::new(reservation.take(0).expect("committed"));
+        let mut neighbour = IoBuf::new(reservation.take(1).expect("neighbour"));
+        first.fill_from(b"old");
+        neighbour.fill_from(b"keep");
+        drop(first);
+        let decommit = SyscallOp::VmDecommit { range: first_granules(id, 1) };
+        assert_eq!(change(decommit), TerminalOutcome::Completed(0));
+        assert!(reservation.take(0).is_none());
+        assert_eq!(neighbour.as_slice(), b"keep");
+        let commit = SyscallOp::VmCommit { range: first_granules(id, 1) };
+        assert_eq!(change(commit), TerminalOutcome::Completed(0));
+        let first = reservation.take(0).expect("recommitted");
+        // SAFETY: the commit made this owned page accessible, and a fresh
+        // anonymous mapping starts zeroed.
+        assert_eq!(unsafe { first.as_ptr().as_ptr().read() }, 0);
+    })
+    .expect("engine");
+}
+
+fn segments<const N: usize>(sizes: [usize; N]) -> heapless::Vec<IoBuf<Heap, Unsubmitted>, MAX_IOV> {
+    sizes.into_iter().filter_map(|size| IoBuf::try_heap(size).ok()).collect()
+}
+
+#[test]
+fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
+    let path = std::env::temp_dir().join(format!("charon-redox-iov-{}", std::process::id()));
+    std::fs::write(&path, b"__________").expect("scratch");
+    let mut file = std::fs::File::options().read(true).write(true).open(&path).expect("open");
+    let read_only = std::fs::File::open(&path).expect("read-only");
+    std::fs::remove_file(path).expect("unlink");
+    let config = Config::default()
+        .with_capacity(2)
+        .with_backends(BackendMask::BLOCKING_POOL)
+        .with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let words = || {
+            let mut bufs = segments([3, 2]);
+            bufs[0].fill_from(b"abc");
+            bufs[1].fill_from(b"de");
+            bufs
+        };
+        let target = file.as_fd().into();
+        let op = SyscallOp::Writev { target, bufs: words(), offset: Some(4) };
+        assert_eq!(completed(engine, op), 5);
+        assert_eq!(file.stream_position().expect("cursor"), 0);
+
+        let mut read = |offset| {
+            let op =
+                SyscallOp::Readv { target: file.as_fd().into(), bufs: segments([4, 3, 9]), offset };
+            let _ticket = engine.submit(op).expect("readv");
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Readv(bufs) = done.done else { panic!("another operation") };
+            let bytes: Vec<Vec<u8>> = bufs.iter().map(|buf| buf.as_slice().to_vec()).collect();
+            (done.outcome, bytes)
+        };
+        let whole = vec![b"____".to_vec(), b"abc".to_vec(), b"de_".to_vec()];
+        assert_eq!(read(Some(0)), (TerminalOutcome::Completed(10), whole.clone()));
+        assert_eq!(read(None), (TerminalOutcome::Completed(10), whole));
+        assert_eq!(read(None), (TerminalOutcome::Completed(0), vec![Vec::new(); 3]));
+        assert_eq!(file.stream_position().expect("cursor"), 10);
+
+        let target = read_only.as_fd().into();
+        let op = SyscallOp::Writev { target, bufs: words(), offset: Some(0) };
+        let _ticket = engine.submit(op).expect("writev");
+        let done = engine.wait().expect("wait").expect("completion");
+        core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
+        let (rx, _tx) = std::io::pipe().expect("pipe");
+        let op =
+            SyscallOp::Readv { target: rx.as_fd().into(), bufs: segments([1, 1]), offset: None };
+        let refused = engine.submit(op).expect_err("a pipe could wait between segments");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
 }
