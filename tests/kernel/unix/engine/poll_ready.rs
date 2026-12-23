@@ -100,10 +100,18 @@ fn a_poll_reports_the_peer_closing() {
 
         let (read, write) = std::io::pipe().expect("pipe");
         drop(read);
-        let _ticket = submit_poll(engine, write.as_fd().into(), PollInterest::OUT);
-        let events = seen(&only(engine));
+        let gone = PollEvents::ERR | PollEvents::HUP;
+        let closed = Instant::now();
+        // A child that another test forks holds a copy until it calls `exec`.
+        let events = loop {
+            let _ticket = submit_poll(engine, write.as_fd().into(), PollInterest::OUT);
+            let events = seen(&only(engine));
+            if events.intersects(gone) || closed.elapsed().as_secs() >= 10 {
+                break events;
+            }
+        };
         // Linux reports the missing reader as an error, others as a hangup.
-        assert!(events.intersects(PollEvents::ERR | PollEvents::HUP), "{events:?}");
+        assert!(events.intersects(gone), "{events:?}");
     });
 }
 
