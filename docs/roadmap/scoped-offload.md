@@ -75,11 +75,12 @@ rayon work needs, and rayon does not replace it.
 ## Order
 
 The engine's own pool work and closures follow the same order, and both may take every
-shared and every local worker. No worker is kept free for either.
+shared and every local worker. No worker of these pools is kept free for either.
 
 1. An idle shared worker.
 2. Rayon, for closures only. It does not report idle threads, so charon counts its own
-   closures there. A pool of one thread takes none.
+   closures there and leaves one thread free for the program. A pool of one thread takes
+   none.
 3. An idle local worker.
 4. A new elastic thread, below the limit.
 5. The shared queue, then the local queue.

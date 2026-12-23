@@ -7272,8 +7272,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// The workers take closures only with
     /// [`Quirks::OFFLOAD_MAY_BLOCK`]. While it waits, the engine's
     /// operations go on and their completions are kept for
-    /// [`reap`](Self::reap); a [`Remote`] wakeup is kept too. A closure that
-    /// waits for this engine to do more than that blocks the call for ever.
+    /// [`reap`](Self::reap); a [`Remote`] wakeup is kept too. Once multishot
+    /// streams have as many events waiting as the engine has slots, it only
+    /// waits for the closures. A closure that waits for this engine to do
+    /// more than that blocks the call for ever.
     ///
     #[doc = include_str!("../tests/doctest/examples/portable/engine/scoped_offload.md")]
     ///
@@ -9175,7 +9177,9 @@ impl<S: KernelSource> crate::offload::Host for Engine<'_, S> {
     }
 
     fn drive(&mut self) -> bool {
-        self.wait_any().unwrap_or(false)
+        // Nothing reaps meanwhile, and a stream's events have no bound of
+        // their own: past a slot's worth each, leave them in the kernel.
+        self.stream_ready.len() < self.capacity() && self.wait_any().unwrap_or(false)
     }
 }
 
