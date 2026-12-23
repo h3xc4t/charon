@@ -72,19 +72,27 @@ decides where a closure can run:
 `RAYON` suits closures that compute. One that waits holds a thread that the program's other
 rayon work needs, and rayon does not replace it.
 
-Among the flagged places the order is fixed:
+## Order
 
-1. An idle shared worker. Closures may use all but one, so charon's own work always has a
-   worker. With one shared worker, closures never use it.
-2. Rayon. It does not report idle threads, so charon counts its own
-   closures there and leaves one thread free. A pool of one thread takes none.
+The engine's own pool work and closures follow the same order, and both may take every
+shared and every local worker. No worker is kept free for either.
+
+1. An idle shared worker.
+2. Rayon, for closures only. It does not report idle threads, so charon counts its own
+   closures there. A pool of one thread takes none.
 3. An idle local worker.
-4. A new elastic thread of the local pool, below its limit.
-5. The local queue.
+4. A new elastic thread, below the limit.
+5. The shared queue, then the local queue.
+6. `Busy`. The refusal returns the operation or the closure.
 
-If none applies, the call is `Busy`. Every refusal returns the closure. The local queue has
-room for every closure the engine admits beside a job per slot, so steps 1, 3 and 4 need a
-count of idle workers.
+A closure skips the places that its flags leave out. Engine work that may wait without
+bound (`POOL_MAY_WAIT`, name lookups, raw controls) skips the shared steps. The local queue
+keeps room for a job per slot, so closures cannot fill it for the engine's work.
+
+Closures can hold every shared worker for as long as they run. Work of any engine on the
+block that is already in the shared queue then waits for one to end. Elastic threads take
+work submitted later, on engines that enable them, but not what is already queued there.
+The documentation of the shared opt-in must say so.
 
 ## Elastic local pool
 
@@ -92,12 +100,12 @@ An opt-in in `Config`, off by default, lets the local pool grow. It then has a f
 the workers it has today, and an elastic part with a limit and an idle time.
 
 - The base starts with the engine and stays until its scope ends.
-- An elastic thread starts when local work arrives, no local worker is idle and the limit
-  is not reached. It takes any local work, so a long closure need not delay name lookups,
-  raw controls or `POOL_MAY_WAIT` work.
+- An elastic thread starts when work arrives, no allowed static worker is idle and the
+  limit is not reached. It takes the engine's work and closures alike, so it absorbs a
+  spike of either.
 - It exits after the idle time. The proposed default is 10 seconds, and the rustdoc states
   it. The end of the engine's scope joins the rest.
-- If the system refuses a thread, the work goes to the local queue.
+- If the system refuses a thread, the work is queued as at the limit.
 
 The threads belong to one engine, so engines do not share a limit.
 
