@@ -9,26 +9,6 @@
 pub(super) use super::shared_tests::*;
 use super::*;
 
-/// The scratch directory unlinks the file on return; the open descriptor keeps it alive.
-fn scratch_file() -> OwnedFd {
-    let scratch = Scratch::new("file");
-    std::fs::File::options()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(scratch.path.join("data"))
-        .expect("scratch file")
-        .into()
-}
-
-/// Scratch file reopened for reads only, then unlinked.
-fn scratch_read_only() -> OwnedFd {
-    let scratch = Scratch::new("read-only");
-    let path = scratch.path.join("data");
-    std::fs::write(&path, []).expect("create");
-    std::fs::File::open(path).expect("open read-only").into()
-}
-
 use crate::buf::Heap;
 use crate::op::{
     Disposition, FileAccess, FileKind, IpFamily, Metadata, SocketDomain, SocketType, Symlinks,
@@ -147,61 +127,6 @@ fn target_may_be_closed_once_submitted() {
     });
 }
 
-/// A new, empty directory under the system's temporary directory, open
-/// as a descriptor, removed with everything in it when dropped.
-pub(super) struct Scratch {
-    pub(super) path: std::path::PathBuf,
-    pub(super) dir: OwnedFd,
-}
-
-impl Scratch {
-    pub(super) fn new(tag: &str) -> Self {
-        use portable_atomic::AtomicU32;
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("charon-{tag}-{}-{unique}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path).expect("scratch directory");
-        let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
-        let dir = rustix::fs::open(&path, flags, rustix::fs::Mode::empty()).expect("open");
-        Self { path, dir }
-    }
-
-    pub(super) fn has(&self, name: &str) -> bool {
-        self.path.join(name).exists()
-    }
-
-    fn fifo(&self) -> std::path::PathBuf {
-        let fifo = self.path.join("styx");
-        assert!(
-            std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success()
-        );
-        fifo
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Best effort; a leftover directory fails no test.
-        std::fs::remove_dir_all(&self.path).ok();
-    }
-}
-
-pub(super) fn path(name: &str) -> KernelPath {
-    KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"))
-}
-
-#[track_caller]
-pub(super) fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
-    core::assert_matches!(
-            outcome,
-            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                if error.kind() == kind
-        ,
-        "expected {kind:?}, got {outcome:?}"
-    );
-}
-
 #[test]
 fn directories_are_created_renamed_and_removed() {
     each(&ALL, |engine| {
@@ -281,75 +206,6 @@ fn absolute_paths_need_no_directory() {
             engine.submit(SyscallOp::MkdirAt { dir: None, path: path(absolute) }).expect("submit");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         assert!(scratch.has("tartarus"));
-    });
-}
-
-/// Describes `name` in `dir`, checking the operation succeeded, and
-/// hands the buffer back.
-fn describe_file<'e>(
-    engine: &mut Engine<'e, Heap>,
-    dir: Option<DirectoryDescriptor<'e, '_>>,
-    name: &str,
-    symlinks: Symlinks,
-    buf: MetadataBuf,
-) -> (Option<Metadata>, MetadataBuf, TerminalOutcome) {
-    let _ticket =
-        engine.submit(SyscallOp::Statx { dir, path: path(name), symlinks, buf }).expect("submit");
-    let done = only(engine);
-    let Done::Statx { metadata, path: back, buf } = done.done else {
-        return (None, MetadataBuf::try_new().expect("allocate"), done.outcome);
-    };
-    assert_eq!(back.as_c_str().to_bytes(), name.as_bytes());
-    (metadata, buf, done.outcome)
-}
-
-#[test]
-fn files_are_described() {
-    each(&ALL, |engine| {
-        let scratch = Scratch::new("statx");
-        std::fs::write(scratch.path.join("lethe"), b"forget").expect("write");
-        std::os::unix::fs::symlink("lethe", scratch.path.join("river")).expect("symlink");
-        let id = engine
-            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
-            .expect("register");
-        let dir = Some(scratch.dir.as_fd().into());
-
-        let (metadata, buf, outcome) = describe_file(
-            engine,
-            dir,
-            "lethe",
-            Symlinks::DoNotFollow,
-            MetadataBuf::try_new().expect("allocate"),
-        );
-        assert_eq!(outcome, TerminalOutcome::Completed(0));
-        let file = metadata.expect("metadata");
-        assert_eq!(file.kind, Some(FileKind::File));
-        assert_eq!(file.size, Some(6));
-        assert_eq!(file.links, Some(1));
-        assert!(file.permissions.is_some_and(|bits| bits & 0o600 == 0o600), "{file:?}");
-        assert!(file.inode.is_some() && file.modified.is_some());
-
-        // The link itself, then what it points to; the buffer is reused.
-        let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::DoNotFollow, buf);
-        assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
-        let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::Follow, buf);
-        assert_eq!(
-            metadata.map(|target| (target.kind, target.inode)),
-            Some((file.kind, file.inode))
-        );
-
-        // An empty path describes the (registered) directory itself.
-        let (metadata, buf, _) = describe_file(engine, Some(id.into()), "", Symlinks::Follow, buf);
-        assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
-
-        let (metadata, buf, outcome) = describe_file(engine, None, "", Symlinks::DoNotFollow, buf);
-        assert_eq!(outcome, TerminalOutcome::Completed(0));
-        assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
-
-        let (metadata, _, outcome) = describe_file(engine, dir, "acheron", Symlinks::Follow, buf);
-        assert_failed(outcome, ErrorKind::NotFound);
-        assert_eq!(metadata, None);
-        drop(engine.unregister(id).expect("unregister"));
     });
 }
 
@@ -1238,11 +1094,6 @@ pub(super) fn adoptable<T: AsFd>(fd: T) -> T {
     #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
     rustix::io::ioctl_fionbio(&fd, true).expect("non-blocking");
     fd
-}
-
-pub(super) fn stream_socket() -> OwnedFd {
-    use rustix::net::{AddressFamily, SocketType};
-    rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
 }
 
 /// NetBSD and OpenBSD give an internet socket no identity, so a blocking
@@ -4321,6 +4172,14 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 
 #[path = "engine/copies.rs"]
 mod copies;
+#[path = "../../support/unix/files.rs"]
+mod files;
+#[path = "engine/metadata.rs"]
+mod metadata;
+#[path = "engine/reservations.rs"]
+mod reservations;
+pub(super) use files::*;
+pub(super) use reservations::{change, granules, reservation};
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/copy_file_range.rs"]
 mod copy_file_range;
@@ -4503,42 +4362,6 @@ fn opening_a_fifo_never_waits() {
             engine.submit(open(fifo, FileAccess::Read, Disposition::OpenExisting)).expect("submit");
         drop(created(only(engine)));
     });
-}
-
-/// A reservation of four 64 KiB granules.
-pub(super) fn reservation() -> Reservation {
-    Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4).expect("reserve")
-}
-
-pub(super) const fn granules(region: VmId, first: u32, count: u32) -> VmRange {
-    VmRange { region, first, count: core::num::NonZeroU32::new(count).expect("count") }
-}
-
-/// Submits a commit, decommit or unmap of `range` and returns its
-/// outcome.
-pub(super) fn change<'e, A: crate::state::Access>(
-    engine: &mut Engine<'e, VmSlice<'_, A>>,
-    range: VmRange<'e>,
-    change: Change,
-) -> TerminalOutcome {
-    let op = match change {
-        Change::Commit => SyscallOp::VmCommit { range },
-        Change::Decommit => SyscallOp::VmDecommit { range },
-        Change::Unmap => SyscallOp::MemUnmap { range },
-        // A map names its file: `map` submits it.
-        Change::Map => {
-            let error = Error::new(ErrorKind::InvalidInput);
-            return TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
-        }
-    };
-    let _ticket = engine.submit(op).expect("submit");
-    let done = only(engine);
-    core::assert_matches!(
-        done.done,
-        Done::VmCommit | Done::VmDecommit | Done::MemUnmap,
-        "a change of granules completes as one"
-    );
-    done.outcome
 }
 
 #[test]

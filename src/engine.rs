@@ -12411,7 +12411,7 @@ fn map_request<'a>(
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
     // A sealed `memfd` is Linux's.
-    #[cfg(any(kqueue, windows))]
+    #[cfg(any(kqueue, event_ports, windows))]
     if !matches!(
         (granules.backs(), assurance),
         (Backs::AnyFile, _) | (Backs::Anonymous, Assurance::Vouched)
@@ -12648,7 +12648,7 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
 /// whole pages instead. `DontNeed` on a pinned slab is refused without
 /// the word: the kernel would map fresh pages for the buffer while fixed
 /// transfers go on using the pinned ones.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
@@ -12694,15 +12694,15 @@ fn advised<S: KernelSource>(
 }
 
 /// Whether this target has a route for `advice` under `quirks`: Linux
-/// takes every advice; kqueue systems only `WillNeed`; Windows `WillNeed`,
+/// takes every advice; kqueue systems and illumos only `WillNeed`; Windows `WillNeed`,
 /// `DontNeed` through `DiscardVirtualMemory` and the populating advice
 /// through `PrefetchVirtualMemory` behind their opt-ins.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 #[cfg_attr(not(windows), expect(unused_variables, reason = "only Windows routes advice by opt-in"))]
 const fn advice_routed(advice: Advice, quirks: Quirks) -> bool {
     #[cfg(target_os = "linux")]
     return true;
-    #[cfg(kqueue)]
+    #[cfg(any(kqueue, event_ports))]
     return matches!(advice, Advice::WillNeed);
     #[cfg(windows)]
     match advice {
@@ -12716,7 +12716,7 @@ const fn advice_routed(advice: Advice, quirks: Quirks) -> bool {
 }
 
 /// No backend advises memory on this target.
-#[cfg(not(any(target_os = "linux", kqueue, windows)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,

@@ -987,22 +987,22 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,
@@ -1083,11 +1083,11 @@ pub(crate) enum Request<'a> {
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
@@ -1102,9 +1102,9 @@ pub(crate) enum Request<'a> {
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
+        #[cfg_attr(not(xattr_read), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
@@ -1230,12 +1230,12 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,
@@ -1255,22 +1255,22 @@ pub(crate) enum Request<'a> {
     /// long enough on the caller's word; populated for user code).
     MemMap {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         range: RawRange,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         view: crate::vm::View,

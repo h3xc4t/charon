@@ -40,9 +40,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages of the size mapping it (base or huge), the range rounded out to the pages it touches | T1 | P10 (advice reaches the memory beside the buffer in its first and last page) | `Quirks::MEM_ADVISE_ROUNDS_OUT`; tested on Linux io_uring, epoll and pool, macOS kqueue and pool (`rounded_advice_keeps_both_halves_of_the_page`), on a hugetlb slab on every Linux primary (`rounded_advice_covers_the_whole_huge_page`, with the vouched `DontNeed`; needs `vm.nr_hugepages`) and Windows (`windows_discard_and_populate_take_their_opt_ins`) |
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
-| `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
+| `VmDecommit` by fixed replacement on kqueue systems and illumos (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
-| `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD and DragonFly; a refused wiring reports `LimitReached` and restores the reservation |
+| `MemMap` into a CPU-visible reservation on kqueue systems and illumos, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD, DragonFly and illumos; a refused wiring reports `LimitReached`, or `PermissionDenied` without the privilege, and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages, the range rounded out to the pages it touches | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | `op::AdviseVouch` (an `unsafe fn`) on `SyscallOp::MemAdvise`; tested on Linux io_uring, epoll and pool (`vouched_dont_need_empties_the_whole_page`); on Windows behind `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES` as well; range proven by `page_span_covers_the_buffer_in_whole_pages` |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | `op::AdviseVouch`; tested on Linux io_uring (`vouched_dont_need_runs_on_pinned_slabs`) |
@@ -618,12 +618,12 @@ on a kernel transfer.
 
 Linux stages the file mapping at a temporary address before moving it.
 If the move or unmap fails, Charon checks ownership or attempts to
-reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems, Q7
-enables fixed replacement of regular files in `KernelOnly` reservations.
+reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems and
+illumos, Q7 enables fixed replacement of regular files in `KernelOnly` reservations.
 See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
 
 A CPU view needs every page mapped while the map can still fail. On
-kqueue systems a vouched view (`ReadWrite` reservation, `vm::Vouch`, T2,
+kqueue systems and illumos a vouched view (`ReadWrite` reservation, `vm::Vouch`, T2,
 with Q7) wires every page with
 [`mlock(2)`](https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2)
 after mapping and keeps it wired until unmap, which unwires it first.
@@ -631,7 +631,9 @@ after mapping and keeps it wired until unmap, which unwires it first.
 granules again and returns `LimitReached` (`ENOMEM`, `EAGAIN`). Wiring
 counts against `RLIMIT_MEMLOCK` and `vm.max_user_wired`, and can be
 disabled for unprivileged users (`EPERM`). Pinned by
-`wired_view_at_limit` (`tests/process/unix/limits.rs`). A `ReadOnly`
+`wired_view_at_limit` (`tests/process/unix/limits.rs`). illumos asks for the
+`proc_lock_memory` privilege (`EPERM` without it), which ordinary users
+lack; both cases are pinned by `a_vouched_view_is_wired_or_refused_whole`. A `ReadOnly`
 reservation needs a sealed `memfd` and stays `Unsupported`. FreeBSD's `MAP_PREFAULT_READ` maps
 only pages already resident, for read access; other pages and first writes
 still fault later
@@ -850,13 +852,14 @@ call does not count them has no route.
 | NetBSD | `__futex`, through `syscall(2)` | Exact |
 | OpenBSD | [`futex(2)`](https://man.openbsd.org/futex.2) | Exact |
 | macOS 14.4 | [`os_sync_wake_by_address_any`](https://developer.apple.com/documentation/os/os_sync_wake_by_address_any) | None. It also succeeds for a waiter already woken that has not returned yet ([XNU `ulock_wake`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_ulock.c)), so waking one at a time until `ENOENT` counts too many: with four waiters, 999 of 1000 rounds on macOS 27.3 |
+| illumos | None: threads park on a thread, not on an address | – |
 | FreeBSD | [`_umtx_op(2)`](https://man.freebsd.org/cgi/man.cgi?query=_umtx_op&sektion=2) | None: `UMTX_OP_WAKE` returns zero |
 
 On NetBSD and OpenBSD the blocking pool runs both operations. `FutexWait`
 needs `Quirks::POOL_MAY_WAIT`: each wait holds an engine-local worker until
 its wake, a cancel withdraws it only while it is queued, and teardown waits
 for the wake. A `FutexWake` queued behind the last free worker waits with
-it. Apple systems, FreeBSD and DragonFly return `Unsupported`.
+it. Apple systems, FreeBSD, DragonFly and illumos return `Unsupported`.
 
 ### Extended attributes
 
@@ -865,6 +868,14 @@ it. Apple systems, FreeBSD and DragonFly return `Unsupported`.
 | Linux, Apple | The system's own | All, in the kernel | `ERANGE` |
 | NetBSD | `user.` and `system.` prefixes | All, in the kernel | The call cuts the value short without an error |
 | FreeBSD | The `user.` or `system.` prefix selects the `extattr(2)` namespace; any other name is `Unsupported` | `ReplaceOrCreate`; the call cannot tell a new attribute from an old one, so `Create` and `Replace` are `Unsupported` at submit | As NetBSD |
+
+| illumos | A file name; each attribute is a file in a hidden directory of its owner ([`fsattr(7)`](https://illumos.org/man/7/fsattr)) | No route: a reader could see a value half written | One `readv(2)` with a byte to spare tells |
+
+On illumos a missing attribute is `ENODATA`, as on Linux, and names that
+would leave the attribute directory (`.`, `..`, any `/`) are `InvalidInput`.
+Reading by path opens the owner, so it needs read permission and is refused
+for anything but a file or directory. Pinned by
+`attributes_are_read_whole_or_refused`.
 
 Where the call cuts a value short, a read that filled the buffer is repeated
 into one byte more, and a longer value fails with `ERANGE` instead of a
@@ -896,6 +907,18 @@ without flushing the disk's cache. It cannot do either half alone, so the
 flags must hold `WRITE` and `WAIT_AFTER`; others are `Unsupported`. The
 descriptor must be open for writing (`EBADF`). FreeBSD, OpenBSD and DragonFly
 have no range call. Pinned by `a_range_is_written_back_and_waited_for`.
+
+illumos has no range writeback, and its `posix_fadvise(3C)` accepts every
+advice and does nothing, so neither operation has a route there.
+
+### Hole punching on illumos
+
+`Fallocate` has no route on illumos. `F_FREESP` frees a range, but a range
+that ends past the end of the file makes the file longer (seen on ZFS, OmniOS
+r151060), where `PunchHole` promises to keep the size. Checking the size first
+would leave a race: a file truncated between the check and the call grows
+back. tmpfs refuses any range that does not reach the end (`EINVAL`), and
+neither file system reserves space.
 
 `PipeDisconnect` names a client of a Windows named pipe. A FIFO's openers are
 anonymous and leave only by closing it, and `Shutdown` ends a socket
@@ -1585,7 +1608,7 @@ ambiguous failure after admission, the result is `Uncertain`. Charon
 poisons the range and leaves its address space alone on teardown.
 
 Linux tests exercise the name probe, safe recovery and poisoning.
-`kqueue_file_mapping_round_trip` covers the default, opt-in and use of a
+`file_mapping_round_trip` covers the default, opt-in and use of a
 live slice. `kqueue_file_mapping_poisoned_on_freebsd_address_limit`
 exercises native map and unmap failures. Other native coverage is
 tracked in the [kernel checklist](native-kernel-verification.md).
@@ -1774,7 +1797,7 @@ cancelled with `CancelEffect::NoEffect` instead of corrupting record framing.
 
 ## Q15: fixed decommit may lose its granules
 
-On kqueue systems `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
+On kqueue systems and illumos `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
 with a private anonymous no-access mapping. Recommit restores access at
 the same address with fresh zeroed pages. A failed fixed replacement may
 have removed the old mapping. The engine reports `Uncertain`, poisons the

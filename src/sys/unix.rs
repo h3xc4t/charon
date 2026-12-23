@@ -5,10 +5,16 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+#[cfg(event_ports)]
+mod attributes;
 #[cfg(any(bsd_futex, all(xattr, not(any(target_os = "linux", target_vendor = "apple")))))]
 mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 pub(crate) mod message;
+#[cfg(event_ports)]
+use attributes::fgetxattr;
+#[cfg(event_ports)]
+pub(crate) use attributes::getxattr;
 #[cfg(all(xattr, not(any(target_os = "linux", target_vendor = "apple"))))]
 use bsd::{fgetxattr, fsetxattr};
 #[cfg(bsd_futex)]
@@ -37,7 +43,7 @@ use crate::error::{Error, ErrorKind};
 use crate::op::Allocation;
 use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 use crate::op::{FileKind, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
@@ -498,7 +504,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 ///
 /// The caller owns the entire range, and its granules are marked
 /// changing. No references into the old mapping exist.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     // SAFETY: the caller owns the changing range exclusively.
     unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
@@ -507,7 +513,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 /// As for `decommit`, for a range mapped from a file. A view wired by
 /// [`map_file`] is unwired first; one never wired makes `munlock` fail,
 /// which changes nothing.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     // SAFETY: the range is the reservation's own; unwiring keeps the
     // mapping.
@@ -516,7 +522,7 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     unsafe { replace_with_reservation(range) }
 }
 
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
     use rustix::mm::MapFlags;
 
@@ -535,7 +541,7 @@ unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
 
 /// What a failed [`map_file`] or [`unmap_file`] left where the granules
 /// are.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Left {
     /// Reserved again, as [`reserve`] left it: no access, nothing else
@@ -634,7 +640,7 @@ pub(crate) unsafe fn map_file(
 }
 
 /// Checks the predictable refusals for a fixed shared file mapping.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     use rustix::fs::OFlags;
     if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
@@ -666,7 +672,7 @@ pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 /// The caller owns the aligned reservation span while it changes. No
 /// references into the range exist. The checked offset and held
 /// descriptor remain valid throughout the call.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 pub(crate) unsafe fn map_file(
     range: RawRange,
     fd: BorrowedFd<'_>,
@@ -843,7 +849,7 @@ pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Err
 ///
 /// [`ErrorKind::InvalidInput`] if it is not, or the system's error from
 /// `fstat`.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
     let stat = rustix::fs::fstat(fd)?;
     let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
@@ -855,7 +861,7 @@ pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
 }
 
 /// See the Linux version: nothing is mapped here.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
 pub(crate) const fn reaches(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -1255,14 +1261,14 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
         Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(xattr)]
+        #[cfg(xattr_read)]
         Request::FGetXattr { name, buf, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
             // SAFETY: the engine holds `buf` exclusively until terminal completion.
             unsafe { fgetxattr(fd, name, buf)? }
         }
-        #[cfg(not(xattr))]
+        #[cfg(not(xattr_read))]
         Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         #[cfg(xattr)]
         Request::FSetXattr { name, value, flags, .. } => {
@@ -1492,7 +1498,7 @@ pub(crate) const fn advice(advice: crate::op::Advice) -> rustix::mm::Advice {
 /// beside the buffer must be the caller's to advise:
 /// [`Advice::DontNeed`](crate::op::Advice) empties it, which needs
 /// [`AdviseVouch`](crate::op::AdviseVouch).
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<u32, Error> {
     // SAFETY: the caller's contract; the range is the one the engine
     // admitted for the buffer.
@@ -1833,7 +1839,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 const fn file_kind(ty: FileType) -> FileKind {
     match ty {
         FileType::RegularFile => FileKind::File,
@@ -1847,8 +1853,8 @@ const fn file_kind(ty: FileType) -> FileKind {
     }
 }
 
-/// Reports the same basic metadata through the BSD stat family.
-#[cfg(kqueue)]
+/// Reports the same basic metadata through `fstatat(2)`.
+#[cfg(any(kqueue, event_ports))]
 pub(crate) fn statx_at(
     dir: Option<BorrowedFd<'_>>,
     path: &CStr,
@@ -1871,7 +1877,7 @@ pub(crate) fn statx_at(
 /// # Safety
 ///
 /// As for [`MetadataBuf::read`].
-#[cfg(kqueue)]
+#[cfg(any(kqueue, event_ports))]
 #[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
 pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     // SAFETY: the worker wrote a complete stat before reporting success.
@@ -1879,8 +1885,10 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     Some(Metadata {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
         permissions: core::cfg_select! {
-            // `mode_t` is 32 bits on NetBSD and OpenBSD.
-            any(target_os = "netbsd", target_os = "openbsd") => u16::try_from(stat.st_mode & 0o7777).ok(),
+            // `mode_t` is 32 bits here.
+            any(target_os = "netbsd", target_os = "openbsd", event_ports) => {
+                u16::try_from(stat.st_mode & 0o7777).ok()
+            }
             _ => Some(stat.st_mode & 0o7777),
         },
         size: u64::try_from(stat.st_size).ok(),
@@ -1902,7 +1910,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }

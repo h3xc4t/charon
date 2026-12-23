@@ -472,11 +472,14 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Windows) {
         set = set.union(KindSet::of(&[K::MemMap, K::MemUnmap]));
     }
-    if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) {
         set = set.union(KindSet::of(&[K::Statx]));
     }
-    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows) {
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris | Os::Windows) {
         set = set.union(KindSet::of(&[K::MemAdvise]));
+    }
+    if matches!(os, Os::Solaris) {
+        set = set.union(KindSet::of(&[K::GetXattr, K::FGetXattr]));
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
@@ -597,6 +600,19 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         // openers are anonymous, and a socket's peer is `Shutdown`'s.
         || (matches!((kind, backend), (SyscallOpKind::PipeDisconnect, Backend::Inline))
             && matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
+        // illumos has no range writeback, no copy in the kernel, no wait on
+        // an address, and a `posix_fadvise(3C)` that does nothing.
+        || (matches!(
+            (kind, backend),
+            (
+                SyscallOpKind::FileAdvise
+                    | SyscallOpKind::SyncFileRange
+                    | SyscallOpKind::CopyFileRange
+                    | SyscallOpKind::FutexWait
+                    | SyscallOpKind::FutexWake,
+                Backend::BlockingPool
+            )
+        ) && matches!(os, Os::Solaris))
         // XNU's one range writeback, `msync`, drops the write's error.
         || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple))
@@ -612,7 +628,7 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
 /// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
 /// can resolve a name, but the resolver may wait without bound (Q5); the
-/// pool of the kqueue systems can allow access to a reservation, but not
+/// pool of the kqueue systems and illumos can allow access to a reservation, but not
 /// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
 /// can receive descriptors, but not atomically close-on-exec (Q13).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
@@ -626,11 +642,11 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         || (matches!(
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
-        ) && matches!(os, Os::Apple | Os::Bsd))
+        ) && matches!(os, Os::Apple | Os::Bsd | Os::Solaris))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
-        ) && matches!(os, Os::Apple | Os::Bsd))
+        ) && matches!(os, Os::Apple | Os::Bsd | Os::Solaris))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -726,7 +742,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
-        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T1))
         }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
@@ -762,10 +778,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // at the map-count limit where the reservation cannot be named
         // (Q7: T1, P10), built. On kqueue systems the vouched view is
         // wired with `mlock(2)` (T2), built.
-        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T2))
         }
-        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T1))
         }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux | Os::Windows) => {
@@ -789,11 +805,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // `DontNeed` and `Populate*` behind T1 flags, a rounded `DontNeed`
         // still on the word; kqueue pools route only `WillNeed`, so only
         // the rounding applies.
-        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T1))
         }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool)
-            if !matches!(os, Os::Solaris | Os::Redox | Os::Other) =>
+            if !matches!(os, Os::Redox | Os::Other) =>
         {
             Some(built(OptInTier::T2))
         }

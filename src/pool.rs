@@ -57,7 +57,7 @@ use crate::op::{Disposition, FileAccess, UnlinkKind};
 use crate::op::{SocketDomain, SocketType};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 use crate::sys::RawMetadata;
 #[cfg(any(unix, windows))]
 use crate::sys::RawPath;
@@ -316,7 +316,7 @@ enum Work {
         len: u64,
         flags: crate::op::SyncRangeFlags,
     },
-    #[cfg(xattr)]
+    #[cfg(xattr_read)]
     FGetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
@@ -344,7 +344,7 @@ enum Work {
     /// `Quirks::MEM_ADVISE_ROUNDS_OUT` or an `AdviseVouch` rounded it out.
     /// Populating faults in the pages a `Read` into the range would, and
     /// the other advice only marks or drops pages, so it ends.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     MemAdvise {
         buf: RawBuf,
         advice: rustix::mm::Advice,
@@ -407,7 +407,7 @@ enum Work {
         commit: crate::vm::Commit,
     },
     /// Returns committed pages while keeping the virtual range reserved.
-    #[cfg(any(target_os = "linux", kqueue, windows))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
     VmDecommit {
         range: sys::RawRange,
     },
@@ -415,7 +415,7 @@ enum Work {
     /// mapping before moving it. The kqueue route uses fixed replacement
     /// of a regular file; Windows replaces a placeholder with a view. The
     /// granules stay inaccessible during the job.
-    #[cfg(any(target_os = "linux", kqueue, windows))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
     MemMap {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -425,7 +425,7 @@ enum Work {
     /// `mmap(2)` with `MAP_FIXED` of anonymous memory with no access over
     /// the granules, or `UnmapViewOfFile2` restoring placeholders: bounded
     /// as a decommit.
-    #[cfg(any(target_os = "linux", kqueue, windows))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
     MemUnmap {
         range: sys::RawRange,
     },
@@ -500,7 +500,7 @@ enum Work {
         descriptor: sys::RawDescriptor,
     },
     /// The buffer belongs to the engine's slot, like a read buffer.
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     Statx {
         dir: Option<HeldDescriptor>,
         path: RawPath,
@@ -564,7 +564,7 @@ enum Work {
         new_path: RawPath,
         symlinks: Symlinks,
     },
-    #[cfg(xattr)]
+    #[cfg(xattr_read)]
     GetXattr {
         path: RawPath,
         name: RawPath,
@@ -617,11 +617,11 @@ impl Work {
 
     /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
-        #[cfg(any(target_os = "linux", kqueue, windows))]
+        #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
         if let Self::MemMap { ref descriptor, offset, range, view } = *self {
             return map(descriptor, offset, range, view);
         }
-        #[cfg(any(target_os = "linux", kqueue, windows))]
+        #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
         if let Self::MemUnmap { range } = *self {
             return unmap_granules(range);
         }
@@ -629,7 +629,7 @@ impl Work {
         if let Self::VmCommit { range, commit } = *self {
             return commit_granules(range, commit);
         }
-        #[cfg(any(target_os = "linux", kqueue, windows))]
+        #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
@@ -712,7 +712,7 @@ impl Work {
                 // It relinquishes ownership when the platform releases it.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::Statx { ref dir, path, symlinks, out } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
@@ -766,7 +766,7 @@ impl Work {
                     copying,
                 )
             }
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::MemAdvise { buf, advice } => {
                 // SAFETY: the operation is in flight, so the engine keeps
                 // the buffer alive and to itself; it spans whole pages
@@ -806,14 +806,14 @@ impl Work {
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; these drop it.
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::MemMap { ref descriptor, offset, range, view } => {
                 map(descriptor, offset, range, view).0
             }
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::MemUnmap { range } => unmap_granules(range).0,
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
@@ -855,7 +855,7 @@ impl Work {
                 )
                 .map(|()| 0)
             }
-            #[cfg(xattr)]
+            #[cfg(xattr_read)]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
@@ -901,8 +901,10 @@ impl Work {
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
             #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
+            #[cfg(xattr_read)]
+            Self::FGetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(xattr)]
-            Self::FGetXattr { .. } | Self::FSetXattr { .. } => self.run_on_descriptor(local),
+            Self::FSetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(any(
                 target_os = "linux",
                 target_vendor = "apple",
@@ -976,7 +978,7 @@ impl Work {
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
             ),
-            #[cfg(xattr)]
+            #[cfg(xattr_read)]
             Self::FGetXattr { ref descriptor, name, buf } => {
                 (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
             }
@@ -1025,11 +1027,13 @@ impl Work {
             Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
                 return Err(invalid());
             }
+            #[cfg(xattr_read)]
+            Self::GetXattr { .. } => return Err(invalid()),
             #[cfg(xattr)]
-            Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            Self::SetXattr { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::Statx { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
             Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { .. } => return Err(invalid()),
@@ -1041,7 +1045,7 @@ impl Work {
             Self::Checksum(_) => return Err(invalid()),
             #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
             Self::Transform(_) => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             #[cfg(windows)]
             Self::Prefetch { .. } => return Err(invalid()),
@@ -1054,7 +1058,7 @@ impl Work {
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
@@ -1080,7 +1084,7 @@ fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
 
 /// The work for a map: storage only, as for a read (mapping a socket or
 /// a device may wait on its driver). Fixed replacement uses regular files.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let Request::MemMap { target, offset, range, view } = *request else { return None };
     let eligible = core::cfg_select! {
@@ -1100,7 +1104,7 @@ fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
 }
 
 /// There is no file mapping work on other targets.
-#[cfg(not(any(target_os = "linux", kqueue, windows)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
 const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
     None
 }
@@ -1108,7 +1112,7 @@ const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
 /// Maps the file a [`Work::MemMap`] holds: a failure that left the
 /// granules reserved moved nothing, one that left them unknown is
 /// reported as such.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn map(
     descriptor: &HeldDescriptor,
     offset: u64,
@@ -1129,7 +1133,7 @@ fn map(
 /// Takes a file's mapping out of granules, saying whether a failure left
 /// them as they were: on Unix it never does, since the old mapping may be
 /// gone; Windows refuses a view reaching outside the range first.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn unmap_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`; the granules map the file a
     // `MemMap` mapped.
@@ -1159,7 +1163,7 @@ fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u
 }
 
 /// Decommits granules, saying whether a failure left them as they were.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`.
     match unsafe { sys::os::decommit(range) } {
@@ -1238,11 +1242,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
-        #[cfg(any(target_os = "linux", kqueue))]
+        #[cfg(any(target_os = "linux", kqueue, event_ports))]
         Request::Statx { dir, path, symlinks, out } => {
             persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
         }
-        #[cfg(not(any(target_os = "linux", kqueue)))]
+        #[cfg(not(any(target_os = "linux", kqueue, event_ports)))]
         Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {
@@ -1267,14 +1271,16 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 })
             })
         }
-        #[cfg(xattr)]
+        #[cfg(xattr_read)]
         Request::GetXattr { path, name, buf } => Ok(Work::GetXattr { path, name, buf }),
         #[cfg(xattr)]
         Request::SetXattr { path, name, value, flags } => {
             Ok(Work::SetXattr { path, name, value, flags })
         }
+        #[cfg(not(xattr_read))]
+        Request::GetXattr { .. } => return None,
         #[cfg(not(xattr))]
-        Request::GetXattr { .. } | Request::SetXattr { .. } => return None,
+        Request::SetXattr { .. } => return None,
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
         #[cfg(feature = "crypto")]
@@ -1666,7 +1672,8 @@ impl Pool {
     /// Whether the pool can release pages while keeping the reservation.
     const fn decommits(&self) -> bool {
         cfg!(any(target_os = "linux", windows))
-            || (cfg!(kqueue) && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
+            || (cfg!(any(kqueue, event_ports))
+                && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
     }
 
     /// The job for an admitted reservation change.
@@ -1683,17 +1690,17 @@ impl Pool {
         match change {
             #[cfg(any(unix, windows))]
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
-            #[cfg(any(kqueue, windows))]
+            #[cfg(any(kqueue, event_ports, windows))]
             Change::Unmap => self.maps().then_some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
-            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
             Change::Decommit => None,
-            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
             Change::Unmap => None,
             // A map names its file: `Request::MemMap`.
             Change::Map => None,
@@ -2142,11 +2149,10 @@ impl Driver for Pool {
                 || cfg!(any(target_os = "linux", target_os = "netbsd")))
             && (!matches!(
                 kind,
-                SyscallOpKind::GetXattr
-                    | SyscallOpKind::SetXattr
-                    | SyscallOpKind::FGetXattr
-                    | SyscallOpKind::FSetXattr
-            ) || cfg!(xattr))
+                SyscallOpKind::GetXattr | SyscallOpKind::FGetXattr
+            ) || cfg!(xattr_read))
+            && (!matches!(kind, SyscallOpKind::SetXattr | SyscallOpKind::FSetXattr)
+                || cfg!(xattr))
             && (kind != SyscallOpKind::FutexWake || cfg!(any(target_os = "linux", bsd_futex)))
             && (kind != SyscallOpKind::FileAdvise
                 || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))))
@@ -2154,7 +2160,7 @@ impl Driver for Pool {
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
             || (kind == SyscallOpKind::VmDecommit && self.decommits())
-            || (cfg!(kqueue)
+            || (cfg!(any(kqueue, event_ports))
                 && matches!(kind, SyscallOpKind::MemMap | SyscallOpKind::MemUnmap)
                 && self.maps())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
@@ -2209,12 +2215,14 @@ impl Driver for Pool {
             Request::SyncFileRange { target, .. } => (target, Some(0)),
             #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
             Request::SyncFileRange { .. } => return Start::Declined,
+            #[cfg(xattr_read)]
+            Request::FGetXattr { target, .. } => (target, Some(0)),
             #[cfg(xattr)]
-            Request::FGetXattr { target, .. } | Request::FSetXattr { target, .. } => {
-                (target, Some(0))
-            }
+            Request::FSetXattr { target, .. } => (target, Some(0)),
+            #[cfg(not(xattr_read))]
+            Request::FGetXattr { .. } => return Start::Declined,
             #[cfg(not(xattr))]
-            Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
+            Request::FSetXattr { .. } => return Start::Declined,
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
             #[cfg(target_os = "freebsd")]
@@ -2259,7 +2267,7 @@ impl Driver for Pool {
                 return self
                     .enqueue(cookie, Work::MemAdvise { buf, advice: sys::os::advice(advice) });
             }
-            #[cfg(kqueue)]
+            #[cfg(any(kqueue, event_ports))]
             Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
                 return self.enqueue(
                     cookie,
@@ -2450,14 +2458,16 @@ impl Driver for Pool {
             }
             #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(xattr)]
+            #[cfg(xattr_read)]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
             #[cfg(xattr)]
             Request::FSetXattr { name, value, flags, .. } => {
                 Work::FSetXattr { descriptor, name, value, flags }
             }
+            #[cfg(not(xattr_read))]
+            Request::FGetXattr { .. } => return Start::Declined,
             #[cfg(not(xattr))]
-            Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
+            Request::FSetXattr { .. } => return Start::Declined,
             #[cfg(any(
                 target_os = "linux",
                 target_vendor = "apple",

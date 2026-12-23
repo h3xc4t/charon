@@ -47,7 +47,9 @@ support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD,
 and `FutexWait` and `FutexWake` on NetBSD and OpenBSD; the other BSDs return
-`Unsupported`.
+`Unsupported`. The illumos/Solaris column is verified on illumos only. There
+`Fallocate`, `SetXattr` and `FSetXattr` stay planned for the reasons in the
+[quirks catalogue](quirks.md).
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
 platform allocation, ownership and registration support independently of
@@ -153,18 +155,18 @@ operation's admission and routing as shown in the matrix.
 | `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | – | – | – | P | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | – | – | – | P | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | – | P |
 | `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | – | P |
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
 | `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
@@ -193,22 +195,22 @@ operation's admission and routing as shown in the matrix.
 | `PipeDisconnect` | – | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – | – | – | P | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | P | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | P T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | – | P T2? | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T1 | – | – | P | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | R T1 | – | – | P T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | R T2 | – | – | P T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | P | – | N |
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | R T1 | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | N | – | P | P | – | P | – | P |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | R T1 | – | – | – | – | P | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | N | – | – | P | – | P | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |

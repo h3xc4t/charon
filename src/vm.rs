@@ -238,16 +238,16 @@ pub(crate) enum View {
     Dax,
     /// For user code, with this protection: on Linux every page is
     /// populated before the granules change (`MADV_POPULATE_READ`); on
-    /// kqueue systems every page is wired until unmap (`mlock(2)`); on
-    /// Windows pages come from the file on first touch.
+    /// kqueue systems and illumos every page is wired until unmap
+    /// (`mlock(2)`); on Windows pages come from the file on first touch.
     Cpu(Protection),
 }
 
 impl View {
     /// The pages' protection.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
-        expect(dead_code, reason = "only Linux, kqueue systems and Windows map")
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        expect(dead_code, reason = "no pool maps files here")
     )]
     pub(crate) const fn protection(self) -> Protection {
         match self {
@@ -385,7 +385,7 @@ const fn settle(change: Change, ended: Ended) -> Granule {
         (Change::Commit | Change::Map, Ended::Undone)
         | (Change::Unmap | Change::Decommit, Ended::Done)
         | (Change::Commit, Ended::Unknown) => Granule::Reserved,
-        (Change::Decommit, Ended::Unknown) if !cfg!(kqueue) => Granule::Reserved,
+        (Change::Decommit, Ended::Unknown) if !cfg!(any(kqueue, event_ports)) => Granule::Reserved,
         (Change::Decommit | Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
     }
 }

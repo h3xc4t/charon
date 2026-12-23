@@ -163,6 +163,9 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
+- On illumos, `Statx`, `MemAdvise(WillNeed)`, `GetXattr` and `FGetXattr`, and
+  behind their opt-ins `VmDecommit`, `MemMap` and `MemUnmap`, all on the
+  blocking pool.
 - Extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD, and
   `FutexWake` and (behind `Quirks::POOL_MAY_WAIT`) `FutexWait` on NetBSD and
   OpenBSD, all on the blocking pool.

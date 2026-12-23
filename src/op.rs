@@ -2091,8 +2091,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
-    /// (where `dir` is required and `permissions` is `None`).
+    /// [`Done::Statx`]. Available on Linux, kqueue targets, illumos and
+    /// Windows (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2205,7 +2205,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Read extended attribute `name` on `path` into `buf`. A value longer
     /// than the buffer fails. The four attribute operations are available
     /// on Linux, Apple systems, NetBSD and FreeBSD, whose names start with
-    /// `user.` or `system.`.
+    /// `user.` or `system.`; the two reads also on illumos.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2538,8 +2538,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
-    /// io_uring or the blocking pool. On kqueue systems the pool supports
-    /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// io_uring or the blocking pool. On kqueue systems and illumos the pool
+    /// supports [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
     /// The Windows pool accepts `WillNeed`, and with
     /// [`Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`](crate::quirks::Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES)
     /// `DontNeed`, and with
@@ -2608,7 +2608,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the commit charge until the reservation is dropped, though the
     /// pages are freed (Q6).
     ///
-    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// Linux and Windows use the blocking pool. On kqueue systems and illumos,
     /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
     /// allows fixed anonymous replacement (Q15). A failed replacement
     /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
