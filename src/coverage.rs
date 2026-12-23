@@ -515,10 +515,9 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::CopyFileRange, K::FileAdvise]));
     }
     if os.is_unix() {
-        if !matches!(os, Os::Redox) {
-            set = set.union(KindSet::of(&[K::Readv, K::Writev]));
-        }
         set = set.union(KindSet::of(&[
+            K::Readv,
+            K::Writev,
             K::Socket,
             K::Bind,
             K::Shutdown,
@@ -746,6 +745,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
+        // One transfer per segment must not wait between segments.
+        (K::Readv | K::Writev, B::BlockingPool) if matches!(os, Os::Redox) => None,
         // Waiting work runs only on scoped, engine-local workers (P8).
         (K::Read | K::Write | K::Readv | K::Writev | K::Timeout, B::BlockingPool) => {
             Some(built(OptInTier::T1))

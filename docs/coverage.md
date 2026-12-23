@@ -140,8 +140,8 @@ operation's admission and routing as shown in the matrix.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
 | `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | N | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | N | – | N T1 |
 | `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
@@ -650,9 +650,10 @@ changing the descriptor's mode. Task adapters monitor the event queue fd.
 Direct I/O and several other calls [have no working
 mechanism](quirks.md#calls-redox-does-not-carry-out). `VmCommit` needs
 `Quirks::LAZY_COMMIT` and `VmDecommit` needs
-`Quirks::DECOMMIT_MAY_LOSE_GRANULES`. Vectored transfers await a kernel-safe route:
-relibc gathers and scatters buffers through userspace, including read
-destinations. File locks are unavailable because relibc's `flock` reports
+`Quirks::DECOMMIT_MAY_LOSE_GRANULES`. The pool runs vectored transfers on
+regular files with one system call per segment, because relibc gathers and
+scatters buffers through userspace, including read destinations; the event
+primary does not take them yet. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect
 routes remain planned, subject to scheme-specific nonblocking and descriptor
 ownership checks. `FutexWake` runs inline or on the pool, and `FutexWait` on

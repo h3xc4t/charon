@@ -3260,17 +3260,34 @@ fn vectored_transfer_once(
     counted(result)
 }
 
-// relibc gathers the destination iovecs before reading and scatters them
-// afterwards. Kernel-only or uninitialized destinations cannot be read.
+/// One transfer per segment: relibc's vectored calls read the destinations,
+/// which kernel-only or uninitialized memory forbids. Ends at the first short
+/// segment; an error after some bytes moved reports those bytes.
 #[cfg(target_os = "redox")]
-const fn vectored_transfer_once(
-    _fd: BorrowedFd<'_>,
-    _bufs: &RawBufs,
-    _offset: Option<u64>,
-    _direction: Direction,
-    _limit: Option<usize>,
+fn vectored_transfer_once(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    limit: Option<usize>,
 ) -> Result<usize, Errno> {
-    Err(Errno::OPNOTSUPP)
+    let mut total = 0_usize;
+    for &buf in bufs.iter() {
+        let buf = buf.prefix(limit.map(|limit| limit.saturating_sub(total)));
+        let moved = crate::num::u64_from_usize(total);
+        let offset = offset.map(|base| base.checked_add(moved).ok_or(Errno::INVAL)).transpose()?;
+        match redox::transfer(fd, buf, offset, direction) {
+            Ok(count) => {
+                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
+                if count < crate::num::usize_from(buf.len) {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 /// Repeats `call` while a signal interrupts it.

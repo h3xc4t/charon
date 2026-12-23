@@ -644,3 +644,59 @@ fn reservations_commit_and_decommit_only_behind_their_opt_ins() {
     })
     .expect("engine");
 }
+
+fn segments<const N: usize>(sizes: [usize; N]) -> heapless::Vec<IoBuf<Heap, Unsubmitted>, MAX_IOV> {
+    sizes.into_iter().filter_map(|size| IoBuf::try_heap(size).ok()).collect()
+}
+
+#[test]
+fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
+    let path = std::env::temp_dir().join(format!("charon-redox-iov-{}", std::process::id()));
+    std::fs::write(&path, b"__________").expect("scratch");
+    let mut file = std::fs::File::options().read(true).write(true).open(&path).expect("open");
+    let read_only = std::fs::File::open(&path).expect("read-only");
+    std::fs::remove_file(path).expect("unlink");
+    let config = Config::default()
+        .with_capacity(2)
+        .with_backends(BackendMask::BLOCKING_POOL)
+        .with_quirks(Quirks::POOL_MAY_WAIT);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let words = || {
+            let mut bufs = segments([3, 2]);
+            bufs[0].fill_from(b"abc");
+            bufs[1].fill_from(b"de");
+            bufs
+        };
+        let target = file.as_fd().into();
+        let op = SyscallOp::Writev { target, bufs: words(), offset: Some(4) };
+        assert_eq!(completed(engine, op), 5);
+        assert_eq!(file.stream_position().expect("cursor"), 0);
+
+        let mut read = |offset| {
+            let op =
+                SyscallOp::Readv { target: file.as_fd().into(), bufs: segments([4, 3, 9]), offset };
+            let _ticket = engine.submit(op).expect("readv");
+            let done = engine.wait().expect("wait").expect("completion");
+            let Done::Readv(bufs) = done.done else { panic!("another operation") };
+            let bytes: Vec<Vec<u8>> = bufs.iter().map(|buf| buf.as_slice().to_vec()).collect();
+            (done.outcome, bytes)
+        };
+        let whole = vec![b"____".to_vec(), b"abc".to_vec(), b"de_".to_vec()];
+        assert_eq!(read(Some(0)), (TerminalOutcome::Completed(10), whole.clone()));
+        assert_eq!(read(None), (TerminalOutcome::Completed(10), whole));
+        assert_eq!(read(None), (TerminalOutcome::Completed(0), vec![Vec::new(); 3]));
+        assert_eq!(file.stream_position().expect("cursor"), 10);
+
+        let target = read_only.as_fd().into();
+        let op = SyscallOp::Writev { target, bufs: words(), offset: Some(0) };
+        let _ticket = engine.submit(op).expect("writev");
+        let done = engine.wait().expect("wait").expect("completion");
+        core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
+        let (rx, _tx) = std::io::pipe().expect("pipe");
+        let op =
+            SyscallOp::Readv { target: rx.as_fd().into(), bufs: segments([1, 1]), offset: None };
+        let refused = engine.submit(op).expect_err("a pipe could wait between segments");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+}

@@ -486,7 +486,8 @@ and pool wakeups, and the event queue's relative millisecond timeout bounds
 the wait to the next timer. The queue fd also drives task readiness.
 Scalar reads and writes pass raw addresses directly to the kernel and the
 readiness path forces per-call nonblocking mode. Relibc supplies directory-relative
-namespace operations. Direct I/O, vectored transfers and locks are unavailable.
+namespace operations. Direct I/O and locks are unavailable, and vectored
+transfers run on the pool only.
 
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace

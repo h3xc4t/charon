@@ -2170,10 +2170,7 @@ impl Driver for Pool {
                 (target, offset)
             }
             #[cfg(target_os = "redox")]
-            Request::Readv { .. }
-            | Request::Writev { .. }
-            | Request::ReadvDirect { .. }
-            | Request::WritevDirect { .. } => return Start::Declined,
+            Request::ReadvDirect { .. } | Request::WritevDirect { .. } => return Start::Declined,
             #[cfg(target_os = "solaris")]
             Request::Readv { offset: Some(_), .. }
             | Request::Writev { offset: Some(_), .. }
@@ -2184,7 +2181,6 @@ impl Driver for Pool {
             #[cfg(not(any(target_os = "solaris", target_os = "redox")))]
             Request::ReadvDirect { target, offset, .. }
             | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
-            #[cfg(not(target_os = "redox"))]
             Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
                 (target, offset)
             }
@@ -2383,7 +2379,13 @@ impl Driver for Pool {
                             | SyscallOpKind::Write
                             | SyscallOpKind::Readv
                             | SyscallOpKind::Writev
-                    ) =>
+                    )
+                    // A later segment could wait after the first got bytes.
+                    && !(cfg!(target_os = "redox")
+                        && matches!(
+                            request.kind(),
+                            SyscallOpKind::Readv | SyscallOpKind::Writev
+                        )) =>
             {
                 #[cfg(windows)]
                 if target.registered.is_some_and(|file| file.attachment != sys::Attachment::Plain) {

@@ -895,9 +895,14 @@ cancellation. See `locks_conflict_wait_and_cancel_on_the_port`.
 
 Redox relibc currently returns success from `flock` without acquiring a
 lock, so the engine refuses both lock and unlock requests. Its vectored
-I/O also reads destination memory before transferring. Charon declines
-that route to preserve P1 and P10 for uninitialized and kernel-only
-buffers. Scalar transfers bypass relibc's Rust byte references. A Redox
+I/O also reads destination memory before transferring, which uninitialized
+and kernel-only buffers forbid (P1, P10). The pool therefore moves each
+segment of a `Readv` or `Writev` with its own system call, as on Windows: it
+ends at the first short segment, other work can act on the file between
+two segments, and an error after some bytes moved completes with their count.
+It takes regular files only, since a pipe could make a later segment wait
+while the first already holds bytes. Scalar transfers bypass relibc's Rust
+byte references. A Redox
 `SymlinkAt` failure reports uncertain effects because relibc creates the
 inode before writing its target. Redox's pipe `F_GETFL` does not identify the access
 end. The readiness driver first performs a nonblocking raw transfer so an
