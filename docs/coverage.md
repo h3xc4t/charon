@@ -157,12 +157,12 @@ operation's admission and routing as shown in the matrix.
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | N |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | N |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | N |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | N |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | N |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | N |
 | `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |

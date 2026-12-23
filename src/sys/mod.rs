@@ -1049,97 +1049,106 @@ pub(crate) enum Request<'a> {
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(target_os = "linux", target_os = "freebsd", windows)),
+            expect(dead_code, reason = "no advice route here")
         )]
         advice: crate::op::FileAdvice,
     },
     SyncFileRange {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         len: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no writeback route here")
+        )]
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         buf: RawBuf,
     },
     SetXattr {
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         value: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         flags: crate::op::XattrFlags,
     },
     FGetXattr {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         buf: RawBuf,
     },
     FSetXattr {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         name: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         value: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
+            not(any(target_os = "linux", target_vendor = "apple", windows)),
+            expect(dead_code, reason = "no extended attribute route here")
         )]
         flags: crate::op::XattrFlags,
     },

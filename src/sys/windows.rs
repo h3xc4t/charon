@@ -25,6 +25,7 @@ use super::{RawBuf, RawBufs, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
+pub(crate) mod files;
 pub(crate) mod handles;
 pub(crate) mod message;
 pub(crate) mod spawn;
@@ -392,15 +393,21 @@ fn child_name(path: &core::ffi::CStr) -> Result<&str, Error> {
         return Err(invalid);
     }
     let name = path.to_str().map_err(|_| invalid)?;
+    check_name(name)?;
+    Ok(name)
+}
+
+/// Refuses what is not a plain name of one directory entry.
+fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
         || name.bytes().any(|byte| byte < b' ')
         || name.encode_utf16().count() > 255
     {
-        return Err(invalid);
+        return Err(Error::new(ErrorKind::InvalidInput));
     }
-    Ok(name)
+    Ok(())
 }
 
 /// Refuses unanchored paths, namespace syntax and non-disk handles.
@@ -482,6 +489,25 @@ fn open_child_mode(
     options: u32,
     follow_reparse: bool,
 ) -> Result<OwnedHandle, Error> {
+    let name = child_name(path)?;
+    let mut wide = [0; 255];
+    for (unit, out) in name.encode_utf16().zip(&mut wide) {
+        *out = unit;
+    }
+    let units = name.encode_utf16().count();
+    let wide = wide.get_mut(..units).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    open_relative(directory, wide, access, disposition, options, follow_reparse)
+}
+
+/// [`open_child_mode`] for checked names joined by backslashes.
+fn open_relative(
+    directory: BorrowedHandle<'_>,
+    path: &mut [u16],
+    access: u32,
+    disposition: u32,
+    options: u32,
+    follow_reparse: bool,
+) -> Result<OwnedHandle, Error> {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{FILE_COMPLETE_IF_OPLOCKED, NtCreateFile};
     use windows_sys::Win32::Foundation::{
@@ -493,16 +519,11 @@ fn open_child_mode(
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     require_local_volume(directory)?;
-    let name = child_name(path)?;
-    let mut wide = [0; 255];
-    for (unit, out) in name.encode_utf16().zip(&mut wide) {
-        *out = unit;
-    }
-    let len = u16::try_from(name.encode_utf16().count())
+    let len = u16::try_from(path.len())
         .ok()
         .and_then(|len| len.checked_mul(2))
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: wide.as_mut_ptr() };
+    let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: path.as_mut_ptr() };
     let obj_flags = OBJ_CASE_INSENSITIVE | if follow_reparse { 0 } else { OBJ_DONT_REPARSE };
     let attributes = OBJECT_ATTRIBUTES {
         Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
@@ -1412,6 +1433,24 @@ pub(crate) fn perform_blocking(
             Err(Error::new(ErrorKind::Unsupported))
         }
         Request::Shutdown { how, .. } => shutdown(handle, how).map(|()| 0),
+        Request::SyncFileRange { flags, .. } => files::sync_range(handle, flags).map(|()| 0),
+        Request::FileAdvise { offset, len, .. } => {
+            files::will_need(handle, offset, len, local).map(|()| 0)
+        }
+        Request::FGetXattr { name, buf, .. } => {
+            // SAFETY: the engine holds `name` until this job reports its result.
+            let name = unsafe { name.as_c_str() };
+            // SAFETY: the engine holds `buf` exclusively until then, and
+            // admitted only memory the CPU may store to.
+            unsafe { files::fgetxattr(handle, name, buf) }
+        }
+        Request::FSetXattr { name, value, .. } => {
+            // SAFETY: the engine holds `name` until this job reports its result.
+            let name = unsafe { name.as_c_str() };
+            // SAFETY: the engine holds `value` exclusively until then, and
+            // admitted only initialized memory the CPU may load.
+            unsafe { files::fsetxattr(handle, name, value) }.map(|()| 0)
+        }
         // A bind that creates a Unix-domain socket file.
         Request::Bind { address: crate::net::SocketAddress::Unix(address), .. } => {
             bind_unix(handle, address).map(|()| 0)
@@ -1466,12 +1505,8 @@ pub(crate) fn perform_blocking(
         | Request::MkdirAt { .. }
         | Request::SymlinkAt { .. }
         | Request::LinkAt { .. }
-        | Request::FileAdvise { .. }
-        | Request::SyncFileRange { .. }
         | Request::GetXattr { .. }
         | Request::SetXattr { .. }
-        | Request::FGetXattr { .. }
-        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }

@@ -931,6 +931,31 @@ io_uring, epoll and pool-only) and Windows 11 arm64 (NTFS).
 [Linux `fcntl(2)`](https://man7.org/linux/man-pages/man2/fcntl.2.html) ·
 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
 
+### File data hints and extended attributes on Windows
+
+Windows has no call with the shape of these Unix ones. The pool takes the
+part each native call keeps exactly and refuses the rest intact.
+
+| Operation | Native call | What differs |
+| --- | --- | --- |
+| `SyncFileRange` | `NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_ONLY` | No range: every step writes the whole file's dirty data back and waits, without metadata or a device flush. A write error outside the range is reported too. The handle needs write or append access. NTFS, FAT and exFAT only |
+| `FileAdvise` | Cached reads into a scratch buffer | `WillNeed` only, up to the first 64 MiB of the range. A synchronous handle (its file pointer would move) and an unbuffered one (nothing would be cached) are declined. A range another handle locked ends the hint |
+| `GetXattr`, `FGetXattr` | `NtQueryEaFile` | A missing attribute is `NotFound`. The value passes through a buffer of this process, so memory only the kernel reaches is refused |
+| `SetXattr`, `FSetXattr` | `NtSetEaFile` | Always replaces or creates: `Create` and `Replace` have no atomic form and are `Unsupported`. An empty value would delete the attribute and is `Unsupported` |
+
+A mapping with `PrefetchVirtualMemory` would read ahead without a copy, but
+while it exists other users cannot truncate the file
+(`ERROR_USER_MAPPED_FILE`). Attribute names are 1 to 254 printable ASCII
+characters without `\ / : * ? " < > | , + = [ ] ;`, and NTFS ignores their
+case. Paths start with a drive letter: any other form names a server, a
+device or the process's current directory. The pool opens the rest relative
+to the drive's root without following a reparse point, and refuses a remote
+drive. `write_back_covers_every_step`, `read_ahead_takes_will_need_only` and
+`extended_attributes_round_trip` cover IOCP and pool-only engines on
+Windows 11 arm64 and Windows Server 2025 x64 (NTFS).
+[`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex) ·
+[MS-FSCC extended attributes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0eb94f48-6aac-41df-a878-79f4dcfd8989).
+
 ### Serial devices
 
 `SerialControl` acts on terminal devices: UARTs, USB serial adapters and

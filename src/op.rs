@@ -2173,6 +2173,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Advise the kernel about expected access to `[offset, offset + len)`
     /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    /// Windows takes [`FileAdvice::WillNeed`] on an overlapped, buffered
+    /// handle and reads up to the first 64 MiB of the range into the cache;
+    /// anything else is [`Unsupported`](ErrorKind::Unsupported), intact.
     FileAdvise {
         /// The file to advise on.
         target: TargetDescriptor<'e, 'fd>,
@@ -2186,7 +2189,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
     /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
     /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
-    /// or metadata barriers. Linux only.
+    /// or metadata barriers. Linux and Windows only. Windows has no range:
+    /// any step writes the whole file's dirty data back and waits, on a
+    /// handle open for writing.
     SyncFileRange {
         /// The file whose dirty pages to write back.
         target: TargetDescriptor<'e, 'fd>,
@@ -2197,7 +2202,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Writeback control flags.
         flags: SyncRangeFlags,
     },
-    /// Read extended attribute `name` on `path` into `buf`.
+    /// Read extended attribute `name` on `path` into `buf`. An empty `buf`
+    /// asks for the value's length alone.
+    ///
+    /// On Windows `path` starts with a drive letter and a separator and
+    /// passes no reparse point on a local disk, names are ASCII in any
+    /// case, and the CPU must be able to store to `buf`.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2207,6 +2217,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
     },
     /// Set extended attribute `name` on `path` to `value`.
+    ///
+    /// On Windows `path` and `name` are as for
+    /// [`GetXattr`](Self::GetXattr), and only a value of 1 to 65,535 bytes
+    /// the CPU can load is taken, with [`XattrFlags::ReplaceOrCreate`].
     SetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2217,7 +2231,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Create/replace policy.
         flags: XattrFlags,
     },
-    /// Read extended attribute `name` on open descriptor `target` into `buf`.
+    /// Read extended attribute `name` on open descriptor `target` into
+    /// `buf`, otherwise as [`GetXattr`](Self::GetXattr).
     FGetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2226,7 +2241,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Buffer receiving the attribute value.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Set extended attribute `name` on open descriptor `target` to `value`.
+    /// Set extended attribute `name` on open descriptor `target` to
+    /// `value`, otherwise as [`SetXattr`](Self::SetXattr).
     FSetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,

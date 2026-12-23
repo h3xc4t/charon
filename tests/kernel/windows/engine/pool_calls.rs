@@ -4,7 +4,7 @@ use std::os::windows::io::AsHandle as _;
 use std::path::Path;
 
 use super::*;
-use crate::op::{SocketDomain, SocketType, Symlinks};
+use crate::op::{FileAdvice, SocketDomain, SocketType, Symlinks, SyncRangeFlags, XattrFlags};
 
 /// Without `Inline`, the pool creates sockets; what no Windows backend
 /// creates is refused intact.
@@ -208,5 +208,243 @@ fn hard_links_are_created_relative_to_directory_handles() {
                 symlinks: Symlinks::Follow,
             })
             .expect("submit");
+    });
+}
+
+fn overlapped(path: &Path, access: u32, flags: u32) -> File {
+    OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_OVERLAPPED | flags)
+        .open(path)
+        .expect("open")
+}
+
+fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {
+    let mut buf = IoBuf::try_heap(bytes.len()).expect("heap");
+    buf.fill_from(bytes);
+    buf
+}
+
+/// Every combination of steps writes the data back; the call needs write
+/// access, and nothing asked for is nothing done.
+#[test]
+fn write_back_covers_every_step() {
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::SyncFileRange));
+        let scratch = Scratch::new("write-back");
+        let path = scratch.0.join("f");
+        std::fs::write(&path, [7; 8192]).expect("file");
+        let file = overlapped(&path, GENERIC_READ | GENERIC_WRITE, 0);
+        let id = engine.register(file).expect("register").id();
+        for bits in 0..=SyncRangeFlags::all().bits() {
+            let _t = engine.submit(write_at(id.into(), b"dirty", 4096)).expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+            let flags = SyncRangeFlags::from_bits_retain(bits);
+            let _t = engine
+                .submit(SyscallOp::SyncFileRange { target: id.into(), offset: 4096, len: 5, flags })
+                .expect("submit");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::SyncFileRange);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{flags:?}");
+        }
+        let read_only = overlapped(&path, GENERIC_READ, 0);
+        let op = |flags| SyscallOp::SyncFileRange {
+            target: read_only.as_handle().into(),
+            offset: 0,
+            len: 0,
+            flags,
+        };
+        let _t = engine.submit(op(SyncRangeFlags::WRITE)).expect("submit");
+        let error = only(engine).outcome.to_result().expect_err("no write access");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        // Teardown waits for a write-back nobody reaped.
+        let _t = engine.submit(op(SyncRangeFlags::all())).expect("submit");
+    });
+}
+
+/// `WillNeed` reads the range into the cache; other advice, and handles a
+/// read would disturb or not help, come back intact.
+#[test]
+fn read_ahead_takes_will_need_only() {
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::FileAdvise));
+        let scratch = Scratch::new("read-ahead");
+        let path = scratch.0.join("f");
+        std::fs::write(&path, vec![7; 1 << 20]).expect("file");
+        let file = overlapped(&path, GENERIC_READ, 0);
+        let id = engine.register(file).expect("register").id();
+        // The whole file, a part, across the end, past it.
+        for (offset, len) in [(0, 0), (4097, 300_000), (1 << 19, 1 << 40), (1 << 30, 1)] {
+            let advice = FileAdvice::WillNeed;
+            let _t = engine
+                .submit(SyscallOp::FileAdvise { target: id.into(), offset, len, advice })
+                .expect("submit");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::FileAdvise);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        }
+        assert!(engine.wait().expect("wait").is_none(), "no stray packet");
+
+        // A lock someone else holds ends the hint, not in failure.
+        let holder = overlapped(&path, GENERIC_READ | GENERIC_WRITE, 0);
+        let whole = crate::op::LockRange::WholeFile;
+        let local = crate::sys::os::Local::new();
+        let exclusive = crate::op::LockMode::Exclusive;
+        crate::sys::os::lock_file_now(holder.as_handle(), exclusive, whole, &local).expect("lock");
+        let hint = |target| SyscallOp::FileAdvise {
+            target,
+            offset: 0,
+            len: 0,
+            advice: FileAdvice::WillNeed,
+        };
+        let _t = engine.submit(hint(id.into())).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        drop(holder);
+
+        for advice in [
+            FileAdvice::Normal,
+            FileAdvice::Random,
+            FileAdvice::Sequential,
+            FileAdvice::DontNeed,
+            FileAdvice::NoReuse,
+        ] {
+            let rejected = engine
+                .submit(SyscallOp::FileAdvise { target: id.into(), offset: 0, len: 0, advice })
+                .expect_err("no such hint");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        }
+        let synchronous = File::open(&path).expect("open");
+        let direct = overlapped(&path, GENERIC_READ, FILE_FLAG_NO_BUFFERING);
+        for handle in [&synchronous, &direct] {
+            let rejected = engine
+                .submit(SyscallOp::FileAdvise {
+                    target: handle.as_handle().into(),
+                    offset: 0,
+                    len: 0,
+                    advice: FileAdvice::WillNeed,
+                })
+                .expect_err("declined");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            core::assert_matches!(rejected.op, SyscallOp::FileAdvise { .. });
+        }
+    });
+}
+
+/// Extended attributes round-trip by handle and by drive path, on NTFS.
+#[test]
+fn extended_attributes_round_trip() {
+    each(&ALL, |engine| {
+        for kind in [
+            SyscallOpKind::GetXattr,
+            SyscallOpKind::SetXattr,
+            SyscallOpKind::FGetXattr,
+            SyscallOpKind::FSetXattr,
+        ] {
+            assert!(engine.supports(kind));
+        }
+        let scratch = Scratch::new("xattr");
+        let path = scratch.0.join("f");
+        std::fs::write(&path, b"data").expect("file");
+        let file = overlapped(&path, GENERIC_READ | GENERIC_WRITE, 0);
+        let id = engine.register(file).expect("register").id();
+        let full = path.to_str().expect("UTF-8");
+
+        let set = |name: &str, value: &[u8], flags| SyscallOp::FSetXattr {
+            target: id.into(),
+            name: kpath(name),
+            value: filled(value),
+            flags,
+        };
+        let get = |name: &str, room: usize| SyscallOp::FGetXattr {
+            target: id.into(),
+            name: kpath(name),
+            buf: IoBuf::try_heap(room).expect("heap"),
+        };
+        let set_path = |path: &str, name: &str, value: &[u8]| SyscallOp::SetXattr {
+            path: kpath(path),
+            name: kpath(name),
+            value: filled(value),
+            flags: XattrFlags::ReplaceOrCreate,
+        };
+        let get_path = |path: &str, name: &str, room: usize| SyscallOp::GetXattr {
+            path: kpath(path),
+            name: kpath(name),
+            buf: IoBuf::try_heap(room).expect("heap"),
+        };
+        let any = XattrFlags::ReplaceOrCreate;
+        let kind = |outcome: TerminalOutcome| outcome.to_result().expect_err("fails").kind();
+
+        // A file with no attributes at all, then without this one.
+        let _t = engine.submit(get("user.a", 16)).expect("submit");
+        assert_eq!(kind(only(engine).outcome), ErrorKind::NotFound);
+        let _t = engine.submit(set("user.a", b"one", any)).expect("submit");
+        let done = only(engine);
+        core::assert_matches!(done.done, Done::FSetXattr { .. });
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let _t = engine.submit(get("user.b", 16)).expect("submit");
+        assert_eq!(kind(only(engine).outcome), ErrorKind::NotFound);
+
+        // Read back, in any case of letters; then replaced through the path.
+        for name in ["user.a", "USER.A"] {
+            let _t = engine.submit(get(name, 16)).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            let Done::FGetXattr { buf, .. } = done.done else { panic!("{:?}", done.done) };
+            assert_eq!(buf.as_slice(), b"one");
+        }
+        let _t = engine.submit(set_path(full, "user.a", b"second")).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _t = engine.submit(get_path(&full.replace('\\', "/"), "user.a", 6)).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(6));
+        let Done::GetXattr { buf, .. } = done.done else { panic!("{:?}", done.done) };
+        assert_eq!(buf.as_slice(), b"second");
+
+        // The size alone, and a buffer too short for the value.
+        let _t = engine.submit(get("user.a", 0)).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
+        let _t = engine.submit(get("user.a", 5)).expect("submit");
+        assert!(only(engine).outcome.to_result().is_err(), "nothing truncated");
+
+        // A long value; the kernel sets the limit for one file.
+        let long = vec![9; 60_000];
+        let _t = engine.submit(set("long", &long, any)).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _t = engine.submit(get("long", 65_535)).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(60_000));
+        let Done::FGetXattr { buf, .. } = done.done else { panic!("{:?}", done.done) };
+        assert_eq!(buf.as_slice(), long);
+        assert!(engine.wait().expect("wait").is_none(), "no stray packet");
+
+        // What Windows cannot express comes back intact.
+        for (op, expected) in [
+            (set("user.a", b"x", XattrFlags::Create), ErrorKind::Unsupported),
+            (set("user.a", b"x", XattrFlags::Replace), ErrorKind::Unsupported),
+            (set("user.a", b"", any), ErrorKind::Unsupported),
+            (set("a:b", b"x", any), ErrorKind::InvalidInput),
+            (set("", b"x", any), ErrorKind::InvalidInput),
+            (set(&"n".repeat(255), b"x", any), ErrorKind::InvalidInput),
+            (set("big", &vec![0; 65_536], any), ErrorKind::InvalidInput),
+            (get("ü", 1), ErrorKind::InvalidInput),
+            (get_path("relative", "a", 1), ErrorKind::Unsupported),
+            (get_path(r"C:relative", "a", 1), ErrorKind::Unsupported),
+            (get_path(r"\\server\share\f", "a", 1), ErrorKind::Unsupported),
+            (get_path(r"\\?\C:\f", "a", 1), ErrorKind::Unsupported),
+            (get_path(r"C:\a\..\f", "a", 1), ErrorKind::InvalidInput),
+            (get_path(r"C:\f:stream", "a", 1), ErrorKind::InvalidInput),
+        ] {
+            let rejected = engine.submit(op).expect_err("refused");
+            assert_eq!(rejected.error.kind(), expected, "{:?}", rejected.op);
+        }
+        // The refused writes changed nothing.
+        let _t = engine.submit(get("user.a", 16)).expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
+
+        let missing = scratch.0.join("missing");
+        let _t = engine.submit(get_path(missing.to_str().expect("UTF-8"), "a", 1)).expect("submit");
+        assert_eq!(kind(only(engine).outcome), ErrorKind::NotFound);
+        // Teardown waits for a write nobody reaped.
+        let _t = engine.submit(set("last", b"x", any)).expect("submit");
     });
 }

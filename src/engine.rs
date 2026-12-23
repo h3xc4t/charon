@@ -9948,6 +9948,8 @@ fn describe<'a, S: KernelSource>(
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            #[cfg(windows)]
+            crate::sys::os::files::validate_advice(advice)?;
             Request::FileAdvise { target: resolve(files, target)?, offset, len, advice }
         }
         SyscallOp::SyncFileRange { target, offset, len, flags } => {
@@ -9956,28 +9958,52 @@ fn describe<'a, S: KernelSource>(
             }
             Request::SyncFileRange { target: resolve(files, target)?, offset, len, flags }
         }
-        SyscallOp::GetXattr { ref path, ref name, ref buf } => Request::GetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => Request::SetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
-        SyscallOp::FGetXattr { target, ref name, ref buf } => Request::FGetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::FSetXattr { target, ref name, ref value, flags } => Request::FSetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
+        SyscallOp::GetXattr { ref path, ref name, ref buf } => {
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            }
+            Request::GetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            }
+            Request::SetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
+        SyscallOp::FGetXattr { target, ref name, ref buf } => {
+            #[cfg(windows)]
+            crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            Request::FGetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        SyscallOp::FSetXattr { target, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            Request::FSetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
         SyscallOp::RawFcntl { target, ref call } => {
             let call = call.0;
             let may_block =

@@ -297,27 +297,27 @@ enum Work {
         descriptor: HeldDescriptor,
         len: u64,
     },
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
     FileAdvise {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         advice: crate::op::FileAdvice,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     SyncFileRange {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         flags: crate::op::SyncRangeFlags,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     FGetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     FSetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
@@ -556,13 +556,13 @@ enum Work {
         new_path: RawPath,
         symlinks: Symlinks,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     GetXattr {
         path: RawPath,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     SetXattr {
         path: RawPath,
         name: RawPath,
@@ -852,24 +852,40 @@ impl Work {
                 let (old_dir, new_dir) = (old_dir.borrow(), new_dir.borrow());
                 sys::os::link_at(old_dir, old_path, new_dir, new_path, symlinks).map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `buf` exclusively until this job reports its result.
+                #[cfg(unix)]
                 let n = unsafe { sys::os::getxattr(path, name, buf)? };
-                Ok(u32::try_from(n).unwrap_or(u32::MAX))
+                #[cfg(unix)]
+                let n = u32::try_from(n).unwrap_or(u32::MAX);
+                // SAFETY: as above; the engine admitted memory the CPU may store to.
+                #[cfg(windows)]
+                let n = unsafe { sys::os::files::getxattr(path, name, buf)? };
+                Ok(n)
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::SetXattr { path, name, value, flags } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
                 // SAFETY: the engine holds `name` until this job reports its result.
                 let name = unsafe { name.as_c_str() };
                 // SAFETY: the engine holds `value` exclusively until this job reports its result.
-                unsafe { sys::os::setxattr(path, name, value, flags)? };
+                #[cfg(unix)]
+                unsafe {
+                    sys::os::setxattr(path, name, value, flags)?;
+                };
+                #[cfg(windows)]
+                debug_assert!(matches!(flags, crate::op::XattrFlags::ReplaceOrCreate));
+                // SAFETY: as above; the engine admitted memory the CPU may load.
+                #[cfg(windows)]
+                unsafe {
+                    sys::os::files::setxattr(path, name, value)?;
+                };
                 Ok(0)
             }
             #[cfg(any(target_os = "linux", kqueue, windows))]
@@ -894,11 +910,11 @@ impl Work {
             | Self::WritevDirect { .. }
             | Self::FsSync { .. }
             | Self::Truncate { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FGetXattr { .. } | Self::FSetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(any(
                 target_os = "linux",
@@ -961,21 +977,21 @@ impl Work {
             Self::Truncate { ref descriptor, len } => {
                 (descriptor, Request::Truncate { target: target(descriptor), len })
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Self::FileAdvise { ref descriptor, offset, len, advice } => (
                 descriptor,
                 Request::FileAdvise { target: target(descriptor), offset, len, advice },
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::SyncFileRange { ref descriptor, offset, len, flags } => (
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
             ),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FGetXattr { ref descriptor, name, buf } => {
                 (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::FSetXattr { ref descriptor, name, value, flags } => {
                 (descriptor, Request::FSetXattr { target: target(descriptor), name, value, flags })
             }
@@ -1022,7 +1038,7 @@ impl Work {
             Self::LinkAt { .. } => return Err(invalid()),
             #[cfg(unix)]
             Self::SymlinkAt { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::Statx { .. } => return Err(invalid()),
@@ -1406,6 +1422,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             let new_dir = new_dir.persist()?;
             Ok(Work::LinkAt { old_dir, old_path, new_dir, new_path, symlinks })
         }))
+    } else if let Request::GetXattr { path, name, buf } = *request {
+        Some(Ok(Work::GetXattr { path, name, buf }))
+    } else if let Request::SetXattr { path, name, value, flags } = *request {
+        Some(Ok(Work::SetXattr { path, name, value, flags }))
     } else {
         None
     }
@@ -2147,7 +2167,7 @@ impl Driver for Pool {
             && (kind != SyscallOpKind::CopyFileRange
                 || cfg!(any(target_os = "linux", target_os = "freebsd")))
             && (kind != SyscallOpKind::FileAdvise
-                || cfg!(any(target_os = "linux", target_os = "freebsd"))))
+                || cfg!(any(target_os = "linux", target_os = "freebsd", windows))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
@@ -2195,19 +2215,19 @@ impl Driver for Pool {
             }
             // No position involved.
             Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Request::FileAdvise { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Request::SyncFileRange { target, .. } => (target, Some(0)),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FGetXattr { target, .. } | Request::FSetXattr { target, .. } => {
                 (target, Some(0))
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
@@ -2432,25 +2452,30 @@ impl Driver for Pool {
             }
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
+            #[cfg(windows)]
+            Request::FileAdvise { .. } if !sys::os::files::reads_ahead(target.descriptor) => {
+                return Start::Declined;
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
             Request::FileAdvise { offset, len, advice, .. } => {
                 Work::FileAdvise { descriptor, offset, len, advice }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Request::SyncFileRange { offset, len, flags, .. } => {
                 Work::SyncFileRange { descriptor, offset, len, flags }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Request::FSetXattr { name, value, flags, .. } => {
                 Work::FSetXattr { descriptor, name, value, flags }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             #[cfg(any(
                 target_os = "linux",
