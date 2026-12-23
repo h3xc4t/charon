@@ -181,8 +181,8 @@ its native-only contract.
 
 `RecvMsg` receives one IPv4 or IPv6 UDP datagram, or one coalesced batch
 (below), through Linux io_uring,
-Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue or Windows
-IOCP. It returns
+Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue, illumos
+event ports or Windows IOCP. It returns
 the source address, the copied bytes across the supplied writable
 segments, and a payload-truncation flag. Select
 `ReceiveControl::PacketInfo` to collect destination and interface info.
@@ -216,6 +216,12 @@ Other systems never coalesce and report `Single`.
 
 Three setup flags add per-datagram values to `ReceivedMessage`, decoded
 whatever `ReceiveControl` says:
+
+These flags and `PKTINFO` are `Unsupported` on illumos, where callers set the
+native options
+(`IP_PKTINFO`, `IPV6_RECVPKTINFO`, `IP_RECVTTL`, `IP_RECVTOS`,
+`IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `SO_TIMESTAMP`) themselves; the
+fields decode the same way.
 
 | Flag | Field | Linux | FreeBSD, macOS | NetBSD, OpenBSD | Windows |
 |---|---|---|---|---|---|

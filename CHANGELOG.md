@@ -163,6 +163,8 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
+- `SendMsg` and `RecvMsg` on illumos event ports, and accept, receive and
+  read streams over the one-shot kinds.
 - On illumos, `Statx`, `MemAdvise(WillNeed)`, `GetXattr` and `FGetXattr`, and
   behind their opt-ins `VmDecommit`, `MemMap` and `MemUnmap`, all on the
   blocking pool.

@@ -9,7 +9,7 @@
 mod attributes;
 #[cfg(any(bsd_futex, all(xattr, not(any(target_os = "linux", target_vendor = "apple")))))]
 mod bsd;
-#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
 pub(crate) mod message;
 #[cfg(event_ports)]
 use attributes::fgetxattr;
@@ -2532,12 +2532,12 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(ref msg) => {
             message::check(fd, msg)?;
             Ok(Readiness::Ready(None))
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(_) => {
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
@@ -3127,9 +3127,9 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
-        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
-        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
         #[cfg(any(
             target_os = "linux",

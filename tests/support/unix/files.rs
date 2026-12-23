@@ -1,5 +1,6 @@
-//! Scratch files and the path helpers of the Unix engine tests.
+//! Scratch files, loopback sockets and the path helpers of the Unix engine tests.
 
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 
 use super::*;
@@ -83,4 +84,32 @@ pub(crate) fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
 pub(crate) fn stream_socket() -> OwnedFd {
     use rustix::net::{AddressFamily, SocketType};
     rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
+}
+
+pub(crate) fn listener() -> (TcpListener, core::net::SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("non-blocking");
+    let address = listener.local_addr().expect("address");
+    (listener, address)
+}
+
+/// `fd`, made non-blocking on NetBSD and OpenBSD, which give an internet
+/// socket no identity and so refuse to register a blocking one.
+#[cfg_attr(
+    not(any(target_os = "netbsd", target_os = "openbsd")),
+    expect(clippy::missing_const_for_fn, reason = "sets the mode on NetBSD and OpenBSD")
+)]
+pub(crate) fn adoptable<T: AsFd>(fd: T) -> T {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    rustix::io::ioctl_fionbio(&fd, true).expect("non-blocking");
+    fd
+}
+
+/// A connected loopback TCP pair: the client and the server's end.
+pub(crate) fn tcp_pair() -> (TcpStream, TcpStream) {
+    let (listener, address) = listener();
+    let client = TcpStream::connect(address).expect("connect");
+    listener.set_nonblocking(false).expect("blocking");
+    let (server, _) = listener.accept().expect("accept");
+    (client, server)
 }

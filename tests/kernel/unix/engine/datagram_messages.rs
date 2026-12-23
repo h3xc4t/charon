@@ -4,13 +4,14 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::net::UdpSocket;
 
 use super::*;
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 use crate::net::SendPacketInfo;
 use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo, ReceivedSegments};
 
 const BACKEND: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
     bsd_dstaddr => BackendMask::BSD_KQUEUE,
+    event_ports => BackendMask::SOLARIS_EVENT_PORTS,
     _ => BackendMask::DARWIN_KQUEUE,
 };
 
@@ -20,10 +21,11 @@ const IPV4_PACKET_INFO: libc::c_int = core::cfg_select! {
 };
 
 /// `IP_RECVTTL` (`netinet/in.h`), which the libc crate leaves out on
-/// NetBSD and OpenBSD.
+/// NetBSD, OpenBSD, illumos and Solaris.
 const IP_RECVTTL: libc::c_int = core::cfg_select! {
     target_os = "netbsd" => 23,
     target_os = "openbsd" => 31,
+    event_ports => 0xb,
     _ => libc::IP_RECVTTL,
 };
 const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
@@ -31,7 +33,7 @@ const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
     _ => &[BACKEND],
 };
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn message_sends_one_datagram_and_returns_every_segment() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -87,7 +89,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
 
 /// Only Linux has a per-send transmit time; elsewhere admission refuses it
 /// with the request intact.
-#[cfg(any(bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn transmit_time_is_refused_off_linux() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -135,7 +137,7 @@ fn transmit_timestamps_are_refused_off_linux() {
     });
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -165,7 +167,7 @@ fn message_refuses_unix_datagrams_intact() {
     });
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     each(&[BACKEND], |engine| {
@@ -198,7 +200,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     });
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn message_preserves_kernel_refusal_of_an_invalid_interface() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -301,6 +303,14 @@ const OVERFLOWING_RECORDS: &[(libc::c_int, libc::c_int, i32)] = core::cfg_select
         (libc::IPPROTO_IP, 33, 1),
         (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
     ],
+    // `IP_RECVTOS` and `IP_RECVIF` (`netinet/in.h`), which libc leaves out.
+    event_ports => &[
+        (libc::IPPROTO_IP, IP_RECVTTL, 1),
+        (libc::IPPROTO_IP, 0xc, 1),
+        (libc::IPPROTO_IP, 0x9, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1),
+        (libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1),
+    ],
     _ => &[
         (libc::IPPROTO_IP, IP_RECVTTL, 1),
         (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
@@ -381,7 +391,24 @@ fn receive_reports_hop_limit_traffic_class_and_time_only_when_enabled() {
                 IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
             };
             set_control_value(&peer, level, option, 0x2e);
-            if enabled {
+            // illumos has other defaults.
+            let (level, option) = match ip {
+                IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_TTL),
+                IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+            };
+            set_control_value(&peer, level, option, 64);
+            if enabled && cfg!(event_ports) {
+                // No typed socket options there: `netinet/in.h`'s
+                // `IP_RECVTOS` and `IPV6_RECVHOPLIMIT`.
+                let (level, options) = match ip {
+                    IpAddr::V4(_) => (libc::IPPROTO_IP, [IP_RECVTTL, 0xc]),
+                    IpAddr::V6(_) => (libc::IPPROTO_IPV6, [0x13, libc::IPV6_RECVTCLASS]),
+                };
+                for option in options {
+                    set_control_option(&socket, level, option);
+                }
+                set_control_option(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMP);
+            } else if enabled {
                 let mut setup = SocketSetup::default();
                 setup.common.flags = SocketFlags::RECV_HOP_LIMIT
                     | SocketFlags::RECV_TRAFFIC_CLASS
@@ -424,7 +451,6 @@ fn receive_reports_hop_limit_traffic_class_and_time_only_when_enabled() {
                 );
                 continue;
             }
-            // Loopback keeps the default hop limit of 64.
             assert_eq!(message.hop_limit, Some(64), "{ip}");
             assert_eq!(message.traffic_class, class.then_some(0x2e), "{ip}");
             let time = message.timestamp.expect("an enabled socket reports its receive time");
@@ -694,13 +720,17 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
     });
 }
 
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn copying_zero_copy_message_preserves_segments_and_metadata() {
     for (backend, quirks) in [
         (BACKEND, Quirks::COPY_ZERO_COPY_SEND),
         (POOL, Quirks::COPY_ZERO_COPY_SEND | Quirks::POOL_MAY_WAIT),
     ] {
+        // The pool sends no datagrams on illumos.
+        if cfg!(event_ports) && backend == POOL {
+            continue;
+        }
         let config = config(backend).with_quirks(quirks);
         Engine::<Heap>::scope(&PCB, &config, |engine| {
             let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
@@ -767,7 +797,7 @@ mod freebsd;
 /// Linux splits an offloaded send into datagrams of the requested size, with
 /// a packet-info record beside the segment record. Other Unix targets refuse
 /// it before sending, returning the operation intact.
-#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
 #[test]
 fn offloaded_send_splits_on_linux_and_is_refused_elsewhere() {
     use crate::net::SendSegmentation;

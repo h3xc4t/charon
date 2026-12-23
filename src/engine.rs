@@ -12735,7 +12735,7 @@ const fn advised<S: KernelSource>(
 #[path = "../tests/support/portable/engine.rs"]
 mod portable_test_support;
 
-#[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+#[cfg(all(test, any(target_os = "linux", kqueue, event_ports), not(miri)))]
 #[path = "../tests/support/unix/engine.rs"]
 mod unix_test_support;
 
@@ -12763,7 +12763,11 @@ mod tests;
 mod redox_tests;
 
 #[cfg(all(test, event_ports, not(miri)))]
-#[expect(clippy::expect_used, reason = "test helpers fail by panicking")]
+#[expect(
+    clippy::expect_used,
+    clippy::excessive_nesting,
+    reason = "test helpers fail by panicking, test bodies run in per-backend closures"
+)]
 #[path = "../tests/kernel/illumos/engine.rs"]
 mod illumos_tests;
 #[cfg(all(

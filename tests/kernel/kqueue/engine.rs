@@ -185,54 +185,6 @@ fn a_socket_to_file_bounce_reports_loss_and_returns_its_buffer() {
 
 #[cfg(kqueue)]
 #[test]
-fn kqueue_read_stream_pipe_delivers_chunks_eof_and_cancels() {
-    use crate::stream::{StreamItem, StreamKind};
-
-    let cfg = config(KQUEUE).with_stream_buffers(4).with_stream_buffer_size(64);
-    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-        assert!(engine.supports(SyscallOpKind::ReadMultishot));
-        let (reader, mut writer) = std::io::pipe().expect("pipe");
-        let ticket = engine.submit_read_stream(reader.as_fd().into()).expect("read stream");
-        assert_eq!(ticket.kind(), StreamKind::Read);
-
-        std::io::Write::write_all(&mut writer, b"alpha").expect("write 1");
-        {
-            let ev1 = engine.wait_stream_event().expect("wait 1").expect("ev 1");
-            assert!(ev1.more);
-            let StreamItem::Recv(buf1) = ev1.item else { panic!("expected chunk") };
-            assert_eq!(buf1.as_slice(), b"alpha");
-        }
-
-        std::io::Write::write_all(&mut writer, b"beta").expect("write 2");
-        {
-            let ev2 = engine.wait_stream_event().expect("wait 2").expect("ev 2");
-            assert!(ev2.more);
-            let StreamItem::Recv(buf2) = ev2.item else { panic!("expected chunk") };
-            assert_eq!(buf2.as_slice(), b"beta");
-        }
-
-        drop(writer);
-        {
-            let eof = engine.wait_stream_event().expect("wait eof").expect("eof");
-            assert!(!eof.more);
-            assert_eq!(eof.terminal, Some(TerminalOutcome::Completed(0)));
-        }
-
-        // Cancel a quiet pipe read stream cleanly.
-        let (reader2, _writer2) = std::io::pipe().expect("pipe 2");
-        let ticket2 = engine.submit_read_stream(reader2.as_fd().into()).expect("read stream 2");
-        let _canceling = engine.cancel_stream(ticket2);
-        {
-            let canceled = engine.wait_stream_event().expect("wait cancel").expect("cancel");
-            assert!(!canceled.more);
-            core::assert_matches!(canceled.terminal, Some(TerminalOutcome::Canceled(_)));
-        }
-    })
-    .expect("engine");
-}
-
-#[cfg(kqueue)]
-#[test]
 fn kqueue_pipe_and_wait_child_observe_reap_and_cancel() {
     use crate::process::{ChildHandle, ExitStatus, PipeSetup, WaitMode};
 

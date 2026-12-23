@@ -1572,7 +1572,7 @@ kqueue the reported amount.
 | Case | Default | Alternative |
 |---|---|---|
 | Pipe, terminal or other descriptor in non-blocking mode | Event ports | – |
-| Socket `Recv` or `Send` | Event ports, with `MSG_DONTWAIT` | – |
+| Socket `Recv`, `Send`, `SendMsg` or `RecvMsg` | Event ports, with `MSG_DONTWAIT` | – |
 | Socket `Accept` or `Connect` | Event ports, after registration sets `O_NONBLOCK` (Q8) | – |
 | Blocking pipe or terminal | Declined by the port; the pool refuses peer-dependent work, so the submit fails with `Unsupported` and the operation comes back | Set `O_NONBLOCK`, or opt into `Quirks::POOL_MAY_WAIT` (T1, P8) |
 
@@ -1580,6 +1580,14 @@ The mode is checked when the operation starts. Clearing `O_NONBLOCK` on the
 open file while an operation waits can block the engine thread; the caller
 must not do that. Tested on OmniOS r151060
 (`event_ports_take_only_transfers_that_cannot_block`).
+
+### File events on event ports
+
+`WatchVnode` has no route on illumos yet. `PORT_SOURCE_FILE` takes a path,
+and a watch by descriptor through `/proc/self/fd/N` reported only
+`FILE_MODIFIED` and `FILE_ATTRIB` in a probe on OmniOS r151060. A delete, a
+rename and a new link all arrived as `FILE_ATTRIB`, and `ftruncate(3C)`
+raised no event, so `VnodeEvents` could not name what happened.
 
 ## Q7: file map or unmap may lose granules
 

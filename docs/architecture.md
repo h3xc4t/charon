@@ -469,7 +469,8 @@ when it delivers the event, and a transfer that would still block associates
 again. The port reports no byte count, and `read(2)` and `write(2)` take no
 per-call non-blocking flag, so the driver takes only transfers that cannot
 block: reads and writes on descriptors already non-blocking, socket `Recv` and
-`Send` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), and `Accept` and `Connect` on sockets
+`Send` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), datagram `SendMsg` and `RecvMsg`
+(`MSG_DONTWAIT`), and `Accept` and `Connect` on sockets
 that registration made non-blocking (Q8). A blocking pipe or terminal goes to
 the pool. Each association carries the whole completion cookie, so an event for
 an ended operation finds no slot with its generation; cancellation dissociates,

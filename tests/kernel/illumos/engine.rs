@@ -1,6 +1,6 @@
 use super::shared_tests::{
-    ALL, EVENT_PORTS, PCB, POOL, config, each, filled, only, read_op, transfer, transferred_bytes,
-    vectored_vec,
+    ALL, EVENT_PORTS, PCB, POLLERS, POOL, config, each, filled, only, read_op, transfer,
+    transferred_bytes, vectored_vec,
 };
 use super::*;
 use crate::op::{FileKind, Metadata, Symlinks};
@@ -11,6 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
+#[path = "../unix/engine/datagram_messages.rs"]
+mod datagram_messages;
 #[path = "../../support/unix/files.rs"]
 mod files;
 #[path = "../unix/engine/metadata.rs"]
@@ -19,6 +21,8 @@ mod metadata;
 mod pool;
 #[path = "../unix/engine/reservations.rs"]
 mod reservations;
+#[path = "../unix/engine/streams.rs"]
+mod streams;
 use files::*;
 
 fn make_nonblocking(fd: impl AsFd) {

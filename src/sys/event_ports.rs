@@ -8,7 +8,8 @@
 //! Event ports report neither an amount nor a per-call "do not wait" flag
 //! for `read(2)` and `write(2)`, so only transfers that cannot block are
 //! taken: reads and writes on descriptors already in non-blocking mode,
-//! socket receives and sends (`MSG_DONTWAIT`, with `MSG_NOSIGNAL`), and
+//! socket and datagram receives and sends (`MSG_DONTWAIT`, with
+//! `MSG_NOSIGNAL`), and
 //! accepts and connects, which need a non-blocking socket anyway
 //! (`unix::ready_check`). A blocking pipe or terminal, and storage, which
 //! always polls ready and would block on the disk, are declined and go to
@@ -110,6 +111,8 @@ impl Pending<'_> {
 fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
     match *attempt {
         Attempt::Transfer(Transfer::Recv | Transfer::Send, _)
+        | Attempt::SendMsg(_)
+        | Attempt::RecvMsg(_)
         | Attempt::Accept
         | Attempt::Connect => Ok(true),
         Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
@@ -227,6 +230,15 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        // The engine serves streams from the one-shot kinds.
+        if matches!(
+            kind,
+            SyscallOpKind::AcceptMultishot
+                | SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+        ) {
+            return false;
+        }
         coverage::native(Backend::SolarisEventPorts, Os::Solaris).contains(kind)
     }
 

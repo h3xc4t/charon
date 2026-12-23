@@ -175,16 +175,16 @@ operation's admission and routing as shown in the matrix.
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
 | `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | P | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
@@ -612,8 +612,10 @@ macOS kernel support for the filter in addition to the ABI constant.
 illumos and Solaris use event ports as the primary (`SolarisEventPorts`,
 `src/sys/event_ports.rs`). The driver takes `Read`, `Write`, `Readv` and
 `Writev` on descriptors already non-blocking, `Recv` and `Send` on sockets
-(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `Accept` and `Connect` on non-blocking
-sockets, and `Timeout`. It declines storage, and blocking pipes and
+(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `SendMsg` and `RecvMsg` on datagram
+sockets (`MSG_DONTWAIT`), `Accept` and `Connect` on non-blocking
+sockets, and `Timeout`. Accept, receive and read streams run on the engine's
+loop over `Accept`, `Recv` and `Read`. It declines storage, and blocking pipes and
 terminals, which the pool takes only behind `POOL_MAY_WAIT`. Native runs
 cover OmniOS r151060 amd64 under QEMU emulation
 ([native runs](native-runs.md#recorded-runs)). Oracle Solaris is
@@ -621,15 +623,14 @@ cross-checked with Clippy only.
 
 | Source or mechanism | Use |
 |---|---|
-| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
+| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
 | `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
-| `PORT_SOURCE_FILE` | Planned `WatchVnode` route |
+| `PORT_SOURCE_FILE` | Planned `WatchVnode` route; its events are coarser than kqueue's ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | Evaluated, no driver (below) |
 
-`SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, the multishot kinds and
-`WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
+`SendHandles`, `RecvHandles` and `WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
 event-port route.
 
 `/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot
