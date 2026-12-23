@@ -2251,8 +2251,8 @@ fn descriptor_pair_undoes_first_association_when_second_fails() {
     .expect("IOCP engine");
 }
 
-/// `OpenAt` is planned on Windows, so the graph's open fails without effect
-/// and the dependent read returns its untouched buffer.
+/// Windows opens only below a directory handle, so the graph's unanchored open
+/// is refused without effect and the read keeps its untouched buffer.
 #[test]
 fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
     use crate::op::FileOffset;

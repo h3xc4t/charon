@@ -416,10 +416,9 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     up to 4095 (`MAX_ERRNO`). Larger values return `MalformedErrorPayload`.
   - IOCP carries addressed datagrams through `WSASendMsg` and
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
-    read either end of a socket, an accepted one included. Planned:
-    RIO `RIOSendEx`/`RIOReceiveEx` routes and typed control messages
-    (`SIO_TIMESTAMPING`, `AF_ALG` headers), decoded through integer
-    layouts (`AGENTS.md` §10). Descriptor
+    read either end of a socket, an accepted one included. RIO carries
+    them through `RIOSendEx` and `RIOReceiveEx`. Planned: typed control
+    messages for `SIO_TIMESTAMPING` and `AF_ALG` headers. Descriptor
     rights travel only through `SendHandles` and `RecvHandles`.
   - `Bind` and `Listen` run `Inline`, or on io_uring from Linux 6.11
     where `Inline` is off, only where provably O(1) and
@@ -429,7 +428,7 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     NIC queue attach, `AF_ALG` kernel module loads, `AF_PACKET`,
     `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline` under P6
     (`AGENTS.md` §8). Transfers and connects never run on
-    `BlockingPool` without the planned P8 T1 opt-in (`AGENTS.md` §11).
+    `BlockingPool` without `Quirks::POOL_MAY_WAIT` (`AGENTS.md` §11).
   - Packet rings (`XdpSocket`, `PacketReceiveRing`, `PacketTransmitRing`)
     work outside the engine. Each lends its frames through borrows, and the
     kernel gets a frame back only when the borrow ends.
@@ -510,7 +509,7 @@ process after an interrupted transfer.
 | **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` send; receive refused unless Q13 is set | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`; accepted by `Quirks::RECV_HANDLES_LATE_CLOEXEC`); XNU `msg_control` truncation can leak excess fds into the receiver's fd table (same opt-in) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
 | **Windows** | Connected `AF_UNIX` stream with a bounded frame; `DuplicateHandle` and Q14 `WSADuplicateSocketW` | IOCP on registered overlapped streams | Ordinary copies are non-inheritable; socket copies are marked after receipt. Adoption requires a T2 vouch | `send_handle_range_to_process` prepares a file or section handle with a checked caller-framed extent | Detach source handles and sockets from their completion port before transferring them |
-| **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned on `SolarisEventPorts` with non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
+| **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Event ports, `/dev/poll` or `poll` with non-blocking `sendmsg`/`recvmsg` | illumos: atomic `MSG_CMSG_CLOEXEC`, checked when the engine starts. Solaris and older illumos: receive refused unless Q13 is set | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
 
 - **Buffer and ownership contract:**
   - Plain `Heap`, anonymous `SlabSlice` and `VmSlice<ReadWrite>` buffers

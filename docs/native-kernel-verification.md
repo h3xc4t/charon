@@ -244,13 +244,11 @@ separately on a NIC that supports launch time.
 - [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
   signal delivery, cancellation and teardown. Record the native Rust host.
-- [ ] On Windows, run IOCP DNS cancellation tests:
-  `pending_lookup_cancellation_discards_only_its_own_result`,
-  `canceled_lookup_cannot_discard_another_slots_result`,
-  `queued_callback_is_discarded_and_its_slot_reused`,
-  `provider_abort_fails_as_a_timeout` (confirm the exact Winsock error code
-  returned on an expired provider wait; test assumes `WSA_E_CANCELLED`), and
-  `teardown_leaves_a_pending_lookup_its_record_and_port`. Also observe a
+- [x] IOCP DNS cancellation tests (`pending_lookup_cancellation_discards_only_its_own_result`
+  and the four beside it) passed on Windows 11 ARM64 and Windows Server 2025 x86_64
+  at `fa761eeb`, in debug and release.
+- [ ] Confirm the Winsock error of an expired provider wait
+  (`provider_abort_fails_as_a_timeout` assumes `WSA_E_CANCELLED`), and observe a
   synchronous `GetAddrInfoExW` return natively.
 - [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
   on unsupported handles, native socket setup and both Windows handle-transfer
@@ -280,7 +278,7 @@ separately on a NIC that supports launch time.
   waits pending; and message-mode `Write`/`Read` round trips
   (`device_controls::*`). Done on Windows 11 Pro 25H2 arm64 (10.0.26200,
   NTFS) at `0bf7fb4` in debug and release: 338 library, 11 integration and
-  81 doc tests. Windows Server and x64 remain open.
+  81 doc tests. Passed on Windows Server 2025 x86_64 at `fa761eeb`.
 - [ ] Route and verify Windows communication ports (`SetCommState`,
   `WaitCommEvent`). The Windows 11 arm64 guest binds its PL011 UART as a
   SerCx2 controller with no communication port, so it cannot run them. At
@@ -463,7 +461,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   cancellation and teardown, and simultaneous engines. Done on NetBSD 11.1
   amd64 (TCG, FFS, Rust 1.100.1) in debug and release (22 focused library
   tests; native Clippy clean). [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
-- [ ] #77 / #42: run `route` kernel and unit tests natively on NetBSD 11.1.
+- [x] #77 / #42: the `route` kernel and unit tests passed on NetBSD 11.1 at `fa761eeb`.
 
 ## OpenBSD
 
@@ -489,7 +487,8 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   `box_vec_non_null` enabled; `ulimit -d` raised for release LTO) in debug and
   release: 472 library (10 ignored), 12 integration and 81 doc tests. MSRV
   re-check remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
-- [ ] #77 / #42: run `route` kernel and unit tests natively on OpenBSD 8.0.
+- [x] #77 / #42: the `route` kernel and unit tests passed on an OpenBSD 8.0 snapshot at
+  `fa761eeb`.
 
 ## DragonFly BSD
 
@@ -572,7 +571,8 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   `ptem` and `ldterm` pushed: settings apply, `TIOCEXCL` is refused with
   `EINVAL`, and the controller sees no hangup. Native Clippy is clean at
   `2b0cc49`; the Unix engine suite that holds its tests is not built for illumos.
-- [ ] #77 / #42: run `AF_ROUTE` unit and kernel tests natively on OmniOS / illumos.
+- [ ] #77 / #42: run `AF_ROUTE` kernel tests on OmniOS. They are not built for illumos;
+  the unit tests passed there at `fa761eeb`.
 
 ## Oracle Solaris
 

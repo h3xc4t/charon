@@ -55,8 +55,8 @@ fn whole_file_locks_conflict_until_released() {
     });
 }
 
-/// Waiting for a lock would block a thread, which needs an opt-in this
-/// release does not offer: refused at submission, intact.
+/// Waiting for a lock would block a thread, which needs
+/// `Quirks::POOL_MAY_WAIT`: refused at submission without it, intact.
 #[test]
 fn a_waiting_lock_is_refused_intact() {
     each(&with_inline(), |engine| {

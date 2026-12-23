@@ -1,7 +1,7 @@
 # Backend and engine roadmap
 
-The active [GitHub pull request stack](https://github.com/h3xc4t/charon/pulls)
-shows the current merge order and status. Start at the lowest unmerged PR.
+The open [pull requests](https://github.com/h3xc4t/charon/pulls) show the current
+merge order and status. Start at the lowest unmerged one.
 Use the [stack workflow](../github-workflow.md#pull-request-stacks) to inspect
 and synchronize the stack after each merge.
 
@@ -15,14 +15,15 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | [#159](https://github.com/h3xc4t/charon/pull/159) |
+| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | None open |
 
 ## Blocked work
 
 [Redox scheme rings](redox-rings.md) wait for a Redox image that serves them. These
-pull requests need hardware and form a stack of their own.
+need hardware ([#161](https://github.com/h3xc4t/charon/issues/161)). Their drafts are
+closed and their branches kept.
 
-| Work | Pull requests |
+| Work | Draft |
 |---|---|
 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
 | Typed SPI transactions | [#92](https://github.com/h3xc4t/charon/pull/92) |
@@ -35,7 +36,7 @@ native verification branch synchronized with main during the feature work.
 | Work | Pull requests |
 |---|---|
 | Native kernel verification and integration sign-off | [#42](https://github.com/h3xc4t/charon/pull/42) |
-| Final [language APIs and bindings](language-bindings.md) | [#159](https://github.com/h3xc4t/charon/pull/159) |
+| Final [language APIs and bindings](language-bindings.md) | Not started |
 
 ## Dependencies
 
