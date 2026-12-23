@@ -611,6 +611,11 @@ pub(crate) struct Driver<'env> {
     /// Receives cancelled to start again (`catch_close`), with the buffer of
     /// each that is not a handle message.
     again: BySlot<Option<RawBuf>>,
+    /// Receives whose peer was not gone yet at the last look
+    /// (`catch_close`).
+    looks: BySlot<Look>,
+    /// When to look at each of them again.
+    next_looks: Timers,
     /// A valid event for buffered control requests. Only the port is waited on.
     #[cfg(charon_hazmat)]
     control_event: Option<ManuallyDrop<OwnedHandle>>,
@@ -706,6 +711,21 @@ impl core::fmt::Debug for Driver<'_> {
             .field("waiters", &self.waiters)
             .finish_non_exhaustive()
     }
+}
+
+/// The delay before the second look at a receive (`Driver::catch_close`),
+/// doubled each time.
+const FIRST_LOOK: Duration = Duration::from_millis(1);
+/// The longest delay between two looks.
+const LAST_LOOK: Duration = Duration::from_secs(1);
+
+/// A receive to look at again (`Driver::catch_close`).
+#[derive(Clone, Copy)]
+struct Look {
+    /// Its buffer, unless it is a handle message.
+    buf: Option<RawBuf>,
+    /// The delay after this look.
+    next: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -926,20 +946,48 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
-    /// Cancels the pending receive of `cookie` on a Unix-domain stream if
-    /// the peer is gone; its packet starts it again. Windows can lose a close
-    /// that races the start of a receive, which then waits for ever, while a
-    /// new receive ends at once. By then the socket shows the close, so one
-    /// look is enough. A receive that did see it finishes despite the cancel
-    /// or ends the same way the second time.
+    /// Watches the pending receive of `cookie` on a Unix-domain stream for a
+    /// peer that is gone, then cancels it; its packet starts it again.
+    /// Windows can lose a close that races the start of a receive, which then
+    /// waits for ever, while a new receive ends at once. The socket can show
+    /// such a close only after the receive waits, so this looks now and, with
+    /// growing delays, until the receive ends. One that did see the close
+    /// finishes despite the cancel or ends the same way the second time.
     fn catch_close(&mut self, cookie: CompletionCookie, buf: Option<RawBuf>) {
+        self.look(cookie, Look { buf, next: FIRST_LOOK });
+    }
+
+    /// Looks again at every receive that is due.
+    fn look_again(&mut self) {
+        let now = std::time::Instant::now();
+        while let Some(cookie) = self.next_looks.due(now) {
+            if let Some(look) = self.looks.remove(cookie) {
+                self.look(cookie, look);
+            }
+        }
+    }
+
+    fn stop_looks(&mut self, cookie: CompletionCookie) {
+        if self.looks.remove(cookie).is_some() {
+            self.next_looks.cancel(cookie);
+        }
+    }
+
+    fn look(&mut self, cookie: CompletionCookie, look: Look) {
         let (Some(handle), Some(entry)) =
             (self.pending.get(cookie), self.overlapped.get(usize_from(cookie.slot().value())))
         else {
             return;
         };
         let handle = handle.as_handle();
-        if !super::windows::hung_up(handle) || self.again.insert(cookie, buf).is_err() {
+        if !super::windows::hung_up(handle) {
+            let next = look.next.saturating_mul(2).min(LAST_LOOK);
+            if self.looks.insert(cookie, Look { next, ..look }).is_ok() {
+                self.next_looks.add(cookie, look.next);
+            }
+            return;
+        }
+        if self.again.insert(cookie, look.buf).is_err() {
             return;
         }
         // SAFETY: the handle is open and the entry is in use by this
@@ -1160,6 +1208,8 @@ impl<'env> Driver<'env> {
             socket_calls: BySlot::new(capacity)?,
             pending: BySlot::new(capacity)?,
             again: BySlot::new(capacity)?,
+            looks: BySlot::new(capacity)?,
+            next_looks: Timers::new(capacity)?,
             #[cfg(charon_hazmat)]
             control_event: super::windows::new_event().map(ManuallyDrop::new),
             timers: Timers::new(capacity)?,
@@ -1844,7 +1894,8 @@ impl<'env> Driver<'env> {
     }
 
     pub(crate) fn readiness_timeout(&mut self) -> Option<Duration> {
-        self.timers.next_timeout()
+        let (timer, look) = (self.timers.next_timeout(), self.next_looks.next_timeout());
+        timer.into_iter().chain(look).min()
     }
 
     /// The `poll` timeout in milliseconds.
@@ -2204,6 +2255,7 @@ impl<'env> Driver<'env> {
         let internal = unsafe { (*overlapped).Internal };
         // The NTSTATUS sits in the low 32 bits of `Internal`.
         let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
+        self.stop_looks(cookie);
         let again = self.again.remove_slot(index).filter(|_| status == STATUS_CANCELLED);
         if let Some((_, Some(buf))) = again {
             out.extend(self.receive_again(cookie, handle, buf));
@@ -2487,6 +2539,7 @@ impl DriverTrait for Driver<'_> {
         }
         // The packet of a receive that was to start again now ends it.
         self.again.remove(cookie);
+        self.stop_looks(cookie);
         if let Some(handle) = self.pending.get(cookie) {
             let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
                 return;
@@ -2517,6 +2570,7 @@ impl DriverTrait for Driver<'_> {
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
         self.timers.expire(out);
+        self.look_again();
         let timeout = self.timeout(wait, out.is_empty());
 
         // On the stack, so the handlers can borrow the driver mutably.
@@ -2531,6 +2585,7 @@ impl DriverTrait for Driver<'_> {
             self.on_signals(out);
         }
         self.timers.expire(out);
+        self.look_again();
         Ok(())
     }
 }

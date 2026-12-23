@@ -61,16 +61,24 @@ impl Timers {
     /// Moves every timer that is due into `out`.
     pub(crate) fn expire(&mut self, out: &mut VecDeque<Event>) {
         let now = Instant::now();
+        while let Some(cookie) = self.due(now) {
+            out.push_back(Event::new(cookie, Ok(0)));
+        }
+    }
+
+    /// Takes one timer that is due by `now`, the earliest first.
+    pub(crate) fn due(&mut self, now: Instant) -> Option<CompletionCookie> {
         while let Some(&Reverse((deadline, raw))) = self.heap.peek() {
             if deadline > now {
-                break;
+                return None;
             }
             self.heap.pop();
             let cookie = CompletionCookie::new_with_raw_value(raw);
             if self.live.remove(cookie).is_some() {
-                out.push_back(Event::new(cookie, Ok(0)));
+                return Some(cookie);
             }
         }
+        None
     }
 
     /// Time until the next pending timer is due, if any.
