@@ -23,10 +23,14 @@ mod endpoint;
 mod inet;
 mod local;
 #[cfg(target_os = "linux")]
+mod netlink;
+#[cfg(target_os = "linux")]
 mod radio;
 mod records;
 #[cfg(target_os = "linux")]
 mod sctp;
+#[cfg(target_os = "linux")]
+mod tipc;
 
 #[cfg(target_os = "linux")]
 pub use can::CanLink;
@@ -36,6 +40,8 @@ pub use inet::RawIp;
 #[cfg(unix)]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
+#[cfg(target_os = "linux")]
+pub use netlink::Netlink;
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
 #[cfg(target_os = "linux")]
 pub use radio::RadioLink;
@@ -45,6 +51,8 @@ pub use records::{
 };
 #[cfg(target_os = "linux")]
 pub use sctp::{Sctp, SctpPeer};
+#[cfg(target_os = "linux")]
+pub use tipc::{TipcRead, recv_tipc, resolve_tipc};
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
 #[must_use = "the configuration is required to connect"]

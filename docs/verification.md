@@ -299,6 +299,11 @@ widened ID keeps its low bits. It is the sender's ID whenever that lies in
 the 1024 IDs from the oldest one the window tracks. The negative control
 starts at the highest ID instead.
 
+`accepted_messages_are_canonical` covers `quic::netlink` on Linux with packets
+of up to 8 bytes: an accepted datagram is one message that re-encodes to the
+same bytes, with nothing after its zero padding. The negative control assumes
+that no message has padding.
+
 `accepted_fragments_are_canonical_and_in_range` and
 `padding_picks_the_next_controller_length` cover `quic::can` on Linux with
 `quic`. For every classical or FD payload of up to 8 bytes, an accepted

@@ -964,6 +964,32 @@ it supports (`docs/sockets.md`):
   each source. Tests: `frames_from_other_nodes_are_refused`,
   `only_a_short_address_needs_the_interface_pan`, `full_segments_fill_the_frame`,
   `losing_the_radio_interface_is_silent_to_a_reader`.
+- **TIPC sockets:** connecting a `SOCK_DGRAM` or `SOCK_RDM` socket sets where
+  it sends, not what it receives, and `getpeername` still fails with `ENOTCONN`.
+  A packet to a socket that is gone or full vanishes unless the sender turned
+  `TIPC_DEST_DROPPABLE` off. Then it comes back as an empty record whose source
+  is that peer, with the reason only in `TIPC_ERRINFO`. An empty packet is
+  never delivered. The end of a connection is reported once; later reads find
+  nothing. Connecting completes when the server accepts. The wait can end with
+  `EINTR`, even without a signal handler: this was seen just after the thread
+  dropped an engine that used `io_uring`. The attempt goes on, so connect again
+  until it succeeds or reports `EISCONN`. `quic::resolve_tipc` does so. Giving a
+  node its identity changes the node in the address of every open socket. When
+  the last link to a node fails, connections end at once and other sends fail
+  with `EHOSTUNREACH` until it returns. `quic::recv_tipc` reports the reason and the
+  source. Verified on Linux 6.8 and 7.3. Tests: `packets_come_back_from_a_full_peer`,
+  `a_service_is_pinned_to_one_server_until_it_is_gone`,
+  `a_closed_connection_is_reported_once`, `losing_a_tipc_node_ends_the_path`,
+  `interrupted_waits_continue`.
+- **Netlink user sockets:** the kernel refuses other ports' unicast to a
+  connected `NETLINK_USERSOCK` socket with `ECONNREFUSED`, but delivers multicast
+  from any port to one that joined the group. It passes messages without
+  checking for an `nlmsghdr`. A send to a full peer fails with `EAGAIN` while
+  the sender stays writable, so readiness never tells when to retry. A closed
+  peer's port refuses sends only until another socket takes it.
+  `quic::Netlink` refuses multicast and tells sockets on one port apart. Tests:
+  `multicast_is_refused`, `a_full_peer_refuses_and_recovers`,
+  `a_new_socket_on_the_peers_port_is_not_the_peer`.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux

@@ -4648,6 +4648,10 @@ fn decode_name_with_can_protocol(
             crate::net::PacketAddress::from_sockaddr(head.interface, head.protocol, head.halen)
                 .map(SocketName::Packet)
         }
+        #[cfg(target_os = "linux")]
+        libc::AF_TIPC => crate::net::SystemAddress::from_tipc_name(bytes)
+            .map(SocketName::Tipc)
+            .ok_or_else(unsupported),
         #[cfg(any(target_os = "linux", target_os = "netbsd"))]
         family if family == crate::num::can_family_number() => {
             #[cfg(target_os = "linux")]

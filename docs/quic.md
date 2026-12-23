@@ -193,6 +193,76 @@ forged record far ahead does not end the path. The socket cannot report a wrong
 channel, a wrong PAN on an extended address or a lost interface. Each looks like
 a silent peer, so keep an idle timeout in `TransportConfig`.
 
+### TIPC
+
+Linux carriers cross a TIPC cluster, or one node, between two sockets. Each is
+named by its port and node.
+
+| Socket type | Encapsulation | Read with |
+|---|---|---|
+| `Stream` | Two-byte framing | The engine, as `LocalRead::Bytes` |
+| `SeqPacket` | One packet per record | The engine or `recv_tipc`, as `LocalRead::End` |
+| `Datagram`, `Rdm` | One packet per record | `recv_tipc`, as `LocalRead::End` |
+
+1. Give each node its identity before opening sockets. It changes the address
+   of every open one, and the path then refuses its own peer.
+2. The server binds a service with `SystemAddress::service_range`. The client
+   calls `resolve_tipc`, which waits up to its timeout and returns one server's
+   socket. It blocks, so call it during setup. Topology events stay on a socket
+   of its own.
+3. Connect a `Stream` or `SeqPacket` socket to that address, not to the service:
+   it could reach another server. After `EINTR`, connect again: the attempt
+   [goes on](quirks.md#socket-families-and-privileges). The server keys its carrier by the accepted
+   socket's `peer_address`, or by the source of the first packet from
+   `recv_tipc`.
+4. Pass the carrier and socket to `Local::tipc`. It connects a `Datagram` or
+   `Rdm` socket to the peer. It returns the carrier intact for a service name,
+   the socket's own address or another peer.
+5. Pass the source from `recv_tipc` to `receive_from`, which refuses any other
+   socket's packets. Connecting a `Datagram` or `Rdm` socket
+   [does not filter them](quirks.md#socket-families-and-privileges).
+
+| `TipcRead` | Meaning |
+|---|---|
+| `Packet(len)` | A packet from the source |
+| `Lost` | The source's receive queue was full. QUIC sends the contents again |
+| `Gone` | The source's socket or node no longer exists. Drop the path |
+
+`EHOSTUNREACH` on a send means that no link reaches the node. The same path
+works again if one returns. When a server is gone, resolve the service again and
+start a new carrier: a connection does not move to another server. A silent peer
+gives no signal, so keep an idle timeout in `TransportConfig`. A TIPC address
+proves nothing about its owner, and only TLS authenticates the peer. Messages
+and events of communication groups are refused.
+
+### Netlink
+
+`Netlink` carries packets between two processes in one network namespace, over
+`NETLINK_USERSOCK` unicast and without privileges. Reserve a port for each end.
+
+1. Open each end with `Netlink::open(local, peer)`, both before the first send,
+   and key a carrier by its `peer()`. Wrap the carrier with `Local::new` and
+   `LocalMode::Record`.
+2. Send what `poll` returns with `Netlink::send` and report the full length to
+   `written` on success. `WouldBlock` means the peer's queue is full. The socket
+   [stays writable](quirks.md#socket-families-and-privileges), so retry on a
+   timer.
+3. Wait for readable readiness through `AsFd`, then pass what `Netlink::recv`
+   returns to `receive_from` with `LocalRead::End`.
+
+Each message is one `nlmsghdr` and one packet, padded with zeros to four bytes.
+The type is `0x4301`, the flags are zero and the port is the sender's. The
+sequence number names the sender's socket: the low half of its `SO_COOKIE`.
+Messages of another form, batches, multicast and other sources are refused with
+`InvalidInput`. Read on after one.
+
+Drop the path when `send` reports `ConnectionRefused`, because the peer's socket
+is gone or was never open, or `recv` reports `ConnectionReset`, because another
+socket has its port. Later sends fail with `NotConnected`, even if the port is
+in use again.
+Until one of the two happens, the port's new owner can receive packets, which
+only TLS protects.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -413,6 +483,10 @@ and an interface that goes down.
 Radio tests cross short, extended and mixed IEEE 802.15.4 addresses between
 simulated radios, with a lost and a repeated frame, forged records, frames from
 other nodes and PANs, an expired packet and an interface that is removed.
+TIPC tests cross all four socket types within a node and between two, with two
+servers of one service, a full, a closed and an unreachable peer, truncated
+records and group events. Netlink tests cover malformed messages and batches, a
+full and a closed peer, a reused port, multicast and another namespace.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.
