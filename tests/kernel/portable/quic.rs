@@ -17,11 +17,19 @@ const CA: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/ca.der");
 const LEAF: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.der");
 const KEY: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.key.der");
 
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "typed UDP sockets cannot be registered here"
+)]
 #[test]
 fn quic_loopback_through_the_engine() {
     udp_exchange("127.0.0.1");
 }
 
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "typed UDP sockets cannot be registered here"
+)]
 #[test]
 fn quic_ipv6_loopback_through_the_engine() {
     udp_exchange("::1");
@@ -798,6 +806,9 @@ fn ipv6_scope_is_part_of_the_carrier_route() {
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/can.rs"]
 mod can;
+#[cfg(unix)]
+#[path = "../unix/quic/ethernet.rs"]
+mod ethernet;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/inet.rs"]
 mod inet;

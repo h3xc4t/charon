@@ -41,7 +41,7 @@ packet limit at 1200 and disables migration, segmentation and MTU discovery.
 |---|---|
 | Connected Unix datagram | One packet per record. Verify payload capacity and source. |
 | Pipes | One ordered channel per direction. Write `Frame::new(packet).as_bytes()` completely. Retain the unread suffix across `Frame::decode` calls. Close on malformed length or truncated EOF. |
-| Raw Ethernet | Supply and validate link headers, peer, protocol identifier and payload length. Strip padding before delivery. |
+| Raw Ethernet | One packet per frame through a [packet device](#ethernet). Other devices use `EthernetLink::encode` and `decode`. |
 | InfiniBand UD | Supply queue pair and address handle, verify completion status and source, remove transport headers before delivery. |
 
 The caller supplies device setup and demultiplexing. The generic API does
@@ -263,6 +263,55 @@ in use again.
 Until one of the two happens, the port's new owner can receive packets, which
 only TLS protects.
 
+### Ethernet
+
+A packet device carries one QUIC packet in each Ethernet frame. Both ends must
+agree on two hardware addresses and the VLAN. Any station on the link can send
+with either address, so only TLS tells who the peer is.
+
+| System | Device | `open` takes | Needs |
+|---|---|---|---|
+| Linux | `PacketSocket` (`AF_PACKET`) | An interface name | `CAP_NET_RAW` |
+| macOS, FreeBSD, NetBSD, OpenBSD | `Bpf` | An interface name | Access to `/dev/bpf*` |
+| macOS | `Ndrv` (`AF_NDRV`) | An interface name | Root |
+| FreeBSD | `Netmap` | A netmap port, such as `ix0` or `vale0:1` | Access to `/dev/netmap` |
+
+1. Name the link with `EthernetLink::new(local, peer, vlan)`. The peer swaps the
+   two addresses. Give a VLAN only if frames carry its tag on this interface.
+   A VLAN interface adds and removes the tag itself, so it needs none.
+2. Open a device and key a carrier by its `link()`. Wrap the carrier with
+   `Local::new` and `LocalMode::Record`.
+3. Send what `poll` returns with `send`, and report the full length to `written`
+   on success. On `WouldBlock` wait for writable readiness. On `ENOBUFS` the
+   interface's queue is full: retry on a timer.
+4. Wait for readable readiness through `AsFd`. Then pass what `recv` returns to
+   `receive_from` with `LocalRead::End`, until `recv` reports `WouldBlock`. A BPF
+   read returns several frames, and those left over make nothing ready.
+
+A frame has the two addresses, an optional IEEE 802.1Q tag, frame type `0x88b5`
+(IEEE 802 Local Experimental Ethertype 1), the magic and version `0x4301`, a
+16-bit packet length and the packet. Frames under 60 bytes are padded with zeros.
+A receiver ignores the padding, whatever it holds. It refuses bytes after the
+packet in a frame of more than 64 bytes, which needs no padding.
+
+`recv` refuses frames of another form with `InvalidInput`. Read on after one.
+Linux and BPF devices drop other stations and protocols, and the frames this end
+sent, in the kernel. A netmap port has no filter, so those take up ring space.
+NDRV filters by frame type only and takes no VLAN.
+
+The devices do not change the interface. It must accept frames for the link's
+local address. A full receive queue drops frames, which QUIC sends again. An
+interface that goes down is an outage: Linux reports `ENETDOWN` once and resumes
+when it is up. `ENXIO` on a send means it is gone: drop the path.
+
+`Netmap` takes its port for itself. On a network interface that cuts off the host
+until the value is dropped. A VALE port affects nothing else.
+
+Opening an interface without Ethernet frames fails with `Unsupported`. That
+includes loopback and interfaces that only capture. Windows has no driver that
+lets a program send frames. illumos takes the VLAN tag off before BPF sees a frame
+and does not say so.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
@@ -455,6 +504,8 @@ primitives and packet/header protection uses the selected TLS suite:
   the UDP socket.
 - **macOS:** The adapter requires the existing `SendMsg` route, which on macOS
   requires a deployment target of 11.0 or later.
+- **NetBSD and OpenBSD:** the carriers work. `Endpoint` does not, because the
+  engine cannot register a typed UDP socket there.
 
 ### Tests
 
@@ -487,6 +538,9 @@ TIPC tests cross all four socket types within a node and between two, with two
 servers of one service, a full, a closed and an unreachable peer, truncated
 records and group events. Netlink tests cover malformed messages and batches, a
 full and a closed peer, a reused port, multicast and another namespace.
+Ethernet tests cross virtual pairs and VALE ports with and without a VLAN, with
+foreign, malformed and overlong frames, a full queue and an interface that goes
+down and away.
 Windows tests cover AF_UNIX streams and byte and message pipes, including
 reads that return `ERROR_MORE_DATA`. See [proofs](verification.md) for
 the message-size bound.

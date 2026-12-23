@@ -7,7 +7,7 @@ and synchronize the stack after each merge.
 
 ## Feature stack
 
-[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC and Netlink carriers and segmented records.
+[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC, Netlink and Ethernet carriers and segmented records.
 The [transport inventory](quic-datagram-transports.md)
 separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
@@ -15,19 +15,18 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | Raw Ethernet and packet device carriers | [#135](https://github.com/h3xc4t/charon/pull/135) |
-| 2 | TUN, TAP and virtual interface carriers | [#136](https://github.com/h3xc4t/charon/pull/136) |
-| 3 | Bidirectional IPC message carriers | [#137](https://github.com/h3xc4t/charon/pull/137) |
-| 4 | Shared-memory packet queues | [#138](https://github.com/h3xc4t/charon/pull/138) |
-| 5 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
-| 6 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
-| 7 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
-| 8 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
-| 9 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
-| 10 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
-| 11 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
-| 12 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
-| 13 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
+| 1 | TUN, TAP and virtual interface carriers | [#136](https://github.com/h3xc4t/charon/pull/136) |
+| 2 | Bidirectional IPC message carriers | [#137](https://github.com/h3xc4t/charon/pull/137) |
+| 3 | Shared-memory packet queues | [#138](https://github.com/h3xc4t/charon/pull/138) |
+| 4 | Redox network and IPC carriers | [#139](https://github.com/h3xc4t/charon/pull/139) |
+| 5 | UART, USB, SPI and I²C peer transports | [#140](https://github.com/h3xc4t/charon/pull/140) |
+| 6 | Cross-platform child process spawning | [#123](https://github.com/h3xc4t/charon/pull/123) |
+| 7 | Redox scheme completion rings | [#114](https://github.com/h3xc4t/charon/pull/114) |
+| 8 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| 9 | RDMA and InfiniBand verbs | [#124](https://github.com/h3xc4t/charon/pull/124) |
+| 10 | Linux packet rings | [#82](https://github.com/h3xc4t/charon/pull/82) |
+| 11 | Linux AF_XDP | [#36](https://github.com/h3xc4t/charon/pull/36) |
+| 12 | Typed SPI transactions (hardware-gated) | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack
 

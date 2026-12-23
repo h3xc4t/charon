@@ -990,6 +990,14 @@ it supports (`docs/sockets.md`):
   `quic::Netlink` refuses multicast and tells sockets on one port apart. Tests:
   `multicast_is_refused`, `a_full_peer_refuses_and_recovers`,
   `a_new_socket_on_the_peers_port_is_not_the_peer`.
+- **Packet devices:** a Linux packet socket bound to one frame type gets frames of
+  every VLAN that has no interface, with the tag already cleared. `quic::PacketSocket`
+  therefore binds to all types, filters by program and reads the tag from
+  `PACKET_AUXDATA`. A BPF device shows the frames its own host sends, so its
+  filter checks both addresses. macOS and OpenBSD align BPF records to 4 bytes,
+  FreeBSD and NetBSD to 8. NetBSD's `struct ifreq` is 144 bytes, and 32 elsewhere,
+  so its `BIOCSETIF` differs. Tests: `other_frames_are_not_packets`,
+  `a_vlan_interface_meets_a_tagged_link`, `requests_match_the_headers`.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux

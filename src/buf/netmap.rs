@@ -1,4 +1,5 @@
-//! FreeBSD netmap extra packet buffers. Ring metadata is never exposed as I/O memory.
+//! FreeBSD netmap ports: extra packet buffers and packet rings. Ring metadata
+//! is never exposed as I/O memory.
 
 use core::{cell::RefCell, ffi::CStr, ptr::NonNull};
 use std::os::fd::AsFd;
@@ -52,7 +53,41 @@ const EXCLUSIVE: u64 = 0x800;
 const EXTRA_HEAD: usize = 32;
 const FIRST_RING: usize = 56;
 const RING_BUFFER_OFFSET: usize = 0;
+const RING_SLOTS: usize = 8;
 const RING_BUFFER_SIZE: usize = 12;
+
+/// The rest of `netmap_if`, `netmap_ring` and `netmap_slot`.
+#[cfg(feature = "quic")]
+mod layout {
+    use super::{Opcode, opcode};
+
+    pub(super) const TRANSMIT_RINGS: usize = 24;
+    pub(super) const RECEIVE_RINGS: usize = 28;
+    pub(super) const HOST_TRANSMIT_RINGS: usize = 36;
+    pub(super) const RING_HEAD: usize = 20;
+    pub(super) const RING_CURRENT: usize = 24;
+    pub(super) const RING_TAIL: usize = 28;
+    pub(super) const RING_FIRST_SLOT: usize = 256;
+    /// `NS_MOREFRAG`.
+    pub(super) const MORE_FRAGMENTS: u16 = 0x20;
+    pub(super) const NIOCTXSYNC: Opcode = opcode::none(b'i', 148);
+    pub(super) const NIOCRXSYNC: Opcode = opcode::none(b'i', 149);
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(super) struct Slot {
+        pub buffer: u32,
+        pub len: u16,
+        pub flags: u16,
+        pub address: u64,
+    }
+    const _: () = assert!(size_of::<Slot>() == 16);
+}
+#[cfg(feature = "quic")]
+use layout::{
+    HOST_TRANSMIT_RINGS, MORE_FRAGMENTS, NIOCRXSYNC, NIOCTXSYNC, RECEIVE_RINGS, RING_CURRENT,
+    RING_FIRST_SLOT, RING_HEAD, RING_TAIL, Slot, TRANSMIT_RINGS,
+};
 
 #[derive(Debug)]
 struct Mapping {
@@ -97,6 +132,249 @@ struct Extra {
     address: NonNull<u8>,
 }
 
+/// A port registered for exclusive use, and the region it shares with the kernel.
+#[derive(Debug)]
+pub(crate) struct Port {
+    file: OwnedDescriptor,
+    mapping: Mapping,
+    /// Offset of the port's `struct netmap_if`.
+    interface: usize,
+}
+
+impl AsFd for Port {
+    fn as_fd(&self) -> BorrowedDescriptor<'_> {
+        self.file.as_fd()
+    }
+}
+
+impl Port {
+    /// Register the named port with `extra` buffers outside its rings.
+    pub(crate) fn register(port: &CStr, extra: u32) -> Result<Self, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let mut name = [0; 64];
+        let bytes = port.to_bytes_with_nul();
+        name.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+        let mut register =
+            Register { mode: REG_ALL_NIC, extra, flags: EXCLUSIVE, ..Register::default() };
+        let body = u64::try_from((&raw mut register).addr()).map_err(|_| invalid())?;
+        let mut header = Header {
+            version: NETMAP_API,
+            request: REQ_REGISTER,
+            reserved: 0,
+            name,
+            options: 0,
+            body,
+        };
+        let file = rustix::fs::open("/dev/netmap", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
+        // SAFETY: this is the netmap API 14 NIOCCTRL register header; body points to Register.
+        let request = unsafe { rustix::ioctl::Updater::<NIOCCTRL, _>::new(&mut header) };
+        // SAFETY: the header and its writable body live for the ioctl on /dev/netmap.
+        unsafe { rustix::ioctl::ioctl(&file, request) }?;
+        if register.extra != extra {
+            return Err(Error::new(ErrorKind::OutOfMemory));
+        }
+        if register.tx_rings == 0
+            && register.rx_rings == 0
+            && register.host_tx_rings == 0
+            && register.host_rx_rings == 0
+        {
+            return Err(invalid());
+        }
+        let len = usize::try_from(register.memsize).map_err(|_| invalid())?;
+        if len == 0 || isize::try_from(len).is_err() {
+            return Err(invalid());
+        }
+        // SAFETY: the registered port owns the shared region and the OS chooses a new address.
+        let raw = unsafe {
+            rustix::mm::mmap(
+                core::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )
+        }?;
+        let Some(base) = NonNull::new(raw.cast()) else {
+            // SAFETY: the unused mapping was just returned by mmap.
+            unsafe { rustix::mm::munmap(raw, len) }.ok();
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        let mapping = Mapping { base, len };
+        let interface = usize::try_from(register.offset).map_err(|_| invalid())?;
+        Ok(Self { file, mapping, interface })
+    }
+
+    /// The transmit and receive rings, without those of the host's stack.
+    #[cfg(feature = "quic")]
+    pub(crate) fn rings(&self) -> Result<(Vec<Ring>, Vec<Ring>), Error> {
+        let count = |field: usize| self.mapping.read::<u32>(self.interface.saturating_add(field));
+        let (transmit, receive) = (count(TRANSMIT_RINGS)?, count(RECEIVE_RINGS)?);
+        let after = transmit
+            .checked_add(count(HOST_TRANSMIT_RINGS)?)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let list = |first: u32, count: u32| {
+            let mut rings = crate::fallible::vec(crate::num::usize_from(count))?;
+            for at in 0..count {
+                rings.push(ring(&self.mapping, self.interface, first.saturating_add(at))?);
+            }
+            Ok::<_, Error>(rings)
+        };
+        Ok((list(0, transmit)?, list(after, receive)?))
+    }
+
+    /// Hand over queued frames and take back the slots of those sent.
+    #[cfg(feature = "quic")]
+    pub(crate) fn sync_transmit(&self) -> Result<(), Error> {
+        // SAFETY: NIOCTXSYNC takes no argument.
+        let request = unsafe { rustix::ioctl::NoArg::<NIOCTXSYNC>::new() };
+        // SAFETY: as above, and the port is registered.
+        Ok(unsafe { rustix::ioctl::ioctl(&self.file, request) }?)
+    }
+
+    /// Return the slots of frames taken and learn of new ones.
+    #[cfg(feature = "quic")]
+    pub(crate) fn sync_receive(&self) -> Result<(), Error> {
+        // SAFETY: NIOCRXSYNC takes no argument.
+        let request = unsafe { rustix::ioctl::NoArg::<NIOCRXSYNC>::new() };
+        // SAFETY: as above, and the port is registered.
+        Ok(unsafe { rustix::ioctl::ioctl(&self.file, request) }?)
+    }
+}
+
+/// One packet ring. Its slots from `head` up to `tail` are the application's.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only carriers use the rings"))]
+pub(crate) struct Ring {
+    /// Offset of the port's `struct netmap_ring`.
+    offset: usize,
+    slots: u32,
+    /// Offset of buffer 0.
+    buffers: usize,
+    /// Bytes in a buffer.
+    size: usize,
+}
+
+/// A slot the application owns until the next sync, with its buffer.
+#[cfg(feature = "quic")]
+struct Owned {
+    place: NonNull<Slot>,
+    slot: Slot,
+    buffer: NonNull<u8>,
+}
+
+/// Ring `index` of a `struct netmap_if`, counting transmit rings first.
+fn ring(mapping: &Mapping, interface: usize, index: u32) -> Result<Ring, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let entry = crate::num::usize_from(index)
+        .checked_mul(size_of::<isize>())
+        .and_then(|at| at.checked_add(FIRST_RING)?.checked_add(interface))
+        .ok_or_else(invalid)?;
+    let ring_offset =
+        interface.checked_add_signed(mapping.read::<isize>(entry)?).ok_or_else(invalid)?;
+    let buffer_offset =
+        mapping.read::<i64>(ring_offset.checked_add(RING_BUFFER_OFFSET).ok_or_else(invalid)?)?;
+    let buffer_offset = isize::try_from(buffer_offset).map_err(|_| invalid())?;
+    let buffers = ring_offset.checked_add_signed(buffer_offset).ok_or_else(invalid)?;
+    let size = usize::try_from(
+        mapping.read::<u32>(ring_offset.checked_add(RING_BUFFER_SIZE).ok_or_else(invalid)?)?,
+    )
+    .map_err(|_| invalid())?;
+    if size < size_of::<u32>() || !size.is_multiple_of(align_of::<u32>()) {
+        return Err(invalid());
+    }
+    let slots = mapping.read::<u32>(ring_offset.checked_add(RING_SLOTS).ok_or_else(invalid)?)?;
+    Ok(Ring { offset: ring_offset, slots, buffers, size })
+}
+
+#[cfg(feature = "quic")]
+impl Ring {
+    /// Bytes in each packet buffer.
+    pub(crate) const fn buffer_size(&self) -> usize {
+        self.size
+    }
+
+    fn field(&self, port: &Port, field: usize) -> Result<u32, Error> {
+        port.mapping.read(self.offset.saturating_add(field))
+    }
+
+    /// Whether the application has no slot.
+    pub(crate) fn is_empty(&self, port: &Port) -> Result<bool, Error> {
+        Ok(self.field(port, RING_HEAD)? == self.field(port, RING_TAIL)?)
+    }
+
+    /// The application's first slot and its buffer.
+    fn first(&self, port: &Port) -> Result<Option<Owned>, Error> {
+        if self.is_empty(port)? {
+            return Ok(None);
+        }
+        let head = self.field(port, RING_HEAD)?;
+        if head >= self.slots {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let at = crate::num::usize_from(head)
+            .checked_mul(size_of::<Slot>())
+            .and_then(|at| at.checked_add(self.offset)?.checked_add(RING_FIRST_SLOT))
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let place = port.mapping.at::<Slot>(at)?;
+        // SAFETY: the slot lies in the live region and holds only integers.
+        let slot = unsafe { place.as_ptr().read_volatile() };
+        let buffer = port.mapping.buffer(self.buffers, self.size, slot.buffer)?;
+        Ok(Some(Owned { place, slot, buffer }))
+    }
+
+    /// Give the application's first slot to the kernel at the next sync.
+    fn advance(&self, port: &Port) -> Result<(), Error> {
+        let next = self.field(port, RING_HEAD)?.saturating_add(1);
+        let next = if next < self.slots { next } else { 0 };
+        for field in [RING_CURRENT, RING_HEAD] {
+            let field = port.mapping.at::<u32>(self.offset.saturating_add(field))?;
+            // SAFETY: only the application writes these fields, and this value
+            // borrows the port's only such ring mutably.
+            unsafe { field.as_ptr().write_volatile(next) };
+        }
+        Ok(())
+    }
+
+    /// Copy a frame of at most [`Self::buffer_size`] bytes into the ring, or
+    /// return false if it is full.
+    pub(crate) fn put(&mut self, port: &Port, frame: &[u8]) -> Result<bool, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let len = u16::try_from(frame.len()).map_err(|_| invalid())?;
+        if frame.len() > self.size {
+            return Err(invalid());
+        }
+        let Some(Owned { place, slot, buffer }) = self.first(port)? else { return Ok(false) };
+        // SAFETY: the application owns the slot's buffer until the next sync. It
+        // holds `size` bytes, outside the private frame.
+        unsafe { buffer.as_ptr().copy_from_nonoverlapping(frame.as_ptr(), frame.len()) };
+        // SAFETY: the application owns the slot, which lies in the live region.
+        unsafe { place.as_ptr().write_volatile(Slot { len, flags: 0, ..slot }) };
+        self.advance(port)?;
+        Ok(true)
+    }
+
+    /// Copy the next frame out of the ring and return its length: `WouldBlock`
+    /// if the ring is empty. A frame that spans slots or does not fit `out` is
+    /// dropped with `InvalidInput`.
+    pub(crate) fn take(&mut self, port: &Port, out: &mut [u8]) -> Result<usize, Error> {
+        let Some(Owned { slot, buffer, .. }) = self.first(port)? else {
+            return Err(Error::new(ErrorKind::WouldBlock));
+        };
+        let len = usize::from(slot.len);
+        let whole = slot.flags & MORE_FRAGMENTS == 0 && len <= self.size;
+        let Some(out) = out.get_mut(..len).filter(|_| whole) else {
+            self.advance(port)?;
+            return Err(Error::new(ErrorKind::InvalidInput));
+        };
+        // SAFETY: the application owns the slot's buffer until the next sync. It
+        // holds at least `len` bytes, outside the private `out`.
+        unsafe { buffer.as_ptr().copy_to_nonoverlapping(out.as_mut_ptr(), len) };
+        self.advance(port)?;
+        Ok(len)
+    }
+}
+
 /// A netmap port registered exclusively with an owned pool of extra packet
 /// buffers. Its allocator metadata remains outside packet memory.
 pub struct NetmapPool {
@@ -131,73 +409,10 @@ impl NetmapPool {
         if count == 0 {
             return Err(invalid());
         }
-        let mut name = [0; 64];
-        let bytes = port.to_bytes_with_nul();
-        name.get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
-        let mut register =
-            Register { mode: REG_ALL_NIC, extra: count, flags: EXCLUSIVE, ..Register::default() };
-        let body = u64::try_from((&raw mut register).addr()).map_err(|_| invalid())?;
-        let mut header = Header {
-            version: NETMAP_API,
-            request: REQ_REGISTER,
-            reserved: 0,
-            name,
-            options: 0,
-            body,
-        };
-        let file = rustix::fs::open("/dev/netmap", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
-        // SAFETY: this is the netmap API 14 NIOCCTRL register header; body points to Register.
-        let request = unsafe { rustix::ioctl::Updater::<NIOCCTRL, _>::new(&mut header) };
-        // SAFETY: the header and its writable body live for the ioctl on /dev/netmap.
-        unsafe { rustix::ioctl::ioctl(&file, request) }?;
-        if register.extra != count {
-            return Err(Error::new(ErrorKind::OutOfMemory));
-        }
-        if register.tx_rings == 0
-            && register.rx_rings == 0
-            && register.host_tx_rings == 0
-            && register.host_rx_rings == 0
-        {
-            return Err(invalid());
-        }
-        let len = usize::try_from(register.memsize).map_err(|_| invalid())?;
-        if len == 0 || isize::try_from(len).is_err() {
-            return Err(invalid());
-        }
-        // SAFETY: the registered port owns the shared region and the OS chooses a new address.
-        let raw = unsafe {
-            rustix::mm::mmap(
-                core::ptr::null_mut(),
-                len,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                &file,
-                0,
-            )
-        }?;
-        let Some(base) = NonNull::new(raw.cast()) else {
-            // SAFETY: the unused mapping was just returned by mmap.
-            unsafe { rustix::mm::munmap(raw, len) }.ok();
-            return Err(Error::new(ErrorKind::Unsupported));
-        };
-        let mapping = Mapping { base, len };
-        let interface = usize::try_from(register.offset).map_err(|_| invalid())?;
+        let Port { file, mapping, interface } = Port::register(port, count)?;
         let head_offset = interface.checked_add(EXTRA_HEAD).ok_or_else(invalid)?;
         let head = mapping.at::<u32>(head_offset)?;
-        let first = interface.checked_add(FIRST_RING).ok_or_else(invalid)?;
-        let ring_offset =
-            interface.checked_add_signed(mapping.read::<isize>(first)?).ok_or_else(invalid)?;
-        let buffer_offset = mapping
-            .read::<i64>(ring_offset.checked_add(RING_BUFFER_OFFSET).ok_or_else(invalid)?)?;
-        let buffer_offset = isize::try_from(buffer_offset).map_err(|_| invalid())?;
-        let buffer_base = ring_offset.checked_add_signed(buffer_offset).ok_or_else(invalid)?;
-        let size = usize::try_from(
-            mapping.read::<u32>(ring_offset.checked_add(RING_BUFFER_SIZE).ok_or_else(invalid)?)?,
-        )
-        .map_err(|_| invalid())?;
-        if size < size_of::<u32>() || !size.is_multiple_of(align_of::<u32>()) {
-            return Err(invalid());
-        }
+        let Ring { buffers: buffer_base, size, .. } = ring(&mapping, interface, 0)?;
         let mut buffers = crate::fallible::vec(usize::try_from(count).map_err(|_| invalid())?)?;
         let mut index = mapping.read::<u32>(head_offset)?;
         for _ in 0..count {

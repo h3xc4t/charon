@@ -80,7 +80,14 @@ pub mod process;
 mod process_ops;
 #[cfg(all(
     feature = "quic",
-    any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        windows
+    )
 ))]
 pub mod quic;
 pub mod quirks;
