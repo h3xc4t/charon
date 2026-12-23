@@ -7264,6 +7264,31 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    /// Runs `body`, which can hand blocking closures to the engine's own
+    /// pool workers, and waits for all of them before it returns, as
+    /// [`std::thread::scope`] does for threads. A closure can so borrow
+    /// anything that outlives this call.
+    ///
+    /// The workers take closures only with
+    /// [`Quirks::OFFLOAD_MAY_BLOCK`]. While it waits, the engine's
+    /// operations go on and their completions are kept for
+    /// [`reap`](Self::reap); a [`Remote`] wakeup is kept too. A closure that
+    /// waits for this engine to do more than that blocks the call for ever.
+    ///
+    #[doc = include_str!("../tests/doctest/examples/portable/engine/scoped_offload.md")]
+    ///
+    /// A closure cannot borrow what lives only inside `body`:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/scoped_offload_borrow.md")]
+    ///
+    /// Nor can a handle leave it:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/scoped_offload_handle.md")]
+    pub fn scoped_offload<'data, T>(
+        &mut self,
+        body: impl for<'scope> FnOnce(&mut crate::offload::OffloadScope<'scope, 'data>) -> T,
+    ) -> T {
+        crate::offload::scoped(self, body)
+    }
+
     /// Blocks until a backend has an event or a [`Remote`] wakes the
     /// engine: in the primary, or, with none, on the channels of the pool
     /// and `CpuBound` and the wakeup channel. `false` if no backend could
@@ -9141,6 +9166,16 @@ impl<S: KernelSource> Engine<'_, S> {
         if let Some(registration) = self.reservations.get(range.index, range.generation) {
             registration.get().end(range.first, range.count, change, Ended::from(outcome));
         }
+    }
+}
+
+impl<S: KernelSource> crate::offload::Host for Engine<'_, S> {
+    fn pool(&mut self) -> Option<&mut Pool> {
+        self.pool.as_mut()
+    }
+
+    fn drive(&mut self) -> bool {
+        self.wait_any().unwrap_or(false)
     }
 }
 

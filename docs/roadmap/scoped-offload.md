@@ -1,11 +1,13 @@
 # Scoped offload
 
-Planned: a caller's blocking closures on pool workers. Names here are provisional.
+`Engine::scoped_offload` runs a caller's blocking closures on the engine's own workers
+([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the asynchronous
+`offload`, and the shared, rayon and elastic places for both. Names of planned items are
+provisional.
 
 ## Forms
 
-Both use the same workers and opt-ins. `scoped_offload` is built first: it brings its own
-lifetimes and leaves the signature of `Engine::scope` as it is.
+Both use the same workers and opt-ins.
 
 | Form | May borrow | Result | Waits for running closures |
 |---|---|---|---|
@@ -90,9 +92,6 @@ joins the rest. The proposed default idle time is 10 seconds, and the rustdoc st
 
 ## Open work
 
-- [ ] Erase the closure's lifetime for workers that outlive the borrow. This is sound only
-  if the scope joins the closure on every path, including unwinding and a failed drain.
-  Test it under Miri.
 - [ ] Settle the lifetime that `offload` needs on `Engine::scope`.
 - [ ] Decide how the untyped `Offload` operation returns a typed output, and whether linked
   chains and graphs accept it.
@@ -103,8 +102,6 @@ joins the rest. The proposed default idle time is 10 seconds, and the rustdoc st
 - [ ] Submit to Rayon through its scoped fork and join only, so that both forms join there.
   Compare the count of charon's closures with the load that `CpuBound` operations add.
 - [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
-- [ ] Decide whether closures may take every local worker. They would then delay name
-  lookups, raw controls and `POOL_MAY_WAIT` work.
 - [ ] Test every combination of flags with each opt-in on and off, cancellation, panic,
   exhaustion, failed thread creation, idle exit and teardown on every primary.
 - [ ] Add the opt-ins to the [quirks catalogue](../quirks.md) and the routing order to the

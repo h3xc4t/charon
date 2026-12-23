@@ -295,7 +295,16 @@ starts, and joins them when it drops. Each job carries its engine's route:
 slot states, results channel and wakeup. An engine's `Pool` waits in `Drop`
 for every result it has not received, so buffers outlive the job either way.
 The shared workers never run work that may wait without bound (Q5, Q11,
-`Quirks::POOL_MAY_WAIT`).
+`Quirks::POOL_MAY_WAIT`, `Quirks::OFFLOAD_MAY_BLOCK`).
+
+`Engine::scoped_offload` runs a caller's closures on the engine's own workers. They
+have no slot, cookie or completion. The queue has room for as many of them as the engine
+has slots, beside a job per slot, so a job still always fits. The scope counts the
+closures it handed over and waits for that many ends before it returns. A worker drops the
+closure, posts its result and only then its end, through a channel the worker owns. While
+the scope waits it drives the engine, and events stay queued for `reap`. A scope that
+unwinds, or an engine that cannot wait, leaves the join to the workers alone.
+
 `Config::local_workers` gives an engine scoped threads of its own beside
 them, which take that work. All other pool work goes to the shared queue
 first; when it is full, the job goes to the engine's own threads, and only

@@ -24,7 +24,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   `Quirks::POOL_MAY_WAIT`.
 - [ ] Connect fields, options set after creation and graph ports that produce
   descriptors ([engine contracts](engine-contracts.md)).
-- [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
+- [ ] `offload`, and more places for `scoped_offload`, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
 - [ ] The `HandleBuf` proofs that [verification](../verification.md) lists as planned.
 

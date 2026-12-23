@@ -97,7 +97,22 @@ struct Route {
     /// One result per slot, so it is never full: a worker never waits on
     /// an engine that is not reaping.
     done: Sender<Event>,
+    /// The end of each closure of an offload scope: room for as many as the
+    /// pool admits, so it is never full either.
+    offloaded: Sender<()>,
     remote: Arc<RemoteShared>,
+}
+
+/// A closure's way back to its engine's scope.
+pub(crate) struct OffloadRoute(Arc<Route>);
+
+impl OffloadRoute {
+    /// Post, then notify.
+    pub(crate) fn ended(&self) {
+        if self.0.offloaded.try_send(()).is_ok() {
+            self.0.remote.notify();
+        }
+    }
 }
 
 impl Route {
@@ -1528,6 +1543,15 @@ struct Job {
 // the kernel from any thread, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
 
+/// What a worker takes from its queue.
+#[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "a queue sized once; boxing would allocate per job")]
+enum Task {
+    Job(Job),
+    /// Only on an engine's own queue.
+    Closure(crate::offload::Closure),
+}
+
 /// The workers of a [`ProcessControlBlock`](crate::process::ProcessControlBlock)
 /// built [`with_shared_pool`](crate::process::ProcessControlBlock::with_shared_pool):
 /// started by the first engine that uses them, joined when the block drops.
@@ -1540,7 +1564,7 @@ pub(crate) struct ProcessPool {
 
 #[derive(Debug)]
 struct Running {
-    jobs: Sender<Job>,
+    jobs: Sender<Task>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -1561,7 +1585,7 @@ impl ProcessPool {
     /// # Errors
     ///
     /// If no thread could be spawned; a later call tries again.
-    fn jobs(&self) -> Option<Result<Sender<Job>, Error>> {
+    fn jobs(&self) -> Option<Result<Sender<Task>, Error>> {
         let (workers, jobs) = self.size?;
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(running) = running.as_ref() {
@@ -1571,7 +1595,7 @@ impl ProcessPool {
             Ok(threads) => threads,
             Err(error) => return Some(Err(error)),
         };
-        let (sender, queue) = crossbeam_channel::bounded::<Job>(jobs.get());
+        let (sender, queue) = crossbeam_channel::bounded::<Task>(jobs.get());
         let spawned = start_workers(workers.get(), &queue, |builder, worker| {
             #[expect(
                 clippy::disallowed_methods,
@@ -1605,7 +1629,7 @@ impl Drop for ProcessPool {
 
 /// One worker's ends of the channels.
 struct Worker {
-    queue: Receiver<Job>,
+    queue: Receiver<Task>,
     started: Sender<()>,
 }
 
@@ -1629,7 +1653,7 @@ fn thread_name(index: usize) -> Result<String, Error> {
 /// If no thread could be spawned; fewer than `count` is not an error.
 fn start_workers(
     count: usize,
-    queue: &Receiver<Job>,
+    queue: &Receiver<Task>,
     mut spawn: impl FnMut(thread::Builder, Worker) -> std::io::Result<()>,
 ) -> Result<(), Error> {
     let (started, running) = crossbeam_channel::bounded::<()>(0);
@@ -1658,7 +1682,7 @@ fn start_workers(
 /// The engine's side of the pool.
 #[derive(Debug)]
 pub(crate) struct Pool {
-    jobs: Sender<Job>,
+    jobs: Sender<Task>,
     results: Receiver<Event>,
     route: Arc<Route>,
     /// Jobs queued whose result this side has not received.
@@ -1666,7 +1690,12 @@ pub(crate) struct Pool {
     /// The engine's own workers' queue, for work that may wait without
     /// bound: the same as `jobs` without the process's workers, and `None`
     /// with them but no [`Config::local_workers`](crate::engine::Config::local_workers).
-    local: Option<Sender<Job>>,
+    local: Option<Sender<Task>>,
+    /// The ends of an offload scope's closures.
+    offload_ends: Receiver<()>,
+    /// How many closures can be on the way at once, beside a job per slot:
+    /// none without [`Quirks::OFFLOAD_MAY_BLOCK`].
+    offload_limit: usize,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
     /// Whether a commit can map its pages so that a shortage fails it:
@@ -1695,11 +1724,15 @@ impl Pool {
         remote: Arc<RemoteShared>,
         quirks: Quirks,
     ) -> Result<Self, Error> {
-        let own = |count| -> Result<Option<Sender<Job>>, Error> {
+        let offload_limit = if quirks.contains(Quirks::OFFLOAD_MAY_BLOCK) { capacity } else { 0 };
+        let own = |count| -> Result<Option<Sender<Task>>, Error> {
             if count == 0 {
                 return Ok(None);
             }
-            let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
+            // Room for the closures besides, so a job still always fits.
+            let room =
+                capacity.checked_add(offload_limit).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let (jobs, queue) = crossbeam_channel::bounded::<Task>(room);
             start_workers(count, &queue, |builder, worker| {
                 builder.spawn_scoped(scope, move || worker.run()).map(drop)
             })?;
@@ -1713,6 +1746,7 @@ impl Pool {
             (jobs.clone(), Some(jobs))
         };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
+        let (offloaded, offload_ends) = crossbeam_channel::bounded::<()>(offload_limit);
         let states = crate::fallible::boxed_slice(capacity, |_| AtomicU8::new(QUEUED))?;
         let (populates, names) = core::cfg_select! {
             all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
@@ -1725,9 +1759,11 @@ impl Pool {
         Ok(Self {
             jobs,
             results,
-            route: Arc::new(Route { states, done, remote }),
+            route: Arc::new(Route { states, done, offloaded, remote }),
             outstanding: 0,
             local,
+            offload_ends,
+            offload_limit,
             quirks,
             populates,
             names,
@@ -1988,9 +2024,10 @@ impl Pool {
         // only with (`resolves`, `raw_may_block`); other work goes to the
         // process's queue first, and to the engine's own workers, if it
         // has any beside them, when that queue is full.
-        let job = Job { cookie, work, route: Arc::clone(&self.route) };
+        let may_wait = work.may_wait();
+        let job = Task::Job(Job { cookie, work, route: Arc::clone(&self.route) });
         let sent = match &self.local {
-            Some(local) if job.work.may_wait() => local.try_send(job),
+            Some(local) if may_wait => local.try_send(job),
             Some(local) if !local.same_channel(&self.jobs) => match self.jobs.try_send(job) {
                 Err(crossbeam_channel::TrySendError::Full(job)) => local.try_send(job),
                 sent => sent,
@@ -2004,6 +2041,37 @@ impl Pool {
             }
             Err(_) => Start::Rejected(Error::new(ErrorKind::Busy)),
         }
+    }
+
+    /// The way back for one more closure beside the `running` ones.
+    pub(crate) fn offload_route(&self, running: usize) -> Result<OffloadRoute, Error> {
+        if self.offload_limit == 0 || self.local.is_none() {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        if running >= self.offload_limit {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        Ok(OffloadRoute(Arc::clone(&self.route)))
+    }
+
+    /// Queues a closure admitted by [`offload_route`](Self::offload_route)
+    /// for the engine's own workers. There is room for it unless they are
+    /// all gone; it is then dropped, which reports its end.
+    pub(crate) fn offload(&self, closure: crate::offload::Closure) {
+        if let Some(local) = &self.local {
+            local.try_send(Task::Closure(closure)).ok();
+        }
+    }
+
+    /// Takes the end of one closure, if there is one.
+    pub(crate) fn try_offload_ended(&self) -> bool {
+        self.offload_ends.try_recv().is_ok()
+    }
+
+    /// Waits for the end of one closure. The pool's own route keeps the
+    /// channel connected.
+    pub(crate) fn offload_ended(&self) {
+        self.offload_ends.recv().ok();
     }
 
     /// The channel the workers' results arrive on, for an engine that
@@ -2226,7 +2294,14 @@ impl Worker {
         // worker has reported, so the send cannot fail.
         self.started.send(()).ok();
         drop(self.started);
-        for Job { cookie, work, route } in self.queue {
+        for task in self.queue {
+            let Job { cookie, work, route } = match task {
+                Task::Job(job) => job,
+                Task::Closure(closure) => {
+                    closure.run();
+                    continue;
+                }
+            };
             let started = route.state(cookie).is_some_and(|state| {
                 state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
             });

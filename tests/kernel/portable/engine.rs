@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::buf::Heap;
+use crate::offload::OffloadPlaces;
 use crate::state::Unsubmitted;
 
 pub(super) const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
@@ -207,6 +208,96 @@ fn waiting_pool_uses_only_engine_local_workers() {
         assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         assert!(started.elapsed() >= Duration::from_millis(20));
+    })
+    .expect("engine");
+}
+
+fn offloading(backends: BackendMask) -> Config {
+    config(backends).with_quirks(Quirks::OFFLOAD_MAY_BLOCK)
+}
+
+/// A wakeup that arrives during the join is reported after it.
+#[test]
+fn an_offload_scope_keeps_a_remote_wakeup() {
+    for backends in ALL {
+        Engine::<Heap>::scope(&PCB, &offloading(backends), |engine| {
+            let remote = engine.remote();
+            let value = engine.scoped_offload(|scope| {
+                let wakes = scope.spawn(OffloadPlaces::LOCAL, || remote.wake()).expect("spawn");
+                scope.join(wakes).expect("join");
+                let after = scope.spawn(OffloadPlaces::LOCAL, || 7).expect("spawn");
+                scope.join(after).expect("join")
+            });
+            assert_eq!(value, 7);
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle);
+        })
+        .expect("engine");
+    }
+}
+
+/// The closure reads what the engine can only send once the closure has made
+/// room for it, so the join has to drive the engine.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[test]
+fn an_offload_scope_drives_the_engine() {
+    use std::{
+        io::{Read as _, Write as _},
+        os::fd::AsFd as _,
+    };
+    for backends in POLLERS {
+        Engine::<Heap>::scope(&PCB, &offloading(backends), |engine| {
+            let (mut near, mut far) = std::os::unix::net::UnixStream::pair().expect("pair");
+            near.set_nonblocking(true).expect("nonblocking");
+            far.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+            let mut filler = 0;
+            while let Ok(sent) = near.write(&[0; 4096]) {
+                filler += sent;
+            }
+            let ticket = engine
+                .submit(SyscallOp::Send { target: near.as_fd().into(), buf: filled(b"last") })
+                .expect("send");
+            let read = || {
+                let mut bytes = std::vec![0; filler];
+                far.read_exact(&mut bytes).expect("filler");
+                let mut last = [0; 4];
+                far.read_exact(&mut last).expect("the engine sends");
+                last
+            };
+            let last = engine.scoped_offload(|scope| {
+                let read = scope.spawn(OffloadPlaces::LOCAL, read).expect("spawn");
+                scope.join(read).expect("join")
+            });
+            assert_eq!(&last, b"last");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        })
+        .expect("engine");
+    }
+}
+
+/// Closures run on the engine's own workers only, and only with the opt-in.
+#[test]
+fn an_offload_scope_needs_its_opt_in_and_local_workers() {
+    let refused = |engine: &mut Engine<'_, Heap>| {
+        engine.scoped_offload(|scope| {
+            let rejected = scope.spawn(OffloadPlaces::LOCAL, || 5).expect_err("refused");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert_eq!((rejected.closure)(), 5);
+        });
+    };
+    each(&ALL, refused);
+    let pcb = ProcessControlBlock::new()
+        .with_shared_pool(core::num::NonZeroUsize::MIN, core::num::NonZeroUsize::MIN);
+    let config = offloading(POOL);
+    Engine::scope(&pcb, &config, refused).expect("engine");
+    Engine::<Heap>::scope(&pcb, &config.with_local_workers(1), |engine| {
+        let value = engine.scoped_offload(|scope| {
+            let handle = scope.spawn(OffloadPlaces::LOCAL, || 5).expect("spawn");
+            scope.join(handle)
+        });
+        assert_eq!(value, Ok(5));
     })
     .expect("engine");
 }
