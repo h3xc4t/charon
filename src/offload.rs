@@ -70,6 +70,18 @@ impl<R> Packet<R> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The progress, with the result moved out if there is one.
+    fn take(&self) -> Progress<R> {
+        let mut progress = self.lock();
+        match *progress {
+            Progress::Queued => Progress::Queued,
+            Progress::Running => Progress::Running,
+            Progress::Done(_) | Progress::Withdrawn => {
+                mem::replace(&mut *progress, Progress::Withdrawn)
+            }
+        }
+    }
+
     /// Runs `closure` unless it was withdrawn. The worker's side.
     fn run(&self, closure: impl FnOnce() -> R) {
         {
@@ -162,6 +174,8 @@ pub struct OffloadScope<'scope, 'data> {
     host: &'scope mut (dyn Host + 'scope),
     /// Closures handed over whose end is not yet received.
     running: usize,
+    /// Closures handed over whose result no join has taken.
+    unjoined: usize,
     /// Invariant: neither lifetime may be exchanged for another.
     #[expect(clippy::type_complexity, reason = "a marker for two invariant lifetimes")]
     brand: PhantomData<(fn(&'scope ()) -> &'scope (), fn(&'data ()) -> &'data ())>,
@@ -178,7 +192,7 @@ pub(crate) fn scoped<'data, T>(
     host: &mut dyn Host,
     body: impl for<'scope> FnOnce(&mut OffloadScope<'scope, 'data>) -> T,
 ) -> T {
-    let mut scope = OffloadScope { host, running: 0, brand: PhantomData };
+    let mut scope = OffloadScope { host, running: 0, unjoined: 0, brand: PhantomData };
     let result = body(&mut scope);
     while scope.running > 0 {
         scope.next_end();
@@ -212,6 +226,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         F: FnOnce() -> R + Send + 'data,
         R: Send + 'data,
     {
+        self.receive_ends();
         let running = self.running;
         let admitted = self.admit(places, running).and_then(|route| {
             // Before the closure moves, so that a refusal can return it.
@@ -226,6 +241,7 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         let run = erase(room, move || shared.run(closure));
         // From here its end is reported, even if no worker takes it.
         self.running = self.running.saturating_add(1);
+        self.unjoined = self.unjoined.saturating_add(1);
         if let Some(pool) = self.host.pool() {
             pool.offload(Closure { run, ended: Ended(route) });
         }
@@ -275,13 +291,13 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     #[expect(clippy::needless_pass_by_value, reason = "a result can be taken once")]
     pub fn join<R>(&mut self, handle: OffloadHandle<'scope, R>) -> Result<R, Error> {
         loop {
-            {
-                let mut progress = handle.packet.lock();
-                match mem::replace(&mut *progress, Progress::Withdrawn) {
-                    Progress::Done(result) => return result.ok_or(Error::new(ErrorKind::Other)),
-                    Progress::Withdrawn => return Err(Error::new(ErrorKind::Canceled)),
-                    unfinished @ (Progress::Queued | Progress::Running) => *progress = unfinished,
+            match handle.packet.take() {
+                Progress::Done(result) => {
+                    self.unjoined = self.unjoined.saturating_sub(1);
+                    return result.ok_or(Error::new(ErrorKind::Other));
                 }
+                Progress::Withdrawn => return Err(Error::new(ErrorKind::Canceled)),
+                Progress::Queued | Progress::Running => {}
             }
             // A closure posts its result before its end, so this one was
             // dropped unrun, by a pool that lost its workers.
@@ -289,6 +305,18 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
                 return Err(Error::new(ErrorKind::Other));
             }
             self.next_end();
+        }
+    }
+
+    /// Receives the ends that are there, and waits for as many as closures
+    /// were joined: a worker posts the end right after the result, so a
+    /// joined closure no longer takes room.
+    fn receive_ends(&mut self) {
+        while self.host.pool().is_some_and(|pool| pool.try_offload_ended()) {
+            self.running = self.running.saturating_sub(1);
+        }
+        while self.running > self.unjoined {
+            self.next_end_alone();
         }
     }
 
