@@ -40,6 +40,8 @@ mod records;
 mod sctp;
 #[cfg(target_os = "linux")]
 mod tipc;
+#[cfg(unix)]
+mod tunnel;
 
 #[cfg(all(unix, not(target_os = "linux")))]
 pub use bpf::Bpf;
@@ -48,7 +50,7 @@ pub use can::CanLink;
 pub use crypto::HandshakeData;
 pub use endpoint::{AddressValidation, Carrier, ConnectionId, Endpoint, PACKET_LIMIT, SendMode};
 pub use ethernet::{EthernetFrame, EthernetLink};
-pub use inet::RawIp;
+pub use inet::{IpPacket, RawIp};
 #[cfg(unix)]
 pub use local::recv_unix;
 pub use local::{Local, LocalMode, LocalRead};
@@ -71,6 +73,10 @@ pub use records::{
 pub use sctp::{Sctp, SctpPeer};
 #[cfg(target_os = "linux")]
 pub use tipc::{TipcRead, recv_tipc, resolve_tipc};
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use tunnel::Tap;
+#[cfg(unix)]
+pub use tunnel::Tunnel;
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
 #[must_use = "the configuration is required to connect"]

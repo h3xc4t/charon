@@ -998,6 +998,12 @@ it supports (`docs/sockets.md`):
   FreeBSD and NetBSD to 8. NetBSD's `struct ifreq` is 144 bytes, and 32 elsewhere,
   so its `BIOCSETIF` differs. Tests: `other_frames_are_not_packets`,
   `a_vlan_interface_meets_a_tagged_link`, `requests_match_the_headers`.
+- **Tunnel devices:** NetBSD ignores `O_NONBLOCK` when a program opens `/dev/tun*`,
+  so `quic::Tunnel` and `quic::Tap` also set `FIONBIO`. FreeBSD removes an
+  interface's addresses when its device closes. NetBSD shows a BPF device every frame
+  written to a tap twice, and QUIC drops the copy. Linux numbers `TUNSETIFF` as if it
+  took an `int`, but it takes a `struct ifreq`. Tests: `quic_through_two_tunnels`,
+  `quic_between_a_tap_and_its_interface`, `a_tunnel_loses_its_mtu_and_its_interface`.
 - **Unix-domain addresses:** a path must fit `sun_path` with its NUL
   (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
   `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux

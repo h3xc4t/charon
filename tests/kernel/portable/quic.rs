@@ -821,3 +821,6 @@ mod radio;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/tipc.rs"]
 mod tipc;
+#[cfg(unix)]
+#[path = "../unix/quic/tunnel.rs"]
+mod tunnel;

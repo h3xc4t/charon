@@ -61,3 +61,42 @@ fn raw_v6_requires_exact_unfragmented_payload() {
         assert!(RawIp::new(a.into(), ip.parse().expect("address")).is_err());
     }
 }
+
+#[test]
+fn encoded_packets_cross_and_survive_a_router() {
+    let pairs: [(IpAddr, IpAddr); 2] = [
+        ([192, 0, 2, 1].into(), [198, 51, 100, 2].into()),
+        ("2001:db8::1".parse().expect("a"), "2001:db8:1::2".parse().expect("b")),
+    ];
+    for (local, peer) in pairs {
+        let (near, far) =
+            (RawIp::new(local, peer).expect("near"), RawIp::new(peer, local).expect("far"));
+        assert!(near.encode(&[]).is_err() && near.encode(&[0; PACKET_LIMIT + 1]).is_err());
+        for len in 1..=PACKET_LIMIT {
+            let payload = vec![0x5a; len];
+            let packet = near.encode(&payload).expect("packet");
+            assert_eq!(packet.is_ipv4(), local.is_ipv4());
+            assert_eq!(far.decode(packet.as_bytes()), Ok(&payload[..]));
+            assert!(near.decode(packet.as_bytes()).is_err());
+        }
+        let mut routed = near.encode(b"x").expect("packet").as_bytes().to_vec();
+        if local.is_ipv4() {
+            routed[8] -= 1;
+            assert!(far.decode(&routed).is_err(), "a stale checksum");
+            checksum(&mut routed);
+        } else {
+            routed[7] -= 1;
+        }
+        assert_eq!(far.decode(&routed), Ok(&b"x"[..]));
+    }
+}
+
+#[test]
+fn an_encoded_header_is_what_the_kernel_would_write() {
+    let route = RawIp::new([192, 0, 2, 1].into(), [192, 0, 2, 2].into()).expect("route");
+    let packet = route.encode(&[1]).expect("packet");
+    let mut expected =
+        [0x45, 0, 0, 21, 0, 0, 0x40, 0, 64, 253, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 1];
+    checksum(&mut expected);
+    assert_eq!(packet.as_bytes(), expected);
+}
