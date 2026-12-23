@@ -39,15 +39,16 @@ use rustix::io::Errno;
 use super::signal::{self, Taken};
 use super::unix::Readiness;
 use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Moved, RawBuf, Request,
-    Start, Wait,
+    Attempt, Driver as DriverTrait, Event, HeldDescriptor, Moved, RawBuf, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{AnySignal, SignalInfo, SignalSet, SyscallOpKind, VnodeEvents};
+use crate::op::{
+    AnySignal, PollEvents, PollInterest, SignalInfo, SignalSet, SyscallOpKind, VnodeEvents,
+};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
 
@@ -133,6 +134,16 @@ pub(crate) fn notify(kq: &OwnedFd) {
     // A failed trigger means the kqueue itself is broken, and the waiting
     // thread's own `kevent` reports that.
     wake(kq.as_fd(), Wake::Trigger).ok();
+}
+
+/// Takes the pending wakeup of a kqueue that `poll(2)` waits on.
+pub(super) fn drain(kq: BorrowedFd<'_>) -> Result<(), Error> {
+    let mut buffer = [const { core::mem::MaybeUninit::<KEvent>::uninit() }; 8];
+    // SAFETY: no change is made, so no descriptor is named.
+    match unsafe { kevent(kq, &[], &mut buffer, Some(Duration::ZERO)) } {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    }
 }
 
 /// The `udata` that carries an operation's slot through the kernel.
@@ -236,12 +247,13 @@ impl Drop for Pending<'_> {
 }
 
 impl Pending<'_> {
-    fn filter(&self) -> EventFilter {
+    /// The filters to register: two only for a poll of both directions.
+    fn filters(&self) -> impl Iterator<Item = EventFilter> + use<> {
         let fd = self.descriptor.borrow().as_raw_fd();
-        match self.attempt.direction() {
-            Direction::Read => EventFilter::Read(fd),
-            Direction::Write => EventFilter::Write(fd),
-        }
+        let interest = self.attempt.interest();
+        let read = interest.contains(PollInterest::IN).then_some(EventFilter::Read(fd));
+        let write = interest.contains(PollInterest::OUT).then_some(EventFilter::Write(fd));
+        read.into_iter().chain(write)
     }
 
     fn attempt(&self, available: usize) -> Result<super::Ready, Errno> {
@@ -252,14 +264,19 @@ impl Pending<'_> {
     }
 }
 
+/// What the filter that reported `seen` says in the terms of `poll(2)`.
+fn filter_events(seen: PollEvents, flags: EventFlags) -> PollEvents {
+    if flags.contains(EventFlags::EOF) { seen | PollEvents::HUP } else { seen }
+}
+
 fn max_transfer(
     fd: BorrowedFd<'_>,
     file_type: FileType,
-    direction: Direction,
+    interest: PollInterest,
 ) -> Result<usize, Error> {
     if cfg!(target_os = "freebsd")
         && file_type == FileType::Fifo
-        && direction == Direction::Write
+        && interest.contains(PollInterest::OUT)
         && !super::unix::is_nonblocking(fd)?
     {
         // FreeBSD's sys/kern/sys_pipe.c may wait for a reader during a direct
@@ -345,6 +362,23 @@ impl<'env> Driver<'env> {
         apply(self.kq, &[change])
     }
 
+    /// Registers every filter of `pending`, or none.
+    fn arm(&self, pending: &Pending<'_>, cookie: CompletionCookie) -> Result<(), Errno> {
+        for filter in pending.filters() {
+            if let Err(errno) = self.register(filter, cookie) {
+                self.disarm(pending);
+                return Err(errno);
+            }
+        }
+        Ok(())
+    }
+
+    fn disarm(&self, pending: &Pending<'_>) {
+        for filter in pending.filters() {
+            self.deregister(filter);
+        }
+    }
+
     fn deregister(&self, filter: EventFilter) {
         // Fails only if the event already fired; nothing is left to remove.
         apply(self.kq, &[KEvent::new(filter, EventFlags::DELETE, ptr::null_mut())]).ok();
@@ -368,7 +402,14 @@ impl<'env> Driver<'env> {
     }
 
     /// Handles one readiness event for the transfer in slot `index`.
-    fn on_ready(&mut self, index: usize, flags: EventFlags, data: i64, out: &mut VecDeque<Event>) {
+    fn on_ready(
+        &mut self,
+        index: usize,
+        seen: PollEvents,
+        flags: EventFlags,
+        data: i64,
+        out: &mut VecDeque<Event>,
+    ) {
         let Some((cookie, pending)) = self.pending.get_slot(index) else {
             return;
         };
@@ -377,9 +418,17 @@ impl<'env> Driver<'env> {
             Err(Errno::from_raw_os_error(i32::try_from(data).unwrap_or(i32::MAX)).into())
         } else {
             match pending.attempt(usize::try_from(data).unwrap_or(0)) {
+                // `poll` disagrees with the filter, or cannot poll the
+                // descriptor: the filter's word stands, since waiting again
+                // could fire at once for ever.
+                Err(Errno::AGAIN | Errno::OPNOTSUPP)
+                    if matches!(pending.attempt, Attempt::PollReady(_)) =>
+                {
+                    Ok(super::Ready::from(filter_events(seen, flags).bits()))
+                }
                 // Not ready after all (another reader won the race): wait
                 // again.
-                Err(Errno::AGAIN) => match self.register(pending.filter(), cookie) {
+                Err(Errno::AGAIN) => match self.arm(pending, cookie) {
                     Ok(()) => return,
                     Err(errno) => Err(errno.into()),
                 },
@@ -396,7 +445,12 @@ impl<'env> Driver<'env> {
                 Err(errno) => Err(errno.into()),
             }
         };
-        self.pending.remove_slot(index);
+        // The other filter of a poll of both directions is still registered.
+        if let Some((_, pending)) = self.pending.remove_slot(index)
+            && matches!(pending.attempt, Attempt::PollReady(_))
+        {
+            self.disarm(&pending);
+        }
         out.push_back(Event { moved, ..Event::readiness(cookie, result) });
     }
 
@@ -412,7 +466,7 @@ impl<'env> Driver<'env> {
             Err(errno) => Err(errno.into()),
         };
         if let Some(pending) = self.pending.remove(cookie) {
-            self.deregister(pending.filter());
+            self.disarm(&pending);
         }
         self.ready.push_back(Event::new(cookie, result));
     }
@@ -717,6 +771,10 @@ impl DriverTrait for Driver<'_> {
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
+        // No filter reports priority data on every kqueue system.
+        if attempt.interest().contains(PollInterest::PRI) {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        }
         // Storage always reports ready; it belongs to the blocking pool.
         let stat = match fstat(target.descriptor) {
             Ok(stat) => stat,
@@ -726,7 +784,7 @@ impl DriverTrait for Driver<'_> {
         if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
             return Start::Declined;
         }
-        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.direction()) {
+        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.interest()) {
             Ok(limit) => limit,
             Err(error) => return Start::Rejected(error),
         };
@@ -745,19 +803,27 @@ impl DriverTrait for Driver<'_> {
             Err(error) => return Start::Rejected(error),
         };
         let pending = Pending { descriptor, attempt, max_transfer, hold };
-        let filter = pending.filter();
-        let writes = matches!(filter, EventFilter::Write(_));
+        let writes = attempt.interest().contains(PollInterest::OUT);
+        let armed = self.arm(&pending, cookie);
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        match self.register(filter, cookie) {
+        match armed {
             Ok(()) if let Request::Connect { address, .. } = *request => {
                 self.connect(cookie, &address);
                 Start::Accepted
             }
             Ok(()) => Start::Accepted,
             Err(errno) => {
-                self.pending.remove(cookie);
+                let pending = self.pending.remove(cookie);
+                // FreeBSD and NetBSD refuse a write filter on a pipe whose
+                // reader is gone; `poll` reports it.
+                if matches!(attempt, Attempt::PollReady(_))
+                    && let Some(Ok(ready)) = pending.map(|pending| pending.attempt(0))
+                {
+                    self.ready.push_back(Event::readiness(cookie, Ok(ready)));
+                    return Start::Accepted;
+                }
                 match errno {
                     Errno::INVAL | Errno::NODEV => Start::Declined,
                     // NetBSD's `pipe_kqfilter` refuses a write filter on a
@@ -774,7 +840,7 @@ impl DriverTrait for Driver<'_> {
 
     fn cancel(&mut self, cookie: CompletionCookie) {
         if let Some(pending) = self.pending.remove(cookie) {
-            self.deregister(pending.filter());
+            self.disarm(&pending);
             self.ready.push_back(Event::canceled(cookie));
         } else if self.timers.remove(cookie).is_some() {
             self.deregister(EventFilter::Timer { ident: timer_ident(cookie), timer: None });
@@ -823,8 +889,11 @@ impl DriverTrait for Driver<'_> {
             let index = event.udata().addr();
             match event.filter() {
                 EventFilter::Timer { .. } => self.on_timer(index, out),
-                EventFilter::Read(_) | EventFilter::Write(_) => {
-                    self.on_ready(index, event.flags(), event.data(), out);
+                EventFilter::Read(_) => {
+                    self.on_ready(index, PollEvents::IN, event.flags(), event.data(), out);
+                }
+                EventFilter::Write(_) => {
+                    self.on_ready(index, PollEvents::OUT, event.flags(), event.data(), out);
                 }
                 EventFilter::Vnode { vnode, .. } => self.on_vnode(index, vnode, event, out),
                 EventFilter::Proc { .. } => self.on_proc(index, event, out),

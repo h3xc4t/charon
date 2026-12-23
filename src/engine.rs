@@ -88,8 +88,8 @@ use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
-    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
-    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
+    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SignalInfo,
+    SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
 };
 use crate::options::{AcceptSetup, ConnectSetup};
 use crate::parcel;
@@ -517,6 +517,8 @@ enum Held<S: KernelSource, P: Phase> {
         bus: bool,
     },
     WatchVnode,
+    PollReady,
+    FenceWait,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -752,6 +754,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SerialControl { .. } => Self::SerialControl,
             SyscallOp::I2cControl { control, .. } => Self::I2cControl { bus: control.drives_bus() },
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
+            SyscallOp::PollReady { .. } => Self::PollReady,
+            SyscallOp::FenceWait { .. } => Self::FenceWait,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -947,6 +951,8 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
             | SyscallOp::I2cControl { .. }
+            | SyscallOp::PollReady { .. }
+            | SyscallOp::FenceWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -1038,6 +1044,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SerialControl => Held::SerialControl,
             Self::I2cControl { bus } => Held::I2cControl { bus },
             Self::WatchVnode => Held::WatchVnode,
+            Self::PollReady => Held::PollReady,
+            Self::FenceWait => Held::FenceWait,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1139,6 +1147,7 @@ impl<S: KernelSource> Held<S, Running> {
 impl<S: KernelSource, P: Phase> Held<S, P> {
     /// The granules the operation changes and how, if it changes a
     /// reservation's.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation: exhaustive match")]
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
             #[cfg(any(unix, windows))]
@@ -1194,6 +1203,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1278,6 +1289,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SerialControl => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
+            Self::PollReady => SyscallOpKind::PollReady,
+            Self::FenceWait => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1399,6 +1412,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1520,6 +1535,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::LockFile
             | Self::UnlockFile
             | Self::SerialControl
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1596,6 +1613,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// What a cancellation that reported no byte count did. A cancelled
     /// connect may have connected, or go on connecting: the handshake runs
     /// in the network stack, which the cancel does not stop.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation: exhaustive match")]
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             #[cfg(any(unix, windows))]
@@ -1648,6 +1666,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1807,6 +1827,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
+            Self::PollReady => Done::PollReady(
+                Some(PollEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
+            ),
+            Self::FenceWait => Done::FenceWait,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -2359,6 +2383,8 @@ impl Expect {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2894,6 +2920,8 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SerialControl { .. } => Done::SerialControl,
         SyscallOp::I2cControl { .. } => Done::I2cControl,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
+        SyscallOp::PollReady { .. } => Done::PollReady(None),
+        SyscallOp::FenceWait { .. } => Done::FenceWait,
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -3550,15 +3578,12 @@ impl<'env> Parts<'env> {
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
         if inline.is_some() {
             active |= BackendMask::INLINE;
-            // `Inline` creates Windows sockets. Should Winsock not start,
-            // each `Socket` fails with `WSANOTINITIALISED` instead.
-            #[cfg(windows)]
-            self.pcb.winsock().start().ok();
         }
-        // The pool resolves names behind Q5 through Winsock; should it not
-        // start, each lookup fails with `WSANOTINITIALISED` instead.
+        // `Inline` and the pool create sockets, and the pool resolves names
+        // behind Q5. Should Winsock not start, each `Socket` or lookup
+        // fails with `WSANOTINITIALISED` instead.
         #[cfg(windows)]
-        if self.workers > 0 && self.quirks.contains(Quirks::DNS_MAY_BLOCK) {
+        if inline.is_some() || self.workers > 0 {
             self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
@@ -3759,7 +3784,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return true;
         }
-        candidates(kind, self.active).any(|backend| {
+        self.runs_on(kind, self.active)
+    }
+
+    /// Whether transfers and fused graph pairs may lower to `Splice`. Epoll
+    /// refuses regular files and the pool only splices behind an opt-in, so
+    /// there they keep bouncing.
+    fn plans_splice(&self) -> bool {
+        let bouncing = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
+        self.runs_on(SyscallOpKind::Splice, self.active.difference(bouncing))
+    }
+
+    /// Whether a driver among `backends` runs `kind`.
+    fn runs_on(&self, kind: SyscallOpKind, backends: BackendMask) -> bool {
+        candidates(kind, backends).any(|backend| {
             match Lane::of(backend, self.drivers.has_secondary(backend)) {
                 Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
                 Lane::Primary => self.drivers.primary().supports(kind),
@@ -3806,7 +3844,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub fn plan_caps(&self) -> PlanCaps {
         PlanCaps {
-            has_splice: self.supports(SyscallOpKind::Splice),
+            has_splice: self.plans_splice(),
             has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
             cpu_bound: false,
             vectored_read: self.supports(SyscallOpKind::Readv),
@@ -4190,11 +4228,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         let inline = RegisteredFile::classify(&descriptor);
+        #[cfg(windows)]
+        let calls_inline = crate::sys::os::calls_inline(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
+            #[cfg(windows)]
+            calls_inline,
             medium,
             direct,
             tls,
@@ -4721,6 +4763,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor,
             mode: file.mode,
             inline: file.inline,
+            #[cfg(windows)]
+            calls_inline: file.calls_inline,
             medium: file.medium,
             direct: file.direct,
         }
@@ -4935,6 +4979,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if !self.drivers.primary().links()
             || !ops.iter().all(|op| self.drivers.primary().supports(op.kind()))
             || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait || has_connect_setup(op))
+            // The kernel counts a failed fence as ready, so it would start
+            // what follows. Only a deadline may.
+            || ops
+                .iter()
+                .skip_while(|op| op.kind() != SyscallOpKind::FenceWait)
+                .skip(1)
+                .any(|op| op.kind() != SyscallOpKind::LinkTimeout)
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
@@ -5131,7 +5182,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
@@ -5517,7 +5568,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.slots.release(len);
         self.graphs.release(1);
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let Some(vacant) = self.graphs.vacant() else {
             // Released just now, so a record is free.
             return;
@@ -6190,7 +6241,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn has_candidate(&self, kind: SyscallOpKind) -> bool {
-        let active = if pool::waiting_kind(kind)
+        let active = if pool::waiting_kind(kind, crate::coverage::Os::CURRENT)
             && !self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
         {
             self.active.difference(BackendMask::BLOCKING_POOL)
@@ -6289,7 +6340,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         len: u32,
     ) -> Result<TransferRoute<'_>, Error> {
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         transfer_route(&self.files, from, to, len, has_copy, has_splice)
     }
 
@@ -6688,7 +6739,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let has_inline = self.inline.is_some();
         let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
@@ -6858,7 +6909,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_splice = self.plans_splice();
         let (member, maybe_bounce) = {
             let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
                 self.slots.get(index, generation)
@@ -7269,6 +7320,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let source = self.drivers.primary().wait_source(&self.wake)?;
         let waiter = crate::task::readiness::Waiter::new(self.task_scope, source)?;
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut()
+            && let Err(error) = apc.suspend()
+        {
+            waiter.shutdown(|| {});
+            return Err(error);
+        }
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
         Ok(waker)
@@ -7303,6 +7361,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             && let Some(notification) = waiter.shutdown(|| self.remote.notify())
         {
             notification.deliver(self);
+        }
+        #[cfg(windows)]
+        if let Some(apc) = self.drivers.apc_mut() {
+            apc.resume();
         }
     }
 
@@ -8722,6 +8784,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::UnlockFile
             | Done::SerialControl
             | Done::I2cControl
+            | Done::PollReady(_)
+            | Done::FenceWait
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -9609,6 +9673,8 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::SerialControl { target, .. }
         | Request::I2cControl { target, .. }
         | Request::WatchVnode { target, .. }
+        | Request::PollReady { target, .. }
+        | Request::FenceWait { target }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
         | Request::FileAdvise { target, .. }
@@ -9871,6 +9937,21 @@ fn describe<'a, S: KernelSource>(
             }
             Request::WatchVnode { target: resolve(files, target)?, events }
         }
+        SyscallOp::PollReady { target, interest } => {
+            if interest.is_empty() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            let target = resolve(files, target)?;
+            #[cfg(unix)]
+            crate::sys::os::validate_pollable(target.descriptor)?;
+            Request::PollReady { target, interest }
+        }
+        SyscallOp::FenceWait { target } => {
+            let target = resolve(files, target)?;
+            #[cfg(target_os = "linux")]
+            crate::sys::os::validate_fence(target.descriptor)?;
+            Request::FenceWait { target }
+        }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             let dir = resolve_dir(files, dir)?;
             #[cfg(windows)]
@@ -9920,16 +10001,27 @@ fn describe<'a, S: KernelSource>(
             }
             Request::Truncate { target: resolve(files, target)?, len }
         }
-        SyscallOp::SymlinkAt { ref target, dir, ref link } => Request::SymlinkAt {
-            target: RawPath::new(target),
-            dir: resolve_dir(files, dir)?,
-            link: RawPath::new(link),
-        },
+        SyscallOp::SymlinkAt { ref target, dir, ref link } => {
+            let dir = resolve_dir(files, dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(dir, link)?;
+                crate::sys::os::links::validate_target(target.as_c_str())?;
+            }
+            Request::SymlinkAt { target: RawPath::new(target), dir, link: RawPath::new(link) }
+        }
         SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
+            let old_dir = resolve_dir(files, old_dir)?;
+            let new_dir = resolve_dir(files, new_dir)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::validate_child(old_dir, old_path)?;
+                crate::sys::os::validate_child(new_dir, new_path)?;
+            }
             Request::LinkAt {
-                old_dir: resolve_dir(files, old_dir)?,
+                old_dir,
                 old_path: RawPath::new(old_path),
-                new_dir: resolve_dir(files, new_dir)?,
+                new_dir,
                 new_path: RawPath::new(new_path),
                 symlinks,
             }
@@ -9938,36 +10030,92 @@ fn describe<'a, S: KernelSource>(
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            // `F_RDADVISE` reads ahead a range; Apple's other advice is
+            // about the whole file.
+            #[cfg(target_vendor = "apple")]
+            if !matches!(advice, crate::op::FileAdvice::WillNeed) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            #[cfg(windows)]
+            crate::sys::os::files::validate_advice(advice)?;
             Request::FileAdvise { target: resolve(files, target)?, offset, len, advice }
         }
         SyscallOp::SyncFileRange { target, offset, len, flags } => {
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            // `fsync_range(2)` writes and waits, and does no part of it alone.
+            #[cfg(target_os = "netbsd")]
+            if !flags
+                .contains(crate::op::SyncRangeFlags::WRITE | crate::op::SyncRangeFlags::WAIT_AFTER)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
             Request::SyncFileRange { target: resolve(files, target)?, offset, len, flags }
         }
-        SyscallOp::GetXattr { ref path, ref name, ref buf } => Request::GetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => Request::SetXattr {
-            path: RawPath::new(path),
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
-        SyscallOp::FGetXattr { target, ref name, ref buf } => Request::FGetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            buf: raw(buf, Flow::In)?,
-        },
-        SyscallOp::FSetXattr { target, ref name, ref value, flags } => Request::FSetXattr {
-            target: resolve(files, target)?,
-            name: RawPath::new(name),
-            value: raw(value, Flow::Out)?,
-            flags,
-        },
+        SyscallOp::GetXattr { ref path, ref name, ref buf } => {
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            }
+            #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+            crate::sys::os::validate_get(buf.cpu_view())?;
+            Request::GetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        // `extattr_set_file(2)` cannot tell a new attribute from an old one.
+        #[cfg(target_os = "freebsd")]
+        SyscallOp::SetXattr { flags, .. } | SyscallOp::FSetXattr { flags, .. }
+            if flags != crate::op::XattrFlags::ReplaceOrCreate =>
+        {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        // No illumos call replaces only a name that exists.
+        #[cfg(event_ports)]
+        SyscallOp::SetXattr { flags: crate::op::XattrFlags::Replace, .. }
+        | SyscallOp::FSetXattr { flags: crate::op::XattrFlags::Replace, .. } => {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            {
+                crate::sys::os::files::validate_path(path)?;
+                crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            }
+            Request::SetXattr {
+                path: RawPath::new(path),
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
+        SyscallOp::FGetXattr { target, ref name, ref buf } => {
+            #[cfg(windows)]
+            crate::sys::os::files::validate_get(name, buf.cpu_view())?;
+            #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+            crate::sys::os::validate_get(buf.cpu_view())?;
+            Request::FGetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                buf: raw(buf, Flow::In)?,
+            }
+        }
+        SyscallOp::FSetXattr { target, ref name, ref value, flags } => {
+            let raw = raw(value, Flow::Out)?;
+            #[cfg(windows)]
+            crate::sys::os::files::validate_set(name, value.cpu_view(), raw.len, flags)?;
+            Request::FSetXattr {
+                target: resolve(files, target)?,
+                name: RawPath::new(name),
+                value: raw,
+                flags,
+            }
+        }
         SyscallOp::RawFcntl { target, ref call } => {
             let call = call.0;
             let may_block =
@@ -11264,6 +11412,8 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
             | SyscallOp::I2cControl { .. }
+            | SyscallOp::PollReady { .. }
+            | SyscallOp::FenceWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -11585,7 +11735,11 @@ fn chain_candidate<'a, S: KernelSource>(
     let can_precede = !matches!(op, PlannedOp::Direct(GraphOp::RecvSequential { .. }))
         && !matches!(
             request,
-            Request::Send { .. } | Request::SendZeroCopy { .. } | Request::SendMsgZeroCopy { .. }
+            Request::Send { .. }
+                | Request::SendZeroCopy { .. }
+                | Request::SendMsgZeroCopy { .. }
+                // The kernel would start what follows a failed fence.
+                | Request::FenceWait { .. }
         );
     let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
         Some((node, len))
@@ -12391,7 +12545,7 @@ fn map_request<'a>(
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
     // A sealed `memfd` is Linux's.
-    #[cfg(any(kqueue, windows))]
+    #[cfg(any(kqueue, event_ports, windows))]
     if !matches!(
         (granules.backs(), assurance),
         (Backs::AnyFile, _) | (Backs::Anonymous, Assurance::Vouched)
@@ -12408,7 +12562,9 @@ fn map_request<'a>(
     let view = match (granules.backs(), assurance) {
         #[cfg(target_os = "linux")]
         (Backs::AnyFile, _) if granules.dax() => View::Dax,
-        (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => View::Kernel,
+        (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => {
+            View::Kernel(granules.protection())
+        }
         (Backs::SealedFile, Assurance::Checked) => {
             crate::sys::os::sealed_for_reading(fd, end)?;
             View::Cpu(Protection::ReadOnly)
@@ -12628,7 +12784,7 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
 /// whole pages instead. `DontNeed` on a pinned slab is refused without
 /// the word: the kernel would map fresh pages for the buffer while fixed
 /// transfers go on using the pinned ones.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
@@ -12674,15 +12830,15 @@ fn advised<S: KernelSource>(
 }
 
 /// Whether this target has a route for `advice` under `quirks`: Linux
-/// takes every advice; kqueue systems only `WillNeed`; Windows `WillNeed`,
+/// takes every advice; kqueue systems and illumos only `WillNeed`; Windows `WillNeed`,
 /// `DontNeed` through `DiscardVirtualMemory` and the populating advice
 /// through `PrefetchVirtualMemory` behind their opt-ins.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 #[cfg_attr(not(windows), expect(unused_variables, reason = "only Windows routes advice by opt-in"))]
 const fn advice_routed(advice: Advice, quirks: Quirks) -> bool {
     #[cfg(target_os = "linux")]
     return true;
-    #[cfg(kqueue)]
+    #[cfg(any(kqueue, event_ports))]
     return matches!(advice, Advice::WillNeed);
     #[cfg(windows)]
     match advice {
@@ -12696,7 +12852,7 @@ const fn advice_routed(advice: Advice, quirks: Quirks) -> bool {
 }
 
 /// No backend advises memory on this target.
-#[cfg(not(any(target_os = "linux", kqueue, windows)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,
@@ -12715,7 +12871,7 @@ const fn advised<S: KernelSource>(
 #[path = "../tests/support/portable/engine.rs"]
 mod portable_test_support;
 
-#[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+#[cfg(all(test, any(target_os = "linux", kqueue, event_ports), not(miri)))]
 #[path = "../tests/support/unix/engine.rs"]
 mod unix_test_support;
 
@@ -12743,7 +12899,11 @@ mod tests;
 mod redox_tests;
 
 #[cfg(all(test, event_ports, not(miri)))]
-#[expect(clippy::expect_used, reason = "test helpers fail by panicking")]
+#[expect(
+    clippy::expect_used,
+    clippy::excessive_nesting,
+    reason = "test helpers fail by panicking, test bodies run in per-backend closures"
+)]
 #[path = "../tests/kernel/illumos/engine.rs"]
 mod illumos_tests;
 #[cfg(all(

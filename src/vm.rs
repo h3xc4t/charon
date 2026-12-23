@@ -230,31 +230,30 @@ impl From<Option<&crate::op::AdviseVouch>> for Assurance {
 /// and the caller's word allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
-    /// Readable and writable, for the kernel only: nothing is populated,
-    /// since no load from user code can fault.
-    Kernel,
+    /// For the kernel and devices only, with this protection: nothing is
+    /// populated, since no load from user code can fault.
+    Kernel(Protection),
     /// Linux persistent-memory mapping with `MAP_SHARED_VALIDATE | MAP_SYNC`.
     #[cfg(target_os = "linux")]
     Dax,
     /// For user code, with this protection: on Linux every page is
     /// populated before the granules change (`MADV_POPULATE_READ`); on
-    /// kqueue systems every page is wired until unmap (`mlock(2)`); on
-    /// Windows pages come from the file on first touch.
+    /// kqueue systems and illumos every page is wired until unmap
+    /// (`mlock(2)`); on Windows pages come from the file on first touch.
     Cpu(Protection),
 }
 
 impl View {
     /// The pages' protection.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
-        expect(dead_code, reason = "only Linux, kqueue systems and Windows map")
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
+        expect(dead_code, reason = "no pool maps files here")
     )]
     pub(crate) const fn protection(self) -> Protection {
         match self {
-            Self::Kernel => Protection::ReadWrite,
             #[cfg(target_os = "linux")]
             Self::Dax => Protection::ReadWrite,
-            Self::Cpu(protection) => protection,
+            Self::Kernel(protection) | Self::Cpu(protection) => protection,
         }
     }
 }
@@ -385,7 +384,11 @@ const fn settle(change: Change, ended: Ended) -> Granule {
         (Change::Commit | Change::Map, Ended::Undone)
         | (Change::Unmap | Change::Decommit, Ended::Done)
         | (Change::Commit, Ended::Unknown) => Granule::Reserved,
-        (Change::Decommit, Ended::Unknown) if !cfg!(kqueue) => Granule::Reserved,
+        (Change::Decommit, Ended::Unknown)
+            if !cfg!(any(kqueue, target_os = "redox", event_ports)) =>
+        {
+            Granule::Reserved
+        }
         (Change::Decommit | Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
     }
 }
@@ -409,6 +412,8 @@ pub(crate) struct Granules {
     backs: Backs,
     #[cfg(target_os = "linux")]
     dax: bool,
+    /// How its granules are mapped, and so what the kernel may do to them.
+    protection: Protection,
     base: NonNull<u8>,
     granule: GranuleOrder,
     count: u32,
@@ -454,6 +459,50 @@ impl Reservation<crate::state::KernelOnly> {
     }
 }
 
+impl Reservation<crate::state::KernelOnly> {
+    /// Reserves kernel-only granules that map files read-only, so a file
+    /// opened without write access maps, and neither the kernel nor a device
+    /// can change it through them. A read or receive into a granule fails
+    /// with [`ErrorKind::InvalidInput`] before anything starts, as does a
+    /// [`VmCommit`](crate::op::SyscallOp::VmCommit).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_access`].
+    pub fn with_read_only_files(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+        let mut reservation = Self::with_access(order, count)?;
+        reservation.core.protection = Protection::ReadOnly;
+        Ok(reservation)
+    }
+
+    /// Lends granules `first..first + count` to a device, as one span: a GPU
+    /// driver can import it as host memory. Until the [`DeviceLease`] is
+    /// dropped the granules cannot be taken or changed
+    /// ([`ErrorKind::Busy`]). A leaked lease leaves them mapped for good.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] if the range leaves the reservation or a
+    /// granule has nothing behind it; [`ErrorKind::Busy`] if one is taken,
+    /// lent or changing.
+    ///
+    /// # Safety
+    ///
+    /// * Every access by the device has ended before the lease is dropped.
+    /// * The device writes nothing if the reservation is
+    ///   [read-only](Self::with_read_only_files).
+    /// * While the lease lives, nothing shrinks a mapped file below the span,
+    ///   and nothing writes the span's bytes, by any path, while the device
+    ///   may read them. A page taken away is a fault in the device, whose
+    ///   effect is the driver's.
+    ///
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/vm/lend.md")]
+    pub unsafe fn lend(&self, first: u32, count: NonZeroU32) -> Result<DeviceLease<'_>, Error> {
+        let (address, len) = self.core.take(first, count)?;
+        Ok(DeviceLease { core: &self.core, first, count, address, len })
+    }
+}
+
 impl<A: Access> Reservation<A> {
     /// Reserves `count` granules of `2^order` bytes, with no memory behind
     /// them.
@@ -483,6 +532,10 @@ impl<A: Access> Reservation<A> {
             backs: A::BACKS,
             #[cfg(target_os = "linux")]
             dax: false,
+            protection: match A::BACKS {
+                Backs::SealedFile => Protection::ReadOnly,
+                Backs::Anonymous | Backs::AnyFile => Protection::ReadWrite,
+            },
             base,
             granule: order,
             count,
@@ -495,7 +548,7 @@ impl<A: Access> Reservation<A> {
     /// changing or is taken already.
     #[must_use]
     pub fn take(&self, index: u32) -> Option<VmSlice<'_, A>> {
-        let address = self.core.take(index)?;
+        let (address, _) = self.core.take(index, NonZeroU32::MIN).ok()?;
         Some(VmSlice { core: &self.core, index, address, access: PhantomData })
     }
 
@@ -529,31 +582,46 @@ impl Granules {
         table.get(usize::try_from(index).ok()?).copied()
     }
 
-    /// Marks granule `index` taken and returns its address, if it has
-    /// memory behind it and is held by nothing.
-    fn take(&self, index: u32) -> Option<NonNull<u8>> {
-        let mut table = self.table.try_borrow_mut().ok()?;
-        let granule = table.get_mut(usize::try_from(index).ok()?)?;
-        let Granule::Backed(backing) = *granule else { return None };
-        let (offset, _) = span(self.granule, self.count, index, 1)?;
-        // In bounds: `span` keeps the granule inside the reservation.
-        let address = NonNull::new(self.base.as_ptr().wrapping_add(offset))?;
-        *granule = Granule::Taken(backing);
-        Some(address)
+    /// Marks granules `first..first + count` taken and returns their address
+    /// and length in bytes, if each has memory behind it and is held by
+    /// nothing; otherwise none changes.
+    fn take(&self, first: u32, count: NonZeroU32) -> Result<(NonNull<u8>, usize), Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (offset, len) =
+            span(self.granule, self.count, first, count.get()).ok_or_else(invalid)?;
+        // In bounds: `span` keeps the range inside the reservation.
+        let address = NonNull::new(self.base.as_ptr().wrapping_add(offset)).ok_or_else(invalid)?;
+        let mut table = self.table.try_borrow_mut().map_err(|_| Error::new(ErrorKind::Busy))?;
+        let range = granule_range(first, count).ok_or_else(invalid)?;
+        let granules = table.get_mut(range).ok_or_else(invalid)?;
+        let refused = granules.iter().find_map(|&granule| match granule {
+            Granule::Backed(_) => None,
+            Granule::Changing | Granule::Taken(_) => Some(ErrorKind::Busy),
+            Granule::Reserved | Granule::Poisoned => Some(ErrorKind::InvalidInput),
+        });
+        if let Some(kind) = refused {
+            return Err(Error::new(kind));
+        }
+        for granule in granules {
+            if let Granule::Backed(backing) = *granule {
+                *granule = Granule::Taken(backing);
+            }
+        }
+        Ok((address, len))
     }
 
-    /// Gives back granule `index`, taken by a slice being dropped: it
-    /// keeps the memory it had.
-    fn give_back(&self, index: u32) {
+    /// Gives back granules `first..first + count`, taken by a slice or lease
+    /// being dropped: they keep the memory they had.
+    fn give_back(&self, first: u32, count: NonZeroU32) {
         let Ok(mut table) = self.table.try_borrow_mut() else {
             debug_assert!(false, "the granule table is borrowed");
             return;
         };
-        let granule = usize::try_from(index).ok().and_then(|index| table.get_mut(index));
-        if let Some(granule) = granule
-            && let Granule::Taken(backing) = *granule
-        {
-            *granule = Granule::Backed(backing);
+        let granules = granule_range(first, count).and_then(|range| table.get_mut(range));
+        for granule in granules.into_iter().flatten() {
+            if let Granule::Taken(backing) = *granule {
+                *granule = Granule::Backed(backing);
+            }
         }
     }
 
@@ -565,6 +633,11 @@ impl Granules {
     /// What may back the reservation.
     pub(crate) const fn backs(&self) -> Backs {
         self.backs
+    }
+
+    /// How the reservation's granules are mapped.
+    pub(crate) const fn protection(&self) -> Protection {
+        self.protection
     }
 
     #[cfg(target_os = "linux")]
@@ -608,6 +681,9 @@ impl Granules {
     ) -> Result<(NonNull<u8>, usize), Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         admits(self.backs, change, assurance).ok_or(invalid())?;
+        // A commit makes memory writable, which a read-only one never is.
+        let read_only = matches!((change, self.protection), (Change::Commit, Protection::ReadOnly));
+        (!read_only).ok_or(invalid())?;
         let (offset, len) =
             span(self.granule, self.count, first, count.get()).ok_or_else(invalid)?;
         let table = self.table.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
@@ -757,13 +833,54 @@ impl<A: Access> VmSlice<'_, A> {
 
 impl<A: Access> Drop for VmSlice<'_, A> {
     fn drop(&mut self) {
-        self.core.give_back(self.index);
+        self.core.give_back(self.index, NonZeroU32::MIN);
     }
 }
 
 impl<A: Access> fmt::Debug for VmSlice<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmSlice").field("index", &self.index).finish_non_exhaustive()
+    }
+}
+
+/// Contiguous granules of a kernel-only [`Reservation`] lent to a device
+/// ([`Reservation::lend`]), given back on drop.
+pub struct DeviceLease<'r> {
+    core: &'r Granules,
+    first: u32,
+    count: NonZeroU32,
+    address: NonNull<u8>,
+    len: usize,
+}
+
+impl DeviceLease<'_> {
+    /// Where the span starts, for the driver to import. User code may not
+    /// load from or store to it.
+    #[must_use]
+    pub const fn as_ptr(&self) -> NonNull<u8> {
+        self.address
+    }
+
+    /// The span's length in bytes, never zero.
+    #[must_use]
+    #[expect(clippy::len_without_is_empty, reason = "a lease holds at least one granule")]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for DeviceLease<'_> {
+    fn drop(&mut self) {
+        self.core.give_back(self.first, self.count);
+    }
+}
+
+impl fmt::Debug for DeviceLease<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceLease")
+            .field("first", &self.first)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
     }
 }
 
@@ -783,10 +900,7 @@ unsafe impl<A: Access> KernelSource for VmSlice<'_, A> {
     }
 
     fn protection(&self) -> Protection {
-        match A::BACKS {
-            Backs::SealedFile => Protection::ReadOnly,
-            Backs::Anonymous | Backs::AnyFile => Protection::ReadWrite,
-        }
+        self.core.protection
     }
 
     fn cpu_view(&self) -> CpuView {

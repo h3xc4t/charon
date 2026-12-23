@@ -196,6 +196,10 @@ flat_enum! {
         I2cControl,
         /// Watch a file or directory for changes.
         WatchVnode,
+        /// Wait until a descriptor is readable, writable or has priority data.
+        PollReady,
+        /// Wait for the GPU work behind a `sync_file`.
+        FenceWait,
         /// Create a socket.
         Socket,
         /// Accept a connection.
@@ -1175,6 +1179,8 @@ bitflags::bitflags! {
 }
 
 /// Creation policy for [`SyscallOp::SetXattr`] and [`SyscallOp::FSetXattr`].
+/// FreeBSD takes only [`ReplaceOrCreate`](Self::ReplaceOrCreate); the others
+/// are rejected there with [`ErrorKind::Unsupported`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum XattrFlags {
     /// Create the attribute if absent, or replace it if present.
@@ -1784,7 +1790,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Options to apply after connect. Copied into the engine at submission.
         setup: &'fd ConnectSetup,
     },
-    /// Give a socket its local address (`bind(2)`). Runs during `submit`
+    /// Give a socket its local address (`bind(2)`). Runs during `submit`,
+    /// or on io_uring (Linux 6.11) where `Inline` is off,
     /// on an IP, Unix-domain (abstract name) or VM socket unless the
     /// address is a Unix-domain path (whose socket file the blocking pool
     /// creates) or a Linux `NetlinkAddress` (bound on the blocking pool under
@@ -1805,7 +1812,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Make a stream socket accept connections (`listen(2)`), queueing up
     /// to `backlog` of them; the system lowers a larger backlog to its own
-    /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
+    /// limit (`net.core.somaxconn` on Linux). Runs during `submit`, or on
+    /// io_uring (Linux 6.11) where `Inline` is off, on an
     /// IP or Unix-domain socket. A listening socket can then
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
@@ -2002,10 +2010,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         dst: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. On Windows the completion port runs it at once on a
-    /// registered IPv4 or IPv6 stream socket; any other target is
-    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
-    /// intact.
+    /// connection. On Windows the completion port runs it at once, or the
+    /// pool, on a registered stream socket (IPv4, IPv6, Unix-domain, RFCOMM
+    /// or Hyper-V); any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -2037,13 +2045,60 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VnodeEvents::REVOKE`] ends every watch whether requested or not:
     /// the file system was unmounted or access was revoked. An empty
     /// `events` is rejected with [`ErrorKind::InvalidInput`], as is a
-    /// socket or anonymous pipe, which the kernel cannot watch. Available
-    /// on FreeBSD and macOS.
+    /// socket or anonymous pipe, which the kernel cannot watch. On event
+    /// ports it needs
+    /// [`Quirks::WATCH_MISSES_TRUNCATION`](crate::quirks::Quirks::WATCH_MISSES_TRUNCATION).
     WatchVnode {
         /// The watched file, directory or FIFO.
         target: TargetDescriptor<'e, 'fd>,
         /// The events that end the watch.
         events: VnodeEvents,
+    },
+    /// Wait once until `target` is ready for any of `interest`, as `poll(2)`
+    /// defines it. Moves no data and leaves `O_NONBLOCK` alone. Completes
+    /// with the conditions seen, as bits of [`PollEvents`], which
+    /// [`Done::PollReady`] decodes: the requested ones, plus
+    /// [`PollEvents::ERR`] and [`PollEvents::HUP`], which end every wait.
+    ///
+    /// The result is a snapshot. Another reader or writer can use the
+    /// readiness up before the caller acts on it, so a transfer that
+    /// follows must still be prepared to wait. If that happens before the
+    /// result is read, io_uring can end a wait for
+    /// [`PollInterest::PRI`] with [`ErrorKind::WouldBlock`].
+    ///
+    /// An empty `interest` is rejected with [`ErrorKind::InvalidInput`], as
+    /// is a regular file, a directory or a block device, which `poll`
+    /// always calls ready. A character device whose driver has no poll
+    /// support (`/dev/null`) is ready at once; io_uring and epoll refuse to
+    /// wait for priority data alone from it, which never comes. A GPU fence needs
+    /// [`FenceWait`](Self::FenceWait): a failed one also polls readable.
+    /// [`PollInterest::PRI`] is [`ErrorKind::Unsupported`] on kqueue, Redox
+    /// and Windows.
+    ///
+    /// Windows (11 and Server 2022 on) waits for registered sockets only,
+    /// and for one poll per socket at a time, duplicated
+    /// handles included: a second is [`ErrorKind::Busy`].
+    PollReady {
+        /// The descriptor to wait for.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The conditions that end the wait.
+        interest: PollInterest,
+    },
+    /// Wait for the work behind `target`, a Linux `sync_file`
+    /// (`VK_KHR_external_semaphore_fd`, `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`),
+    /// and complete only if it succeeded. Failed work ends the operation
+    /// with [`ErrorKind::FenceFailed`] and the driver's code
+    /// ([`Error::os_code`](crate::error::Error::os_code)), so in a graph
+    /// what depends on it does not run. A write that saves GPU output must
+    /// follow this and not [`PollReady`](Self::PollReady), which reports
+    /// failed work as ready.
+    ///
+    /// Anything but a `sync_file` is rejected with
+    /// [`ErrorKind::InvalidInput`]. Cancelling the wait does not affect the
+    /// work.
+    FenceWait {
+        /// The `sync_file`.
+        target: TargetDescriptor<'e, 'fd>,
     },
     /// Open the file at `path`. The new descriptor comes back in
     /// [`Done::OpenAt`]. It is closed on `exec`, never becomes a
@@ -2089,8 +2144,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
-    /// (where `dir` is required and `permissions` is `None`).
+    /// [`Done::Statx`]. Available on Linux, kqueue targets, illumos, Redox and
+    /// Windows (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2147,6 +2202,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         len: u64,
     },
     /// Create a symbolic link at `link` pointing to `target` (`symlinkat(2)`).
+    /// On Windows `target` is relative, else
+    /// [`Unsupported`](ErrorKind::Unsupported), `dir` is required, and the
+    /// link leads to a directory only if `target` is one by then. It takes a
+    /// privilege that administrators hold, else
+    /// [`PermissionDenied`](ErrorKind::PermissionDenied).
     SymlinkAt {
         /// Link target text stored in the symlink.
         target: KernelPath,
@@ -2156,6 +2216,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         link: KernelPath,
     },
     /// Create a hard link at `new_path` referring to `old_path` (`linkat(2)`).
+    /// An existing `new_path` fails with
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists). On Windows both need a
+    /// directory on a local disk and a single child name.
     LinkAt {
         /// Directory for resolving a relative `old_path`, or `None` for cwd.
         old_dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -2170,6 +2233,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Advise the kernel about expected access to `[offset, offset + len)`
     /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    /// Available on Linux, FreeBSD, Apple systems and Windows. The last two
+    /// take only [`FileAdvice::WillNeed`]; other advice is
+    /// [`Unsupported`](ErrorKind::Unsupported), intact. Windows needs an
+    /// overlapped, buffered handle and reads up to the first 64 MiB of the
+    /// range into the cache.
     FileAdvise {
         /// The file to advise on.
         target: TargetDescriptor<'e, 'fd>,
@@ -2183,7 +2251,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
     /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
     /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
-    /// or metadata barriers. Linux only.
+    /// or metadata barriers. Linux, NetBSD and Windows only. On NetBSD
+    /// (`fsync_range(2)`) `flags` must hold [`SyncRangeFlags::WRITE`] and
+    /// [`SyncRangeFlags::WAIT_AFTER`]; other flags are rejected with
+    /// [`ErrorKind::Unsupported`]. Windows has no range: any step writes the
+    /// whole file's dirty data back and waits, on a handle open for writing.
     SyncFileRange {
         /// The file whose dirty pages to write back.
         target: TargetDescriptor<'e, 'fd>,
@@ -2194,7 +2266,16 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Writeback control flags.
         flags: SyncRangeFlags,
     },
-    /// Read extended attribute `name` on `path` into `buf`.
+    /// Read extended attribute `name` on `path` into `buf`. An empty `buf`
+    /// asks for the value's length alone; a value longer than any other
+    /// buffer fails. The four attribute operations are available on Linux,
+    /// Apple systems, NetBSD, FreeBSD, whose names start with `user.` or
+    /// `system.`, illumos and Windows. On FreeBSD,
+    /// NetBSD and Windows the CPU must be able to store to `buf`.
+    ///
+    /// On Windows `path` starts with a drive letter and a separator and
+    /// passes no reparse point on a local disk, and names are ASCII in any
+    /// case.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2204,6 +2285,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
     },
     /// Set extended attribute `name` on `path` to `value`.
+    ///
+    /// On Windows `path` and `name` are as for
+    /// [`GetXattr`](Self::GetXattr), and only a value of 1 to 65,535 bytes
+    /// the CPU can load is taken, with [`XattrFlags::ReplaceOrCreate`].
     SetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2214,7 +2299,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Create/replace policy.
         flags: XattrFlags,
     },
-    /// Read extended attribute `name` on open descriptor `target` into `buf`.
+    /// Read extended attribute `name` on open descriptor `target` into
+    /// `buf`, otherwise as [`GetXattr`](Self::GetXattr).
     FGetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2223,7 +2309,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Buffer receiving the attribute value.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Set extended attribute `name` on open descriptor `target` to `value`.
+    /// Set extended attribute `name` on open descriptor `target` to
+    /// `value`, otherwise as [`SetXattr`](Self::SetXattr).
     FSetXattr {
         /// Open file descriptor.
         target: TargetDescriptor<'e, 'fd>,
@@ -2262,12 +2349,19 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         range: LockRange,
     },
     /// Configure a terminal device, discard its queues, or set its
-    /// exclusive access. Runs at once on Unix (`Inline`); none of the
-    /// controls waits for the line. Windows communication ports are not
-    /// routed yet. Transfers use [`Read`](Self::Read) and
+    /// exclusive access. Runs at once (`Inline`); none of the controls
+    /// waits for the line. Transfers use [`Read`](Self::Read) and
     /// [`Write`](Self::Write) on a readiness or completion primary; the pool
     /// refuses them. A descriptor that is not a terminal fails (`ENOTTY`)
     /// with no effect.
+    ///
+    /// Windows takes a registered overlapped handle to a communication
+    /// port. A port opens for one handle at a time, so
+    /// [`SerialAccess::Exclusive`] always holds and
+    /// [`SerialAccess::Shared`] is [`Unsupported`](ErrorKind::Unsupported),
+    /// intact.
+    /// [`SerialControl::Configure`] also sets the port's timeouts: a read ends
+    /// with the first bytes to arrive, and with none after 49 days.
     SerialControl {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,
@@ -2405,7 +2499,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`], its bytes left in the pipe, or may end
     /// the process with `SIGXFSZ`, as for [`Write`](Self::Write). Waits
     /// while the input is empty or
-    /// the output full. Linux only so far.
+    /// the output full. Into a pipe or socket nobody reads it fails with
+    /// [`ErrorKind::BrokenPipe`], and the kernel may also raise
+    /// `SIGPIPE`. Linux only: io_uring takes every pair; epoll two pipes, or
+    /// a pipe and a non-blocking socket; the pool every pair, behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT).
     Splice {
         /// The input.
         from: TargetDescriptor<'e, 'fd>,
@@ -2420,7 +2518,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Copy up to `len` bytes from the pipe `from` to the pipe `to`
     /// without consuming them (`tee(2)`). Completes with the bytes copied.
-    /// Linux only so far.
+    /// Waits and fails as [`Splice`](Self::Splice) does, on the same backends.
     Tee {
         /// The pipe to copy from; its bytes stay there.
         from: TargetDescriptor<'e, 'fd>,
@@ -2527,8 +2625,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
-    /// io_uring or the blocking pool. On kqueue systems the pool supports
-    /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// io_uring or the blocking pool. On kqueue systems and illumos the pool
+    /// supports [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
     /// The Windows pool accepts `WillNeed`, and with
     /// [`Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`](crate::quirks::Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES)
     /// `DontNeed`, and with
@@ -2597,7 +2695,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the commit charge until the reservation is dropped, though the
     /// pages are freed (Q6).
     ///
-    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// Linux and Windows use the blocking pool. On kqueue systems, illumos and Redox,
     /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
     /// allows fixed anonymous replacement (Q15). A failed replacement
     /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
@@ -2657,7 +2755,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     ///
     /// On Linux, the file is mapped where the system chooses, then moved onto the
     /// granules, so a file the system refuses to map
-    /// (`EACCES` for one opened read-only) fails with no effect and leaves
+    /// (`EACCES` for one opened read-only, unless the reservation maps
+    /// [read-only](crate::vm::Reservation::with_read_only_files)) fails with no effect and leaves
     /// them reserved. A map that meets a system limit (the limit of
     /// mappings, `vm.max_map_count`, or of address space) fails with
     /// [`ErrorKind::LimitReached`] and no effect, the granules reserved
@@ -2678,7 +2777,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// mapping of a regular file into a `KernelOnly` reservation, or, on
     /// the caller's word, into a `ReadWrite` one, whose pages are then
     /// wired (`mlock(2)`) until unmap. The pool checks that the file is
-    /// open for reading and writing before replacing the reservation. A
+    /// open for reading and, unless the reservation maps read-only, writing
+    /// before replacing the reservation. A
     /// refused wiring (`RLIMIT_MEMLOCK`, `vm.max_user_wired`) reserves the
     /// granules again and fails with [`ErrorKind::LimitReached`]. A
     /// `ReadOnly` reservation and the default configuration refuse the
@@ -2808,6 +2908,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Create a pipe with two owned endpoints (read end, write end) and an
     /// explicit inheritance policy (`O_CLOEXEC` / `bInheritHandle`).
+    /// A linked chain does not take it on io_uring.
     Pipe {
         /// Whether the created endpoints may be inherited by child processes.
         setup: crate::process::PipeSetup,
@@ -2852,7 +2953,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// if the word already differs from `expected`. Pair with
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
-    /// loads after completion.
+    /// loads after completion. Runs on io_uring, or on the pool behind
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT),
+    /// where a wait nobody wakes holds the engine's teardown for ever.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,
@@ -3398,6 +3501,18 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::WatchVnode { target: t, events }
             }
+            Self::PollReady { target, interest } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::PollReady { target, interest });
+                };
+                SyscallOp::PollReady { target: t, interest }
+            }
+            Self::FenceWait { target } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::FenceWait { target });
+                };
+                SyscallOp::FenceWait { target: t }
+            }
             Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
@@ -3674,6 +3789,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
             | Self::I2cControl { .. }
+            | Self::PollReady { .. }
+            | Self::FenceWait { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3748,6 +3865,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::UnlockFile { target, .. }
             | Self::SerialControl { target, .. }
             | Self::I2cControl { target, .. }
+            | Self::PollReady { target, .. }
+            | Self::FenceWait { target }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -3886,6 +4005,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
+            Self::PollReady { .. } => SyscallOpKind::PollReady,
+            Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -3955,6 +4076,40 @@ bitflags::bitflags! {
         /// The file system was unmounted or access revoked
         /// (`NOTE_REVOKE`).
         const REVOKE = 0x40;
+    }
+}
+
+bitflags::bitflags! {
+    /// The conditions a [`SyscallOp::PollReady`] waits for. The bits are
+    /// those of `poll(2)`'s `events`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PollInterest: u32 {
+        /// A read would not wait (`POLLIN`).
+        const IN = 0x1;
+        /// Priority data, such as TCP out-of-band data or a changed sysfs
+        /// attribute (`POLLPRI`).
+        const PRI = 0x2;
+        /// A write would not wait (`POLLOUT`).
+        const OUT = 0x4;
+    }
+}
+
+bitflags::bitflags! {
+    /// What a [`SyscallOp::PollReady`] saw. The bits are those of
+    /// `poll(2)`'s `revents`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PollEvents: u32 {
+        /// A read would not wait (`POLLIN`).
+        const IN = 0x1;
+        /// Priority data (`POLLPRI`).
+        const PRI = 0x2;
+        /// A write would not wait (`POLLOUT`).
+        const OUT = 0x4;
+        /// The descriptor has an error (`POLLERR`), such as a pipe whose
+        /// reader is gone.
+        const ERR = 0x8;
+        /// The other end hung up (`POLLHUP`). Data may be left to read.
+        const HUP = 0x10;
     }
 }
 
@@ -4035,6 +4190,10 @@ pub enum Done<S: KernelSource> {
     /// failed or was cancelled. Only requested events and
     /// [`VnodeEvents::REVOKE`] appear.
     WatchVnode(Option<VnodeEvents>),
+    /// The conditions seen, on success.
+    PollReady(Option<PollEvents>),
+    /// The fence signalled, if the outcome is success.
+    FenceWait,
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {

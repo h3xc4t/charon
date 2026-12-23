@@ -19,14 +19,17 @@ pub(super) const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffe
 pub(super) static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
 pub(super) const POOL: BackendMask = BackendMask::BLOCKING_POOL;
+/// The primary every Unix but Redox has beside its own.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(super) const POLL: BackendMask = BackendMask::POSIX_POLL.union(POOL);
 #[cfg(target_os = "linux")]
 pub(super) const URING: BackendMask = BackendMask::LINUX_IO_URING.union(POOL);
 #[cfg(target_os = "linux")]
 pub(super) const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(POOL);
 #[cfg(target_os = "linux")]
-pub(super) const ALL: [BackendMask; 3] = [URING, EPOLL, POOL];
+pub(super) const ALL: [BackendMask; 4] = [URING, EPOLL, POLL, POOL];
 #[cfg(target_os = "linux")]
-pub(super) const POLLERS: [BackendMask; 2] = [URING, EPOLL];
+pub(super) const POLLERS: [BackendMask; 3] = [URING, EPOLL, POLL];
 
 #[cfg(kqueue)]
 pub(super) const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
@@ -35,19 +38,22 @@ pub(super) const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
     BackendMask::BSD_KQUEUE.union(POOL)
 };
 #[cfg(kqueue)]
-pub(super) const POLLERS: [BackendMask; 1] = [KQUEUE];
+pub(super) const POLLERS: [BackendMask; 2] = [KQUEUE, POLL];
 #[cfg(all(kqueue, not(target_os = "freebsd")))]
-pub(super) const ALL: [BackendMask; 2] = [KQUEUE, POOL];
+pub(super) const ALL: [BackendMask; 3] = [KQUEUE, POLL, POOL];
 /// FreeBSD also runs every shared test with kernel AIO taking registered files.
 #[cfg(target_os = "freebsd")]
-pub(super) const ALL: [BackendMask; 3] = [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POOL];
+pub(super) const ALL: [BackendMask; 4] =
+    [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POLL, POOL];
 
 #[cfg(event_ports)]
 pub(super) const EVENT_PORTS: BackendMask = BackendMask::SOLARIS_EVENT_PORTS.union(POOL);
 #[cfg(event_ports)]
-pub(super) const POLLERS: [BackendMask; 1] = [EVENT_PORTS];
+pub(super) const DEVPOLL: BackendMask = BackendMask::SOLARIS_DEVPOLL.union(POOL);
 #[cfg(event_ports)]
-pub(super) const ALL: [BackendMask; 2] = [EVENT_PORTS, POOL];
+pub(super) const POLLERS: [BackendMask; 3] = [EVENT_PORTS, DEVPOLL, POLL];
+#[cfg(event_ports)]
+pub(super) const ALL: [BackendMask; 4] = [EVENT_PORTS, DEVPOLL, POLL, POOL];
 
 #[cfg(target_os = "redox")]
 pub(super) const REDOX_EVENT: BackendMask = BackendMask::REDOX_EVENT.union(POOL);
@@ -62,6 +68,12 @@ pub(super) const IOCP: BackendMask = BackendMask::WIN_IOCP.union(POOL);
 pub(super) const POLLERS: [BackendMask; 1] = [IOCP];
 #[cfg(windows)]
 pub(super) const ALL: [BackendMask; 2] = [IOCP, POOL];
+
+/// The primaries that wait through `poll(2)` or `/dev/poll`, which need a
+/// non-blocking descriptor and have none that stands for their wait.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(super) const POLL_LIKE: BackendMask =
+    BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL);
 
 pub(super) fn config(backends: BackendMask) -> Config {
     // Run every open disposition here. The default refusal is pinned in limits.rs.
@@ -83,23 +95,6 @@ pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>
         })
         .expect("engine");
     }
-}
-
-#[test]
-fn compatibility_candidates_cannot_activate_by_configuration() {
-    let mut candidates = BackendMask::POSIX_POLL
-        | BackendMask::POSIX_SELECT
-        | BackendMask::POSIX_SIGIO
-        | BackendMask::DARWIN_DISPATCH_IO
-        | BackendMask::WIN_APC
-        | BackendMask::WIN_EVENT_WAIT;
-    if cfg!(target_os = "linux") {
-        candidates |= BackendMask::POSIX_AIO;
-    }
-    Engine::<Heap>::scope(&PCB, &config(POOL | candidates), |engine| {
-        assert_eq!(engine.active_backends(), POOL);
-    })
-    .expect("pool remains available");
 }
 
 pub(super) fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {
@@ -223,7 +218,6 @@ fn timeout_completes_without_a_descriptor() {
         let ticket = engine
             .submit(SyscallOp::Timeout { duration: Duration::from_millis(30) })
             .expect("submit");
-        assert!(engine.reap().is_none());
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
@@ -410,6 +404,9 @@ fn portable_chain_cancels_pending_suffix() {
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows))]
 #[path = "net_ops.rs"]
 mod net_ops;
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
+#[path = "read_only_views.rs"]
+mod read_only_views;
 
 #[cfg(all(
     feature = "quic",

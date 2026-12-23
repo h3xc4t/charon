@@ -50,7 +50,7 @@ use std::os::windows::io::{
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, INVALID_HANDLE_VALUE,
-    RtlNtStatusToDosError, WAIT_TIMEOUT,
+    RtlNtStatusToDosError, WAIT_IO_COMPLETION, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExW, NS_ALL, SOCK_STREAM, TIMEVAL, WSA_IO_PENDING,
@@ -66,14 +66,15 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::windows::readiness::{Notice, Notifications, notice};
 use super::windows::{
     AddressRoom, MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments,
     issue_scatter_gather, last_error, split_offset,
 };
 use super::windows::{handles, message};
 use super::{
-    Attachment, Direction, Driver as DriverTrait, Event, Moved, RawBuf, RawBufs, Request, Start,
-    Wait,
+    Attachment, Direction, Driver as DriverTrait, Event, HeldDescriptor, Moved, RawBuf, RawBufs,
+    Request, Start, Wait,
 };
 use super::{console, lookup};
 use crate::backend::{Backend, BackendMask};
@@ -81,7 +82,9 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{IpFamily, OwnedDescriptor, SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{
+    IpFamily, OwnedDescriptor, PollEvents, PollInterest, SignalInfo, SignalSet, SyscallOpKind,
+};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -105,9 +108,47 @@ pub(crate) const IORING_KEY: usize = 6;
 /// Completion key of Windows RIO completion-queue notifications.
 pub(crate) const RIO_KEY: usize = 7;
 
+/// The keys from here on are readiness waits', one per engine slot.
+const READINESS_KEYS: usize = 1 << 8;
+
 /// Most packets taken from the port per wait: the length of the array on
 /// `poll`'s stack the system fills, so no buffer is allocated or kept.
 const ENTRIES: u32 = 64;
+
+/// A readiness wait whose registration still names its slot.
+#[derive(Debug)]
+struct ReadinessWait {
+    /// The registered socket, open until the registration is gone.
+    socket: HeldDescriptor,
+    interest: PollInterest,
+    stage: Stage,
+}
+
+/// How far a readiness wait is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Waiting,
+    /// The socket was ready; the registration is being removed.
+    Seen(PollEvents),
+    /// Cancelled; the registration is being removed.
+    Canceled,
+}
+
+impl Stage {
+    const fn event(self, cookie: CompletionCookie) -> Event {
+        match self {
+            Self::Seen(events) => Event::new(cookie, Ok(events.bits())),
+            Self::Canceled => Event::canceled(cookie),
+            // Only this driver removes a registration.
+            Self::Waiting => Event::new(cookie, Err(Error::new(ErrorKind::Other))),
+        }
+    }
+}
+
+/// The key of the packets for the readiness wait in the slot of `cookie`.
+const fn readiness_key(cookie: CompletionCookie) -> usize {
+    READINESS_KEYS.saturating_add(usize_from(cookie.slot().value()))
+}
 
 /// Creates the completion port.
 pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
@@ -163,10 +204,20 @@ fn timeout_millis(timeout: Option<Duration>) -> u32 {
     })
 }
 
+/// Whether a wait runs the APCs queued to the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alertable {
+    No,
+    Yes,
+}
+
+/// Takes the packets that arrived. None after `timeout`, or, in an alertable
+/// wait, once APCs have run.
 fn dequeue(
     port: BorrowedHandle<'_>,
     entries: &mut [OVERLAPPED_ENTRY],
     timeout: u32,
+    alertable: Alertable,
 ) -> Result<usize, Error> {
     let count = u32::try_from(entries.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let mut removed = 0_u32;
@@ -178,12 +229,12 @@ fn dequeue(
             count,
             &raw mut removed,
             timeout,
-            0,
+            i32::from(alertable == Alertable::Yes),
         )
     };
     if ok == 0 {
         let code = last_error();
-        (code == WAIT_TIMEOUT).ok_or_else(|| Error::from_win32(code))?;
+        matches!(code, WAIT_TIMEOUT | WAIT_IO_COMPLETION).ok_or_else(|| Error::from_win32(code))?;
         return Ok(0);
     }
     Ok(usize_from(removed))
@@ -194,8 +245,12 @@ pub(crate) fn wait_packet(
     timeout: Option<Duration>,
 ) -> Result<Option<PortPacket>, Error> {
     let mut entry = OVERLAPPED_ENTRY::default();
-    let removed =
-        dequeue(port.as_handle(), core::slice::from_mut(&mut entry), timeout_millis(timeout))?;
+    let removed = dequeue(
+        port.as_handle(),
+        core::slice::from_mut(&mut entry),
+        timeout_millis(timeout),
+        Alertable::No,
+    )?;
     Ok((removed != 0).then(|| PortPacket::from(entry)))
 }
 
@@ -206,13 +261,13 @@ pub(crate) fn wait_packet(
 /// array is never reached through a Rust reference, only through raw
 /// pointers into the allocation.
 #[derive(Debug)]
-struct RawArray<T> {
+pub(super) struct RawArray<T> {
     base: NonNull<T>,
     len: usize,
 }
 
 impl<T: Default> RawArray<T> {
-    fn new(len: usize) -> Result<Self, Error> {
+    pub(super) fn new(len: usize) -> Result<Self, Error> {
         let boxed: Box<[T]> = crate::fallible::boxed_slice(len, |_| T::default())?;
         let raw: *mut [T] = Box::into_raw(boxed);
         // `Box::into_raw` never returns null.
@@ -223,7 +278,7 @@ impl<T: Default> RawArray<T> {
 
 impl<T> RawArray<T> {
     /// The entry for slot `index`.
-    fn get(&self, index: usize) -> Option<*mut T> {
+    pub(super) fn get(&self, index: usize) -> Option<*mut T> {
         (index < self.len).then(|| self.base.as_ptr().wrapping_add(index))
     }
 
@@ -238,7 +293,7 @@ impl<T> RawArray<T> {
     ///
     /// No operation may be in flight: the kernel must hold no pointer into
     /// the array.
-    unsafe fn free(&mut self) {
+    pub(super) unsafe fn free(&mut self) {
         let raw = ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.len);
         // SAFETY: `raw` is the allocation from `new`, freed only here, and
         // the caller guarantees the kernel no longer uses it.
@@ -580,11 +635,18 @@ pub(crate) struct Driver<'env> {
     watches: BySlot<WatchSlot>,
     /// Active child-process waits (`RegisterWaitForSingleObject`), by engine slot.
     child_waits: BySlot<ChildWait>,
+    /// Socket readiness waits, by engine slot, until their registrations are
+    /// removed.
+    readiness: BySlot<ReadinessWait>,
+    /// `None` where the system posts no socket readiness.
+    notifications: Option<Notifications>,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
     /// Secondary backends whose dedicated IOCP wake keys arrived since the
     /// last secondary poll, coalesced across batches and parked-waiter packets.
     secondary_wakes: BackendMask,
+    /// Whether blocking waits run APCs, for the `WinApc` secondary.
+    alertable: Alertable,
 }
 
 struct ChildWaitCtx {
@@ -1045,8 +1107,11 @@ impl<'env> Driver<'env> {
             winsock,
             watches: BySlot::new(capacity)?,
             child_waits: BySlot::new(capacity)?,
+            readiness: BySlot::new(capacity)?,
+            notifications: Notifications::get(),
             ready: crate::fallible::deque(capacity)?,
             secondary_wakes: BackendMask::empty(),
+            alertable: Alertable::No,
         })
     }
 
@@ -1609,8 +1674,7 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// `shutdown` on a registered IP or Unix-domain stream socket, which
-    /// never waits.
+    /// `shutdown` on a registered stream socket, which never waits.
     fn shutdown(
         &mut self,
         cookie: CompletionCookie,
@@ -1910,6 +1974,92 @@ impl<'env> Driver<'env> {
         out.push_back(Event::new(cookie, result));
     }
 
+    /// Waits for a registered socket to become ready. Another descriptor, and
+    /// priority data, have no notification.
+    fn start_readiness(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        interest: PollInterest,
+    ) -> Start {
+        let Some(notifications) = self.notifications else { return Start::Declined };
+        if interest.contains(PollInterest::PRI) || !super::windows::is_socket(target.descriptor) {
+            return Start::Declined;
+        }
+        let socket = match target.persist() {
+            Ok(socket) => socket,
+            // Only registration can keep a socket open.
+            Err(error) if error.kind() == ErrorKind::Unsupported => return Start::Declined,
+            Err(error) => return Start::Rejected(error),
+        };
+        // A second registration would replace the first without a word, and
+        // handles duplicated from one another share theirs.
+        let watched = |wait: &ReadinessWait| {
+            super::windows::same_object(wait.socket.borrow(), socket.borrow())
+        };
+        let slots = 0..self.readiness.capacity();
+        if slots.filter_map(|i| self.readiness.get_slot(i)).any(|(_, wait)| watched(wait)) {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let wait = ReadinessWait { socket, interest, stage: Stage::Waiting };
+        if self.readiness.insert(cookie, wait).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let Some(wait) = self.readiness.get(cookie) else {
+            return Start::Rejected(Error::new(ErrorKind::Other));
+        };
+        let (port, key) = (self.port.as_handle(), readiness_key(cookie));
+        if let Err(error) = notifications.register(port, wait.socket.borrow(), key, interest) {
+            self.readiness.remove(cookie);
+            return Start::Rejected(error);
+        }
+        Start::Accepted
+    }
+
+    /// Ends a wait as `stage`, once the packet of its removal has come: until
+    /// then another could name its slot.
+    fn end_readiness(&mut self, cookie: CompletionCookie, stage: Stage) {
+        let (Some(wait), Some(notifications)) =
+            (self.readiness.get_mut(cookie), self.notifications)
+        else {
+            return;
+        };
+        if wait.stage != Stage::Waiting {
+            return;
+        }
+        wait.stage = stage;
+        let socket = wait.socket.borrow();
+        if notifications.remove(self.port.as_handle(), socket, readiness_key(cookie)).is_err() {
+            // No packet will come.
+            self.readiness.remove(cookie);
+            self.ready.push_back(stage.event(cookie));
+        }
+    }
+
+    /// Advances the readiness wait whose key `packet` carries, if any.
+    fn readiness_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
+        let slot = packet.key.checked_sub(READINESS_KEYS);
+        let Some((cookie, wait)) = slot.and_then(|slot| self.readiness.get_slot(slot)) else {
+            return;
+        };
+        match notice(packet.transferred, wait.interest) {
+            Notice::Ready(events) => {
+                self.end_readiness(cookie, Stage::Seen(events));
+                out.extend(self.ready.drain(..));
+            }
+            Notice::Removed => {
+                let stage = wait.stage;
+                self.readiness.remove(cookie);
+                out.push_back(stage.event(cookie));
+            }
+        }
+    }
+
+    /// Makes blocking waits alertable, for the `WinApc` secondary.
+    pub(crate) const fn wait_alertably(&mut self) {
+        self.alertable = Alertable::Yes;
+    }
+
     /// Returns and clears the mask of secondary backends whose dedicated wake
     /// keys arrived since the last drain.
     pub(crate) const fn take_secondary_wakes(&mut self) -> BackendMask {
@@ -1944,6 +2094,7 @@ impl<'env> Driver<'env> {
             return;
         }
         if packet.key != IO_KEY {
+            self.readiness_packet(packet, out);
             return;
         }
         let Some((index, overlapped)) = self
@@ -2085,6 +2236,9 @@ impl DriverTrait for Driver<'_> {
         if kind == SyscallOpKind::RawIoctl {
             return self.control_event.is_some();
         }
+        if kind == SyscallOpKind::PollReady {
+            return self.notifications.is_some();
+        }
         coverage::native(Backend::WinIocp, Os::Windows).contains(kind)
     }
 
@@ -2137,6 +2291,9 @@ impl DriverTrait for Driver<'_> {
                 self.start_message(cookie, target, message::Operation::Receive(message))
             }
             Request::Timeout { duration } => self.start_timer(cookie, duration),
+            Request::PollReady { target, interest } => {
+                self.start_readiness(cookie, target, interest)
+            }
             Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
             Request::Accept { target } => self.start_accept(cookie, target),
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
@@ -2225,6 +2382,7 @@ impl DriverTrait for Driver<'_> {
             // Only io_uring links operations; cached vectored I/O is Unix-only.
             | Request::Readv { .. }
             | Request::Writev { .. }
+            | Request::FenceWait { .. }
             | Request::LinkTimeout { .. } => Start::Declined,
             Request::ResolveDns { host, port, family, out } => {
                 self.start_lookup(cookie, host, port, family, out)
@@ -2255,6 +2413,8 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(wait) = self.child_waits.remove(cookie) {
             drop(wait);
             self.ready.push_back(Event::canceled(cookie));
+        } else if self.readiness.get(cookie).is_some() {
+            self.end_readiness(cookie, Stage::Canceled);
         } else if let Some(lookup) = self.resolving.get(cookie) {
             // Winsock's handle lifetime ends at callback entry, which
             // can race cancellation. Keep the record and discard on reap.
@@ -2269,7 +2429,7 @@ impl DriverTrait for Driver<'_> {
 
         // On the stack, so the handlers can borrow the driver mutably.
         let mut entries = [OVERLAPPED_ENTRY::default(); usize_from(ENTRIES)];
-        let removed = dequeue(self.port, &mut entries, timeout)?;
+        let removed = dequeue(self.port, &mut entries, timeout, self.alertable)?;
         for &entry in entries.iter().take(removed) {
             self.receive_packet(&PortPacket::from(entry), out);
         }

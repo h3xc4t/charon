@@ -117,7 +117,7 @@ bitflags! {
         /// promises memory: by default it maps every page before it
         /// completes, so a shortage fails the commit. Linux does so with
         /// `MADV_POPULATE_WRITE`, Windows by charging the memory
-        /// (`MEM_COMMIT`); macOS, FreeBSD and DragonFly have no call that
+        /// (`MEM_COMMIT`); macOS, the BSDs, illumos and Redox have no call that
         /// reports the failure, so there a commit is refused with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
         ///
@@ -145,7 +145,7 @@ bitflags! {
         /// mapped again (P10). On Linux the flag has no effect when the
         /// mapping can be named.
         ///
-        /// On macOS, FreeBSD and DragonFly BSD, this flag enables fixed
+        /// On macOS, the BSDs and illumos, this flag enables fixed
         /// replacement for `MemMap` and `MemUnmap` of regular files in
         /// `KernelOnly` reservations. An error during replacement is
         /// `Uncertain` and poisons the affected granules.
@@ -236,7 +236,8 @@ bitflags! {
         /// No effect on ordinary handles or other systems.
         const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
 
-        /// Q15: a kqueue-system decommit can lose its granules if replacing
+        /// Q15: a decommit on kqueue systems, illumos and Redox can lose its granules if
+        /// replacing
         /// the mapping fails. By default such a decommit is refused.
         ///
         /// With this flag a failed replacement reports an uncertain effect.
@@ -261,7 +262,9 @@ bitflags! {
 
         /// Allow selected peer-dependent operations on engine-local pool
         /// workers (P8). Running work cannot be interrupted and scope
-        /// teardown waits for it; queued work can still be canceled.
+        /// teardown waits for it; queued work can still be canceled. That
+        /// includes `FutexWait`, and on Linux `Splice` and `Tee`: a futex
+        /// wait nobody wakes holds teardown for ever.
         const POOL_MAY_WAIT = 1 << 17;
 
         /// Allow [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)
@@ -286,6 +289,21 @@ bitflags! {
         /// carry out in part or not at all without reporting it, so later
         /// accesses can still fault. No effect on other systems.
         const WINDOWS_POPULATE_MAY_FAULT_LATER = 1 << 20;
+
+        /// Allow [`SyscallOp::WatchVnode`](crate::op::SyscallOp::WatchVnode)
+        /// on event ports (P10), which report no truncation. They have no
+        /// event for [`EXTEND`](crate::op::VnodeEvents::EXTEND) or
+        /// [`LINK`](crate::op::VnodeEvents::LINK) either, so a watch that
+        /// asks for one is refused; a new link reports `ATTRIB`. No effect on
+        /// other systems.
+        const WATCH_MISSES_TRUNCATION = 1 << 21;
+
+        /// Allow the `WinApc` backend, which needs alertable waits (P10):
+        /// waiting for the engine also runs the asynchronous procedure
+        /// calls (`QueueUserAPC`, `ReadFileEx` routines) the application
+        /// has queued to the engine's thread. By default a wait leaves them
+        /// queued. No effect on other systems.
+        const ALERTABLE_WAITS = 1 << 22;
     }
 }
 

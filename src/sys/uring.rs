@@ -25,11 +25,11 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 use core::time::Duration;
-use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use super::unix::message::{self, ring as udp};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
@@ -56,7 +56,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::Error;
 use crate::num::usize_from;
-use crate::op::{MAX_IOV, SyscallOpKind, UnlinkKind};
+use crate::op::{MAX_IOV, PollInterest, SyscallOpKind, UnlinkKind};
 use crate::slab::Pinning;
 use crate::slots::BySlot;
 
@@ -100,7 +100,7 @@ struct VsockConnect {
 struct Prepared {
     sqe: io_uring_sqe,
     /// Raw SQE opcode byte for Linux 6.15+ opcodes absent from `IoringOp`
-    /// (`OP_READV_FIXED`, `OP_WRITEV_FIXED`), written directly to mmap'd ring
+    /// (`OP_READV_FIXED`, `OP_WRITEV_FIXED`, `OP_PIPE`), written directly to mmap'd ring
     /// memory without forming an invalid `IoringOp` enum value.
     raw_opcode: Option<u8>,
     extra: Option<[u8; 64]>,
@@ -114,6 +114,8 @@ struct Prepared {
 const OP_READV_FIXED: u8 = 60;
 /// `IORING_OP_WRITEV_FIXED` (Linux 6.15).
 const OP_WRITEV_FIXED: u8 = 61;
+/// `IORING_OP_PIPE` (Linux 6.16).
+const OP_PIPE: u8 = 62;
 
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE` from Linux `<linux/futex.h>`.
 const FUTEX2_U32_PRIVATE: i32 = 0x02 | 0x80;
@@ -721,6 +723,10 @@ pub(crate) struct Driver<'env> {
     open_hows: Box<[UnsafeCell<super::unix::OpenHow>]>,
     /// One `siginfo_t` per slot for `IORING_OP_WAITID`.
     siginfos: Box<[UnsafeCell<libc::siginfo_t>]>,
+    /// One descriptor pair per slot, which `IORING_OP_PIPE` fills.
+    pipe_fds: Box<[UnsafeCell<[RawFd; 2]>]>,
+    /// Where the pair of each `Pipe` in flight goes once it is owned.
+    pipes: BySlot<super::RawPipeOut>,
     /// Heap-pinned futex words held alive across in-flight `FutexWait` / `FutexWake`.
     futexes: BySlot<alloc::sync::Arc<crate::process_ops::KernelAtomicU32>>,
     /// One native address per slot. Connect and sends read it. Message
@@ -826,6 +832,10 @@ impl<'env> Driver<'env> {
                 // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
                 UnsafeCell::new(unsafe { core::mem::zeroed() })
             })?,
+            pipe_fds: crate::fallible::boxed_slice(usize_from(capacity), |_| {
+                UnsafeCell::new([-1; 2])
+            })?,
+            pipes: BySlot::new(usize_from(capacity))?,
             futexes: BySlot::new(usize_from(capacity))?,
             addresses: crate::fallible::boxed_slice(usize_from(capacity), |_| {
                 UnsafeCell::new(MaybeUninit::uninit())
@@ -1181,52 +1191,47 @@ impl<'env> Driver<'env> {
                 sqe.buf.buf_group = bgid;
             }
             Request::Connect { target, address } => {
-                let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
-                    return Err(Start::Rejected(Errno::BUSY.into()));
-                };
-                let len = match address {
-                    // SAFETY: as for the timespec below: the slot is this
-                    // operation's, and the previous occupant's entry was
-                    // prepared (the kernel copied its address) before it
-                    // completed. `write_sockaddr` writes at most the
-                    // storage's size.
-                    SocketAddress::Ip(ip) => unsafe { ip.write_sockaddr(cell.get().cast()) },
-                    SocketAddress::Unix(unix) => {
-                        let unix = unix.to_rustix().map_err(|e| Start::Rejected(e.into()))?;
-                        // SAFETY: as above.
-                        unsafe { unix.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::Vsock(vsock) => {
-                        // `vsock_connected` may need the socket again.
-                        dirs[0] = Some(target.persist().map_err(Start::Rejected)?);
-                        // SAFETY: as above.
-                        unsafe { vsock.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::Netlink(nl) => {
-                        // SAFETY: as above.
-                        unsafe { nl.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::Packet(packet) => {
-                        // SAFETY: as above.
-                        unsafe { packet.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::System(address) => {
-                        // SAFETY: as above.
-                        unsafe { address.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::Can(can) => {
-                        // SAFETY: as above.
-                        unsafe { can.write_sockaddr(cell.get().cast()) }
-                    }
-                    SocketAddress::Bluetooth(bluetooth) => {
-                        // SAFETY: as above.
-                        unsafe { bluetooth.write_sockaddr(cell.get().cast()) }
-                    }
-                };
+                if matches!(address, SocketAddress::Vsock(_)) {
+                    // `vsock_connected` may need the socket again.
+                    dirs[0] = Some(target.persist().map_err(Start::Rejected)?);
+                }
+                let (name, len) = self.write_address(cookie, address)?;
                 sqe.opcode = IoringOp::Connect;
                 set_target(&mut sqe, target);
-                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
+                sqe.addr_or_splice_off_in.addr = name;
                 sqe.off_or_addr2.off = u64::from(len);
+            }
+            // The driver takes what `Inline` would, which cannot wait, so
+            // entering the kernel does not block on it either.
+            Request::Bind { target, address } => {
+                super::unix::bounded_socket_call(request, target).ok_or(Start::Declined)?;
+                let (name, len) = self.write_address(cookie, address)?;
+                sqe.opcode = IoringOp::Bind;
+                set_target(&mut sqe, target);
+                sqe.addr_or_splice_off_in.addr = name;
+                sqe.off_or_addr2.off = u64::from(len);
+            }
+            Request::Listen { target, backlog } => {
+                super::unix::bounded_socket_call(request, target).ok_or(Start::Declined)?;
+                sqe.opcode = IoringOp::Listen;
+                set_target(&mut sqe, target);
+                // The kernel reads an `int`, and lowers it to its limit.
+                sqe.len.len = backlog.min(i32::MAX.cast_unsigned());
+            }
+            Request::Pipe { setup, .. } => {
+                let Some(cell) = self.pipe_fds.get(usize_from(cookie.slot().value())) else {
+                    return Err(Start::Rejected(Errno::BUSY.into()));
+                };
+                // The kernel refuses an entry that names a descriptor.
+                sqe.fd = 0;
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
+                // `pipe_flags`, which rustix's union does not name.
+                sqe.op_flags.open_flags = if setup.inherit {
+                    rustix::fs::OFlags::empty()
+                } else {
+                    rustix::fs::OFlags::CLOEXEC
+                };
+                raw_opcode = Some(OP_PIPE);
             }
             Request::Shutdown { target, how } => {
                 sqe.opcode = IoringOp::Shutdown;
@@ -1362,7 +1367,6 @@ impl<'env> Driver<'env> {
                 set_uring_cmd(&mut sqe, target, cmd_op, first, buf);
             }
             // No opcode: the resolver runs in user space; none maps.
-            // `Bind` and `Listen` run `Inline` (their opcodes are planned).
             // `fcntl(2)` has no opcode.
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Err(Start::Declined),
@@ -1397,6 +1401,28 @@ impl<'env> Driver<'env> {
                     u32::try_from(options).map_err(|_| Start::Rejected(Errno::INVAL.into()))?;
                 sqe.off_or_addr2.addr2 = io_uring_ptr::new(cell.get().cast());
             }
+            Request::PollReady { target, interest } => {
+                sqe.opcode = IoringOp::PollAdd;
+                if let Some(watcher) =
+                    priority_watcher(target, interest).map_err(Start::Rejected)?
+                {
+                    sqe.fd = watcher.as_raw_fd();
+                    sqe.op_flags.poll32_events = PollInterest::IN.bits();
+                    let watcher =
+                        HeldDescriptor::Owned { descriptor: watcher, _registration: None };
+                    dirs = [Some(watcher), None];
+                } else {
+                    set_target(&mut sqe, target);
+                    sqe.op_flags.poll32_events = interest.bits();
+                }
+            }
+            // `terminal` asks the descriptor it holds for the result.
+            Request::FenceWait { target } => {
+                sqe.opcode = IoringOp::PollAdd;
+                set_target(&mut sqe, target);
+                sqe.op_flags.poll32_events = PollInterest::IN.bits();
+                dirs = [Some(target.duplicate().map_err(Start::Rejected)?), None];
+            }
             Request::FutexWait { word, expected } => {
                 sqe.opcode = IoringOp::FutexWait;
                 sqe.fd = FUTEX2_U32_PRIVATE;
@@ -1411,8 +1437,7 @@ impl<'env> Driver<'env> {
                 sqe.off_or_addr2.off = u64::from(max_waiters);
                 sqe.addr3_or_cmd.addr3.addr3 = u64::from(u32::MAX);
             }
-            Request::Pipe { .. }
-            | Request::PipeConnect { .. }
+            Request::PipeConnect { .. }
             | Request::PipeDisconnect { .. }
             | Request::LockFile { .. }
             | Request::UnlockFile { .. }
@@ -1426,8 +1451,6 @@ impl<'env> Driver<'env> {
             | Request::Vm { .. }
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
-            | Request::Bind { .. }
-            | Request::Listen { .. }
             | Request::SetOption { .. } => {
                 return Err(Start::Declined);
             }
@@ -1581,6 +1604,55 @@ impl<'env> Driver<'env> {
         Ok(descriptor)
     }
 
+    /// Writes `address` into the slot of `cookie`, and names it there.
+    fn write_address(
+        &self,
+        cookie: CompletionCookie,
+        address: SocketAddress<'_>,
+    ) -> Result<(io_uring_ptr, u32), Start> {
+        let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
+            return Err(Start::Rejected(Errno::BUSY.into()));
+        };
+        let len = match address {
+            // SAFETY: as for the timespec: the slot is this
+            // operation's, and the previous occupant's entry was
+            // prepared (the kernel copied its address) before it
+            // completed. `write_sockaddr` writes at most the
+            // storage's size.
+            SocketAddress::Ip(ip) => unsafe { ip.write_sockaddr(cell.get().cast()) },
+            SocketAddress::Unix(unix) => {
+                let unix = unix.to_rustix().map_err(|e| Start::Rejected(e.into()))?;
+                // SAFETY: as above.
+                unsafe { unix.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::Vsock(vsock) => {
+                // SAFETY: as above.
+                unsafe { vsock.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::Netlink(nl) => {
+                // SAFETY: as above.
+                unsafe { nl.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::Packet(packet) => {
+                // SAFETY: as above.
+                unsafe { packet.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::System(address) => {
+                // SAFETY: as above.
+                unsafe { address.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::Can(can) => {
+                // SAFETY: as above.
+                unsafe { can.write_sockaddr(cell.get().cast()) }
+            }
+            SocketAddress::Bluetooth(bluetooth) => {
+                // SAFETY: as above.
+                unsafe { bluetooth.write_sockaddr(cell.get().cast()) }
+            }
+        };
+        Ok((io_uring_ptr::new(cell.get().cast()), len))
+    }
+
     fn prepare_vectored(
         &self,
         sqe: &mut io_uring_sqe,
@@ -1691,8 +1763,8 @@ impl<'env> Driver<'env> {
         self.dirs.insert(cookie, dirs).map_err(|_| Start::Rejected(Errno::BUSY.into()))
     }
 
-    /// Remembers a signal wait, VM-socket connect, kTLS receive or futex
-    /// word until `cookie` completes.
+    /// Remembers a signal wait, VM-socket connect, kTLS receive, futex
+    /// word or pipe until `cookie` completes.
     fn track(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Result<(), Start> {
         if let Request::SignalWait { target, out, .. } = *request {
             let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };
@@ -1720,6 +1792,9 @@ impl<'env> Driver<'env> {
                 .futexes
                 .insert(cookie, word.share())
                 .map_err(|_| Start::Rejected(Errno::BUSY.into()));
+        }
+        if let Request::Pipe { out, .. } = *request {
+            return self.pipes.insert(cookie, out).map_err(|_| Start::Rejected(Errno::BUSY.into()));
         }
         Ok(())
     }
@@ -1926,6 +2001,7 @@ impl<'env> Driver<'env> {
                 self.connects.remove(cookie);
                 self.tls_rx.remove(cookie);
                 self.futexes.remove(cookie);
+                self.pipes.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -1983,6 +2059,8 @@ impl<'env> Driver<'env> {
                 Request::TlsSend { .. }
                     | Request::TlsRecv { .. }
                     | Request::Connect { address: SocketAddress::Vsock(_), .. }
+                    // `track` keeps a pipe's output, and chains skip it.
+                    | Request::Pipe { .. }
             ) || (position < last
                 && matches!(request, Request::SendMsgZeroCopy { .. }))
             {
@@ -2086,6 +2164,9 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
+        if matches!(kind, SyscallOpKind::Pipe) {
+            return self.opcodes.get(usize::from(OP_PIPE)).copied().unwrap_or(false);
+        }
         opcode(kind).is_some_and(|op| self.opcode_supported(op))
     }
 
@@ -2136,6 +2217,7 @@ impl DriverTrait for Driver<'_> {
                 self.connects.remove(cookie);
                 self.tls_rx.remove(cookie);
                 self.futexes.remove(cookie);
+                self.pipes.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -2311,6 +2393,34 @@ impl Driver<'_> {
         let held = self.dirs.remove(cookie);
         self.futexes.remove(cookie);
         let index = usize_from(cookie.slot().value());
+        if let Some(out) = self.pipes.remove(cookie)
+            && result.is_ok()
+            && let Some(cell) = self.pipe_fds.get(index)
+        {
+            // SAFETY: the terminal CQE of `IORING_OP_PIPE` published the pair.
+            let [read, write] = unsafe { cell.get().read() };
+            // SAFETY: the kernel installed `read` for this operation alone.
+            let read = unsafe { OwnedFd::from_raw_fd(read) };
+            // SAFETY: the kernel installed `write` for this operation alone.
+            let write = unsafe { OwnedFd::from_raw_fd(write) };
+            // SAFETY: `out` is this operation's until the event below. A
+            // cancelled one is stored too: the engine closes what it drops.
+            unsafe { out.write((read, write)) };
+        }
+        if cookie.kind() == Some(SyscallOpKind::PollReady)
+            && result.is_ok()
+            && let Some(watcher) = held.as_ref().and_then(|[watcher, _]| watcher.as_ref())
+        {
+            return Some(Event::new(cookie, priority_seen(watcher.borrow())));
+        }
+        if cookie.kind() == Some(SyscallOpKind::FenceWait)
+            && result.is_ok()
+            && let Some(fence) = held.as_ref().and_then(|[fence, _]| fence.as_ref())
+        {
+            let ready =
+                super::unix::attempt_ready(&super::Attempt::FenceWait, fence.borrow(), None);
+            return Some(Event::readiness(cookie, ready.map_err(Error::from)));
+        }
         if cookie.kind() == Some(SyscallOpKind::WaitChild)
             && held.is_some()
             && result.is_ok()
@@ -2360,6 +2470,47 @@ const _: () = {
     assert!(core::mem::offset_of!(iovec, iov_base) == core::mem::offset_of!(libc::iovec, iov_base));
     assert!(core::mem::offset_of!(iovec, iov_len) == core::mem::offset_of!(libc::iovec, iov_len));
 };
+
+/// An epoll instance that polls readable once `target` is ready for
+/// `interest`. io_uring drops `EPOLLPRI` from the events it compares a
+/// wakeup with (`IO_ASYNC_POLL_COMMON`, `io_uring/poll.c`), so its own poll
+/// for priority data sleeps through the data's arrival (`docs/quirks.md`).
+/// `None` if `interest` has no priority data, or if the target is a device
+/// without poll support, which is readable and writable at once.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::error::ErrorKind::InvalidInput) for priority data
+/// alone from such a device, which never has any.
+fn priority_watcher(target: Target<'_>, interest: PollInterest) -> Result<Option<OwnedFd>, Error> {
+    if !interest.contains(PollInterest::PRI) {
+        return Ok(None);
+    }
+    let watcher = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+    let events = epoll::EventFlags::from_bits_truncate(interest.bits());
+    match epoll::add(&watcher, target.descriptor, epoll::EventData::new_u64(0), events) {
+        Ok(()) => Ok(Some(watcher)),
+        Err(Errno::PERM) if interest == PollInterest::PRI => Err(Errno::INVAL.into()),
+        Err(Errno::PERM) => Ok(None),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// What the target of a [`priority_watcher`] that polled readable is ready
+/// for, as [`PollEvents`](crate::op::PollEvents) bits.
+///
+/// # Errors
+///
+/// [`WouldBlock`](crate::error::ErrorKind::WouldBlock) if another thread used the readiness up.
+fn priority_seen(watcher: BorrowedFd<'_>) -> Result<u32, Error> {
+    let mut buffer = [const { MaybeUninit::<epoll::Event>::uninit() }; 1];
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let (events, _) = epoll::wait(watcher, &mut buffer, Some(&now))?;
+    let event = events.first().ok_or(Error::new(crate::error::ErrorKind::WouldBlock))?;
+    // The kernel gives `EPOLL*` the values of `POLL*`.
+    let flags = event.flags;
+    Ok(crate::op::PollEvents::from_bits_truncate(flags.bits()).bits())
+}
 
 /// The largest completion queue the kernel creates (`IORING_MAX_CQ_ENTRIES`).
 const MAX_CQ_ENTRIES: u32 = 65536;
@@ -2412,7 +2563,9 @@ const _: () = {
     let mut i = 0;
     while i < SyscallOpKind::COUNT {
         let kind = SyscallOpKind::ALL[i];
-        assert!(opcode(kind).is_some() == native.contains(kind), "opcode and coverage disagree");
+        // `IoringOp` has no name for `OP_PIPE`.
+        let listed = opcode(kind).is_some() || matches!(kind, SyscallOpKind::Pipe);
+        assert!(listed == native.contains(kind), "opcode and coverage disagree");
         i += 1;
     }
 };
@@ -2429,7 +2582,9 @@ const _: () = {
 pub(crate) const fn bounds(request: &Request<'_>) -> bool {
     match request {
         // Polled or retried from a worker after `EAGAIN`: armed at once.
-        Request::Read { .. }
+        Request::PollReady { .. }
+        | Request::FenceWait { .. }
+        | Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
@@ -2536,6 +2691,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Socket => Some(IoringOp::Socket),
         K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
+        K::Bind => Some(IoringOp::Bind),
+        K::Listen => Some(IoringOp::Listen),
         K::Shutdown => Some(IoringOp::Shutdown),
         K::OpenAt => Some(IoringOp::Openat),
         K::Close => Some(IoringOp::Close),
@@ -2558,12 +2715,13 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Timeout => Some(IoringOp::Timeout),
         K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
-        K::WatchVnode => Some(IoringOp::PollAdd),
+        K::WatchVnode | K::PollReady | K::FenceWait => Some(IoringOp::PollAdd),
         K::WaitChild => Some(IoringOp::Waitid),
         K::FutexWait => Some(IoringOp::FutexWait),
         K::FutexWake => Some(IoringOp::FutexWake),
-        K::RecvZeroCopy
-        | K::Pipe
+        // `OP_PIPE`, which `supports` probes.
+        K::Pipe
+        | K::RecvZeroCopy
         | K::Spawn
         | K::ResolveDns
         // No opcode for changing protection; the pool does it.
@@ -2594,9 +2752,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::AsymmetricOpen
         // Lowered at submit to one of the kinds above.
         | K::Transfer
-        // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
-        | K::Bind
-        | K::Listen
         | K::PipeConnect
         | K::PipeDisconnect
         | K::LockFile
@@ -2779,6 +2934,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::SerialControl { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
@@ -2896,6 +3053,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::SerialControl { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)

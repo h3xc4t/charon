@@ -51,3 +51,26 @@ fn raw_buffer_subranges_preserve_pin_refusal() {
         .with_pin_policy(crate::buf::PinPolicy::NoPin);
     assert!(!raw.subrange(1, 4).unwrap().may_pin());
 }
+
+/// amdgpu reports work a reset dropped as `ECANCELED`. Read as a cancelled
+/// operation, it would let the rest of a graph run on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_fence_is_never_a_cancellation() {
+    use rustix::io::Errno;
+
+    use super::{Event, Ready};
+    use crate::cookie::CompletionCookie;
+    use crate::error::ErrorKind;
+    use crate::op::SyscallOpKind;
+
+    let cookie =
+        CompletionCookie::for_slot(SyscallOpKind::FenceWait, arbitrary_int::u24::new(0), 0);
+    for errno in [Errno::CANCELED, Errno::TIME, Errno::IO] {
+        let code = errno.raw_os_error();
+        let event = Event::readiness(cookie, Ok(Ready::from(code.unsigned_abs())));
+        let error = event.result.expect_err("failed work");
+        assert_eq!((error.kind(), error.os_code()), (ErrorKind::FenceFailed, code));
+    }
+    assert_eq!(Event::readiness(cookie, Ok(Ready::from(0))).result, Ok(0));
+}

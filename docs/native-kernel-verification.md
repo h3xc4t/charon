@@ -112,6 +112,8 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
+  On OpenBSD run the library tests with `ulimit -n 512`: under load they
+  exceed the default 128 (`EMFILE`).
   Give a 4 GiB Linux guest temporary swap for
   `mem_advise_rejects_more_than_u32_bytes`.
 - [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
@@ -497,7 +499,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   `a_refused_connect_fails` connected to a freed ephemeral port that a
   parallel test could take; it now holds the port with a bound socket that
   never listens (15 of 15 debug runs clean, against 2 failures in 10).
-  `kqueue_file_mapping_round_trip` sees `MemUnmap` fail with `ENOMEM`
+  `file_mapping_round_trip` sees `MemUnmap` fail with `ENOMEM`
   (`OutOfMemory`, effect `Uncertain`) in about one release run in five
   under the parallel suite: the fixed-replacement `mmap` is refused by the
   kernel, and the engine reports it as [Q7](quirks.md) requires.
@@ -598,6 +600,10 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   task adapters, cancellation, stale events, exhaustion and stream EOF.
 - [x] QUIC on Redox: run the `quic` tests in debug and release on the guest.
 - [ ] QUIC on Redox: pass shared memory between processes.
+- [x] Library tests on x86-64 KVM (image build 615, kernel 0.5.12
+  `85743b65`): 260 passed in debug and release at `4e7c57b8`.
+- [x] Futex, `statx`, stream and reservation tests in debug and release on
+  the KVM guest.
 
 ## CI and sign-off
 

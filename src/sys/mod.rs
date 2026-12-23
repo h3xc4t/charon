@@ -22,8 +22,8 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
-    BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
-    Symlinks, SyscallOpKind, UnlinkKind,
+    BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, PollInterest, SocketDomain,
+    SocketType, Symlinks, SyscallOpKind, UnlinkKind,
 };
 use crate::process::ProcessControlBlock;
 use crate::resource::ResourceKind;
@@ -44,10 +44,14 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::{RawMetadata, RawPath};
 
+#[cfg(windows)]
+pub(crate) mod apc;
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
-#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports))]
 mod control;
+#[cfg(event_ports)]
+mod devpoll;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 #[cfg(event_ports)]
@@ -72,6 +76,10 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, event_ports, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+mod pending;
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+pub(crate) mod poll;
 #[cfg(posix_aio)]
 pub(crate) mod posix_aio;
 #[cfg(target_os = "redox")]
@@ -232,6 +240,12 @@ impl RawBufs {
         Self { bufs, len, total }
     }
 
+    /// The list with `buf` alone.
+    #[cfg(target_os = "redox")]
+    pub(crate) const fn one(buf: RawBuf) -> Self {
+        Self { bufs: [buf; crate::op::MAX_IOV], len: 1, total: buf.len }
+    }
+
     /// The active segment count (`1..=MAX_IOV`).
     pub(crate) const fn count(&self) -> usize {
         crate::num::usize_from(crate::num::u32_from_u8(self.len))
@@ -304,7 +318,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr)),
+    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports)),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -316,10 +330,10 @@ pub(crate) enum Attempt {
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Send a UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
     SendMsg(SendMsg),
     /// Receive one UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
     RecvMsg(RecvMsg),
     /// Send owned descriptors over a Unix socket.
     #[cfg(any(
@@ -341,6 +355,11 @@ pub(crate) enum Attempt {
     /// Receive one TLS record payload over a kTLS RX socket with record-type control data.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     TlsRecv { buf: RawBuf },
+    /// Report the conditions `poll(2)` sees.
+    PollReady(PollInterest),
+    /// Collect the result of the work behind a `sync_file`.
+    #[cfg(target_os = "linux")]
+    FenceWait,
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -352,10 +371,13 @@ pub(crate) enum Attempt {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 impl Attempt {
-    /// The readiness the attempt waits for: a connection to accept is
-    /// readable, a finished connect writable.
-    pub(crate) const fn direction(self) -> Direction {
-        match self {
+    /// The readiness the attempt waits for: a connection to accept and a
+    /// signalled fence are readable, a finished connect writable.
+    pub(crate) const fn interest(self) -> PollInterest {
+        let direction = match self {
+            Self::PollReady(interest) => return interest,
+            #[cfg(target_os = "linux")]
+            Self::FenceWait => Direction::Read,
             Self::Transfer(transfer, _) => transfer.direction(),
             Self::Vectored { direction, .. } => direction,
             #[cfg(any(
@@ -376,10 +398,14 @@ impl Attempt {
             Self::TlsRecv { .. } => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
             Self::SendMsg(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
             Self::RecvMsg(_) => Direction::Read,
+        };
+        match direction {
+            Direction::Read => PollInterest::IN,
+            Direction::Write => PollInterest::OUT,
         }
     }
 }
@@ -387,7 +413,7 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, windows)),
+    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports, windows)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
@@ -403,7 +429,7 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, windows)),
+        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports, windows)),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
@@ -418,6 +444,12 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// Whether `Inline` may try a lock on it or control it: an overlapped
+    /// handle to a file on a local disk or to a character device. Found at
+    /// registration, before any transfer through a synchronous handle could
+    /// hold up the probe.
+    #[cfg(windows)]
+    pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -955,10 +987,6 @@ pub(crate) enum Request<'a> {
     },
     SerialControl {
         target: Target<'a>,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "Windows communication ports are not routed yet")
-        )]
         control: crate::op::SerialControl,
     },
     I2cControl {
@@ -968,10 +996,17 @@ pub(crate) enum Request<'a> {
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(kqueue, target_os = "linux", windows)),
+            not(any(kqueue, event_ports, target_os = "linux", windows)),
             expect(dead_code, reason = "no vnode watch on this target")
         )]
         events: crate::op::VnodeEvents,
+    },
+    PollReady {
+        target: Target<'a>,
+        interest: PollInterest,
+    },
+    FenceWait {
+        target: Target<'a>,
     },
     OpenAt {
         dir: Option<Target<'a>>,
@@ -987,22 +1022,22 @@ pub(crate) enum Request<'a> {
     },
     Statx {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         dir: Option<Target<'a>>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         path: RawPath,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         symlinks: Symlinks,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, target_os = "redox", event_ports, windows)),
             expect(dead_code, reason = "no metadata route on this target")
         )]
         out: RawMetadata,
@@ -1027,120 +1062,100 @@ pub(crate) enum Request<'a> {
         len: u64,
     },
     SymlinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         target: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         link: RawPath,
     },
     LinkAt {
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         old_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_dir: Option<Target<'a>>,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         new_path: RawPath,
-        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
         symlinks: Symlinks,
     },
     FileAdvise {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         len: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+            not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                windows
+            )),
+            expect(dead_code, reason = "no range advice here")
         )]
         advice: crate::op::FileAdvice,
     },
     SyncFileRange {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         len: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd", windows)),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FsSync {
@@ -1257,12 +1272,12 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,
@@ -1282,22 +1297,22 @@ pub(crate) enum Request<'a> {
     /// long enough on the caller's word; populated for user code).
     MemMap {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         range: RawRange,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "no file mapping route here")
         )]
         view: crate::vm::View,
@@ -1369,28 +1384,12 @@ pub(crate) enum Request<'a> {
     },
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
-        )]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
-        )]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
-        )]
         word: &'a crate::process::FutexWord,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
-        )]
         max_waiters: u32,
     },
 }
@@ -1422,13 +1421,13 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
-            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
-            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal)))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports)))]
             Self::SendMsg { .. } => return None,
-            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
-            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports)))]
             Self::RecvMsg { .. } => return None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::TlsSend { target, buf, content_type } => {
@@ -1477,6 +1476,11 @@ impl<'a> Request<'a> {
             #[cfg(windows)]
             Self::SendHandles { .. } | Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
+            Self::PollReady { target, interest } => (target, Attempt::PollReady(interest)),
+            #[cfg(target_os = "linux")]
+            Self::FenceWait { target } => (target, Attempt::FenceWait),
+            #[cfg(not(target_os = "linux"))]
+            Self::FenceWait { .. } => return None,
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
             Self::SignalWait { target, out, .. } => {
@@ -1599,6 +1603,8 @@ impl<'a> Request<'a> {
             Self::SerialControl { .. } => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
+            Self::PollReady { .. } => SyscallOpKind::PollReady,
+            Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1757,8 +1763,16 @@ impl Event {
     }
 
     #[cfg(any(target_os = "linux", kqueue, event_ports))]
-    pub(crate) const fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "reading a fence's kind is not const")
+    )]
+    pub(crate) fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
         match result {
+            #[cfg(target_os = "linux")]
+            Ok(ready) if matches!(cookie.kind(), Some(SyscallOpKind::FenceWait)) => {
+                Self::new(cookie, fence_result(ready.bytes))
+            }
             Ok(ready) => Self {
                 message: ready.message,
                 tls_record_type: ready.tls_record_type,
@@ -1767,6 +1781,18 @@ impl Event {
             Err(error) => Self::new(cookie, Err(error)),
         }
     }
+}
+
+/// The result of a fence whose work ended with the errno `code`, or zero if
+/// it succeeded. A driver may use `ECANCELED` for work a reset dropped, which
+/// must not read as a cancelled operation: the graph would then not count it
+/// as a failure.
+#[cfg(target_os = "linux")]
+const fn fence_result(code: u32) -> Result<u32, Error> {
+    if code == 0 {
+        return Ok(0);
+    }
+    Err(Error::with_os_code(ErrorKind::FenceFailed, code.cast_signed()))
 }
 
 /// A successful readiness attempt.
@@ -1913,6 +1939,8 @@ pub(crate) enum Primary<'env> {
     Kqueue(kqueue::Driver<'env>),
     #[cfg(event_ports)]
     EventPorts(event_ports::Driver<'env>),
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
+    Poll(poll::Driver<'env>),
     #[cfg(target_os = "redox")]
     Redox(redox_event::Driver<'env>),
     #[cfg(windows)]
@@ -1944,6 +1972,9 @@ impl Primary<'_> {
             Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(event_ports)]
             Self::EventPorts(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            // `poll` has no descriptor that stands for all it waits on.
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => return Err(Error::new(ErrorKind::Unsupported)),
             #[cfg(target_os = "redox")]
             Self::Redox(driver) => WaitSource::Fd(driver.readiness_fd()?),
             #[cfg(windows)]
@@ -1976,6 +2007,13 @@ impl Primary<'_> {
     }
 
     #[cfg(windows)]
+    pub(crate) const fn wait_alertably(&mut self) {
+        if let Self::Iocp(driver) = self {
+            driver.wait_alertably();
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) const fn take_secondary_wakes(&mut self) -> crate::backend::BackendMask {
         if let Self::Iocp(driver) = self {
             driver.take_secondary_wakes()
@@ -1983,6 +2021,24 @@ impl Primary<'_> {
             crate::backend::BackendMask::empty()
         }
     }
+}
+
+/// Takes what made the platform's notifier readable, so that it polls idle
+/// until the next trigger.
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
+fn drain_notifier(notifier: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // The non-blocking eventfd: one read takes every trigger.
+        match rustix::io::read(notifier, &mut [0_u8; 8]) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(()),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+    #[cfg(kqueue)]
+    return kqueue::drain(notifier);
+    #[cfg(event_ports)]
+    return event_ports::drain(notifier);
 }
 
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.
@@ -1998,6 +2054,8 @@ macro_rules! with_primary {
             Primary::Kqueue($driver) => $body,
             #[cfg(event_ports)]
             Primary::EventPorts($driver) => $body,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Primary::Poll($driver) => $body,
             #[cfg(target_os = "redox")]
             Primary::Redox($driver) => $body,
             #[cfg(windows)]
@@ -2060,7 +2118,7 @@ impl<'env> Primary<'env> {
     )]
     pub(crate) fn open(
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(unused_variables, reason = "every driver but the pool reads it")
         )]
         config: &crate::engine::Config,
@@ -2085,13 +2143,14 @@ impl<'env> Primary<'env> {
             }
             // A kernel AIO secondary alone also creates the kqueue.
             #[cfg(kqueue)]
-            Notifier::Kqueue(_)
+            Notifier::Kqueue(kq)
                 if !config.backends.intersects(
                     crate::backend::BackendMask::DARWIN_KQUEUE
                         | crate::backend::BackendMask::BSD_KQUEUE,
                 ) =>
             {
-                Self::None
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, kq.as_fd(), pcb)?
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
@@ -2099,9 +2158,21 @@ impl<'env> Primary<'env> {
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
             }
             #[cfg(event_ports)]
+            Notifier::EventPort(port)
+                if !config.backends.contains(crate::backend::BackendMask::SOLARIS_EVENT_PORTS) =>
+            {
+                use std::os::fd::AsFd as _;
+                Self::open_poll(config, capacity, port.as_fd(), pcb)?
+            }
+            #[cfg(event_ports)]
             Notifier::EventPort(port) => {
                 use std::os::fd::AsFd as _;
-                Self::EventPorts(event_ports::Driver::new(port.as_fd(), capacity, pcb.modes())?)
+                Self::EventPorts(event_ports::Driver::new(
+                    port.as_fd(),
+                    capacity,
+                    pcb.modes(),
+                    config.quirks,
+                )?)
             }
             #[cfg(target_os = "redox")]
             Notifier::Redox(wake) => match redox_event::Driver::new(wake, capacity) {
@@ -2164,7 +2235,33 @@ impl<'env> Primary<'env> {
         {
             return Self::Epoll(driver);
         }
+        if config.backends.contains(BackendMask::POSIX_POLL)
+            && let Ok(driver) = poll::Driver::new(eventfd, capacity, modes)
+        {
+            return Self::Poll(driver);
+        }
         Self::None
+    }
+
+    /// Opens `poll`, or `/dev/poll` on illumos and Solaris, where the system's
+    /// own primary is not allowed.
+    #[cfg(any(kqueue, event_ports))]
+    fn open_poll(
+        config: &crate::engine::Config,
+        capacity: usize,
+        notifier: std::os::fd::BorrowedFd<'env>,
+        pcb: &'env ProcessControlBlock,
+    ) -> Result<Self, Error> {
+        #[cfg(event_ports)]
+        if config.backends.contains(crate::backend::BackendMask::SOLARIS_DEVPOLL)
+            && let Ok(driver) = poll::Driver::with_devpoll(notifier, capacity, pcb.modes())
+        {
+            return Ok(Self::Poll(driver));
+        }
+        if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
+            return Ok(Self::None);
+        }
+        poll::Driver::new(notifier, capacity, pcb.modes()).map(Self::Poll)
     }
 
     /// Registers epoll's readiness fd with io_uring before the first ring
@@ -2259,7 +2356,7 @@ impl<'env> Primary<'env> {
     pub(crate) const fn pbuf_ring(&self) -> Option<&pbuf::KernelPbufRing> {
         match self {
             Self::Uring(driver) => driver.pbuf_ring(),
-            Self::Epoll(_) | Self::None => None,
+            Self::Epoll(_) | Self::Poll(_) | Self::None => None,
             Self::_Phantom(_, p) => match *p {},
         }
     }
@@ -2412,6 +2509,8 @@ impl<'env> Primary<'env> {
             Self::Kqueue(_) => socket_kind,
             #[cfg(event_ports)]
             Self::EventPorts(_) => socket_kind,
+            #[cfg(any(target_os = "linux", kqueue, event_ports))]
+            Self::Poll(_) => socket_kind,
             _ => {
                 let _ = socket_kind;
                 false
@@ -2521,7 +2620,7 @@ impl<'env> Primary<'env> {
     pub(crate) fn pins(&self, buf: RawBuf) -> bool {
         match self {
             Self::Uring(driver) => driver.pins(buf),
-            Self::None | Self::Epoll(_) | Self::_Phantom(..) => false,
+            Self::None | Self::Epoll(_) | Self::Poll(_) | Self::_Phantom(..) => false,
         }
     }
 

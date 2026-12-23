@@ -96,6 +96,11 @@ pub enum ErrorKind {
     /// Unix kTLS receive, or software AEAD / TLS record authentication
     /// failure).
     InvalidData,
+    /// The GPU work behind a [`FenceWait`](crate::op::SyscallOp::FenceWait)
+    /// failed. [`Error::os_code`] is the driver's code: some use
+    /// `ECANCELED` for work lost to a reset, which is still this kind and
+    /// never [`Canceled`](Self::Canceled).
+    FenceFailed,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -242,7 +247,7 @@ impl Error {
             F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND | WSAHOST_NOT_FOUND | WSANO_DATA => {
                 ErrorKind::NotFound
             }
-            F::ERROR_ACCESS_DENIED => ErrorKind::PermissionDenied,
+            F::ERROR_ACCESS_DENIED | F::ERROR_PRIVILEGE_NOT_HELD => ErrorKind::PermissionDenied,
             F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
             F::ERROR_INVALID_PARAMETER | WSAEAFNOSUPPORT | WSAEINVAL => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,
@@ -255,7 +260,9 @@ impl Error {
             F::ERROR_TOO_MANY_OPEN_FILES | F::ERROR_FILE_TOO_LARGE | WSAEMFILE => {
                 ErrorKind::LimitReached
             }
-            F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
+            F::ERROR_NOT_SUPPORTED | F::ERROR_EAS_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => {
+                ErrorKind::Unsupported
+            }
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             F::ERROR_CONNECTION_REFUSED | WSAECONNREFUSED => ErrorKind::ConnectionRefused,
             F::ERROR_NETNAME_DELETED | WSAECONNRESET => ErrorKind::ConnectionReset,

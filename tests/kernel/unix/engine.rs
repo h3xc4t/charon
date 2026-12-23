@@ -9,26 +9,6 @@
 pub(super) use super::shared_tests::*;
 use super::*;
 
-/// The scratch directory unlinks the file on return; the open descriptor keeps it alive.
-fn scratch_file() -> OwnedFd {
-    let scratch = Scratch::new("file");
-    std::fs::File::options()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(scratch.path.join("data"))
-        .expect("scratch file")
-        .into()
-}
-
-/// Scratch file reopened for reads only, then unlinked.
-fn scratch_read_only() -> OwnedFd {
-    let scratch = Scratch::new("read-only");
-    let path = scratch.path.join("data");
-    std::fs::write(&path, []).expect("create");
-    std::fs::File::open(path).expect("open read-only").into()
-}
-
 use crate::buf::Heap;
 use crate::op::{
     Disposition, FileAccess, FileKind, IpFamily, Metadata, SocketDomain, SocketType, Symlinks,
@@ -40,10 +20,37 @@ use crate::resource::Directory;
 use crate::state::Unsubmitted;
 use std::os::fd::{AsFd, OwnedFd};
 
+/// A pipe `engine`'s primary takes: `poll(2)` does not say how much is ready,
+/// so its driver declines a blocking one.
+#[expect(clippy::expect_used, reason = "test helper fails by panicking")]
+fn pipe_for(engine: &Engine<'_, Heap>) -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    if engine.active_backends().intersects(POLL_LIKE) {
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+        rustix::io::ioctl_fionbio(&writer, true).expect("nonblocking");
+    }
+    (reader, writer)
+}
+
+/// `poll(2)` does not bound what a blocking transfer would wait for.
+#[test]
+fn poll_declines_a_blocking_pipe() {
+    each(&[POLL], |engine| {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        rustix::io::write(&writer, b"ready").expect("write");
+        let rejected = engine.submit(read_op(reader.as_fd().into(), 8)).expect_err("blocking");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblocking");
+        let _ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(5));
+    });
+}
+
 #[test]
 fn pipe_round_trip() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: writer.as_fd().into(),
@@ -64,7 +71,7 @@ fn pipe_round_trip() {
 #[test]
 fn large_pipe_write_completes_short() {
     each(&POLLERS, |engine| {
-        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let (_reader, writer) = pipe_for(engine);
         let started = Instant::now();
         let _ticket = engine
             .submit(SyscallOp::Write {
@@ -77,7 +84,7 @@ fn large_pipe_write_completes_short() {
         assert!(written > 0 && written < 1 << 20, "{written}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let (_reader, writer) = pipe_for(engine);
         let wbufs = vectored_vec([filled(&vec![7; 1 << 19]), filled(&vec![8; 1 << 19])]);
         let _ticket = engine
             .submit(SyscallOp::Writev { target: writer.as_fd().into(), bufs: wbufs, offset: None })
@@ -90,7 +97,7 @@ fn large_pipe_write_completes_short() {
 #[test]
 fn cancelled_read_returns_its_buffer() {
     each(&POLLERS, |engine| {
-        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let (reader, _writer) = pipe_for(engine);
         let ticket = engine.submit(read_op(reader.as_fd().into(), 32)).expect("submit");
         assert!(engine.reap().is_none(), "nothing was written to the pipe");
         assert_eq!((engine.in_flight(), engine.in_limbo()), (1, 0));
@@ -110,7 +117,7 @@ fn cancelled_read_returns_its_buffer() {
 #[test]
 fn cancel_after_completion_is_harmless() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: writer.as_fd().into(),
@@ -135,7 +142,7 @@ fn cancel_after_completion_is_harmless() {
 #[test]
 fn target_may_be_closed_once_submitted() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
         drop(reader);
 
@@ -145,61 +152,6 @@ fn target_may_be_closed_once_submitted() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(5));
         core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"lethe");
     });
-}
-
-/// A new, empty directory under the system's temporary directory, open
-/// as a descriptor, removed with everything in it when dropped.
-pub(super) struct Scratch {
-    pub(super) path: std::path::PathBuf,
-    pub(super) dir: OwnedFd,
-}
-
-impl Scratch {
-    pub(super) fn new(tag: &str) -> Self {
-        use portable_atomic::AtomicU32;
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("charon-{tag}-{}-{unique}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path).expect("scratch directory");
-        let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
-        let dir = rustix::fs::open(&path, flags, rustix::fs::Mode::empty()).expect("open");
-        Self { path, dir }
-    }
-
-    pub(super) fn has(&self, name: &str) -> bool {
-        self.path.join(name).exists()
-    }
-
-    fn fifo(&self) -> std::path::PathBuf {
-        let fifo = self.path.join("styx");
-        assert!(
-            std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success()
-        );
-        fifo
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Best effort; a leftover directory fails no test.
-        std::fs::remove_dir_all(&self.path).ok();
-    }
-}
-
-pub(super) fn path(name: &str) -> KernelPath {
-    KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"))
-}
-
-#[track_caller]
-pub(super) fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
-    core::assert_matches!(
-            outcome,
-            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                if error.kind() == kind
-        ,
-        "expected {kind:?}, got {outcome:?}"
-    );
 }
 
 #[test]
@@ -281,75 +233,6 @@ fn absolute_paths_need_no_directory() {
             engine.submit(SyscallOp::MkdirAt { dir: None, path: path(absolute) }).expect("submit");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         assert!(scratch.has("tartarus"));
-    });
-}
-
-/// Describes `name` in `dir`, checking the operation succeeded, and
-/// hands the buffer back.
-fn describe_file<'e>(
-    engine: &mut Engine<'e, Heap>,
-    dir: Option<DirectoryDescriptor<'e, '_>>,
-    name: &str,
-    symlinks: Symlinks,
-    buf: MetadataBuf,
-) -> (Option<Metadata>, MetadataBuf, TerminalOutcome) {
-    let _ticket =
-        engine.submit(SyscallOp::Statx { dir, path: path(name), symlinks, buf }).expect("submit");
-    let done = only(engine);
-    let Done::Statx { metadata, path: back, buf } = done.done else {
-        return (None, MetadataBuf::try_new().expect("allocate"), done.outcome);
-    };
-    assert_eq!(back.as_c_str().to_bytes(), name.as_bytes());
-    (metadata, buf, done.outcome)
-}
-
-#[test]
-fn files_are_described() {
-    each(&ALL, |engine| {
-        let scratch = Scratch::new("statx");
-        std::fs::write(scratch.path.join("lethe"), b"forget").expect("write");
-        std::os::unix::fs::symlink("lethe", scratch.path.join("river")).expect("symlink");
-        let id = engine
-            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
-            .expect("register");
-        let dir = Some(scratch.dir.as_fd().into());
-
-        let (metadata, buf, outcome) = describe_file(
-            engine,
-            dir,
-            "lethe",
-            Symlinks::DoNotFollow,
-            MetadataBuf::try_new().expect("allocate"),
-        );
-        assert_eq!(outcome, TerminalOutcome::Completed(0));
-        let file = metadata.expect("metadata");
-        assert_eq!(file.kind, Some(FileKind::File));
-        assert_eq!(file.size, Some(6));
-        assert_eq!(file.links, Some(1));
-        assert!(file.permissions.is_some_and(|bits| bits & 0o600 == 0o600), "{file:?}");
-        assert!(file.inode.is_some() && file.modified.is_some());
-
-        // The link itself, then what it points to; the buffer is reused.
-        let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::DoNotFollow, buf);
-        assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
-        let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::Follow, buf);
-        assert_eq!(
-            metadata.map(|target| (target.kind, target.inode)),
-            Some((file.kind, file.inode))
-        );
-
-        // An empty path describes the (registered) directory itself.
-        let (metadata, buf, _) = describe_file(engine, Some(id.into()), "", Symlinks::Follow, buf);
-        assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
-
-        let (metadata, buf, outcome) = describe_file(engine, None, "", Symlinks::DoNotFollow, buf);
-        assert_eq!(outcome, TerminalOutcome::Completed(0));
-        assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
-
-        let (metadata, _, outcome) = describe_file(engine, dir, "acheron", Symlinks::Follow, buf);
-        assert_failed(outcome, ErrorKind::NotFound);
-        assert_eq!(metadata, None);
-        drop(engine.unregister(id).expect("unregister"));
     });
 }
 
@@ -553,7 +436,7 @@ fn a_reused_file_slot_reaches_the_new_file() {
 #[test]
 fn concurrent_operations_on_one_registered_descriptor() {
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let id = engine.register(reader).expect("register");
         let first = engine.submit(read_op(id.into(), 4)).expect("first");
         let second = engine.submit(read_op(id.into(), 4)).expect("second");
@@ -1159,6 +1042,8 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::SetOption
         | Done::Shutdown
         | Done::WatchVnode(_)
+        | Done::PollReady(_)
+        | Done::FenceWait
         | Done::Close(_)
         | Done::Statx { .. }
         | Done::MkdirAt(_)
@@ -1217,32 +1102,8 @@ pub(super) fn new_socket(engine: &mut Engine<'_, Heap>) -> OwnedFd {
     created(only(engine))
 }
 
-pub(super) fn listener() -> (std::net::TcpListener, core::net::SocketAddr) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.set_nonblocking(true).expect("non-blocking");
-    let address = listener.local_addr().expect("address");
-    (listener, address)
-}
-
 pub(super) fn nonblocking(fd: &OwnedFd) -> bool {
     rustix::fs::fcntl_getfl(fd).expect("flags").contains(rustix::fs::OFlags::NONBLOCK)
-}
-
-/// `fd`, made non-blocking on NetBSD and OpenBSD, which give an internet
-/// socket no identity and so refuse to register a blocking one.
-#[cfg_attr(
-    not(any(target_os = "netbsd", target_os = "openbsd")),
-    expect(clippy::missing_const_for_fn, reason = "sets the mode on NetBSD and OpenBSD")
-)]
-pub(super) fn adoptable<T: AsFd>(fd: T) -> T {
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-    rustix::io::ioctl_fionbio(&fd, true).expect("non-blocking");
-    fd
-}
-
-pub(super) fn stream_socket() -> OwnedFd {
-    use rustix::net::{AddressFamily, SocketType};
-    rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
 }
 
 /// NetBSD and OpenBSD give an internet socket no identity, so a blocking
@@ -2253,7 +2114,7 @@ fn detach_refuses_and_leaves_the_registration() {
     static OTHER: ProcessControlBlock = ProcessControlBlock::new();
     for backends in ALL {
         Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let (reader, _writer) = pipe_for(engine);
             let id = engine.register_as::<Sequential>(reader).expect("register");
             let wrong = engine.detach(&OTHER, id).expect_err("another block");
             assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
@@ -2626,7 +2487,7 @@ fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
         let dir = engine
             .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
             .expect("register directory");
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let reader = engine.register(reader).expect("register pipe");
 
         let graph = OpGraph::build(|build| {
@@ -3159,7 +3020,7 @@ fn vectored_readv_writev_across_all_backends() {
 
     // Streaming pipes with offset: None and EOF zero-trailing segments.
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let wbufs = vectored_vec([filled(b"hi-"), filled(b"pipe")]);
         let _wt = engine
             .submit(SyscallOp::Writev { target: writer.as_fd().into(), bufs: wbufs, offset: None })
@@ -3263,12 +3124,14 @@ fn a_taken_or_foreign_address_fails_the_bind() {
     });
 }
 
-/// Only `Inline` binds and listens, and only on an IP or Unix-domain
-/// socket (the pool binds Unix-domain paths only): anything else is
-/// rejected, the operation intact.
+/// Only `Inline` and io_uring bind and listen, and only on an IP or
+/// Unix-domain socket (the pool binds Unix-domain paths only): anything
+/// else is rejected, the operation intact.
 #[test]
 fn bind_and_listen_have_no_other_route() {
     each(&ALL, |engine| {
+        #[cfg(target_os = "linux")]
+        engine.decline_on_uring(SyscallOpKind::Bind);
         let fd = rustix::net::socket(
             rustix::net::AddressFamily::INET,
             rustix::net::SocketType::STREAM,
@@ -3536,309 +3399,6 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
         assert_eq!(unix_client.read(&mut [0]).expect("read peer close"), 0);
     });
 }
-
-#[test]
-fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
-    use rustix::net::sockopt;
-
-    use crate::options::AcceptFlags;
-
-    let mut setup = AcceptSetup::new();
-    setup.common.flags = AcceptFlags::NODELAY;
-
-    for &(backends, emulated) in STREAM_CASES {
-        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            force_fallback(engine, SyscallOpKind::AcceptMultishot, emulated);
-            let (listener, address) = listener();
-            let id = engine.register(listener).expect("register listener");
-            let ticket =
-                engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
-            assert_eq!(ticket.kind(), StreamKind::Accept);
-            // `wait()` returns `Idle` because no single-shot ops are in flight.
-            assert!(engine.wait().expect("wait single-shot").is_none());
-
-            let mut clients = Vec::new();
-            for _ in 0..3 {
-                let client = std::net::TcpStream::connect(address).expect("connect");
-                clients.push(client);
-                let ev = engine.wait_stream_event().expect("wait stream").expect("event");
-                assert_eq!(ev.id, ticket.id());
-                assert!(ev.more);
-                assert!(!ev.is_terminal());
-                let StreamItem::Accept(accepted) = ev.item else {
-                    panic!("expected StreamItem::Accept");
-                };
-                assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
-            }
-
-            // Cancelling ends the stream with a terminal event and frees the registration.
-            let _canceling = engine.cancel_stream(ticket);
-            {
-                let end = engine.wait_stream_event().expect("wait cancel").expect("terminal event");
-                assert!(end.is_terminal());
-                assert!(!end.more);
-                core::assert_matches!(end.item, StreamItem::Ended);
-                core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
-            }
-            drop(engine.unregister(id).expect("unregister after stream ended"));
-        })
-        .expect("engine");
-    }
-
-    each(&[POOL], |engine| {
-        let (listener, _) = listener();
-        let err = engine
-            .submit_accept_stream(listener.as_fd().into(), None)
-            .expect_err("pool cannot accept");
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
-    });
-}
-
-/// A connected loopback TCP pair: the client and the server's end.
-pub(super) fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
-    let (listener, address) = listener();
-    let client = std::net::TcpStream::connect(address).expect("connect");
-    listener.set_nonblocking(false).expect("blocking");
-    let (server, _) = listener.accept().expect("accept");
-    (client, server)
-}
-
-/// Waits for the next event of a receive stream and returns what it
-/// carried: `Some(bytes)` for a received item, `None` for `Ended`.
-pub(super) fn next_recv(
-    engine: &mut Engine<'_, Heap>,
-) -> (bool, Option<Vec<u8>>, Option<TerminalOutcome>) {
-    let ev = engine.wait_stream_event().expect("wait").expect("event");
-    assert!(!matches!(ev.item, StreamItem::Accept(_)), "accept item on a receive stream");
-    let bytes = match ev.item {
-        StreamItem::Recv(buf) => {
-            assert_eq!(
-                buf.is_empty(),
-                buf.buf_id().is_none(),
-                "only an empty item holds no buffer"
-            );
-            Some(buf.as_slice().to_vec())
-        }
-        StreamItem::Ended | StreamItem::Accept(_) => None,
-    };
-    (ev.more, bytes, ev.terminal)
-}
-
-#[test]
-fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
-    use std::io::Write as _;
-
-    // Stream buffers must be configured for `submit_recv_stream`.
-    each(&POLLERS, |engine| {
-        let (left, _right) = tcp_pair();
-        let err = engine
-            .submit_recv_stream(left.as_fd().into())
-            .expect_err("zero stream buffers rejected");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    });
-    Engine::<Heap>::scope(&PCB, &config(POOL).with_stream_buffers(4), |engine| {
-        let (left, _right) = tcp_pair();
-        let err = engine.submit_recv_stream(left.as_fd().into()).expect_err("pool cannot recv");
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
-    })
-    .expect("engine");
-
-    for &(backends, force_decline) in STREAM_CASES {
-        let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            force_fallback(engine, SyscallOpKind::RecvMultishot, force_decline);
-            let (mut tx, rx) = tcp_pair();
-            let rx_id = engine.register(adoptable(rx)).expect("register rx");
-            let ticket = engine.submit_recv_stream(rx_id.into()).expect("recv stream");
-            assert_eq!(ticket.kind(), StreamKind::Recv);
-
-            // Send 10 distinct chunks through a 4-buffer ring/pool to verify wrap/recycle.
-            let mut total = 0_usize;
-            let mut chunks = 0_usize;
-            for seq in 0_u8..10 {
-                let payload = [b'a' + seq; 17];
-                tx.write_all(&payload).expect("write");
-                while total < usize::from(seq + 1) * payload.len() {
-                    let ev = engine.wait_stream_event().expect("wait recv").expect("event");
-                    assert_eq!(ev.id, ticket.id());
-                    assert!(ev.more);
-                    let StreamItem::Recv(sbuf) = ev.item else {
-                        panic!("expected StreamItem::Recv, got {:?}", ev.item);
-                    };
-                    assert!(!sbuf.is_empty());
-                    total += sbuf.len();
-                    chunks += 1;
-                }
-            }
-            assert_eq!(total, 170);
-            assert!(chunks >= 10);
-
-            // Closing the writer delivers EOF termination.
-            drop(tx);
-            loop {
-                let ev = engine.wait_stream_event().expect("wait eof").expect("eof event");
-                if ev.is_terminal() {
-                    core::assert_matches!(ev.item, StreamItem::Ended);
-                    assert_eq!(ev.terminal, Some(TerminalOutcome::Completed(0)));
-                    break;
-                }
-            }
-            drop(engine.unregister(rx_id).expect("unregister after eof"));
-
-            // Also test cancelling an active recv stream.
-            let (_tx2, rx2) = tcp_pair();
-            let ticket2 = engine.submit_recv_stream(rx2.as_fd().into()).expect("recv stream 2");
-            let _canceling = engine.cancel_stream(ticket2);
-            let end2 = engine.wait_stream_event().expect("wait cancel").expect("end event");
-            assert!(end2.is_terminal());
-            core::assert_matches!(end2.item, StreamItem::Ended);
-            core::assert_matches!(end2.terminal, Some(TerminalOutcome::Canceled(_)));
-        })
-        .expect("engine");
-    }
-}
-
-#[test]
-fn recv_stream_single_buffer_pool_rearms_after_drop() {
-    use std::io::Write as _;
-
-    // Force software `StreamBufPool` fallback with capacity 1 on EPOLL and URING.
-    for backends in POLLERS {
-        let cfg = config(backends).with_stream_buffers(1).with_stream_buffer_size(32);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            force_fallback(engine, SyscallOpKind::RecvMultishot, true);
-            let (mut tx, rx) = tcp_pair();
-            let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
-
-            tx.write_all(b"first").expect("write 1");
-            {
-                let ev1 = engine.wait_stream_event().expect("wait 1").expect("ev 1");
-                assert!(ev1.more);
-                let StreamItem::Recv(buf1) = ev1.item else {
-                    panic!("expected Recv");
-                };
-                assert_eq!(buf1.as_slice(), b"first");
-            }
-
-            tx.write_all(b"second").expect("write 2");
-            {
-                let ev2 = engine.wait_stream_event().expect("wait 2").expect("ev 2");
-                assert!(ev2.more);
-                let StreamItem::Recv(buf2) = ev2.item else {
-                    panic!("expected Recv");
-                };
-                assert_eq!(buf2.as_slice(), b"second");
-            }
-            drop(tx);
-        })
-        .expect("engine");
-    }
-}
-
-/// Received bytes no caller collected go back to the stream pool at
-/// teardown, so the pool's slab is freed rather than kept for good.
-#[test]
-fn teardown_returns_undelivered_stream_buffers_to_the_pool() {
-    use std::io::Write as _;
-
-    for backends in POLLERS {
-        let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            force_fallback(engine, SyscallOpKind::RecvMultishot, true);
-            let (mut tx, rx) = tcp_pair();
-            // A first item, collected, re-arms the receive...
-            let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
-            tx.write_all(b"first").expect("write first");
-            assert_eq!(next_recv(engine), (true, Some(b"first".to_vec()), None));
-            // ...which completes with bytes nobody collects.
-            tx.write_all(b"unread").expect("write unread");
-            thread::sleep(Duration::from_millis(50));
-            // Collect the completion into the stream queue (epoll reads
-            // on readiness here), so the cancel in `drain` finds it done.
-            assert!(engine.reap().is_none(), "no single-shot work");
-            engine.drain().expect("drain");
-            assert_eq!(engine.stream_pool_available(), Some(4), "every buffer returned");
-        })
-        .expect("engine");
-    }
-}
-
-/// An empty datagram is an item, not the end: the stream delivers it
-/// and the message after it, several times over (the native multishot,
-/// which the kernel ends at zero bytes, is started again each time).
-#[test]
-fn recv_stream_delivers_empty_datagrams_and_goes_on() {
-    use std::os::unix::net::UnixDatagram;
-
-    for &(backends, force_decline) in STREAM_CASES {
-        let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            force_fallback(engine, SyscallOpKind::RecvMultishot, force_decline);
-            let (tx, rx) = UnixDatagram::pair().expect("pair");
-            let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
-            for _ in 0..3 {
-                tx.send(b"").expect("send empty");
-                tx.send(b"next").expect("send next");
-                assert_eq!(next_recv(engine), (true, Some(Vec::new()), None));
-                assert_eq!(next_recv(engine), (true, Some(b"next".to_vec()), None));
-            }
-            let _canceling = engine.cancel_stream(ticket);
-            let (more, item, terminal) = next_recv(engine);
-            assert!(!more);
-            assert_eq!(item, None);
-            core::assert_matches!(terminal, Some(TerminalOutcome::Canceled(_)));
-        })
-        .expect("engine");
-    }
-}
-
-/// A cancel racing an empty datagram ends the stream exactly once,
-/// either cancelled or with the empty item as its last.
-#[test]
-fn recv_stream_cancel_racing_an_empty_datagram_ends_once() {
-    use std::os::unix::net::UnixDatagram;
-
-    for &(backends, force_decline) in STREAM_CASES {
-        let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            force_fallback(engine, SyscallOpKind::RecvMultishot, force_decline);
-            let (tx, rx) = UnixDatagram::pair().expect("pair");
-            let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
-            tx.send(b"").expect("send empty");
-            let _canceling = engine.cancel_stream(ticket);
-            loop {
-                let (more, item, terminal) = next_recv(engine);
-                if more {
-                    assert_eq!(item, Some(Vec::new()));
-                    continue;
-                }
-                core::assert_matches!(
-                    (item, terminal),
-                    (None, Some(TerminalOutcome::Canceled(_)))
-                        | (Some(_), Some(TerminalOutcome::Completed(0)))
-                );
-                break;
-            }
-            assert!(engine.wait_stream_event().expect("wait").is_none(), "ended once");
-        })
-        .expect("engine");
-    }
-}
-
-#[cfg(target_os = "linux")]
-const STREAM_CASES: &[(BackendMask, bool)] = &[(URING, false), (URING, true), (EPOLL, false)];
-#[cfg(kqueue)]
-const STREAM_CASES: &[(BackendMask, bool)] = &[(KQUEUE, false)];
-
-#[cfg(target_os = "linux")]
-fn force_fallback(engine: &mut Engine<'_, Heap>, kind: SyscallOpKind, emulated: bool) {
-    if emulated {
-        engine.decline_on_uring(kind);
-    }
-}
-
-#[cfg(kqueue)]
-const fn force_fallback(_: &mut Engine<'_, Heap>, _: SyscallOpKind, _: bool) {}
 
 /// Whether `advice` is about transparent huge pages and the kernel was
 /// built without them, so it refuses the advice.
@@ -4319,8 +3879,39 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
     IoBuf::try_heap(0).expect("heap")
 }
 
+/// Closes `reader` and waits until the pipe has none: a child that another test
+/// forks holds a copy until it calls `exec`, and a write would still succeed.
+pub(super) fn close_reader(reader: std::io::PipeReader, writer: &std::io::PipeWriter) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    drop(reader);
+    let closed = Instant::now();
+    loop {
+        let mut state = [PollFd::new(writer, PollFlags::OUT)];
+        poll(&mut state, Some(&Timespec::default())).expect("poll");
+        // Linux reports the missing reader as an error, others as a hang-up.
+        if state[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+            return;
+        }
+        assert!(closed.elapsed().as_secs() < 10, "the pipe still has a reader");
+        thread::yield_now();
+    }
+}
+
 #[path = "engine/copies.rs"]
 mod copies;
+#[path = "../../support/unix/files.rs"]
+mod files;
+#[path = "engine/metadata.rs"]
+mod metadata;
+#[path = "engine/reservations.rs"]
+mod reservations;
+#[path = "engine/streams.rs"]
+mod streams;
+pub(super) use files::*;
+pub(super) use reservations::{change, granules, reservation};
+#[cfg(target_os = "linux")]
+pub(super) use streams::next_recv;
+pub(super) use streams::{STREAM_CASES, force_fallback};
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/copy_file_range.rs"]
 mod copy_file_range;
@@ -4337,6 +3928,8 @@ mod hazmat;
 mod kernel_aio;
 #[path = "engine/locks.rs"]
 mod locks;
+#[path = "engine/poll_ready.rs"]
+mod poll_ready;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
 #[path = "engine/raw_fcntl.rs"]
@@ -4354,6 +3947,12 @@ pub(in crate::engine) mod serial;
 ))]
 #[path = "engine/bluetooth.rs"]
 mod bluetooth;
+#[cfg(all(kqueue, not(target_vendor = "apple")))]
+#[path = "../kqueue/engine/bsd.rs"]
+mod bsd;
+#[cfg(target_os = "linux")]
+#[path = "../linux/engine/fences.rs"]
+mod fences;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/hyperv.rs"]
 mod hyperv;
@@ -4390,7 +3989,7 @@ pub(super) fn put(fd: impl AsFd, bytes: &[u8]) {
 fn detach_waits_for_a_transfer() {
     use crate::resource::Sequential;
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
+        let (reader, writer) = pipe_for(engine);
         let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
         let into = Endpoint::Buffer(IoBuf::try_heap(8).expect("heap"));
         let op = SyscallOp::Transfer { from: Endpoint::Sequential(reader), to: into, len: 8 };
@@ -4408,14 +4007,10 @@ fn detach_waits_for_a_transfer() {
 #[test]
 fn detach_waits_for_a_transfer_into_its_end() {
     use crate::resource::Sequential;
-    use rustix::fs::{OFlags, fcntl_setfl};
     each(&POLLERS, |engine| {
-        let (reader, writer) = std::io::pipe().expect("pipe");
-        // Fill the pipe without blocking, whatever its capacity, then
-        // hand the engine the write end as it came.
-        fcntl_setfl(&writer, OFlags::NONBLOCK).expect("non-blocking");
-        while rustix::io::write(&writer, &[0_u8; 4096]).is_ok() {}
-        fcntl_setfl(&writer, OFlags::empty()).expect("blocking");
+        let (reader, writer) = pipe_for(engine);
+        // The engine gets the write end as it came.
+        fill_nonblocking(&writer);
         let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
         let op = SyscallOp::Transfer {
             from: Endpoint::Buffer(filled(b"nyx")),
@@ -4457,8 +4052,9 @@ fn kernel_errors_are_normalised() {
     });
 }
 
-/// Assumes the kernel drops a fixed-file entry's reference before the
-/// update returns, as it does here; older kernels may defer it.
+/// The kernel may drop a fixed-file entry's reference after the update
+/// returns, and a child another test forks holds one until it calls `exec`,
+/// so the end of file may take a moment.
 #[test]
 fn unregistering_releases_the_kernels_reference() {
     each(&ALL, |engine| {
@@ -4468,10 +4064,18 @@ fn unregistering_releases_the_kernels_reference() {
         let mut byte = [0_u8; 1];
         let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
         assert_eq!(open, rustix::io::Errno::AGAIN);
-        // If a fixed-file entry still held the file, this would not be
-        // the last writer and the read would not see end of file.
+        // If a fixed-file entry kept the file, this would not be the last
+        // writer and the read would never see end of file.
         drop(engine.unregister(id).expect("unregister"));
-        assert_eq!(rustix::io::read(&reader, &mut byte), Ok(0));
+        let released = Instant::now();
+        loop {
+            match rustix::io::read(&reader, &mut byte) {
+                Err(rustix::io::Errno::AGAIN) if released.elapsed().as_secs() < 10 => {
+                    thread::yield_now();
+                }
+                end => break assert_eq!(end, Ok(0)),
+            }
+        }
     });
 }
 
@@ -4500,42 +4104,6 @@ fn opening_a_fifo_never_waits() {
             engine.submit(open(fifo, FileAccess::Read, Disposition::OpenExisting)).expect("submit");
         drop(created(only(engine)));
     });
-}
-
-/// A reservation of four 64 KiB granules.
-pub(super) fn reservation() -> Reservation {
-    Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4).expect("reserve")
-}
-
-pub(super) const fn granules(region: VmId, first: u32, count: u32) -> VmRange {
-    VmRange { region, first, count: core::num::NonZeroU32::new(count).expect("count") }
-}
-
-/// Submits a commit, decommit or unmap of `range` and returns its
-/// outcome.
-pub(super) fn change<'e, A: crate::state::Access>(
-    engine: &mut Engine<'e, VmSlice<'_, A>>,
-    range: VmRange<'e>,
-    change: Change,
-) -> TerminalOutcome {
-    let op = match change {
-        Change::Commit => SyscallOp::VmCommit { range },
-        Change::Decommit => SyscallOp::VmDecommit { range },
-        Change::Unmap => SyscallOp::MemUnmap { range },
-        // A map names its file: `map` submits it.
-        Change::Map => {
-            let error = Error::new(ErrorKind::InvalidInput);
-            return TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
-        }
-    };
-    let _ticket = engine.submit(op).expect("submit");
-    let done = only(engine);
-    core::assert_matches!(
-        done.done,
-        Done::VmCommit | Done::VmDecommit | Done::MemUnmap,
-        "a change of granules completes as one"
-    );
-    done.outcome
 }
 
 #[test]
@@ -5525,6 +5093,21 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
                 core::assert_matches!(
                     done.done,
                     Done::FGetXattr { ref buf, .. } if buf.as_slice() == b"obol"
+                );
+
+                // No room asks for the length alone.
+                let _ticket = engine
+                    .submit(SyscallOp::FGetXattr {
+                        target: file.as_fd().into(),
+                        name: kpath(attr_name),
+                        buf: IoBuf::try_heap(0).expect("heap"),
+                    })
+                    .expect("submit FGetXattr");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                core::assert_matches!(
+                    done.done,
+                    Done::FGetXattr { ref buf, .. } if buf.as_slice().is_empty()
                 );
             }
         }

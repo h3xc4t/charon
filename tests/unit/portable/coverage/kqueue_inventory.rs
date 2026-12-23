@@ -17,8 +17,8 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
     // The Rust binding checks cover filter constants. The availability cells
     // also report where a kernel implements the corresponding filter.
     let filters = filters![
-        EVFILT_READ => "yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`",
-        EVFILT_WRITE => "yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`",
+        EVFILT_READ => "yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`, `PollReady`",
+        EVFILT_WRITE => "yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`, `PollReady`",
         EVFILT_TIMER => "yes | yes | yes | yes | yes | `Timeout`",
         EVFILT_VNODE => "yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets",
         EVFILT_SIGNAL => "yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal)",
@@ -29,7 +29,7 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
         EVFILT_EXCEPT [any(target_vendor = "apple", target_os = "openbsd", target_os = "dragonfly")] => "yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data",
         EVFILT_MACHPORT [target_vendor = "apple"] => "yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract",
         EVFILT_VM [target_vendor = "apple"] => "yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner",
-        EVFILT_PROCDESC [target_os = "freebsd"] => "no | yes | no | no | no | Planned process descriptor wait route",
+        EVFILT_PROCDESC [target_os = "freebsd"] => "no | yes | no | no | no | Absent: `EVFILT_PROC` serves `WaitChild`",
         EVFILT_LIO [target_os = "freebsd"] => "verified on macOS 27.3 | yes | no | no | no | Evaluated and not used: XNU consumes per-item jobs on `EVFILT_LIO` (losing byte counts); FreeBSD adds head-of-line blocking and partial-admission ambiguity",
         EVFILT_SENDFILE [target_os = "freebsd"] => "no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only)",
         EVFILT_EMPTY [any(target_os = "freebsd", target_os = "netbsd")] => "no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes",

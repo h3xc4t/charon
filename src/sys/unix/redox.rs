@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::sys::{Direction, RawBuf};
+use crate::sys::{Direction, RawBuf, RawBufs};
 
 use crate::error::Error;
 use crate::op::{Symlinks, UnlinkKind};
@@ -108,6 +108,31 @@ pub(super) fn transfer(
         unsafe { syscall3(sequential, fd, address, len) }
     };
     result.map_err(|error| Errno::from_raw_os_error(error.errno))
+}
+
+/// One call per segment: relibc's vectored calls read the destinations, which
+/// kernel-only or uninitialized memory forbids. `transfer` gets a segment and
+/// the bytes moved before it, and returns its count and whether the segment
+/// is full. Ends at the first that is not; an error after some bytes moved
+/// reports those bytes.
+pub(in crate::sys) fn each_segment(
+    bufs: &RawBufs,
+    mut transfer: impl FnMut(RawBuf, usize) -> Result<(usize, bool), Errno>,
+) -> Result<usize, Errno> {
+    let mut total = 0_usize;
+    for &buf in bufs.iter() {
+        match transfer(buf, total) {
+            Ok((count, full)) => {
+                total = total.checked_add(count).ok_or(Errno::OVERFLOW)?;
+                if !full {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 /// One nonblocking transfer without changing the open file's mode or position.

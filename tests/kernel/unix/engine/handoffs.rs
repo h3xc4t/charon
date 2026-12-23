@@ -63,7 +63,7 @@ fn graph_handoff_short_sequential_recv_forwards_actual_bytes() {
         let dst_pipe = scratch_file();
         let dst_pipe_kept = dst_pipe.try_clone().expect("dup");
         let dst_pipe = engine.register_as::<Seekable>(dst_pipe).expect("dst_pipe");
-        let (pipe_r, pipe_w) = std::io::pipe().expect("pipe");
+        let (pipe_r, pipe_w) = pipe_for(engine);
         let pipe_r = engine.register_as::<Sequential>(OwnedFd::from(pipe_r)).expect("pipe_r");
         put(&pipe_w, b"obol");
         let pipe_graph = OpGraph::build(|g| {
@@ -160,7 +160,7 @@ fn graph_handoff_fan_out_shares_buffer_until_all_consumers_end() {
         let dst_kept = dst.try_clone().expect("dup");
         let src = engine.register_as::<Seekable>(src).expect("src");
         let dst = engine.register_as::<Seekable>(dst).expect("dst");
-        let (pipe_r, pipe_w) = std::io::pipe().expect("pipe");
+        let (pipe_r, pipe_w) = pipe_for(engine);
         fill_nonblocking(&pipe_w);
         let pipe_w = engine.register_as::<Sequential>(OwnedFd::from(pipe_w)).expect("pipe_w");
         let total = engine.handoff_pool.total();

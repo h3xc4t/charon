@@ -43,8 +43,17 @@ before sending, FreeBSD and macOS refuse it
 ([quirks](quirks.md#socket-families-and-privileges)). The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
-support is determined by the operation's completion. `WatchVnode` runs on
-macOS and FreeBSD.
+support is determined by the operation's completion. `MemMap` maps
+read-only into a reservation made with `with_read_only_files`, on every route
+that maps files ([views](quirks.md#files-mapped-into-a-reservation)). `WatchVnode` runs on
+macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
+FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
+NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` on
+IOCP takes registered sockets and needs Windows 11 or Windows Server 2022
+(`Engine::supports`). `FenceWait` exists only
+on Linux, which has `sync_file`
+([readiness and fences](quirks.md#readiness-and-fences)). On illumos
+`Fallocate` has no route ([hole punching](quirks.md#hole-punching-on-illumos)).
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
 platform allocation, ownership and registration support independently of
@@ -57,13 +66,24 @@ descriptors close-on-exec after `recvmsg`. On macOS `quic::recv_unix`
 also requires Q13 and closes unexpected rights. Pool descriptor receipt on
 Darwin requires both Q13 and `POOL_MAY_WAIT`. The waiting gate supplies
 Unix peer operations and portable timers, and sequential transfers on
-Unix peer descriptors and synchronous Windows pipes. Windows Winsock
-pool routes remain planned. Copying sends require `COPY_ZERO_COPY_SEND`
+Unix peer descriptors and synchronous Windows pipes. On Linux it also
+supplies the pool's `Splice`, `Tee` and `FutexWait`. Epoll runs `Splice` and
+`Tee` between pipes, and between a pipe and a non-blocking socket; it
+declines a regular file, whose side of a splice can wait for its disk.
+Transfers and fused graph pairs lower to `Splice` on io_uring only. On Windows it
+also supplies the transfers, accepts and connects of Winsock sockets that no
+completion port holds. Copying sends require `COPY_ZERO_COPY_SEND`
 and retain native priority; a copying pool send also requires
 `POOL_MAY_WAIT`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
+
+The io_uring `Bind` and `Listen` need Linux 6.11 and `Pipe` needs 6.16;
+each opcode is probed. `Inline` comes first and takes the same sockets and
+every pipe, so io_uring runs them only where `Inline` is off. The io_uring
+`Bind` takes IP addresses. A Unix-domain path, netlink, packet or CAN address
+binds on the pool.
 
 Bluetooth sockets use the existing socket-operation routes. Unix creation
 requests RFCOMM streams or L2CAP sequenced packets from the kernel; bind and
@@ -89,35 +109,69 @@ and raw IPv4 socket setup are Linux-only and probed at use.
 not engine operations: POSIX queues on Linux and FreeBSD, System V queues on
 Linux, FreeBSD and macOS, Mach ports on macOS and mailslots on Windows.
 
-## Compatibility backends
+## Mechanisms without a backend
 
-The compatibility candidates below have no active driver. Their names in
-the matrix identify candidate mechanisms, independently of operation
-admission. Shipped AIO routes and their target limits appear below the matrix.
+These system mechanisms can move data or wait, but none is a
+[`Backend`](../src/backend.rs): each lacks something the engine contract needs,
+and a shipped backend covers the same operations on the same system.
 
-| Candidate | Admission or integration constraint |
-|---|---|
-| `PosixAio` on glibc | The libc worker pool has process-wide lifetime. A signal, signalfd or `SIGEV_THREAD` notification only changes delivery, so it does not establish worker teardown. Current Linux routes use native AIO or the scoped pool. |
-| `PosixSigio` | Linux signal delivery requires process coordination and overflow recovery. Setting `O_ASYNC` and signal ownership affects aliases of the open file description. BSD and Darwin already have kqueue readiness. |
-| `DarwinDispatchIo` | Callbacks can wake the primary kqueue. The [Darwin file I/O catalogue](darwin-file-io.md) records the route's buffer and teardown requirements and the shipped kernel AIO path. |
-| `WinApc` and `WinEventWait` | APCs require alertable waits. A direct multiple-object wait is limited to 64 handles. An IOCP integration needs a tested alertable dequeue or a thread-pool event notification, respectively. |
-| `PosixPoll` and `PosixSelect` | Both scan readiness sets. A select route must reject descriptors at or above `FD_SETSIZE` before registration. |
+| Mechanism | What it lacks | Used instead |
+|---|---|---|
+| glibc and musl POSIX AIO | It runs on a worker pool with process-wide lifetime, which an engine can neither bound nor join (P4, P8). A signal, signalfd or `SIGEV_THREAD` notification changes only how completion is delivered. | io_uring, native AIO, the pool |
+| Signal-driven I/O (`SIGIO`) | `O_ASYNC` and the signal's owner belong to the open file description, so arming one operation changes every alias of the caller's descriptor. A full signal queue loses events, and recovery needs another poller. | epoll, kqueue, event ports, `poll(2)` |
+| Grand Central Dispatch I/O (`dispatch_io`) | A read returns memory the system allocates, not the caller's buffer, so every read adds a copy and an allocation without a bound. Closing a channel stops all its operations, and none can be canceled alone. | kernel AIO on kqueue, the pool |
+| Windows event waits (`WaitForMultipleObjects`) | One wait takes 64 handles, fewer than an engine's capacity, and more need further threads. The same overlapped calls complete through the port without that limit. | IOCP, alertable I/O |
+| `select(2)` | A set holds only descriptors below `FD_SETSIZE`, so any other would have to be refused. | `poll(2)` |
 
-These candidates stay disabled even when explicitly requested alongside the
-pool. `compatibility_candidates_cannot_activate_by_configuration` checks the
-active mask. Linux uses epoll or io_uring, Darwin and the BSDs use kqueue,
-Windows uses IOCP, illumos uses event ports and Redox uses its event scheme.
-No current primary needs a second readiness scan. On Darwin arm64 a socket
-pair duplicated to fd 1024 reported idle, readable and idle again via poll.
-Python's fixed-set select wrapper refused that fd before the syscall.
-An added driver must demonstrate bounded admission, cancellation, overflow
-recovery and teardown before it can enter the active mask.
-
-A compatibility secondary registers its wakeup with the primary when the
+A secondary registers its wakeup with the primary when the
 platform supports it. The engine drains the secondary's completion queue
 under the [secondary wakeup protocol](architecture.md#engine-and-routing).
-The [compatibility backend draft](https://github.com/h3xc4t/charon/pull/122)
-owns driver admission and native verification.
+
+### `poll(2)`
+
+`PosixPoll` is a primary on Linux, Apple systems, the BSDs and illumos. It is
+used where the system's own primary is not allowed by `Config::with_backends` or,
+on Linux, does not work in the process. It runs what the event ports column of the
+matrix shows as `N`. It differs from the other primaries in this:
+
+- The kernel keeps no registration, so each wait passes every waiting descriptor
+  and costs time in proportion to the engine's capacity.
+- `poll` does not say how many bytes are ready. A plain read or write therefore
+  needs a non-blocking descriptor, as on event ports, and a blocking one is
+  declined. Socket calls, accepts and connects take either.
+- A descriptor the system cannot poll (`POLLNVAL`) is declined.
+- Timers end at the next millisecond.
+- Signal, process, file and handle operations have no route on it.
+- An executor cannot wait on it: no one descriptor stands for all it waits on, so
+  `task::Driver::readiness` returns `Unsupported`. `turn` works.
+
+The shared engine tests run on it beside each system's own primary.
+
+### `/dev/poll`
+
+`SolarisDevPoll` is a primary on illumos and Solaris, used where
+`Config::with_backends` does not allow event ports. It comes before `PosixPoll`
+and shares its driver, its operations and the limits above but one: the kernel
+keeps the set of waiting descriptors, so a wait costs time in proportion to those
+that are ready. The set knows an entry by descriptor number, so each operation
+waits on its own duplicate, which leaves the set before it closes. A forked child
+cannot use the set (`EACCES`).
+
+### Alertable I/O
+
+`WinApc` is a secondary beside IOCP. It runs `Read`, `Write`, `ReadDirect` and
+`WriteDirect` with `ReadFileEx` and `WriteFileEx` on overlapped handles that no
+completion port holds: unregistered ones, and files registered for IoRing that
+IoRing did not take. IOCP declines those. Synchronous handles, sockets, handles
+the application bound to its own port, and disk transfers without an offset are
+declined. Scatter and gather calls and socket operations have no route: the first
+take no completion routine, and a socket must be registered, which binds it to the
+port.
+
+It starts only behind `Quirks::ALERTABLE_WAITS`
+([Q16](quirks.md#q16-alertable-waits)). While a readiness adapter is registered
+it takes nothing, since the adapter's helper thread cannot run this thread's
+routines, and registering an adapter with a transfer in flight is `Busy`.
 
 ## Executor readiness
 
@@ -127,6 +181,7 @@ owns driver admission and native verification.
 | epoll | Epoll descriptor readable, or the next userspace timer deadline |
 | Apple or BSD kqueue | Kqueue descriptor readable, including native timers and the wake filter. The Apple signal recheck follows [Q2](quirks.md#q2-signal-waits-on-apple-systems). |
 | Windows IOCP | One completion-port dequeue, or the next userspace timer deadline |
+| `poll` | None: `readiness` is `Unsupported` |
 | Pool-only or inline-only | Engine wake channel for worker results and remote messages |
 
 Pool and Rayon results notify the active primary after publication. Inline
@@ -140,77 +195,79 @@ operation's admission and routing as shown in the matrix.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Read` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
 | `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
+| `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N | N | – | N T1 |
+| `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | N | N | – | N T1 |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | – | – | – | – | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | N |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
-| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
+| `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
+| `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | – | – | – | – | – | N |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | – | – | – | – | – | N |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
-| `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
-| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
-| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | P |
-| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | P | – | N | R T1 |
-| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | P | – | N T1 | R T1 |
-| `Bind` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `Listen` | N | N | P | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `I2cControl` | N | – | – | – | – | N | – | – | – | – | – | – | – | – | – | – | – |
+| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | R T1 | – | – | – | – | N | – |
+| `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | – |
+| `FenceWait` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
+| `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
+| `Connect` | – | – | N T1 | N T1 | – | R T1 | N T1 | N T1 | R T1 | R T1 | N T1 | – | – | – | – | N T1 | R T1 |
+| `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | P | – | – | P | – | N | R T1 |
-| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
-| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | P | – | – | P | – | N | – |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
+| `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
+| `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendMsgZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
 | `SendHandles` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | – | – | – | – | – | N T1 | R T1 |
 | `RecvHandles` | – | – | N | N | – | R T1 | R T1 | N | R T1 | R T1 | – | – | – | – | – | N T2 | R T2 |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | N |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
-| `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
+| `PipeDisconnect` | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
+| `Splice` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `Tee` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | – | – | – | – | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | P | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | P T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | – | P T2? | – | N T2 |
-| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | N T1 | – | – | – | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | R T2 | – | – | R T2? | – | N T2 |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | R T1 | – | – | – | – | N |
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
-| `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
-| `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
+| `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
+| `FutexWait` | – | – | N | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
+| `FutexWake` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | P | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -224,17 +281,6 @@ operation's admission and routing as shown in the matrix.
 | `KeyExchange` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricSeal` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricOpen` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
-
-Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
-
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `ReadMultishot`, `Transfer`
 <!-- matrix:end -->
 
 Linux native AIO is an additional secondary route, not a primary column in
@@ -387,7 +433,7 @@ without it.
 | 3 | `IORING_OP_FSYNC` | flush a file | Public operation route | `FsSync` |
 | 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | — |
 | 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | — |
-| 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
+| 6 | `IORING_OP_POLL_ADD` | readiness wait; also `FenceWait` | Public operation route | `PollReady` |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Public operation route | `SyncFileRange` |
 | 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | Public operation route | `SendMsg` |
@@ -434,7 +480,7 @@ without it.
 | 50 | `IORING_OP_WAITID` | wait for a child process | Public operation route | `WaitChild` |
 | 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Public operation route | `FutexWait` |
 | 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Public operation route | `FutexWake` |
-| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | Planned route | — |
+| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes; `FutexWait` names one word | Not exposed | — |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | Internal | — |
 | 55 | `IORING_OP_FTRUNCATE` | truncate a file | Public operation route | `Truncate` |
 | 56 | `IORING_OP_BIND` | bind a socket | Public operation route | `Bind` |
@@ -515,18 +561,18 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `PostQueuedCompletionStatus` | Internal wakeup |
 | `CancelIoEx` | Internal cancellation |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
-| `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
+| `ReadDirectoryChangesExW` | Absent: it adds file attributes that `WatchVnode` does not report |
 | `ReadFileScatter`, `WriteFileGather` | `ReadvDirect`, `WritevDirect` (requires `FILE_FLAG_NO_BUFFERING` + page-aligned buffers; buffered `Readv`/`Writev` runs on the pool) |
-| `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
+| `ReadFileEx`, `WriteFileEx` | `Read`, `Write`, `ReadDirect`, `WriteDirect` on handles no port holds, behind `Quirks::ALERTABLE_WAITS` ([alertable I/O](#alertable-io)) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx` | `LockFile` (waiting or failing at once; a cancelled wait takes no lock) |
+| `LockFileEx` | `LockFile` (waiting on the completion port, failing at once on `Inline`; a cancelled wait takes no lock) |
 | `UnlockFileEx` (synchronous, on `Inline` or at once on the port driver) | `UnlockFile` |
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
-| `SetCommState`, `PurgeComm` | Planned `SerialControl` on Windows ([serial devices](quirks.md#serial-devices)) |
+| `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
 | `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
-| `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
+| `WSARecvFrom`, `WSASendTo` | Absent: `WSARecvMsg` and `WSASendMsg` serve `RecvMsg` and `SendMsg` with control data |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |
 | `LPFN_DISCONNECTEX` | Not exposed: `TF_REUSE_SOCKET` hands a used socket to a later `AcceptEx` or `ConnectEx`, which takes fresh sockets; `Shutdown` and `Close` end a connection |
@@ -583,8 +629,8 @@ macOS kernel support for the filter in addition to the ABI constant.
 <!-- kqueue:begin -->
 | Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
 |---|---|---|---|---|---|---|
-| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
-| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
+| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept`, `PollReady` |
+| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect`, `PollReady` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal) |
@@ -595,7 +641,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data |
 | `EVFILT_MACHPORT` | yes | no | no | no | no | Not exposed: a Mach port is not a descriptor; a route needs a port right ownership contract |
 | `EVFILT_VM` | yes | no | no | no | no | Not exposed: system memory-pressure notification with no operand or completion owner |
-| `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | Absent: `EVFILT_PROC` serves `WaitChild` |
 | `EVFILT_LIO` | verified on macOS 27.3 | yes | no | no | no | Evaluated and not used: XNU consumes per-item jobs on `EVFILT_LIO` (losing byte counts); FreeBSD adds head-of-line blocking and partial-admission ambiguity |
 | `EVFILT_SENDFILE` | no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only) |
 | `EVFILT_EMPTY` | no | yes | yes | no | no | Not exposed: send-buffer drain readiness; `Send` completions already report accepted bytes |
@@ -607,8 +653,10 @@ macOS kernel support for the filter in addition to the ABI constant.
 illumos and Solaris use event ports as the primary (`SolarisEventPorts`,
 `src/sys/event_ports.rs`). The driver takes `Read`, `Write`, `Readv` and
 `Writev` on descriptors already non-blocking, `Recv` and `Send` on sockets
-(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `Accept` and `Connect` on non-blocking
-sockets, and `Timeout`. It declines storage, and blocking pipes and
+(`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `SendMsg` and `RecvMsg` on datagram
+sockets (`MSG_DONTWAIT`), `Accept` and `Connect` on non-blocking
+sockets, and `Timeout`. Accept, receive and read streams run on the engine's
+loop over `Accept`, `Recv` and `Read`. It declines storage, and blocking pipes and
 terminals, which the pool takes only behind `POOL_MAY_WAIT`. Native runs
 cover OmniOS r151060 amd64 under QEMU emulation
 ([native runs](native-runs.md#recorded-runs)). Oracle Solaris is
@@ -616,42 +664,43 @@ cross-checked with Clippy only.
 
 | Source or mechanism | Use |
 |---|---|
-| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `Accept`, `Connect`: one-shot associations carrying the completion cookie |
+| `PORT_SOURCE_FD` | `Read`, `Write`, `Readv`, `Writev`, `Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`, `PollReady`: one-shot associations carrying the completion cookie |
 | `PORT_SOURCE_USER` (`port_send`) | Internal wakeup; a full port (`EAGAIN`) already holds events that end the wait |
-| `PORT_SOURCE_FILE` | Planned `WatchVnode` route |
+| `PORT_SOURCE_FILE` | `WatchVnode`, behind `Quirks::WATCH_MISSES_TRUNCATION` ([quirks](quirks.md#file-events-on-event-ports)) |
 | `PORT_SOURCE_TIMER` | Not used: timers bound `port_getn` from the engine's deadline queue |
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
-| `/dev/poll` | Evaluated, no driver (below) |
+| `/dev/poll` | A primary of its own, `SolarisDevPoll` ([below](#devpoll)) |
 
-`SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, the multishot kinds and
-`WatchVnode` are planned on this route. `SignalWait` and `WaitChild` have no
+`SendHandles` and `RecvHandles` are planned on this route. `SignalWait` and `WaitChild` have no
 event-port route.
 
-`/dev/poll` keeps registrations until `POLLREMOVE`, so the same one-shot
-contract costs a removal write after each event where event ports drop the
-association on delivery. A probe on OmniOS r151060 confirmed level-triggered
-reporting, removal after draining, `POLLHUP` after the writer closes and
-withdrawal after `POLLREMOVE`. A one-shot round trip over non-blocking pipes
-(arm, write one byte each, wait, read, disarm; batched removals) measured
-`/dev/poll` cheaper at 0.76 of the event-port cost per event with 64 pipes and
-0.96 with 8, under QEMU TCG emulation. Because TCG distorts system-call cost,
-the result is inconclusive; the route stays without a driver until a
-measurement on hardware or KVM (deferred to #42) shows a benefit.
+Event ports stay the default over [`/dev/poll`](#devpoll), which costs a removal
+write after each operation where event ports drop the association on delivery.
+One-shot round trips over pipes measured `/dev/poll` at 0.76 of the event-port cost
+per event with 64 pipes and 0.96 with 8, but under QEMU TCG emulation, which
+distorts system-call cost. A measurement on hardware is deferred to
+[#42](https://github.com/h3xc4t/charon/pull/42).
 
 ### Redox
 
 Redox uses `/scheme/event` (`RedoxEvent`) for sequential `Read`/`Write`
 on nonblocking pipes and connected stream sockets, `Send`/`Recv` on those
-sockets, and `Timeout`. It routes regular files and namespace work through
+sockets, and `Timeout`. The engine builds `RecvMultishot` and
+`ReadMultishot` streams from single shots. It routes regular files and namespace work through
 the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
 for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
 changing the descriptor's mode. Task adapters monitor the event queue fd.
-Direct I/O has no mechanism. Vectored transfers await a kernel-safe route:
-relibc gathers and scatters buffers through userspace, including read
-destinations. File locks are unavailable because relibc's `flock` reports
-success without locking. Datagram, terminal, listener acceptance and connect
-routes remain planned, subject to scheme-specific nonblocking and descriptor
-ownership checks. The pool-only mode remains selectable.
+Direct I/O and several other calls [have no working
+mechanism](quirks.md#calls-redox-does-not-carry-out). `VmCommit` needs
+`Quirks::LAZY_COMMIT` and `VmDecommit` needs
+`Quirks::DECOMMIT_MAY_LOSE_GRANULES`. A vectored transfer is
+one system call per segment, because relibc gathers and scatters buffers through
+userspace, including read destinations. The event primary runs it on pipes and
+streams, where it ends at the first segment that would wait, and the pool on
+regular files. File locks are unavailable because relibc's `flock` reports
+success without locking. The event primary also accepts connections; it
+declines datagram sockets and terminals. `Statx` opens the
+path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
 
@@ -695,5 +744,3 @@ above:
   kqueue), macOS (kqueue; receive requires Q13) and Windows (IOCP over registered
   `AF_UNIX` streams with `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see
   the matrix and [socket catalogue](sockets.md).
-- **Target OS drivers not built yet:** Solaris/illumos `/dev/poll`
-  (`SolarisDevPoll`); see [event ports](#event-ports).

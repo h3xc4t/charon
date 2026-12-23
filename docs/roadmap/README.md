@@ -46,5 +46,9 @@ device capabilities before enabling a backend.
 
 Verify remote memory permissions before one-sided RDMA.
 
+Typed V4L2 requests need ownership that spans two operations: the driver keeps
+a buffer from `VIDIOC_QBUF` to `VIDIOC_DQBUF`. Decide on them once a consumer
+has a decoder; `PollReady` already waits for finished requests.
+
 Collect [native evidence](../native-kernel-verification.md) with each
 implementation. Complete native sign-off before freezing the C ABI.

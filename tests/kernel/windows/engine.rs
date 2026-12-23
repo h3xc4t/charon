@@ -2311,6 +2311,8 @@ fn graph_accept_handoff_is_refused_on_windows() {
     });
 }
 
+#[path = "engine/apc.rs"]
+mod apc;
 #[path = "engine/bluetooth.rs"]
 mod bluetooth;
 #[path = "engine/coexistence.rs"]
@@ -2325,8 +2327,14 @@ mod hyperv;
 mod ioring;
 #[path = "engine/placeholders.rs"]
 mod placeholders;
+#[path = "engine/poll_ready.rs"]
+mod poll_ready;
+#[path = "engine/pool_calls.rs"]
+mod pool_calls;
 #[path = "engine/rio.rs"]
 mod rio;
+#[path = "engine/serial.rs"]
+mod serial;
 #[path = "engine/tcp_setup.rs"]
 mod tcp_setup;
 #[path = "engine/unix_domain.rs"]

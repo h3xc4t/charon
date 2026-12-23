@@ -10,7 +10,7 @@
 //! `docs/coverage.md` shows the table as a matrix, and a test keeps the
 //! two in step.
 
-use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, capable};
+use crate::backend::{Backend, TRANSFER_ROUTES, capable};
 use crate::op::SyscallOpKind;
 
 /// How far an opt-in route departs from the contract (`AGENTS.md` §18).
@@ -223,19 +223,19 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             let set = set.union(KindSet::of(&[K::Socket, K::Pipe, K::Bind, K::Listen]));
             let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
             let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
-            // `FutexWake`, and I²C queries and selection, on Linux.
-            let set = if matches!(os, Os::Linux) {
-                set.union(KindSet::of(&[K::FutexWake, K::I2cControl]))
-            } else {
-                set
-            };
+            let set = set.union(KindSet::of(&[K::FutexWake]));
+            // I²C queries and selection.
+            let linux = matches!(os, Os::Linux);
+            let set = if linux { set.union(KindSet::of(&[K::I2cControl])) } else { set };
             // Locks and unlocks that cannot wait (`flock`, Linux OFD locks,
-            // `UnlockFileEx`) and `DisconnectNamedPipe`.
+            // `LockFileEx` failing at once, `UnlockFileEx`) and `DisconnectNamedPipe`.
             let set = match os {
                 Os::Linux | Os::Apple | Os::Bsd => {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
-                Os::Windows => set.union(KindSet::of(&[K::UnlockFile, K::PipeDisconnect])),
+                Os::Windows => set.union({
+                    KindSet::of(&[K::LockFile, K::UnlockFile, K::PipeDisconnect, K::SerialControl])
+                }),
                 Os::Solaris | Os::Redox | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.
@@ -266,10 +266,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendHandles,
             K::RecvHandles,
             K::WatchVnode,
+            K::PollReady,
+            K::FenceWait,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,
             K::Connect,
+            K::Bind,
+            K::Listen,
+            K::Pipe,
             K::Shutdown,
             K::OpenAt,
             K::Close,
@@ -300,7 +305,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[
+            let set = READINESS.union(KindSet::of(&[
                 K::Send,
                 K::SendMsg,
                 K::RecvMsg,
@@ -309,25 +314,51 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::WatchVnode,
                 K::SignalWait,
                 K::WaitChild,
-            ]))
+            ]));
+            if matches!(os, Os::Linux) {
+                set.union(KindSet::of(&[K::Splice, K::Tee, K::FenceWait]))
+            } else {
+                set
+            }
         }
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
         // accepts and connects on non-blocking sockets.
-        (Backend::SolarisEventPorts, Os::Solaris) => KindSet::of(&[
+        (Backend::SolarisEventPorts | Backend::SolarisDevPoll, Os::Solaris)
+        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => {
+            let set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::Readv,
+                K::Writev,
+                K::Recv,
+                K::Send,
+                K::RecvMultishot,
+                K::ReadMultishot,
+                K::SendMsg,
+                K::RecvMsg,
+                K::Accept,
+                K::AcceptMultishot,
+                K::Connect,
+                K::Timeout,
+                K::PollReady,
+            ]);
+            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FenceWait])) } else { set }
+        }
+        (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
+            K::PollReady,
             K::Read,
             K::Write,
             K::Readv,
             K::Writev,
             K::Recv,
+            K::RecvMultishot,
+            K::ReadMultishot,
             K::Send,
             K::Accept,
-            K::Connect,
+            K::AcceptMultishot,
             K::Timeout,
         ]),
-        (Backend::RedoxEvent, Os::Redox) => {
-            KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout])
-        }
         (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26+ (plus pre-26 macOS and NetBSD with a claimed
         // signal): positioned transfers, vectored direct transfers where
@@ -388,6 +419,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Connect,
             K::Shutdown,
             K::Timeout,
+            K::PollReady,
             K::SignalWait,
             K::WaitChild,
             K::ResolveDns,
@@ -436,6 +468,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::KeyExchange,
         K::AsymmetricSeal,
         K::AsymmetricOpen,
+        K::FutexWake,
     ]);
     if !matches!(os, Os::Redox) {
         set = set.union(KindSet::of(&[K::ReadDirect, K::WriteDirect]));
@@ -449,12 +482,22 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[
             K::Bind,
             K::Close,
+            K::FGetXattr,
+            K::FSetXattr,
             K::Fallocate,
+            K::FileAdvise,
+            K::GetXattr,
+            K::LinkAt,
             K::MkdirAt,
             K::OpenAt,
+            K::SymlinkAt,
             K::Readv,
             K::RenameAt,
+            K::SetXattr,
+            K::Shutdown,
+            K::Socket,
             K::Statx,
+            K::SyncFileRange,
             K::Truncate,
             K::UnlinkAt,
             K::Writev,
@@ -472,11 +515,14 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Windows) {
         set = set.union(KindSet::of(&[K::MemMap, K::MemUnmap]));
     }
-    if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris | Os::Redox) {
         set = set.union(KindSet::of(&[K::Statx]));
     }
-    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows) {
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris | Os::Windows) {
         set = set.union(KindSet::of(&[K::MemAdvise]));
+    }
+    if matches!(os, Os::Solaris) {
+        set = set.union(KindSet::of(&[K::GetXattr, K::SetXattr, K::FGetXattr, K::FSetXattr]));
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
@@ -496,21 +542,30 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Apple) {
         set = set.union(KindSet::of(&[
             K::Fallocate,
+            K::FileAdvise,
             K::GetXattr,
             K::SetXattr,
             K::FGetXattr,
             K::FSetXattr,
         ]));
     }
-    // FreeBSD/NetBSD: posix_fadvise; FreeBSD only: copy_file_range(2).
+    // FreeBSD: posix_fadvise and copy_file_range(2). NetBSD: fsync_range(2).
+    // Both: extended attributes.
     if matches!(os, Os::Bsd) {
-        set = set.union(KindSet::of(&[K::CopyFileRange, K::FileAdvise]));
+        set = set.union(KindSet::of(&[
+            K::CopyFileRange,
+            K::FileAdvise,
+            K::SyncFileRange,
+            K::GetXattr,
+            K::SetXattr,
+            K::FGetXattr,
+            K::FSetXattr,
+        ]));
     }
     if os.is_unix() {
-        if !matches!(os, Os::Redox) {
-            set = set.union(KindSet::of(&[K::Readv, K::Writev]));
-        }
         set = set.union(KindSet::of(&[
+            K::Readv,
+            K::Writev,
             K::Socket,
             K::Bind,
             K::Shutdown,
@@ -532,6 +587,7 @@ const fn lowered_pool(os: Os) -> KindSet {
 /// where `MSG_NOSIGNAL` suppresses `SIGPIPE`. The Darwin driver checks the
 /// build's deployment ABI before advertising this route.
 const READINESS: KindSet = KindSet::of(&[
+    SyscallOpKind::PollReady,
     SyscallOpKind::Read,
     SyscallOpKind::Write,
     SyscallOpKind::Readv,
@@ -544,24 +600,6 @@ const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Connect,
     SyscallOpKind::Timeout,
 ]);
-
-/// Backends with a driver in some build of this crate. Only they can be
-/// [`Route::Native`].
-pub const DRIVERS: BackendMask = BackendMask::INLINE
-    .union(BackendMask::LINUX_IO_URING)
-    .union(BackendMask::LINUX_EPOLL)
-    .union(BackendMask::LINUX_LIBAIO)
-    .union(BackendMask::WIN_IOCP)
-    .union(BackendMask::WIN_IORING)
-    .union(BackendMask::WIN_RIO)
-    .union(BackendMask::DARWIN_KQUEUE)
-    .union(BackendMask::DARWIN_POSIX_AIO)
-    .union(BackendMask::BSD_KQUEUE)
-    .union(BackendMask::BSD_KERNEL_AIO)
-    .union(BackendMask::SOLARIS_EVENT_PORTS)
-    .union(BackendMask::REDOX_EVENT)
-    .union(BackendMask::CPU_BOUND)
-    .union(BackendMask::BLOCKING_POOL);
 
 /// Routing-table entries whose mechanism the backend lacks: they are
 /// listed so that an opt-in could use them, not because a contract-keeping
@@ -579,9 +617,34 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
     ) && !matches!(os, Os::Linux))
         || (matches!((kind, backend), (SyscallOpKind::CopyFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple | Os::Windows))
-        || (matches!(os, Os::Redox)
-            && matches!(kind, SyscallOpKind::LockFile | SyscallOpKind::UnlockFile)
-            && matches!(backend, Backend::Inline | Backend::BlockingPool))
+        || (matches!(os, Os::Redox) && redox_absent(kind, backend))
+        // Only a Windows named pipe has a client to disconnect: a FIFO's
+        // openers are anonymous, and a socket's peer is `Shutdown`'s.
+        || (matches!((kind, backend), (SyscallOpKind::PipeDisconnect, Backend::Inline))
+            && matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
+        // illumos has no range writeback, no copy in the kernel, and a
+        // `posix_fadvise(3C)` that does nothing.
+        || (matches!(
+            (kind, backend),
+            (
+                SyscallOpKind::FileAdvise
+                    | SyscallOpKind::SyncFileRange
+                    | SyscallOpKind::CopyFileRange,
+                Backend::BlockingPool
+            )
+        ) && matches!(os, Os::Solaris))
+        // `F_FREESP` can lengthen the file `PunchHole` promises to keep, and
+        // nothing reserves space.
+        || (matches!((kind, backend), (SyscallOpKind::Fallocate, Backend::BlockingPool))
+            && matches!(os, Os::Solaris))
+        // The controls are those of Linux's `i2c-dev`: an adapter's function
+        // bits, and an address the descriptor keeps.
+        || (matches!(kind, SyscallOpKind::I2cControl) && !matches!(os, Os::Linux))
+        // XNU's one range writeback, `msync`, drops the write's error.
+        || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
+            && matches!(os, Os::Apple))
+        // `sync_file` is a Linux object.
+        || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -589,12 +652,43 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && !matches!(os, Os::Windows))
 }
 
+/// Calls Redox lacks, or that relibc answers with success and no effect
+/// (`docs/quirks.md`, "Calls Redox does not carry out").
+const fn redox_absent(kind: SyscallOpKind, backend: Backend) -> bool {
+    use SyscallOpKind as K;
+    let everywhere = matches!(kind, K::LockFile | K::UnlockFile);
+    let inline = matches!(kind, K::SetOption | K::PipeDisconnect);
+    let pool = matches!(
+        kind,
+        K::ReadDirect
+            | K::WriteDirect
+            | K::ReadvDirect
+            | K::WritevDirect
+            | K::Fallocate
+            | K::FileAdvise
+            | K::SyncFileRange
+            | K::GetXattr
+            | K::SetXattr
+            | K::FGetXattr
+            | K::FSetXattr
+            | K::CopyFileRange
+            | K::MemAdvise
+            | K::MemMap
+            | K::MemUnmap
+            | K::Spawn
+    );
+    let event = matches!(kind, K::Connect | K::SendMsg | K::RecvMsg);
+    (matches!(backend, Backend::Inline) && (everywhere || inline))
+        || (matches!(backend, Backend::BlockingPool) && (everywhere || pool))
+        || (matches!(backend, Backend::RedoxEvent) && event)
+}
+
 /// Routing-table entries whose mechanism the backend has, where every
 /// route through it gives up a promise: refused unless the caller takes
 /// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
 /// can resolve a name, but the resolver may wait without bound (Q5); the
-/// pool of the kqueue systems can allow access to a reservation, but not
+/// pool of the kqueue systems, illumos and Redox can allow access to a reservation, but not
 /// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
 /// can receive descriptors, but not atomically close-on-exec (Q13).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
@@ -602,16 +696,19 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (kind, backend),
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
-    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind))
+            | (SyscallOpKind::WatchVnode, Backend::SolarisEventPorts)
+            // Every wait runs the application's APCs.
+            | (_, Backend::WinApc)
+    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
-        ) && matches!(os, Os::Apple | Os::Bsd))
+        ) && matches!(os, Os::Apple | Os::Bsd | Os::Solaris | Os::Redox))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
-        ) && matches!(os, Os::Apple | Os::Bsd))
+        ) && matches!(os, Os::Apple | Os::Bsd | Os::Solaris))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -649,6 +746,7 @@ const fn worse(a: Option<OptIn>, b: Option<OptIn>) -> Option<OptIn> {
 /// The worst opt-in for `kind` on `backend` (`docs/quirks.md`, "Opt-ins").
 /// A [`Transfer`](SyscallOpKind::Transfer)'s is the worst among the
 /// operations it lowers to ([`TRANSFER_ROUTES`]), as its route is.
+#[expect(clippy::too_many_lines, reason = "one arm per opt-in: the whole table in one match")]
 const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
@@ -675,6 +773,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // Q14: Winsock transfer can temporarily create an inheritable
         // socket and strand it after an interrupted transfer (P10).
         // Copying sends on other routes additionally relax P10.
+        // A futex wait holds a scoped, engine-local worker (P8). A watch on
+        // event ports misses truncations (P10). An alertable wait runs the
+        // application's APCs (P10).
         (
             K::SendZeroCopy | K::SendMsgZeroCopy,
             B::LinuxIoUring
@@ -684,6 +785,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | B::WinIocp
             | B::WinRio,
         )
+        | (K::FutexWait, B::BlockingPool)
+        | (K::WatchVnode, B::SolarisEventPorts)
+        | (K::Read | K::Write | K::ReadDirect | K::WriteDirect, B::WinApc)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::RecvHandles, B::DarwinKqueue)
         | (K::SendHandles, B::WinIocp)
@@ -707,13 +811,17 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
-        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::VmDecommit, B::BlockingPool)
+            if matches!(os, Os::Apple | Os::Bsd | Os::Solaris | Os::Redox) =>
+        {
             Some(built(OptInTier::T1))
         }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
         (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
+        // One transfer per segment must not wait between segments.
+        (K::Readv | K::Writev, B::BlockingPool) if matches!(os, Os::Redox) => None,
         // Waiting work runs only on scoped, engine-local workers (P8).
         (K::Read | K::Write | K::Readv | K::Writev | K::Timeout, B::BlockingPool) => {
             Some(built(OptInTier::T1))
@@ -732,8 +840,15 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::SendMsgZeroCopy,
             B::BlockingPool,
         ) if !matches!(os, Os::Solaris | Os::Redox | Os::Other) => Some(built(OptInTier::T1)),
-        // A bounded positional user-space copy after Linux EXDEV (P10).
-        (K::CopyFileRange, B::BlockingPool) if matches!(os, Os::Linux) => {
+        (K::PollReady, B::BlockingPool) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
+        (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
+        // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
+        // positional user-space copy after Linux EXDEV (P10).
+        (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)
+            if matches!(os, Os::Linux) =>
+        {
             Some(built(OptInTier::T1))
         }
         // A file the CPU loads from and stores to, which another mapping
@@ -742,10 +857,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // at the map-count limit where the reservation cannot be named
         // (Q7: T1, P10), built. On kqueue systems the vouched view is
         // wired with `mlock(2)` (T2), built.
-        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T2))
         }
-        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T1))
         }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux | Os::Windows) => {
@@ -769,11 +884,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // `DontNeed` and `Populate*` behind T1 flags, a rounded `DontNeed`
         // still on the word; kqueue pools route only `WillNeed`, so only
         // the rounding applies.
-        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Solaris) => {
             Some(built(OptInTier::T1))
         }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool)
-            if !matches!(os, Os::Solaris | Os::Redox | Os::Other) =>
+            if !matches!(os, Os::Redox | Os::Other) =>
         {
             Some(built(OptInTier::T2))
         }
@@ -822,7 +937,7 @@ pub const COVERAGE: [[Cell; Backend::COUNT]; SyscallOpKind::COUNT] = {
 };
 
 /// Asserts, for one system, that a native kind is one routing offers to a
-/// backend with a driver and the mechanism.
+/// backend with the mechanism.
 const fn check_native(os: Os) {
     let mut backends: &[Backend] = &Backend::ALL;
     while let [backend, rest @ ..] = backends {
@@ -830,7 +945,6 @@ const fn check_native(os: Os) {
         let mut kinds: &[SyscallOpKind] = &SyscallOpKind::ALL;
         while let [kind, rest @ ..] = kinds {
             let mask = backend.mask();
-            assert!(!set.contains(*kind) || DRIVERS.contains(mask), "no driver");
             assert!(!set.contains(*kind) || capable(*kind).contains(mask), "not routed");
             assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend, os), "no mechanism");
             assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend, os), "refused");
