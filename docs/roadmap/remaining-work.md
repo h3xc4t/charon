@@ -7,12 +7,11 @@ the patch that ships it.
 
 ## Planned coverage
 
-Two entries of the [coverage matrix](../coverage.md) are `P`: the backend has a
-mechanism and charon has not built it. Submitting one returns `Unsupported`.
+One entry of the [coverage matrix](../coverage.md) is `P`: the backend has a
+mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 - [ ] `RecvZeroCopy` on io_uring. It needs a network card with header split and flow
   steering ([#161](https://github.com/h3xc4t/charon/issues/161)).
-- [ ] `PollReady` on IOCP, through `IOCTL_AFD_POLL` on a socket.
 
 ## Options and engine contracts
 
@@ -69,5 +68,4 @@ mechanism and charon has not built it. Submitting one returns `Unsupported`.
 ## Tests
 
 - [ ] Race conditions behind spurious failures
-  ([#154](https://github.com/h3xc4t/charon/issues/154)), among them
-  `waiting_pool_locks_a_registered_file_after_the_holder_releases_it`.
+  ([#154](https://github.com/h3xc4t/charon/issues/154)).
