@@ -306,10 +306,20 @@ the scope waits it drives the engine, and events stay queued for `reap`. A scope
 unwinds, or an engine that cannot wait, leaves the join to the workers alone.
 
 `Config::local_workers` gives an engine scoped threads of its own beside
-them, which take that work. All other pool work goes to the shared queue
-first; when it is full, the job goes to the engine's own threads, and only
-when there are none, or their queue is full too, is it rejected with
-`Busy`. Hardware capability probes
+them, which take that work. All other pool work goes to an idle shared
+worker, else to an idle one of the engine's own, else to the shared queue,
+and to the engine's own queue when that is full. Only when neither takes
+it is it rejected with `Busy`.
+
+With `Config::elastic_workers` above zero, a submit that finds no idle
+worker starts one more of the engine's own, up to that number, before it
+queues. This is the one thread and allocation that a submit can cost; it
+happens only when a thread is missing, and a refused thread leaves the
+queues. An elastic worker ends after `Config::elastic_idle` without work.
+Each queue has a `Crew`: its live workers and its unfinished tasks in one
+atomic word. A submit counts its task there before it queues it, and a
+worker leaves only while workers outnumber tasks, so none is left behind.
+Hardware capability probes
 record actual support. Protocol offloads also require per-descriptor checks.
 
 `Quirks::COPY_ZERO_COPY_SEND` allows ordinary sends when the native

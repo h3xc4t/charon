@@ -144,12 +144,30 @@ pub struct Config {
     /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), threads
     /// this engine starts for itself besides the process's (default zero).
     /// They take the work the process's workers decline, which may wait
-    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
+    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5),
     /// raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), peer
-    /// work under [`Quirks::POOL_MAY_WAIT`], and any other pool work the process's queue rejects because it is full.
-    /// Other pool work goes to the process's queue first. Ignored on other
-    /// blocks, where [`workers`](Self::workers) are the engine's own.
+    /// work under [`Quirks::POOL_MAY_WAIT`] and the closures of
+    /// [`Engine::scoped_offload`]. They also take any other pool work while
+    /// no worker of the process is idle. Ignored on other blocks, where
+    /// [`workers`](Self::workers) are the engine's own.
     pub local_workers: usize,
+    /// Threads the engine may add to its own workers under load (default
+    /// zero: none). A submit that finds no idle worker starts one, which
+    /// takes a system call, and the thread ends after
+    /// [`elastic_idle`](Self::elastic_idle) without work, or with the
+    /// engine. At the limit, or if the system refuses a thread, work is
+    /// queued as without this. Unused while [`workers`](Self::workers) is
+    /// zero.
+    ///
+    /// On a block built
+    /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool) they can
+    /// be the engine's only own workers. Work the process's workers decline
+    /// is then refused with [`ErrorKind::Busy`] if there is no thread for
+    /// it.
+    pub elastic_workers: usize,
+    /// How long one of the [`elastic_workers`](Self::elastic_workers) waits
+    /// for work before it ends (default 10 seconds).
+    pub elastic_idle: Duration,
     /// Backends the engine may use. Each one is used only if this build has
     /// a driver for it and its runtime probe passes.
     pub backends: BackendMask,
@@ -212,6 +230,8 @@ impl Default for Config {
             ring_entries: 256,
             workers: 4,
             local_workers: 0,
+            elastic_workers: 0,
+            elastic_idle: Duration::from_secs(10),
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
@@ -256,6 +276,15 @@ impl Config {
     #[must_use]
     pub const fn with_local_workers(mut self, workers: usize) -> Self {
         self.local_workers = workers;
+        self
+    }
+
+    /// Sets [`elastic_workers`](Self::elastic_workers) and
+    /// [`elastic_idle`](Self::elastic_idle).
+    #[must_use]
+    pub const fn with_elastic_workers(mut self, workers: usize, idle: Duration) -> Self {
+        self.elastic_workers = workers;
+        self.elastic_idle = idle;
         self
     }
 
@@ -3329,7 +3358,7 @@ pub struct Engine<'env, S: KernelSource> {
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     drivers: Drivers<'env>,
-    pool: Option<Pool>,
+    pool: Option<Pool<'env>>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool<'env>>,
     /// Scratch staging queue populated by driver polls and sorted by
@@ -3536,8 +3565,16 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_buffer_size: config.stream_buffer_size,
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
-            workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
-            local_workers: config.local_workers,
+            threads: pool::Threads {
+                workers: if allowed.contains(BackendMask::BLOCKING_POOL) {
+                    config.workers
+                } else {
+                    0
+                },
+                local: config.local_workers,
+                elastic: config.elastic_workers,
+                idle: config.elastic_idle,
+            },
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
             quirks: granted(config.quirks),
@@ -3568,8 +3605,7 @@ struct Parts<'env> {
     stream_buffer_size: usize,
     stream_cq_reserve: u32,
     repeaters: u32,
-    workers: usize,
-    local_workers: usize,
+    threads: pool::Threads,
     /// Whether `CpuBound` is allowed.
     #[cfg(feature = "rayon")]
     cpu: bool,
@@ -3596,17 +3632,16 @@ impl<'env> Parts<'env> {
         // behind Q5. Should Winsock not start, each `Socket` or lookup
         // fails with `WSANOTINITIALISED` instead.
         #[cfg(windows)]
-        if inline.is_some() || self.workers > 0 {
+        if inline.is_some() || self.threads.workers > 0 {
             self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
-        let pool = if self.workers > 0 {
+        let pool = if self.threads.workers > 0 {
             let remote = Arc::clone(&remote);
             let process = self.pcb.blocking_pool();
-            let workers = (self.workers, self.local_workers);
-            Some(Pool::start(scope, process, workers, cap_usize, remote, self.quirks)?)
+            Some(Pool::start(&scope, process, self.threads, cap_usize, remote, self.quirks)?)
         } else {
             None
         };
@@ -3635,7 +3670,7 @@ impl<'env> Parts<'env> {
         mut active: BackendMask,
         inline: Option<Inline>,
         drivers: Drivers<'run>,
-        pool: Option<Pool>,
+        pool: Option<Pool<'run>>,
         cpu: Option<CpuPool<'run>>,
         remote: Arc<RemoteShared>,
         wake: Receiver<()>,
@@ -9192,8 +9227,8 @@ impl<S: KernelSource> Engine<'_, S> {
 }
 
 impl<S: KernelSource> crate::offload::Host for Engine<'_, S> {
-    fn pool(&mut self) -> Option<&mut Pool> {
-        self.pool.as_mut()
+    fn pool(&self) -> Option<&Pool<'_>> {
+        self.pool.as_ref()
     }
 
     fn drive(&mut self) -> bool {
@@ -9271,7 +9306,7 @@ fn take_pipe_out<S: KernelSource>(
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     drivers: &'a mut Drivers<'env>,
-    pool: Option<&'a mut Pool>,
+    pool: Option<&'a mut Pool<'env>>,
     cpu: Option<&'a mut CpuPool<'env>>,
     quirks: Quirks,
     pipe_outs: &'a [PipeOutSlot],

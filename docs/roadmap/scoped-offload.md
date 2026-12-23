@@ -2,8 +2,7 @@
 
 `Engine::scoped_offload` runs a caller's blocking closures on the engine's own workers
 ([architecture](../architecture.md), [opt-ins](../quirks.md)). Planned: the asynchronous
-`offload`, rayon as a second place for both forms, and an elastic local pool. Names of planned
-items are provisional.
+`offload`, and rayon as a second place for both forms. Names of planned items are provisional.
 
 ## Forms
 
@@ -84,7 +83,7 @@ Threads are taken in this order. No static worker is kept free for either kind o
 |---|---|---|---|
 | 1 | An idle shared worker | | Rayon, below its limit |
 | 2 | An idle local worker | An idle local worker | An idle local worker |
-| 3 | A new elastic thread | A new elastic thread | A new elastic thread |
+| 3 | A new elastic thread, if [enabled](../architecture.md) | The same | The same |
 | 4 | The shared queue, then the local queue | The local queue | The local queue |
 | 5 | `Busy` | `Busy` | `Busy` |
 
@@ -97,22 +96,6 @@ thread free for the program. A pool of one thread takes none.
 The local queue keeps room for a job per slot, so closures cannot fill it for the engine's
 work.
 
-## Elastic local pool
-
-A limit above zero in `Config` lets the local pool grow; there is no other switch, and the
-default is zero. The pool then has a fixed base, the workers it has today, and an elastic
-part with that limit and an idle time.
-
-- The base starts with the engine and stays until its scope ends.
-- An elastic thread starts when work arrives, no static worker it may use is idle and the
-  limit is not reached. It takes the engine's work and closures alike, so it absorbs a
-  spike of either.
-- It exits after the idle time. The proposed default is 10 seconds, and the rustdoc states
-  it. The end of the engine's scope joins the rest.
-- If the system refuses a thread, the work is queued as at the limit.
-
-The threads belong to one engine, so engines do not share a limit.
-
 ## Open work
 
 - [ ] Settle the lifetime that `offload` needs on `Engine::scope`.
@@ -120,12 +103,10 @@ The threads belong to one engine, so engines do not share a limit.
   chains and graphs accept it.
 - [ ] Add the `async fn` form of `offload` to the task adapters. Test a dropped future with
   the closure queued and running.
-- [ ] Add the elastic part of the local pool. Model the idle count, and an elastic worker
-  that times out while a job arrives, with loom.
 - [ ] Submit to Rayon through its scoped fork and join only, so that both forms join there.
   Compare the count of charon's closures with the load that `CpuBound` operations add.
 - [ ] Decide whether a caller's own `rayon::ThreadPool` can be a place.
 - [ ] Test every combination of flags with each opt-in on and off, cancellation, panic,
-  exhaustion, failed thread creation, idle exit and teardown on every primary.
+  exhaustion and teardown on every primary.
 - [ ] Add the opt-ins to the [quirks catalogue](../quirks.md) and the routing order to the
   [architecture](../architecture.md), then remove this plan.

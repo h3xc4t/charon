@@ -4,24 +4,29 @@
 use alloc::vec::Vec;
 use core::time::Duration;
 use std::{
-    sync::mpsc,
-    thread::{self, Scope},
+    sync::{Barrier, mpsc},
+    thread,
 };
 
 use portable_atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::{engine::RemoteShared, pool::ProcessPool, quirks::Quirks, sys};
+use crate::{
+    engine::RemoteShared,
+    pool::{ProcessPool, Spawner, Threads, Worker},
+    quirks::Quirks,
+    sys,
+};
 
 /// A pool without an engine around it, whose wait can be made to fail.
-struct Bare {
-    pool: Pool,
+struct Bare<'run> {
+    pool: Pool<'run>,
     drives: bool,
 }
 
-impl Host for Bare {
-    fn pool(&mut self) -> Option<&mut Pool> {
-        Some(&mut self.pool)
+impl Host for Bare<'_> {
+    fn pool(&self) -> Option<&Pool<'_>> {
+        Some(&self.pool)
     }
 
     fn drive(&mut self) -> bool {
@@ -30,25 +35,27 @@ impl Host for Bare {
     }
 }
 
-fn bare<'scope>(
-    scope: &'scope Scope<'scope, '_>,
-    workers: usize,
-    capacity: usize,
+/// Room for four closures.
+fn bare<'run>(
+    spawner: &'run dyn Spawner,
+    process: &ProcessPool,
+    threads: Threads,
     quirks: Quirks,
-) -> Bare {
+) -> Bare<'run> {
     let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
     let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
-    let pool = Pool::start(scope, &ProcessPool::new(), (workers, 0), capacity, remote, quirks)
-        .expect("pool");
+    let pool = Pool::start(spawner, process, threads, 4, remote, quirks).expect("pool");
     Bare { pool, drives: true }
 }
 
+const ONE: Threads = Threads { workers: 1, local: 0, elastic: 0, idle: Duration::ZERO };
+
 /// Runs `test` with one worker and room for four closures, once with a wait
 /// that works and once with one that fails.
-fn each(test: impl Fn(&mut Bare)) {
+fn each(test: impl Fn(&mut Bare<'_>)) {
     for drives in [true, false] {
         thread::scope(|scope| {
-            let mut host = bare(scope, 1, 4, Quirks::OFFLOAD_MAY_BLOCK);
+            let mut host = bare(&scope, &ProcessPool::new(), ONE, Quirks::OFFLOAD_MAY_BLOCK);
             host.drives = drives;
             test(&mut host);
         });
@@ -240,7 +247,7 @@ fn a_queued_closure_can_be_withdrawn() {
 
 #[test]
 fn refusals_return_the_closure() {
-    let refused = |host: &mut Bare, places, kind| {
+    let refused = |host: &mut Bare<'_>, places, kind| {
         scoped(host, |scope| {
             let rejected = scope.spawn(places, || 5).expect_err("refused");
             assert_eq!(rejected.error.kind(), kind);
@@ -267,7 +274,95 @@ fn refusals_return_the_closure() {
         });
     });
     thread::scope(|scope| {
-        let mut host = bare(scope, 1, 4, Quirks::empty());
+        let mut host = bare(&scope, &ProcessPool::new(), ONE, Quirks::empty());
         refused(&mut host, LOCAL, ErrorKind::Unsupported);
+    });
+}
+
+/// Runs `test` with one fixed worker and `elastic` more, each for `idle`.
+fn spiking(elastic: usize, idle: Duration, test: impl Fn(&mut Bare<'_>)) {
+    thread::scope(|scope| {
+        let threads = Threads { elastic, idle, ..ONE };
+        test(&mut bare(&scope, &ProcessPool::new(), threads, Quirks::OFFLOAD_MAY_BLOCK));
+    });
+}
+
+/// Closures that all wait for each other need a thread each. One more is
+/// queued.
+#[test]
+fn a_spike_starts_elastic_workers_up_to_the_limit() {
+    spiking(2, Duration::from_secs(10), |host| {
+        let (met, over) = (Barrier::new(4), Barrier::new(4));
+        let wait = || (met.wait(), over.wait());
+        scoped(host, |scope| {
+            for _ in 0..3 {
+                drop(scope.spawn(LOCAL, wait).expect("spawn"));
+            }
+            let queued = scope.spawn(LOCAL, || 7).expect("queued");
+            met.wait();
+            assert!(scope.withdraw(&queued), "every worker is taken");
+            over.wait();
+        });
+        assert_eq!(host.pool.crew(), (3, 0));
+    });
+}
+
+/// An elastic worker ends after its idle time and the fixed one stays; a
+/// later spike starts another.
+#[test]
+fn an_idle_elastic_worker_ends() {
+    spiking(1, Duration::from_millis(1), |host| {
+        for _ in 0..3 {
+            let met = Barrier::new(2);
+            scoped(host, |scope| {
+                drop(scope.spawn(LOCAL, || met.wait()).expect("spawn"));
+                drop(scope.spawn(LOCAL, || met.wait()).expect("spawn"));
+            });
+            while host.pool.crew() != (1, 0) {
+                thread::yield_now();
+            }
+        }
+    });
+}
+
+/// Starts fixed workers only, as if the system had no thread left.
+#[derive(Debug)]
+struct Exhausted<'run>(&'run dyn Spawner);
+
+impl Spawner for Exhausted<'_> {
+    fn spawn(&self, builder: thread::Builder, worker: Worker) -> std::io::Result<()> {
+        if worker.is_elastic() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.0.spawn(builder, worker)
+    }
+}
+
+/// Without a thread for it, a closure waits for a fixed worker. With none
+/// of those either it is returned.
+#[test]
+fn a_refused_thread_queues_or_returns_the_closure() {
+    let threads = Threads { elastic: 1, idle: Duration::from_secs(10), ..ONE };
+    let mut shared = ProcessPool::new();
+    shared.share(core::num::NonZeroUsize::MIN, core::num::NonZeroUsize::MIN);
+    thread::scope(|scope| {
+        let spawner = Exhausted(&scope);
+        let mut host = bare(&spawner, &ProcessPool::new(), threads, Quirks::OFFLOAD_MAY_BLOCK);
+        let (go, wait) = mpsc::channel::<()>();
+        scoped(&mut host, |scope| {
+            let first = scope.spawn(LOCAL, move || wait.recv().is_ok()).expect("spawn");
+            let queued = scope.spawn(LOCAL, || 7).expect("queued");
+            go.send(()).expect("the worker waits");
+            assert_eq!((scope.join(first), scope.join(queued)), (Ok(true), Ok(7)));
+        });
+        assert_eq!(host.pool.crew(), (1, 0));
+
+        let mut host = bare(&spawner, &shared, threads, Quirks::OFFLOAD_MAY_BLOCK);
+        scoped(&mut host, |scope| {
+            let rejected = scope.spawn(LOCAL, || 5).expect_err("no worker");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            assert_eq!((rejected.closure)(), 5);
+        });
+        assert_eq!(host.pool.crew(), (0, 0));
     });
 }

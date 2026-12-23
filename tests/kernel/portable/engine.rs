@@ -302,6 +302,28 @@ fn an_offload_scope_needs_its_opt_in_and_local_workers() {
     .expect("engine");
 }
 
+/// Two closures that wait for each other end only with a second worker,
+/// which the limit alone allows, also with no fixed worker of the engine's.
+#[test]
+fn an_elastic_limit_adds_local_workers() {
+    let shared = ProcessControlBlock::new()
+        .with_shared_pool(core::num::NonZeroUsize::MIN, core::num::NonZeroUsize::MIN);
+    let idle = Config::default().elastic_idle;
+    for (pcb, elastic) in [(&PCB, 1), (&shared, 2)] {
+        let config = offloading(POOL).with_workers(1).with_elastic_workers(elastic, idle);
+        Engine::<Heap>::scope(pcb, &config, |engine| {
+            let met = std::sync::Barrier::new(2);
+            engine.scoped_offload(|scope| {
+                let first = scope.spawn(OffloadPlaces::LOCAL, || met.wait()).expect("spawn");
+                let second = scope.spawn(OffloadPlaces::LOCAL, || met.wait()).expect("spawn");
+                let first = scope.join(first).expect("join").is_leader();
+                assert_ne!(first, scope.join(second).expect("join").is_leader());
+            });
+        })
+        .expect("engine");
+    }
+}
+
 #[test]
 fn timeout_completes_without_a_descriptor() {
     each(&POLLERS, |engine| {

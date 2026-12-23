@@ -376,8 +376,8 @@ cover default refusal, numeric addresses, localhost and failed buffer reuse.
 A hung resolver remains untested. Workers shared through
 `ProcessControlBlock::with_shared_pool` never run lookups: a hung one
 would hold a worker that engines without the opt-in rely on. With the flag
-an engine runs them on its own `Config::local_workers`, and declines them
-without (`work_that_may_wait_needs_local_workers`).
+an engine runs them on its own workers (`Config::local_workers`,
+`Config::elastic_workers`), and declines them without (`work_that_may_wait_needs_local_workers`).
 
 ## Q6: a commit may give access without memory
 
@@ -1933,7 +1933,7 @@ the duplicate releases every record lock the process holds on the file.
 The default refusal and the opt-in, with a lock held through a second open
 file description, are tested on every Linux primary. As for Q5, workers
 shared through `ProcessControlBlock::with_shared_pool` never run calls that
-may wait; with the flag they go to the engine's `Config::local_workers`
+may wait; with the flag they go to the engine's own workers
 (`work_that_may_wait_needs_local_workers`).
 
 ## Q12: a Unix-domain connect looks its path up during `submit`
