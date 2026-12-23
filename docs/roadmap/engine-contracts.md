@@ -7,9 +7,7 @@ Remaining engine contracts need native verification.
 - [ ] **Setup hooks:** add the non-IP family options listed as planned in the
   [option catalogue](../options.md). Each option is validated before the
   socket is created or connected, and refused intact where the target
-  lacks it. Benchmark the io_uring setup flags (`IORING_SETUP_SQPOLL`,
-  `COOP_TASKRUN`, `DEFER_TASKRUN`, `SINGLE_ISSUER`) before exposing any as
-  a `Config` field.
+  lacks it.
 - [ ] **Descriptor-producing graph ports:** extend the
   [shipped graph descriptor edges](../architecture.md#graphs-and-streams)
   to socket and pipe creation. The graph owns the descriptor
