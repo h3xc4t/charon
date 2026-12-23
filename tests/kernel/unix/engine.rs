@@ -3877,6 +3877,24 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
     IoBuf::try_heap(0).expect("heap")
 }
 
+/// Closes `reader` and waits until the pipe has none: a child that another test
+/// forks holds a copy until it calls `exec`, and a write would still succeed.
+pub(super) fn close_reader(reader: std::io::PipeReader, writer: &std::io::PipeWriter) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    drop(reader);
+    let closed = Instant::now();
+    loop {
+        let mut state = [PollFd::new(writer, PollFlags::OUT)];
+        poll(&mut state, Some(&Timespec::default())).expect("poll");
+        // Linux reports the missing reader as an error, others as a hang-up.
+        if state[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+            return;
+        }
+        assert!(closed.elapsed().as_secs() < 10, "the pipe still has a reader");
+        thread::yield_now();
+    }
+}
+
 #[path = "engine/copies.rs"]
 mod copies;
 #[path = "../../support/unix/files.rs"]

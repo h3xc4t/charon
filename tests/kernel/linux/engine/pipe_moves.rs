@@ -204,7 +204,7 @@ fn a_refused_move_is_a_completion() {
         assert_eq!(failed(engine), ErrorKind::BadDescriptor);
         // Nobody reads the output; this process ignores `SIGPIPE`.
         put(&a_writer, b"obol");
-        drop(b_reader);
+        close_reader(b_reader, &b_writer);
         on(engine, backend, tee(a_reader.as_fd().into(), b_writer.as_fd().into()));
         assert_eq!(failed(engine), ErrorKind::BrokenPipe);
         assert_eq!(take(&a_reader), b"obol", "nothing was taken");
