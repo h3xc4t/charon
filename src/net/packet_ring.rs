@@ -147,6 +147,40 @@ pub struct PacketReceiveConfig {
     pub retire: Duration,
 }
 
+/// How a fanout group picks the ring that gets a frame
+/// ([`PacketReceiveRing::join_fanout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PacketFanout {
+    /// By a hash of the flow, so the frames of one flow stay together
+    /// (`PACKET_FANOUT_HASH`). Later fragments of an IP packet carry no ports and
+    /// can go elsewhere.
+    Hash,
+    /// Each ring in turn (`PACKET_FANOUT_LB`).
+    RoundRobin,
+    /// By the CPU that received the frame (`PACKET_FANOUT_CPU`).
+    Cpu,
+    /// One ring until it is full, then the next (`PACKET_FANOUT_ROLLOVER`).
+    Rollover,
+    /// At random (`PACKET_FANOUT_RND`).
+    Random,
+    /// By the device queue that received the frame (`PACKET_FANOUT_QM`).
+    Queue,
+}
+
+impl PacketFanout {
+    const fn kind(self) -> libc::c_uint {
+        match self {
+            Self::Hash => libc::PACKET_FANOUT_HASH,
+            Self::RoundRobin => libc::PACKET_FANOUT_LB,
+            Self::Cpu => libc::PACKET_FANOUT_CPU,
+            Self::Rollover => libc::PACKET_FANOUT_ROLLOVER,
+            Self::Random => libc::PACKET_FANOUT_RND,
+            Self::Queue => libc::PACKET_FANOUT_QM,
+        }
+    }
+}
+
 /// What a [`PacketReceiveRing`] did since the last query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketRingStatistics {
@@ -207,6 +241,22 @@ impl PacketReceiveRing {
         };
         let size = (block_size.get(), blocks.get());
         Ring::open(interface, protocol, libc::PACKET_RX_RING, &request, size).map(Self)
+    }
+
+    /// Share the interface's frames with the other rings of `group`: each frame
+    /// goes to one of them (`PACKET_FANOUT`). The first ring creates the group in
+    /// its network namespace, and dropping a ring leaves it.
+    ///
+    /// Until it joins, a ring gets every frame. Join all of them before the frames
+    /// matter, and expect copies from before in the ring.
+    ///
+    /// # Errors
+    /// The OS error: `EINVAL` when the group has another mode, interface or
+    /// protocol, `EALREADY` when this ring is in a group, `ENOSPC` when the group
+    /// is full. The ring still works as before.
+    pub fn join_fanout(&self, group: u16, mode: PacketFanout) -> Result<(), Error> {
+        let value = libc::c_uint::from(group) | (mode.kind() << 16);
+        set(&self.0.socket, libc::SOL_PACKET, libc::PACKET_FANOUT, &value)
     }
 
     /// Take the next block without waiting. Dropping it gives it back.

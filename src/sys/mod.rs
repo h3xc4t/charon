@@ -454,6 +454,10 @@ pub(crate) struct RegisteredFile {
     /// hold up the probe.
     #[cfg(windows)]
     pub(crate) calls_inline: bool,
+    /// Whether it is a Unix-domain stream, whose close a receive can miss
+    /// (`iocp::Driver::catch_close`).
+    #[cfg(windows)]
+    pub(crate) unix_stream: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,

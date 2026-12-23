@@ -557,7 +557,7 @@ impl ConnectSetup {
     }
 }
 
-/// A reversible option for a registered TCP socket.
+/// An option for a registered TCP socket, set by one system call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SocketOption {
@@ -582,6 +582,22 @@ pub enum SocketOption {
     /// IPv6 traffic class (`IPV6_TCLASS`); an IPv4 socket fails with the
     /// kernel's error.
     TrafficClass(u8),
+    /// A tier 2 option of Unix systems. One without a route on this system
+    /// fails with [`ErrorKind::Unsupported`].
+    #[cfg(unix)]
+    Unix(unix::UnixOption),
+    /// A tier 2 option of Windows.
+    #[cfg(windows)]
+    Windows(windows::WindowsOption),
+    /// A tier 3 option of Linux.
+    #[cfg(target_os = "linux")]
+    Linux(linux::LinuxOption),
+    /// A tier 3 option of FreeBSD.
+    #[cfg(target_os = "freebsd")]
+    FreeBsd(freebsd::FreeBsdOption),
+    /// A tier 3 option of Apple systems.
+    #[cfg(target_vendor = "apple")]
+    Apple(apple::AppleOption),
 }
 
 /// Validates and copies a short ASCII/UTF-8 option name into a fixed NUL-padded
@@ -755,6 +771,23 @@ pub mod unix {
         }
     }
 
+    /// A tier 2 option for [`SocketOption::Unix`](super::SocketOption::Unix).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum UnixOption {
+        /// Congestion control algorithm (`TCP_CONGESTION`), on Linux and
+        /// FreeBSD.
+        Congestion(CongestionAlgorithm),
+        /// Unsent bytes below which the socket is writable
+        /// (`TCP_NOTSENT_LOWAT`), on Linux.
+        NotSentLowat(u32),
+        /// Bytes that make the socket readable (`SO_RCVLOWAT`).
+        RecvLowat(NonZeroU32),
+        /// Maximum segment size (`TCP_MAXSEG`). Systems differ in what they
+        /// accept once the socket is connected.
+        MaxSegment(NonZeroU32),
+    }
+
     /// Tier 2 Unix options for [`ConnectSetup`](super::ConnectSetup).
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct UnixConnectSetup {
@@ -882,6 +915,19 @@ pub mod windows {
         pub const fn new() -> Self {
             Self { ack_frequency: None, cpu_affinity: None, keepalive_vals: None }
         }
+    }
+
+    /// A tier 2 option for
+    /// [`SocketOption::Windows`](super::SocketOption::Windows).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum WindowsOption {
+        /// Segments received before an acknowledgement
+        /// (`SIO_TCP_SET_ACK_FREQUENCY`).
+        AckFrequency(NonZeroU32),
+        /// Keep-alive probes and their timing in one call
+        /// (`SIO_KEEPALIVE_VALS`).
+        KeepAliveVals(KeepAliveVals),
     }
 
     /// Tier 2 Windows options for [`ConnectSetup`](super::ConnectSetup).
@@ -1226,6 +1272,40 @@ pub mod linux {
         }
     }
 
+    /// A tier 3 option for [`SocketOption::Linux`](super::SocketOption::Linux).
+    ///
+    /// The kernel refuses some without `CAP_NET_ADMIN`: `Mark`, a `Priority`
+    /// above 6, and the busy polling options when they ask for more.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum LinuxOption {
+        /// Time to poll the device queue when a receive finds nothing
+        /// (`SO_BUSY_POLL`). Rounded up to a microsecond.
+        BusyPoll(Duration),
+        /// Prefer busy polling to interrupts (`SO_PREFER_BUSY_POLL`).
+        PreferBusyPoll(bool),
+        /// Packets per busy poll (`SO_BUSY_POLL_BUDGET`).
+        BusyPollBudget(u32),
+        /// Highest send rate in bytes per second (`SO_MAX_PACING_RATE`);
+        /// `u32::MAX` removes the limit.
+        MaxPacingRate(u32),
+        /// Routing mark (`SO_MARK`).
+        Mark(u32),
+        /// Queueing priority (`SO_PRIORITY`).
+        Priority(u32),
+        /// Acknowledge at once (`TCP_QUICKACK`). The kernel may turn it off
+        /// again by itself.
+        QuickAck(bool),
+        /// How long sent data may stay unacknowledged (`TCP_USER_TIMEOUT`);
+        /// zero restores the system's default. Rounded up to a millisecond.
+        UserTimeout(Duration),
+        /// Linear retransmission timeouts for thin streams
+        /// (`TCP_THIN_LINEAR_TIMEOUTS`).
+        ThinLinearTimeouts(bool),
+        /// Hold back partial segments (`TCP_CORK`); turning it off sends them.
+        Cork(bool),
+    }
+
     /// Tier 3 Linux options for [`ConnectSetup`](super::ConnectSetup).
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct LinuxConnectSetup {
@@ -1556,6 +1636,17 @@ pub mod freebsd {
         }
     }
 
+    /// A tier 3 option for
+    /// [`SocketOption::FreeBsd`](super::SocketOption::FreeBsd).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum FreeBsdOption {
+        /// TCP stack (`TCP_FUNCTION_BLK`).
+        FunctionBlock(TcpFunctionBlock),
+        /// Value that `ipfw` and `dummynet` can match (`SO_USER_COOKIE`).
+        UserCookie(u32),
+    }
+
     /// Tier 3 `FreeBSD` options for [`ConnectSetup`](super::ConnectSetup).
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct FreeBsdConnectSetup {
@@ -1677,6 +1768,14 @@ pub mod apple {
         pub const fn new() -> Self {
             Self { nopush: None }
         }
+    }
+
+    /// A tier 3 option for [`SocketOption::Apple`](super::SocketOption::Apple).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum AppleOption {
+        /// Hold back partial segments (`TCP_NOPUSH`).
+        NoPush(bool),
     }
 
     /// Tier 3 Apple options for [`ConnectSetup`](super::ConnectSetup).
@@ -2548,8 +2647,70 @@ mod os {
             super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
             super::SocketOption::Tos(tos) => opts.tos = Some(tos),
             super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
+            super::SocketOption::Unix(option) => return set_unix_option(fd, option),
+            #[cfg(target_os = "linux")]
+            super::SocketOption::Linux(option) => return set_linux_option(fd, option),
+            #[cfg(target_os = "freebsd")]
+            super::SocketOption::FreeBsd(option) => return set_freebsd_option(fd, option),
+            #[cfg(target_vendor = "apple")]
+            super::SocketOption::Apple(super::apple::AppleOption::NoPush(hold)) => {
+                return apply_apple_nopush(fd, hold);
+            }
         }
         apply_shared_common(fd, opts)
+    }
+
+    #[cfg(any(target_os = "linux", kqueue))]
+    fn set_unix_option(fd: BorrowedFd<'_>, option: unix::UnixOption) -> Result<(), Error> {
+        use unix::UnixOption as O;
+        match option {
+            O::Congestion(congestion) => apply_congestion(fd, congestion),
+            O::NotSentLowat(bytes) => apply_notsent_lowat(fd, bytes),
+            O::RecvLowat(bytes) => apply_rcvlowat(fd, bytes),
+            O::MaxSegment(size) => apply_maxseg(fd, size),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_linux_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::LinuxOption,
+    ) -> Result<(), Error> {
+        use super::linux::LinuxOption as O;
+        let mut opts = SharedLinux::default();
+        match option {
+            O::PreferBusyPoll(prefer) => {
+                let prefer = libc::c_int::from(prefer);
+                return setsockopt_cint(fd, libc::SOL_SOCKET, libc::SO_PREFER_BUSY_POLL, prefer);
+            }
+            O::ThinLinearTimeouts(linear) => {
+                return sockopt::set_tcp_thin_linear_timeouts(fd, linear)
+                    .map_err(map_sockopt_errno);
+            }
+            O::BusyPoll(time) => opts.busy_poll = Some(time),
+            O::BusyPollBudget(packets) => opts.busy_poll_budget = Some(packets),
+            O::MaxPacingRate(rate) => opts.max_pacing_rate = Some(rate),
+            O::Mark(mark) => opts.mark = Some(mark),
+            O::Priority(priority) => opts.priority = Some(priority),
+            O::QuickAck(quick) => opts.quickack = Some(quick),
+            O::UserTimeout(timeout) => opts.user_timeout = Some(timeout),
+            O::Cork(cork) => opts.cork = Some(cork),
+        }
+        apply_linux_shared(fd, opts)
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn set_freebsd_option(
+        fd: BorrowedFd<'_>,
+        option: super::freebsd::FreeBsdOption,
+    ) -> Result<(), Error> {
+        use super::freebsd::FreeBsdOption as O;
+        match option {
+            O::FunctionBlock(block) => apply_freebsd_function_block(fd, block),
+            O::UserCookie(cookie) => {
+                setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_USER_COOKIE, &cookie)
+            }
+        }
     }
 
     pub(super) fn apply_common_connect(
@@ -2880,7 +3041,7 @@ mod os {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct SharedLinux {
         flags: super::linux::LinuxFlags,
         busy_poll: Option<Duration>,
@@ -3158,6 +3319,11 @@ mod os {
     }
 
     #[cfg(target_vendor = "apple")]
+    fn apply_apple_nopush(fd: BorrowedFd<'_>, hold: bool) -> Result<(), Error> {
+        setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_NOPUSH, libc::c_int::from(hold))
+    }
+
+    #[cfg(target_vendor = "apple")]
     fn apply_apple_bound_if(fd: BorrowedFd<'_>, idx: NonZeroU32) -> Result<(), Error> {
         let val = idx.get();
         match socket_ip_family(fd)? {
@@ -3181,7 +3347,7 @@ mod os {
             apply_apple_bound_if(fd, idx)?;
         }
         if let Some(nopush) = setup.nopush {
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_NOPUSH, libc::c_int::from(nopush))?;
+            apply_apple_nopush(fd, nopush)?;
         }
         Ok(())
     }
@@ -3192,7 +3358,7 @@ mod os {
         setup: super::apple::AppleAcceptSetup,
     ) -> Result<(), Error> {
         if let Some(nopush) = setup.nopush {
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_NOPUSH, libc::c_int::from(nopush))?;
+            apply_apple_nopush(fd, nopush)?;
         }
         Ok(())
     }
@@ -3206,7 +3372,7 @@ mod os {
             apply_apple_bound_if(fd, idx)?;
         }
         if let Some(nopush) = setup.nopush {
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_NOPUSH, libc::c_int::from(nopush))?;
+            apply_apple_nopush(fd, nopush)?;
         }
         Ok(())
     }
@@ -3518,6 +3684,14 @@ mod os {
             super::SocketOption::HopLimit(hops) => opts.hop_limit = Some(hops),
             super::SocketOption::Tos(tos) => opts.tos = Some(tos),
             super::SocketOption::TrafficClass(class) => opts.traffic_class = Some(class),
+            super::SocketOption::Windows(option) => {
+                let (ack_frequency, keepalive) = match option {
+                    windows::WindowsOption::AckFrequency(segments) => (Some(segments), None),
+                    windows::WindowsOption::KeepAliveVals(timing) => (None, Some(timing)),
+                };
+                let flags = windows::WindowsFlags::empty();
+                return apply_windows_shared(sock, flags, None, ack_frequency, None, keepalive);
+            }
         }
         apply_shared_common(sock, opts)
     }

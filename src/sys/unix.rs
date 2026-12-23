@@ -5195,6 +5195,10 @@ fn decode_name_with_can_protocol(
     }
 }
 
+#[cfg(all(kani, target_os = "linux"))]
+#[path = "../../tests/kani/linux/sys/unix/names.rs"]
+mod name_proofs;
+
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 #[path = "../../tests/unit/unix/sys/unix_name.rs"]
 mod name_tests;

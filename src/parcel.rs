@@ -158,6 +158,9 @@ pub(crate) struct Contents {
     /// it, as found at registration.
     #[cfg(windows)]
     pub(crate) calls_inline: bool,
+    /// Whether it is a Unix-domain stream.
+    #[cfg(windows)]
+    pub(crate) unix_stream: bool,
     /// What carries its bytes, as found at registration.
     pub(crate) medium: crate::sys::Medium,
     /// Direct I/O alignment constraints if the descriptor was opened in
@@ -180,6 +183,8 @@ impl Contents {
             inline: self.inline,
             #[cfg(windows)]
             calls_inline: self.calls_inline,
+            #[cfg(windows)]
+            unix_stream: self.unix_stream,
             medium: self.medium,
             direct: self.direct,
             tls,
