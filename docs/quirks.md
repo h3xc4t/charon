@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, `Spawn` into a Linux control group (a frozen group holds the worker until it thaws), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -894,6 +894,16 @@ start what follows a failed fence, so a graph starts it in userspace, and
   duplicates it passes are inheritable while `CreateProcessW` runs, so a
   thread that starts a process without such a list at that moment leaks
   them into its child. [CreateProcessW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+- `ChildCommand::cgroup` on Linux gives up the shared memory of the plain
+  route: a `clone3` child that shares memory needs a stack switch only
+  assembly can make. The kernel copies the page tables instead, so the spawn
+  takes longer the more memory the process uses.
+- A child that starts in a frozen control group stops before it runs its
+  program. The `Spawn` completes when the group thaws and holds its worker
+  until then, so it needs `Quirks::POOL_MAY_WAIT` (T1, P8). Pinned by
+  `a_control_group_needs_the_opt_in` and
+  `a_child_starts_in_its_control_group`, which needs a delegated group.
+  [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - When `posix_spawn` fails on macOS, the kernel reaps the child itself just
   after the call returns; until then `waitpid(-1)` reports a running child.
 - macOS delivers `NOTE_EXIT`, or refuses the watch with `ESRCH`, before
@@ -1471,9 +1481,12 @@ it supports (`docs/sockets.md`):
   Seen without charon on Windows 11 ARM64 and Windows Server 2025 x64, about
   once in 300 to 8,000 closes timed to race. `WSAPoll` missed none of 58,000.
   The pool therefore waits in `WSAPoll` before it receives on such a socket.
-  IOCP receives keep the kernel's behaviour: cancel them after a `Timeout`, or
-  let the peer end the exchange with a message. Pinned for the pool by
-  `a_waiting_pool_receive_sees_a_racing_close`.
+  IOCP looks once with `WSAPoll` after a receive starts to wait: the socket
+  shows a lost close by then (50 of 50 on Windows 11 ARM64). If the peer is
+  gone, the driver cancels the receive and starts it again, which ends at
+  once. A caller's cancel in between ends the operation. Pinned by
+  `a_waiting_pool_receive_sees_a_racing_close` and
+  `an_overlapped_receive_sees_a_racing_close`, which covers handle messages.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported` (`unix_domain::a_unix_datagram_socket_is_refused`).

@@ -12,8 +12,9 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute,
 };
 
 use super::{check, last_error};
@@ -42,7 +43,8 @@ pub(crate) fn spawn(parts: &Parts) -> Result<ChildHandle, Error> {
     let stdio = [standard(input.as_ref())?, standard(output.as_ref())?, standard(errors.as_ref())?];
     let handles: [HANDLE; 3] =
         stdio.each_ref().map(std::os::windows::io::AsRawHandle::as_raw_handle);
-    let attributes = Attributes::inherit(&handles)?;
+    let job = parts.group.as_ref().map(std::os::windows::io::AsRawHandle::as_raw_handle);
+    let attributes = Attributes::new(&handles, job.as_slice())?;
 
     let mut startup = STARTUPINFOEXW { lpAttributeList: attributes.list, ..Default::default() };
     startup.StartupInfo.cb = crate::num::size_u32::<STARTUPINFOEXW>();
@@ -137,50 +139,60 @@ fn standard(descriptor: Option<&OwnedDescriptor>) -> Result<OwnedHandle, Error> 
     Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
 }
 
-/// An attribute list that limits inheritance to some handles.
+/// An attribute list that limits inheritance to some handles and may name a
+/// job object.
 struct Attributes<'a> {
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
     /// Where `list` points; `u64` for its alignment.
     _storage: Vec<u64>,
     /// The system reads the handles when the process starts.
-    _handles: core::marker::PhantomData<&'a [HANDLE; 3]>,
+    _handles: core::marker::PhantomData<&'a [HANDLE]>,
 }
 
 impl<'a> Attributes<'a> {
-    fn inherit(handles: &'a [HANDLE; 3]) -> Result<Self, Error> {
+    /// `inherited` are the handles to inherit, `jobs` the job to start in.
+    fn new(inherited: &'a [HANDLE], jobs: &'a [HANDLE]) -> Result<Self, Error> {
+        const ROOM: u32 = 2;
         let mut size = 0_usize;
         // SAFETY: a null list only asks for the size; the call then fails.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), ROOM, 0, &raw mut size) };
         if size == 0 {
             return Err(Error::from_win32(last_error()));
         }
         let mut storage = crate::fallible::vec::<u64>(size.div_ceil(size_of::<u64>()))?;
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = storage.as_mut_ptr().cast();
         // SAFETY: `storage` has room for `size` bytes.
-        check(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &raw mut size) })
+        check(unsafe { InitializeProcThreadAttributeList(list, ROOM, 0, &raw mut size) })
             .map_err(Error::from_win32)?;
         let attributes = Self { list, _storage: storage, _handles: core::marker::PhantomData };
-        // SAFETY: the list is initialised with room for one attribute, and
-        // the borrowed handles outlive it.
-        check(unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                crate::num::usize_from(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        })
-        .map_err(Error::from_win32)?;
+        for (attribute, handles) in
+            [(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited), (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)]
+        {
+            if handles.is_empty() {
+                continue;
+            }
+            // SAFETY: the list is initialised with room for both attributes,
+            // and the borrowed handles outlive it.
+            check(unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    crate::num::usize_from(attribute),
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            })
+            .map_err(Error::from_win32)?;
+        }
         Ok(attributes)
     }
 }
 
 impl Drop for Attributes<'_> {
     fn drop(&mut self) {
-        // SAFETY: initialised in `inherit`, and its storage is still live.
+        // SAFETY: initialised in `new`, and its storage is still live.
         unsafe { DeleteProcThreadAttributeList(self.list) };
     }
 }

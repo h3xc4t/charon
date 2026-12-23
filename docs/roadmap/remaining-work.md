@@ -38,13 +38,9 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] `RdmaConnection`: one-sided access, after its memory permissions and remote
   completion are pinned, datagrams, and a QUIC carrier.
 - [ ] `SIO_TIMESTAMPING` on Windows.
-- [ ] IOCP receives on Windows `AF_UNIX` streams that cannot miss the peer's close
-  ([socket quirks](../quirks.md)), as the pool's no longer do.
 
 ## Processes
 
-- [ ] Start a child in a cgroup with `CLONE_INTO_CGROUP`.
-- [ ] Start a child in a Windows job object.
 - [ ] Run the `spawn` test target on Solaris.
 
 ## Devices and Redox

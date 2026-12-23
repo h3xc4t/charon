@@ -4230,6 +4230,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let inline = RegisteredFile::classify(&descriptor);
         #[cfg(windows)]
         let calls_inline = crate::sys::os::calls_inline(borrowed);
+        #[cfg(windows)]
+        let unix_stream = crate::sys::os::unix_stream(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
@@ -4237,6 +4239,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline,
             #[cfg(windows)]
             calls_inline,
+            #[cfg(windows)]
+            unix_stream,
             medium,
             direct,
             tls,
@@ -4765,6 +4769,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: file.inline,
             #[cfg(windows)]
             calls_inline: file.calls_inline,
+            #[cfg(windows)]
+            unix_stream: file.unix_stream,
             medium: file.medium,
             direct: file.direct,
         }
