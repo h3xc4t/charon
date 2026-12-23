@@ -42,8 +42,8 @@ device capabilities before enabling a backend.
 
 Verify remote memory permissions before one-sided RDMA.
 
-The [GPU consumer plan](gpu-consumers.md) adds read-only file views and
-descriptor readiness. It does not depend on the feature stack.
+The [GPU consumer plan](gpu-consumers.md) adds descriptor readiness and read-only
+file views. It starts after the remaining work before release.
 
 Collect [native evidence](../native-kernel-verification.md) with each
 implementation. Complete native sign-off before freezing the C ABI.
