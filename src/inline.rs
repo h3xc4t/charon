@@ -22,6 +22,8 @@ use crate::coverage::{self, Os};
 use crate::cpu::{INLINE_COPY_MAX, MemCopy};
 use crate::op::SyscallOpKind;
 use crate::op::{LockWait, SocketDomain, SocketType};
+#[cfg(windows)]
+use crate::op::{SerialAccess, SerialControl};
 use crate::options::{self, SocketSetup};
 use crate::sys::{self, Driver, Event, Request, Start, Wait};
 
@@ -88,7 +90,7 @@ impl Inline {
             // waiting; a waiting lock belongs to the completion port.
             Request::LockFile { wait, .. } => matches!(wait, LockWait::Fail),
             Request::UnlockFile { .. } => true,
-            Request::SerialControl { .. } => cfg!(unix),
+            Request::SerialControl { .. } => cfg!(any(unix, windows)),
             // Queries and selection; a transaction drives the bus.
             Request::I2cControl { control, .. } => {
                 cfg!(target_os = "linux") && !control.drives_bus()
@@ -399,7 +401,7 @@ impl Driver for Inline {
             // A synchronous handle would queue the call behind its other I/O.
             #[cfg(windows)]
             Request::LockFile { target, mode, range, wait: LockWait::Fail }
-                if target.registered.is_some_and(|registered| registered.locks_inline) =>
+                if target.registered.is_some_and(|registered| registered.calls_inline) =>
             {
                 let result =
                     sys::windows::lock_file_now(target.descriptor, mode, range, &self.local);
@@ -421,6 +423,20 @@ impl Driver for Inline {
             #[cfg(unix)]
             Request::SerialControl { target, control } => {
                 let (result, moved) = sys::unix::serial_control(target.descriptor, control);
+                self.ready.push_back(Event { moved, ..Event::new(cookie, result) });
+                return Start::Accepted;
+            }
+            // A port is always exclusive: refused intact.
+            #[cfg(windows)]
+            Request::SerialControl { control: SerialControl::Access(SerialAccess::Shared), .. } => {
+                return Start::Declined;
+            }
+            #[cfg(windows)]
+            Request::SerialControl { target, control }
+                if target.registered.is_some_and(|registered| registered.calls_inline) =>
+            {
+                let (result, moved) =
+                    sys::windows::serial::serial_control(target.descriptor, control);
                 self.ready.push_back(Event { moved, ..Event::new(cookie, result) });
                 return Start::Accepted;
             }

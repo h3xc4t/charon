@@ -165,7 +165,7 @@ operation's admission and routing as shown in the matrix.
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | N |
 | `LockFile` | N | N | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
+| `SerialControl` | N | N | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `I2cControl` | N | P | – | – | – | N | – | – | P | P | – | P | P | – | P | – | P |
 | `WatchVnode` | – | – | N | N | – | – | N | N | – | – | P | – | – | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -524,7 +524,7 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `ConnectNamedPipe` | `PipeConnect` (`ERROR_PIPE_CONNECTED` completes it at once) |
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
-| `SetCommState`, `PurgeComm` | Planned `SerialControl` on Windows ([serial devices](quirks.md#serial-devices)) |
+| `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
 | `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
 | `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |

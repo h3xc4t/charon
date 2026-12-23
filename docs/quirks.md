@@ -989,16 +989,28 @@ last close as the driver keeps them; charon does not restore them.
 belong to the planned opt-in for operations that wait on another party in
 [opt-ins](#opt-ins). Break, parity and framing errors arrive in-band on
 Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
-planned with a physical fixture. Windows communication ports
-(`SetCommState`, `WaitCommEvent`) are planned; the local Windows 11 arm64
-guest binds its PL011 UART as a SerCx2 controller without a
-communication port. The error a pending transfer and later controls see
+planned with a physical fixture. The error a pending transfer and later controls see
 when a USB serial adapter is unplugged is planned with such an adapter.
 Native tests cover configuration, rollback,
 discarding, exclusive access, transfers, short writes, hangup, stale ids
 and refusals on pseudoterminals.
 [POSIX `tcsetattr`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tcsetattr.html) ·
 [Linux `tty_ioctl(4)`](https://man7.org/linux/man-pages/man4/tty_ioctl.4.html).
+
+On Windows, `Inline` controls a communication port through a registered
+overlapped handle; a synchronous one is declined, since a pending read on it
+would hold the control up. `SetCommState` sends several device requests, so
+`Configure` puts the previous settings and timeouts back after any failure.
+It also sets the timeouts so that a read ends with the first bytes to
+arrive, as on Unix. A port left with its default timeouts completes a read
+only once the whole buffer is full. `COMMTIMEOUTS` has no endless wait of
+this kind: a read that gets nothing for 49 days completes with 0 bytes. A
+port opens for one handle at a time, so exclusive access always holds and
+shared access is refused. `serial_ports_are_configured_and_transfer` covers
+the inbox driver on an emulated 16550 in Windows Server 2025 x64; USB
+adapters are not tested. Port events (`WaitCommEvent`) are planned.
+[`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
+[`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 
 ### Socket families and privileges
 

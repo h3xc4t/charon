@@ -642,9 +642,9 @@ on a mismatch it restores the saved settings and fails with
 `Unsupported`, or with an uncertain effect if the restore fails. Terminal
 bytes move through `Read` and `Write` on io_uring, epoll or kqueue; the
 pool accepts terminal transfers only with `Quirks::POOL_MAY_WAIT` and
-engine-local workers (P8). Windows communication ports, output drain
-(`tcdrain`) and line
-events are planned; see [serial devices](quirks.md#serial-devices).
+engine-local workers (P8). Windows communication ports take the same
+controls through `SetCommState` and move bytes on the completion port.
+Output drain (`tcdrain`) and line events are planned; see [serial devices](quirks.md#serial-devices).
 
 `I2cControl` drives a Linux I²C adapter (`/dev/i2c-N`). `Functions`
 (`I2C_FUNCS`) and `Select` (`I2C_SLAVE`) never touch the bus and run on

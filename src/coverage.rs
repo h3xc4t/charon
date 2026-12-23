@@ -235,9 +235,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 Os::Linux | Os::Apple | Os::Bsd => {
                     set.union(KindSet::of(&[K::LockFile, K::UnlockFile]))
                 }
-                Os::Windows => {
-                    set.union({ KindSet::of(&[K::LockFile, K::UnlockFile, K::PipeDisconnect]) })
-                }
+                Os::Windows => set.union({
+                    KindSet::of(&[K::LockFile, K::UnlockFile, K::PipeDisconnect, K::SerialControl])
+                }),
                 Os::Solaris | Os::Redox | Os::Other => set,
             };
             // `RawFcntl` and terminal controls that cannot wait.

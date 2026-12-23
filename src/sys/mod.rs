@@ -418,11 +418,11 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
-    /// Whether `Inline` may try a lock on it: an overlapped handle to a
-    /// file on a local disk. Found at registration, before any transfer
+    /// Whether `Inline` may try a lock on it or control it: an overlapped
+    /// handle to a file on a local disk or to a character device. Found at registration, before any transfer
     /// through a synchronous handle could hold up the probe.
     #[cfg(windows)]
-    pub(crate) locks_inline: bool,
+    pub(crate) calls_inline: bool,
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
@@ -960,10 +960,6 @@ pub(crate) enum Request<'a> {
     },
     SerialControl {
         target: Target<'a>,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "Windows communication ports are not routed yet")
-        )]
         control: crate::op::SerialControl,
     },
     I2cControl {

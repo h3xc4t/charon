@@ -28,6 +28,7 @@ use crate::resource::ResourceKind;
 pub(crate) mod files;
 pub(crate) mod handles;
 pub(crate) mod message;
+pub(crate) mod serial;
 pub(crate) mod spawn;
 use crate::slab::PageSize;
 
@@ -2987,13 +2988,17 @@ pub(crate) const fn lock_span(range: crate::op::LockRange) -> (u64, u64) {
     }
 }
 
-/// Whether [`lock_file_now`] may run on `handle` during `submit`: an
-/// overlapped handle, since the kernel queues calls on a synchronous one,
-/// to a file on a local disk. A failed probe proves nothing, so it says no.
-pub(crate) fn locks_inline(handle: BorrowedHandle<'_>) -> bool {
-    is_disk(handle).unwrap_or(false)
+/// Whether [`lock_file_now`] or [`serial::serial_control`] may run on
+/// `handle` during `submit`: an overlapped handle, since the kernel queues
+/// calls on a synchronous one, to a file on a local disk or a character
+/// device. A failed probe proves nothing, so it says no.
+pub(crate) fn calls_inline(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR;
+    // SAFETY: the handle is open for the call.
+    let kind = unsafe { GetFileType(handle.as_raw_handle()) };
+    matches!(kind, FILE_TYPE_DISK | FILE_TYPE_CHAR)
         && is_synchronous(handle.as_raw_handle()) == Some(false)
-        && require_local_volume(handle).is_ok()
+        && (kind == FILE_TYPE_CHAR || require_local_volume(handle).is_ok())
 }
 
 /// `LockFileEx` on `range`, failing with `ERROR_LOCK_VIOLATION` when another

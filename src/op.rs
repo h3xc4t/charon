@@ -2281,12 +2281,17 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         range: LockRange,
     },
     /// Configure a terminal device, discard its queues, or set its
-    /// exclusive access. Runs at once on Unix (`Inline`); none of the
-    /// controls waits for the line. Windows communication ports are not
-    /// routed yet. Transfers use [`Read`](Self::Read) and
+    /// exclusive access. Runs at once (`Inline`); none of the controls
+    /// waits for the line. Transfers use [`Read`](Self::Read) and
     /// [`Write`](Self::Write) on a readiness or completion primary; the pool
     /// refuses them. A descriptor that is not a terminal fails (`ENOTTY`)
     /// with no effect.
+    ///
+    /// Windows takes a registered overlapped handle to a communication
+    /// port. A port opens for one handle at a time, so
+    /// [`SerialAccess::Exclusive`] always holds and
+    /// [`SerialAccess::Shared`] is [`Unsupported`](ErrorKind::Unsupported),
+    /// intact.
     SerialControl {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,
