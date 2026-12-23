@@ -4598,7 +4598,7 @@ const _: () = {
 
 /// The source of a received message. rustix's own conversion panics on the
 /// padded paths that OpenBSD reports.
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_os = "redox")))]
 pub(crate) fn source_name(
     address: &rustix::net::SocketAddrAny,
 ) -> Result<crate::net::SocketName, Error> {

@@ -595,6 +595,8 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   due timer. Investigate monotonic-clock behavior if it recurs.
 - [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
   task adapters, cancellation, stale events, exhaustion and stream EOF.
+- [x] QUIC on Redox: run the `quic` tests in debug and release on the guest.
+- [ ] QUIC on Redox: pass shared memory between processes.
 
 ## CI and sign-off
 

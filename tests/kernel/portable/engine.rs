@@ -112,7 +112,7 @@ pub(super) fn only<S: KernelSource>(engine: &mut Engine<'_, S>) -> Completion<S>
     engine.wait().expect("wait").expect("an operation is in flight")
 }
 
-#[cfg(not(target_os = "redox"))]
+#[cfg(any(feature = "quic", not(target_os = "redox")))]
 pub(super) fn read_op<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
     len: usize,
@@ -418,6 +418,7 @@ mod net_ops;
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
+        target_os = "redox",
         darwin_msg_nosignal,
         windows
     )

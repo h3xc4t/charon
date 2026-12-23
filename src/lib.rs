@@ -86,6 +86,7 @@ mod process_ops;
         target_os = "macos",
         target_os = "netbsd",
         target_os = "openbsd",
+        target_os = "redox",
         windows
     )
 ))]
@@ -102,6 +103,7 @@ pub mod resource;
             target_os = "macos",
             target_os = "netbsd",
             target_os = "openbsd",
+            target_os = "redox",
             windows
         )
     )

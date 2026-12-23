@@ -177,7 +177,7 @@ impl EthernetLink {
 /// Classic BPF program that keeps the peer's frames of this protocol. It drops
 /// this end's own, which a packet device can also report. The VLAN is left to
 /// [`EthernetLink::decode`]: some kernels take the tag off before the filter.
-#[cfg(any(test, unix))]
+#[cfg(any(test, all(unix, not(target_os = "redox"))))]
 pub(super) mod filter {
     use super::{EthernetLink, TAGGED, U16};
 

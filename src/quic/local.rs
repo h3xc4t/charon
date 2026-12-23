@@ -345,7 +345,7 @@ mod proofs;
 /// invalid source is rejected. Discard the buffer on error. Close a stream
 /// after a consumed invalid chunk. All visible rights are closed.
 /// Other socket errors, including `WouldBlock`, preserve the OS code.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "redox")))]
 pub fn recv_unix(
     socket: std::os::fd::BorrowedFd<'_>,
     buffer: &mut [u8],
