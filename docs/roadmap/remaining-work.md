@@ -26,7 +26,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   descriptors ([engine contracts](engine-contracts.md)).
 - [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
-- [ ] The `HandleBuf` proofs that [verification](../verification.md) lists as planned.
 
 ## Sockets and packets
 
