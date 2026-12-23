@@ -13,6 +13,10 @@ separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
 gated by their acceptance criteria.
 
+| Order | Work | Pull requests |
+|---|---|---|
+| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | This plan's pull request |
+
 ## Blocked work
 
 [Redox scheme rings](redox-rings.md) wait for a Redox image that serves them. These
