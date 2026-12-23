@@ -1406,6 +1406,127 @@ fn registered_connect_applies_setup_before_completion() {
     }
 }
 
+/// An integer socket option, as the kernel has it now.
+#[cfg(any(target_os = "linux", kqueue))]
+fn int_option(socket: &impl std::os::fd::AsRawFd, level: libc::c_int, name: libc::c_int) -> i32 {
+    let mut value = 0_i32;
+    let mut len = libc::socklen_t::try_from(size_of_val(&value)).expect("small");
+    let out = (&raw mut value).cast();
+    // SAFETY: `value` and `len` are live and describe each other.
+    let code = unsafe { libc::getsockopt(socket.as_raw_fd(), level, name, out, &raw mut len) };
+    assert_eq!(code, 0, "{}", std::io::Error::last_os_error());
+    value
+}
+
+/// Each tier 2 and tier 3 option reaches the kernel, or fails as
+/// `Unsupported` where the system has no route.
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn set_option_reaches_the_options_of_its_own_system() {
+    use crate::options::SocketOption;
+    use crate::options::unix::{CongestionAlgorithm, UnixOption};
+    use core::num::NonZeroU32;
+
+    const DONE: TerminalOutcome = TerminalOutcome::Completed(0);
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let kernel = socket.try_clone().expect("retain readback");
+        let id = engine.register(adoptable(socket)).expect("register TCP");
+        let mut set = |option| {
+            let _ticket =
+                engine.submit(SyscallOp::SetOption { target: id.into(), option }).expect("set");
+            only(engine).outcome
+        };
+        let some = |value| NonZeroU32::new(value).expect("nonzero");
+        let routed = |outcome, here: bool| match outcome {
+            DONE => here,
+            TerminalOutcome::Failed { error, .. } => {
+                !here && error.kind() == ErrorKind::Unsupported
+            }
+            TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => false,
+        };
+
+        assert_eq!(set(SocketOption::Unix(UnixOption::RecvLowat(some(100)))), DONE);
+        assert_eq!(int_option(&kernel, libc::SOL_SOCKET, libc::SO_RCVLOWAT), 100);
+        assert_eq!(set(SocketOption::Unix(UnixOption::MaxSegment(some(1000)))), DONE);
+        let linux = cfg!(target_os = "linux");
+        assert!(routed(set(SocketOption::Unix(UnixOption::NotSentLowat(4096))), linux));
+        let congestion = |name: &str| {
+            let algorithm = CongestionAlgorithm::new(name).expect("short name");
+            SocketOption::Unix(UnixOption::Congestion(algorithm))
+        };
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            use rustix::net::sockopt::tcp_congestion;
+            // FreeBSD may have only its default loaded.
+            let current = tcp_congestion(&kernel).expect("TCP_CONGESTION");
+            let name = if linux { "reno" } else { current.as_str() };
+            assert_eq!(set(congestion(name)), DONE);
+            assert_eq!(tcp_congestion(&kernel).as_deref(), Ok(name));
+            core::assert_matches!(set(congestion("no-such")), TerminalOutcome::Failed { .. });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        assert!(routed(set(congestion("reno")), false));
+
+        #[cfg(target_os = "linux")]
+        linux_options(&mut set, &kernel);
+        #[cfg(target_os = "freebsd")]
+        {
+            use crate::options::freebsd::{FreeBsdOption, TcpFunctionBlock};
+            assert_eq!(set(SocketOption::FreeBsd(FreeBsdOption::UserCookie(7))), DONE);
+            let stack = TcpFunctionBlock::new("freebsd").expect("short name");
+            assert_eq!(set(SocketOption::FreeBsd(FreeBsdOption::FunctionBlock(stack))), DONE);
+        }
+        #[cfg(target_vendor = "apple")]
+        for hold in [true, false] {
+            use crate::options::apple::AppleOption;
+            assert_eq!(set(SocketOption::Apple(AppleOption::NoPush(hold))), DONE);
+            assert_eq!(int_option(&kernel, libc::IPPROTO_TCP, libc::TCP_NOPUSH) != 0, hold);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn linux_options(
+    set: &mut impl FnMut(crate::options::SocketOption) -> TerminalOutcome,
+    kernel: &std::net::TcpStream,
+) {
+    use crate::options::linux::LinuxOption as O;
+    use libc::{IPPROTO_TCP as TCP, SOL_SOCKET as SOCKET};
+
+    let millis = Duration::from_millis;
+    assert_eq!(int_option(kernel, TCP, libc::TCP_NOTSENT_LOWAT), 4096);
+    // The kernel wants `CAP_NET_ADMIN` for the last group.
+    for (option, level, name, value, free) in [
+        (O::Cork(true), TCP, libc::TCP_CORK, 1, true),
+        (O::Cork(false), TCP, libc::TCP_CORK, 0, true),
+        (O::UserTimeout(millis(1500)), TCP, libc::TCP_USER_TIMEOUT, 1500, true),
+        (O::UserTimeout(Duration::ZERO), TCP, libc::TCP_USER_TIMEOUT, 0, true),
+        (O::ThinLinearTimeouts(true), TCP, libc::TCP_THIN_LINEAR_TIMEOUTS, 1, true),
+        (O::ThinLinearTimeouts(false), TCP, libc::TCP_THIN_LINEAR_TIMEOUTS, 0, true),
+        (O::QuickAck(false), TCP, libc::TCP_QUICKACK, 0, true),
+        (O::QuickAck(true), TCP, libc::TCP_QUICKACK, 1, true),
+        (O::Priority(5), SOCKET, libc::SO_PRIORITY, 5, true),
+        (O::MaxPacingRate(1_000_000), SOCKET, libc::SO_MAX_PACING_RATE, 1_000_000, true),
+        (O::PreferBusyPoll(true), SOCKET, libc::SO_PREFER_BUSY_POLL, 1, false),
+        (O::PreferBusyPoll(false), SOCKET, libc::SO_PREFER_BUSY_POLL, 0, false),
+        (O::BusyPoll(Duration::from_micros(50)), SOCKET, libc::SO_BUSY_POLL, 50, false),
+        (O::BusyPollBudget(64), SOCKET, libc::SO_BUSY_POLL_BUDGET, 64, false),
+        (O::Mark(9), SOCKET, libc::SO_MARK, 9, false),
+    ] {
+        let outcome = set(crate::options::SocketOption::Linux(option));
+        if let TerminalOutcome::Failed { error, .. } = outcome
+            && !free
+        {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{option:?}");
+            continue;
+        }
+        assert_eq!(outcome, TerminalOutcome::Completed(0), "{option:?}");
+        assert_eq!(int_option(kernel, level, name), value, "{option:?}");
+    }
+}
+
 #[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {

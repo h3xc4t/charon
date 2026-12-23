@@ -15,8 +15,8 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Options and engine contracts
 
-- [ ] Tier 2 and tier 3 `SetOption` values, and the option families that the
-  [option catalogue](../options.md) lists as planned.
+- [ ] The option families that the [option catalogue](../options.md) lists as
+  planned.
 - [ ] io_uring setup flags listed there, each probed by attempt.
 - [ ] `RecvHandles` on event ports, behind the planned opt-in in the
   [quirks catalogue](../quirks.md).

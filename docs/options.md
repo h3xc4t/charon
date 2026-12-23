@@ -8,8 +8,7 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: `SetOption` values for the tier 2 and tier 3 options, and non-IP
-family options alongside each family. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: non-IP family options alongside each family. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -91,12 +90,27 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   on Linux/FreeBSD/DragonFly/NetBSD, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** `SyscallOp::SetOption` applies one `SocketOption`
-  during execution on Inline with one `setsockopt` call: `TcpNoDelay(bool)`
+  during execution on Inline with one system call: `TcpNoDelay(bool)`
   (`TCP_NODELAY`), `KeepAlive(bool)` (`SO_KEEPALIVE`, with the system's
   default timing), `Linger(Linger)` (`SO_LINGER`), `RecvBuffer` (`SO_RCVBUF`),
   `SendBuffer` (`SO_SNDBUF`), `Ttl` (`IP_TTL`), `HopLimit`
   (`IPV6_UNICAST_HOPS`), `Tos` (`IP_TOS`) or `TrafficClass` (`IPV6_TCLASS`).
-  An IPv6-only option on an IPv4 socket fails with the kernel's error. Keep-alive timers take several calls and
+  An IPv6-only option on an IPv4 socket fails with the kernel's error. The
+  other tiers sit in variants that exist only on their systems:
+
+  | Variant | Systems | Options |
+  | --- | --- | --- |
+  | `Unix(UnixOption)` | tier 2, Unix | `Congestion` (Linux, FreeBSD), `NotSentLowat` (Linux), `RecvLowat`, `MaxSegment` |
+  | `Windows(WindowsOption)` | tier 2, Windows | `AckFrequency`, `KeepAliveVals`, each one `WSAIoctl` call |
+  | `Linux(LinuxOption)` | tier 3 | `BusyPoll`, `PreferBusyPoll`, `BusyPollBudget`, `MaxPacingRate`, `Mark`, `Priority`, `QuickAck`, `UserTimeout`, `ThinLinearTimeouts`, `Cork` |
+  | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
+  | `Apple(AppleOption)` | tier 3 | `NoPush` |
+
+  A `UnixOption` without a route on the system fails with `Unsupported`. A
+  missing privilege fails with `PermissionDenied`. Options that choose the
+  route or the port (`SO_BINDTODEVICE`, `IP_BOUND_IF`, `SO_SETFIB`,
+  `SO_RANDOMIZE_PORT`), transmit times and timestamps, and
+  `SIO_CPU_AFFINITY` stay in the setups. Keep-alive timers take several calls and
   a failure part-way would leave some applied, so only `ConnectSetup` and
   `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after

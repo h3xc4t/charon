@@ -874,7 +874,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   [typed socket families](roadmap/typed-socket-families.md)).
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement tier 2 and tier 3 `SetOption` values, graph handoffs from socket
+- Implement graph handoffs from socket
   and pipe creation, hardware sparse memory driver bindings and operation
   routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.
