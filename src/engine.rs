@@ -88,8 +88,8 @@ use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
-    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
-    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
+    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SignalInfo,
+    SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
 };
 use crate::options::{AcceptSetup, ConnectSetup};
 use crate::parcel;
@@ -517,6 +517,8 @@ enum Held<S: KernelSource, P: Phase> {
         bus: bool,
     },
     WatchVnode,
+    PollReady,
+    FenceWait,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -752,6 +754,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SerialControl { .. } => Self::SerialControl,
             SyscallOp::I2cControl { control, .. } => Self::I2cControl { bus: control.drives_bus() },
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
+            SyscallOp::PollReady { .. } => Self::PollReady,
+            SyscallOp::FenceWait { .. } => Self::FenceWait,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -947,6 +951,8 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
             | SyscallOp::I2cControl { .. }
+            | SyscallOp::PollReady { .. }
+            | SyscallOp::FenceWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -1038,6 +1044,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SerialControl => Held::SerialControl,
             Self::I2cControl { bus } => Held::I2cControl { bus },
             Self::WatchVnode => Held::WatchVnode,
+            Self::PollReady => Held::PollReady,
+            Self::FenceWait => Held::FenceWait,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1139,6 +1147,7 @@ impl<S: KernelSource> Held<S, Running> {
 impl<S: KernelSource, P: Phase> Held<S, P> {
     /// The granules the operation changes and how, if it changes a
     /// reservation's.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation: exhaustive match")]
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
             #[cfg(any(unix, windows))]
@@ -1194,6 +1203,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1278,6 +1289,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SerialControl => SyscallOpKind::SerialControl,
             Self::I2cControl { .. } => SyscallOpKind::I2cControl,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
+            Self::PollReady => SyscallOpKind::PollReady,
+            Self::FenceWait => SyscallOpKind::FenceWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1399,6 +1412,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1520,6 +1535,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::LockFile
             | Self::UnlockFile
             | Self::SerialControl
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1596,6 +1613,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// What a cancellation that reported no byte count did. A cancelled
     /// connect may have connected, or go on connecting: the handshake runs
     /// in the network stack, which the cancel does not stop.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation: exhaustive match")]
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             #[cfg(any(unix, windows))]
@@ -1648,6 +1666,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlockFile
             | Self::SerialControl
             | Self::I2cControl { .. }
+            | Self::PollReady
+            | Self::FenceWait
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1807,6 +1827,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WatchVnode => Done::WatchVnode(
                 Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
             ),
+            Self::PollReady => Done::PollReady(
+                Some(PollEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
+            ),
+            Self::FenceWait => Done::FenceWait,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -2359,6 +2383,8 @@ impl Expect {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -2894,6 +2920,8 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SerialControl { .. } => Done::SerialControl,
         SyscallOp::I2cControl { .. } => Done::I2cControl,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
+        SyscallOp::PollReady { .. } => Done::PollReady(None),
+        SyscallOp::FenceWait { .. } => Done::FenceWait,
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -4951,6 +4979,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if !self.drivers.primary().links()
             || !ops.iter().all(|op| self.drivers.primary().supports(op.kind()))
             || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait || has_connect_setup(op))
+            // The kernel counts a failed fence as ready, so it would start
+            // what follows. Only a deadline may.
+            || ops
+                .iter()
+                .skip_while(|op| op.kind() != SyscallOpKind::FenceWait)
+                .skip(1)
+                .any(|op| op.kind() != SyscallOpKind::LinkTimeout)
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
@@ -8749,6 +8784,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::UnlockFile
             | Done::SerialControl
             | Done::I2cControl
+            | Done::PollReady(_)
+            | Done::FenceWait
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -9636,6 +9673,8 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::SerialControl { target, .. }
         | Request::I2cControl { target, .. }
         | Request::WatchVnode { target, .. }
+        | Request::PollReady { target, .. }
+        | Request::FenceWait { target }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
         | Request::FileAdvise { target, .. }
@@ -9897,6 +9936,21 @@ fn describe<'a, S: KernelSource>(
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
             Request::WatchVnode { target: resolve(files, target)?, events }
+        }
+        SyscallOp::PollReady { target, interest } => {
+            if interest.is_empty() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            let target = resolve(files, target)?;
+            #[cfg(unix)]
+            crate::sys::os::validate_pollable(target.descriptor)?;
+            Request::PollReady { target, interest }
+        }
+        SyscallOp::FenceWait { target } => {
+            let target = resolve(files, target)?;
+            #[cfg(target_os = "linux")]
+            crate::sys::os::validate_fence(target.descriptor)?;
+            Request::FenceWait { target }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             let dir = resolve_dir(files, dir)?;
@@ -11358,6 +11412,8 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::UnlockFile { .. }
             | SyscallOp::SerialControl { .. }
             | SyscallOp::I2cControl { .. }
+            | SyscallOp::PollReady { .. }
+            | SyscallOp::FenceWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -11679,7 +11735,11 @@ fn chain_candidate<'a, S: KernelSource>(
     let can_precede = !matches!(op, PlannedOp::Direct(GraphOp::RecvSequential { .. }))
         && !matches!(
             request,
-            Request::Send { .. } | Request::SendZeroCopy { .. } | Request::SendMsgZeroCopy { .. }
+            Request::Send { .. }
+                | Request::SendZeroCopy { .. }
+                | Request::SendMsgZeroCopy { .. }
+                // The kernel would start what follows a failed fence.
+                | Request::FenceWait { .. }
         );
     let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
         Some((node, len))

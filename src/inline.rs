@@ -109,6 +109,8 @@ impl Inline {
             | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::FsSync { .. }
             | Request::RawIoctl { .. }
@@ -495,6 +497,8 @@ impl Driver for Inline {
             | Request::Spawn { .. }
             | Request::FutexWait { .. }
             | Request::ResolveDns { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             // One that can wait goes to the pool, behind Q11.
             | Request::RawFcntl { .. }

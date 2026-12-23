@@ -1507,6 +1507,8 @@ pub(crate) fn perform_blocking(
         | Request::FutexWait { .. }
         | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

@@ -43,6 +43,8 @@ use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
 use crate::op::{FileKind, Timestamp};
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
+use crate::op::{PollEvents, PollInterest};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
@@ -1327,6 +1329,8 @@ pub(crate) fn perform_blocking(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. }
         | Request::Pipe { .. }
         | Request::WaitChild { .. }
@@ -2694,6 +2698,10 @@ pub(crate) fn ready_check<'m>(
         } else {
             Readiness::Forbidden
         }),
+        // Neither moves data, and `poll` never waits here.
+        Attempt::PollReady(_) => Ok(Readiness::Ready(None)),
+        #[cfg(target_os = "linux")]
+        Attempt::FenceWait => Ok(Readiness::Ready(None)),
         Attempt::Accept | Attempt::Connect => match modes {
             Some(modes) => hold_nonblocking(fd, modes).map(Readiness::Ready),
             None => Ok(Readiness::Ready(None)),
@@ -3211,7 +3219,7 @@ pub(crate) fn wait_peer(
     attempt: &Attempt,
     connect: Option<crate::net::SocketAddress<'_>>,
 ) -> Result<Ready, Error> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, poll};
     if let Some(address) = connect {
         match start_connect(fd, &address) {
             Ok(()) => return Ok(Ready::from(0)),
@@ -3219,10 +3227,7 @@ pub(crate) fn wait_peer(
             Err(error) => return Err(error.into()),
         }
     }
-    let events = match attempt.direction() {
-        Direction::Read => PollFlags::IN,
-        Direction::Write => PollFlags::OUT,
-    };
+    let events = poll_flags(attempt.interest());
     loop {
         // Try the syscall before waiting. A bad descriptor or socket state
         // must report its error even when it would never become ready.
@@ -3235,6 +3240,136 @@ pub(crate) fn wait_peer(
             Ok(_) | Err(Errno::INTR) => {}
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+/// `interest` as the events of a `poll(2)` entry.
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
+pub(crate) fn poll_flags(interest: PollInterest) -> rustix::event::PollFlags {
+    use rustix::event::PollFlags;
+    [
+        (PollInterest::IN, PollFlags::IN),
+        (PollInterest::PRI, PollFlags::PRI),
+        (PollInterest::OUT, PollFlags::OUT),
+    ]
+    .into_iter()
+    .filter(|&(asked, _)| interest.contains(asked))
+    .map(|(_, flag)| flag)
+    .collect()
+}
+
+/// The [`PollEvents`] bits that `poll(2)` reports for `fd` now.
+///
+/// # Errors
+///
+/// [`Errno::AGAIN`] if there are none, [`Errno::OPNOTSUPP`] if the system
+/// cannot poll this descriptor (`POLLNVAL`: some macOS devices).
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
+pub(crate) fn poll_now(fd: BorrowedFd<'_>, interest: PollInterest) -> Result<u32, Errno> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(&fd, poll_flags(interest))];
+    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    while let Err(errno) = poll(&mut fds, Some(&now)) {
+        if errno != Errno::INTR {
+            return Err(errno);
+        }
+    }
+    let [entry] = fds;
+    let seen = entry.revents();
+    if seen.contains(PollFlags::NVAL) {
+        return Err(Errno::OPNOTSUPP);
+    }
+    let events: PollEvents = [
+        (PollFlags::IN, PollEvents::IN),
+        (PollFlags::PRI, PollEvents::PRI),
+        (PollFlags::OUT, PollEvents::OUT),
+        (PollFlags::ERR, PollEvents::ERR),
+        (PollFlags::HUP, PollEvents::HUP),
+    ]
+    .into_iter()
+    .filter(|&(flag, _)| seen.contains(flag))
+    .map(|(_, event)| event)
+    .collect();
+    if events.is_empty() { Err(Errno::AGAIN) } else { Ok(events.bits()) }
+}
+
+/// Refuses the files `poll(2)` calls ready whatever their state: a wait for
+/// one would say nothing.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] for a regular file, directory or block
+/// device.
+pub(crate) fn validate_pollable(fd: BorrowedFd<'_>) -> Result<(), Error> {
+    use rustix::fs::FileType;
+    // Redox's TCP sockets have no `fstat`; no file is without it.
+    let Ok(stat) = rustix::fs::fstat(fd) else { return Ok(()) };
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if matches!(file_type, FileType::RegularFile | FileType::Directory | FileType::BlockDevice) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
+/// `struct sync_file_info` (`linux/sync_file.h`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SyncFileInfo {
+    name: [u8; 32],
+    /// 1 once all fences signalled, 0 before, a negative errno if one failed.
+    status: i32,
+    flags: u32,
+    /// Zero asks for no per-fence records.
+    num_fences: u32,
+    pad: u32,
+    sync_fence_info: u64,
+}
+
+/// `SYNC_IOC_FILE_INFO`.
+#[cfg(target_os = "linux")]
+const SYNC_IOC_FILE_INFO: rustix::ioctl::Opcode =
+    rustix::ioctl::opcode::read_write::<SyncFileInfo>(b'>', 4);
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<SyncFileInfo>() == 56);
+    assert!(core::mem::offset_of!(SyncFileInfo, status) == 32);
+    assert!(core::mem::offset_of!(SyncFileInfo, sync_fence_info) == 48);
+};
+
+/// The status of the `sync_file` `fd`, as in [`SyncFileInfo::status`].
+#[cfg(target_os = "linux")]
+pub(crate) fn fence_status(fd: BorrowedFd<'_>) -> Result<i32, Errno> {
+    let mut info = SyncFileInfo {
+        name: [0; 32],
+        status: 0,
+        flags: 0,
+        num_fences: 0,
+        pad: 0,
+        sync_fence_info: 0,
+    };
+    // SAFETY: the opcode encodes the size of `SyncFileInfo`, which the kernel
+    // reads and writes back.
+    let query =
+        unsafe { rustix::ioctl::Updater::<SYNC_IOC_FILE_INFO, SyncFileInfo>::new(&mut info) };
+    // SAFETY: as above. The kernel follows no pointer: `num_fences` is zero.
+    unsafe { rustix::ioctl::ioctl(fd, query) }?;
+    Ok(info.status)
+}
+
+/// Refuses anything but a `sync_file`.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`], keeping the kernel's code.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_fence(fd: BorrowedFd<'_>) -> Result<(), Error> {
+    match fence_status(fd) {
+        Ok(_) => Ok(()),
+        Err(Errno::NOTTY) => {
+            Err(Error::with_os_code(ErrorKind::InvalidInput, Errno::NOTTY.raw_os_error()))
+        }
+        Err(errno) => Err(errno.into()),
     }
 }
 
@@ -3281,6 +3416,13 @@ pub(crate) fn attempt_ready(
         Attempt::TlsSend { buf, content_type } => tls::send(fd, buf, content_type),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         Attempt::TlsRecv { buf } => return tls::receive(fd, buf),
+        Attempt::PollReady(interest) => poll_now(fd, interest),
+        #[cfg(target_os = "linux")]
+        Attempt::FenceWait => match fence_status(fd)? {
+            0 => Err(Errno::AGAIN),
+            status if status < 0 => Ok(status.unsigned_abs()),
+            _ => Ok(0),
+        },
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }?;
@@ -3603,6 +3745,8 @@ pub(crate) fn perform_ready(
         | Request::SerialControl { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
+        | Request::PollReady { .. }
+        | Request::FenceWait { .. }
         | Request::WatchVnode { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }

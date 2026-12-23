@@ -283,6 +283,11 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_VNODE
             .union(B::BSD_KQUEUE) // EVFILT_VNODE
             .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_FILE
+        K::PollReady => NET.union(B::BLOCKING_POOL),
+        // `sync_file` is Linux's; it polls readable once it signals.
+        K::FenceWait => {
+            B::LINUX_IO_URING.union(B::LINUX_EPOLL).union(B::POSIX_POLL).union(B::BLOCKING_POOL)
+        }
 
         // Networking.
         // `Inline` creates the sockets that come with a setup.

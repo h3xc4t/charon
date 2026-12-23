@@ -266,6 +266,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendHandles,
             K::RecvHandles,
             K::WatchVnode,
+            K::PollReady,
+            K::FenceWait,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,
@@ -313,29 +315,38 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::SignalWait,
                 K::WaitChild,
             ]));
-            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::Splice, K::Tee])) } else { set }
+            if matches!(os, Os::Linux) {
+                set.union(KindSet::of(&[K::Splice, K::Tee, K::FenceWait]))
+            } else {
+                set
+            }
         }
         // Pipes, terminals and other descriptors the caller made
         // non-blocking, socket receives and sends (`MSG_DONTWAIT`), and
         // accepts and connects on non-blocking sockets.
         (Backend::SolarisEventPorts | Backend::SolarisDevPoll, Os::Solaris)
-        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => KindSet::of(&[
-            K::Read,
-            K::Write,
-            K::Readv,
-            K::Writev,
-            K::Recv,
-            K::Send,
-            K::RecvMultishot,
-            K::ReadMultishot,
-            K::SendMsg,
-            K::RecvMsg,
-            K::Accept,
-            K::AcceptMultishot,
-            K::Connect,
-            K::Timeout,
-        ]),
+        | (Backend::PosixPoll, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris) => {
+            let set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::Readv,
+                K::Writev,
+                K::Recv,
+                K::Send,
+                K::RecvMultishot,
+                K::ReadMultishot,
+                K::SendMsg,
+                K::RecvMsg,
+                K::Accept,
+                K::AcceptMultishot,
+                K::Connect,
+                K::Timeout,
+                K::PollReady,
+            ]);
+            if matches!(os, Os::Linux) { set.union(KindSet::of(&[K::FenceWait])) } else { set }
+        }
         (Backend::RedoxEvent, Os::Redox) => KindSet::of(&[
+            K::PollReady,
             K::Read,
             K::Write,
             K::Readv,
@@ -575,6 +586,7 @@ const fn lowered_pool(os: Os) -> KindSet {
 /// where `MSG_NOSIGNAL` suppresses `SIGPIPE`. The Darwin driver checks the
 /// build's deployment ABI before advertising this route.
 const READINESS: KindSet = KindSet::of(&[
+    SyscallOpKind::PollReady,
     SyscallOpKind::Read,
     SyscallOpKind::Write,
     SyscallOpKind::Readv,
@@ -630,6 +642,8 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
         // XNU's one range writeback, `msync`, drops the write's error.
         || (matches!((kind, backend), (SyscallOpKind::SyncFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple))
+        // `sync_file` is a Linux object.
+        || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())

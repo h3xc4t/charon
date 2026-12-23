@@ -1042,6 +1042,8 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::SetOption
         | Done::Shutdown
         | Done::WatchVnode(_)
+        | Done::PollReady(_)
+        | Done::FenceWait
         | Done::Close(_)
         | Done::Statx { .. }
         | Done::MkdirAt(_)
@@ -3908,6 +3910,8 @@ mod hazmat;
 mod kernel_aio;
 #[path = "engine/locks.rs"]
 mod locks;
+#[path = "engine/poll_ready.rs"]
+mod poll_ready;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
 #[path = "engine/raw_fcntl.rs"]
@@ -3928,6 +3932,9 @@ mod bluetooth;
 #[cfg(all(kqueue, not(target_vendor = "apple")))]
 #[path = "../kqueue/engine/bsd.rs"]
 mod bsd;
+#[cfg(target_os = "linux")]
+#[path = "../linux/engine/fences.rs"]
+mod fences;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/hyperv.rs"]
 mod hyperv;

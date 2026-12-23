@@ -2246,6 +2246,8 @@ impl DriverTrait for Driver<'_> {
             // Only io_uring links operations; cached vectored I/O is Unix-only.
             | Request::Readv { .. }
             | Request::Writev { .. }
+            | Request::PollReady { .. }
+            | Request::FenceWait { .. }
             | Request::LinkTimeout { .. } => Start::Declined,
             Request::ResolveDns { host, port, family, out } => {
                 self.start_lookup(cookie, host, port, family, out)

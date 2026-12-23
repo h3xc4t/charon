@@ -32,7 +32,7 @@ use rustix::io::Errno;
 mod files;
 
 use super::pending::{Pending, Refusal};
-use super::{Direction, Driver as DriverTrait, Event, Request, Start, Wait};
+use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
@@ -82,11 +82,8 @@ pub(super) fn drain(port: BorrowedFd<'_>) -> Result<(), Error> {
 }
 
 /// The poll events that end the wait of `pending`.
-const fn poll_events(pending: &Pending<'_>) -> PollFlags {
-    match pending.direction() {
-        Direction::Read => PollFlags::IN,
-        Direction::Write => PollFlags::OUT,
-    }
+fn poll_events(pending: &Pending<'_>) -> PollFlags {
+    super::unix::poll_flags(pending.interest())
 }
 
 /// The event-port driver.

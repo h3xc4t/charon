@@ -7,8 +7,9 @@ use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
 use super::unix::Readiness;
-use super::{Attempt, Direction, HeldDescriptor, Request, Transfer};
+use super::{Attempt, HeldDescriptor, Request, Transfer};
 use crate::error::Error;
+use crate::op::PollInterest;
 
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
@@ -66,8 +67,8 @@ impl<'env> Pending<'env> {
         }
     }
 
-    pub(super) const fn direction(&self) -> Direction {
-        self.attempt.direction()
+    pub(super) const fn interest(&self) -> PollInterest {
+        self.attempt.interest()
     }
 
     pub(super) fn attempt(&self) -> Result<super::Ready, Errno> {
@@ -77,12 +78,16 @@ impl<'env> Pending<'env> {
 
 /// Whether `attempt` on `fd` returns without waiting once it is started:
 /// the socket calls pass `MSG_DONTWAIT`, accepts and connects are checked
-/// by `ready_check`, and anything else needs the descriptor non-blocking.
+/// by `ready_check`, a poll does not wait, and anything else needs the descriptor
+/// non-blocking.
 fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
     match *attempt {
         Attempt::Transfer(Transfer::Recv | Transfer::Send, _)
+        | Attempt::PollReady(_)
         | Attempt::Accept
         | Attempt::Connect => Ok(true),
+        #[cfg(target_os = "linux")]
+        Attempt::FenceWait => Ok(true),
         #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(_) => Ok(true),
         #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]

@@ -19,7 +19,7 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
-use crate::op::SyscallOpKind;
+use crate::op::{PollInterest, SyscallOpKind};
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -95,7 +95,7 @@ impl Wake {
 #[derive(Debug)]
 struct Pending {
     descriptor: HeldDescriptor,
-    direction: Direction,
+    interest: PollInterest,
     work: Work,
 }
 
@@ -105,28 +105,36 @@ enum Work {
     Transfer(RawBufs),
     /// Accepts one connection, as the descriptor the engine adopts.
     Accept,
+    /// Reports what `poll(2)` sees.
+    Poll,
 }
 
 impl Pending {
     const fn flags(&self) -> EventFlags {
-        match self.direction {
-            Direction::Read => {
-                EventFlags::EVENT_READ.union(EventFlags::EVENT_HUP).union(EventFlags::EVENT_ERR)
-            }
-            Direction::Write => {
-                EventFlags::EVENT_WRITE.union(EventFlags::EVENT_HUP).union(EventFlags::EVENT_ERR)
-            }
+        let mut flags = EventFlags::EVENT_HUP.union(EventFlags::EVENT_ERR);
+        if self.interest.contains(PollInterest::IN) {
+            flags = flags.union(EventFlags::EVENT_READ);
         }
+        if self.interest.contains(PollInterest::OUT) {
+            flags = flags.union(EventFlags::EVENT_WRITE);
+        }
+        flags
     }
 
     fn attempt(&self) -> Result<u32, Errno> {
         let bufs = match self.work {
             Work::Transfer(ref bufs) => bufs,
             Work::Accept => return super::unix::accept_nowait(self.descriptor.borrow()),
+            Work::Poll => return super::unix::poll_now(self.descriptor.borrow(), self.interest),
+        };
+        let direction = if self.interest.contains(PollInterest::OUT) {
+            Direction::Write
+        } else {
+            Direction::Read
         };
         // The raw Redox syscall keeps kernel-only buffers out of Rust references.
         let moved = redox::each_segment(bufs, |buf, _| {
-            let count = redox::transfer_nowait(self.descriptor.borrow(), buf, self.direction)?;
+            let count = redox::transfer_nowait(self.descriptor.borrow(), buf, direction)?;
             Ok((count, count == crate::num::usize_from(buf.len)))
         })?;
         u32::try_from(moved).map_err(|_| Errno::IO)
@@ -236,25 +244,31 @@ impl DriverTrait for Driver<'_> {
                 Start::Rejected(Error::new(ErrorKind::Busy))
             };
         }
-        let (target, work, direction, socket_only) = match *request {
+        let (target, work, interest, socket_only) = match *request {
             Request::Read { target, buf, offset: None } => {
-                (target, Work::Transfer(RawBufs::one(buf)), Direction::Read, false)
+                (target, Work::Transfer(RawBufs::one(buf)), PollInterest::IN, false)
             }
             Request::Write { target, buf, offset: None } => {
-                (target, Work::Transfer(RawBufs::one(buf)), Direction::Write, false)
+                (target, Work::Transfer(RawBufs::one(buf)), PollInterest::OUT, false)
             }
-            Request::Accept { target } => (target, Work::Accept, Direction::Read, true),
+            Request::Accept { target } => (target, Work::Accept, PollInterest::IN, true),
             Request::Recv { target, buf } => {
-                (target, Work::Transfer(RawBufs::one(buf)), Direction::Read, true)
+                (target, Work::Transfer(RawBufs::one(buf)), PollInterest::IN, true)
             }
             Request::Send { target, buf } => {
-                (target, Work::Transfer(RawBufs::one(buf)), Direction::Write, true)
+                (target, Work::Transfer(RawBufs::one(buf)), PollInterest::OUT, true)
             }
             Request::Readv { target, bufs, offset: None } => {
-                (target, Work::Transfer(bufs), Direction::Read, false)
+                (target, Work::Transfer(bufs), PollInterest::IN, false)
             }
             Request::Writev { target, bufs, offset: None } => {
-                (target, Work::Transfer(bufs), Direction::Write, false)
+                (target, Work::Transfer(bufs), PollInterest::OUT, false)
+            }
+            Request::PollReady { target, interest } => {
+                if interest.contains(PollInterest::PRI) {
+                    return Start::Rejected(Error::new(ErrorKind::Unsupported));
+                }
+                (target, Work::Poll, interest, false)
             }
             Request::Read { .. }
             | Request::Write { .. }
@@ -285,6 +299,7 @@ impl DriverTrait for Driver<'_> {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::I2cControl { .. }
+            | Request::FenceWait { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -334,8 +349,10 @@ impl DriverTrait for Driver<'_> {
         // TCP does not implement fstat; relibc's SO_TYPE identifies TCP
         // and Unix stream scheme handles by their path. Only ordinary pipe
         // I/O needs the file type probe.
-        if rustix::net::sockopt::socket_type(target.descriptor)
-            != Ok(rustix::net::SocketType::STREAM)
+        let polls = matches!(work, Work::Poll);
+        if !polls
+            && rustix::net::sockopt::socket_type(target.descriptor)
+                != Ok(rustix::net::SocketType::STREAM)
         {
             if socket_only {
                 return Start::Declined;
@@ -349,15 +366,15 @@ impl DriverTrait for Driver<'_> {
             }
         }
         match super::unix::is_nonblocking(target.descriptor) {
-            Ok(true) => {}
-            Ok(false) => return Start::Declined,
+            Ok(nonblocking) if nonblocking || polls => {}
+            Ok(_) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         }
         let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, direction, work };
+        let pending = Pending { descriptor, interest, work };
         // F_GETFL on Redox pipes does not identify their access end. An
         // immediate nonblocking attempt reports EBADF even if the wrong end
         // would never generate the requested event. Successful I/O is accepted.

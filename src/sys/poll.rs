@@ -18,12 +18,12 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 use rustix::io::Errno;
 
 use super::pending::{Pending, Refusal};
-use super::{Direction, Driver as DriverTrait, Event, Request, Start, Wait};
+use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
-use crate::op::SyscallOpKind;
+use crate::op::{PollInterest, SyscallOpKind};
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -63,17 +63,17 @@ impl core::fmt::Debug for Driver<'_> {
     }
 }
 
-/// The entry that waits for `fd` to become ready in `direction`.
-fn entry(fd: BorrowedFd<'_>, direction: Direction) -> libc::pollfd {
-    libc::pollfd { fd: fd.as_raw_fd(), events: events(direction), revents: 0 }
+/// The entry that waits for `interest` on `fd`.
+fn entry(fd: BorrowedFd<'_>, interest: PollInterest) -> libc::pollfd {
+    libc::pollfd { fd: fd.as_raw_fd(), events: events(interest), revents: 0 }
 }
 
-/// The events that show readiness in `direction`.
-pub(super) const fn events(direction: Direction) -> libc::c_short {
-    match direction {
-        Direction::Read => libc::POLLIN,
-        Direction::Write => libc::POLLOUT,
-    }
+/// `interest` as an entry's events.
+pub(super) const fn events(interest: PollInterest) -> libc::c_short {
+    let read = if interest.contains(PollInterest::IN) { libc::POLLIN } else { 0 };
+    let priority = if interest.contains(PollInterest::PRI) { libc::POLLPRI } else { 0 };
+    let write = if interest.contains(PollInterest::OUT) { libc::POLLOUT } else { 0 };
+    read | priority | write
 }
 
 /// `timeout` in milliseconds, -1 for none. Rounded up, so that a timer has
@@ -158,11 +158,11 @@ impl<'env> Driver<'env> {
             return set.wait(millis(timeout), &mut self.cookies);
         }
         self.polled.clear();
-        self.polled.push(entry(self.notifier, Direction::Read));
+        self.polled.push(entry(self.notifier, PollInterest::IN));
         for (cookie, pending) in
             (0..self.pending.capacity()).filter_map(|i| self.pending.get_slot(i))
         {
-            self.polled.push(entry(pending.descriptor.borrow(), pending.direction()));
+            self.polled.push(entry(pending.descriptor.borrow(), pending.interest()));
             self.cookies.push(cookie);
         }
         wait(&mut self.polled, timeout)?;
@@ -244,7 +244,7 @@ impl DriverTrait for Driver<'_> {
         };
         // Some devices cannot be polled, macOS terminals among them. Such an
         // entry would end every wait at once.
-        let mut probe = [entry(pending.descriptor.borrow(), pending.direction())];
+        let mut probe = [entry(pending.descriptor.borrow(), pending.interest())];
         if let Err(errno) = wait(&mut probe, Some(Duration::ZERO)) {
             return Start::Rejected(errno.into());
         }
@@ -253,7 +253,7 @@ impl DriverTrait for Driver<'_> {
         }
         #[cfg(event_ports)]
         if let Some(set) = &mut self.devpoll
-            && let Err(error) = set.add(pending.descriptor.borrow(), pending.direction(), cookie)
+            && let Err(error) = set.add(pending.descriptor.borrow(), pending.interest(), cookie)
         {
             return Start::Rejected(error);
         }

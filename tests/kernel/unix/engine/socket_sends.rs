@@ -64,6 +64,8 @@ fn sockets_send_and_receive() {
                 | Done::SetOption
                 | Done::Shutdown
                 | Done::WatchVnode(_)
+                | Done::PollReady(_)
+                | Done::FenceWait
                 | Done::OpenAt { .. }
                 | Done::Close(_)
                 | Done::Statx { .. }
