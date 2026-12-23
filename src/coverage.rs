@@ -645,7 +645,8 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && matches!(os, Os::Apple))
         // `sync_file` is a Linux object.
         || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
-        // A Windows port drains through `FlushFileBuffers`, which no test covers.
+        // Windows would drain a port with `FlushFileBuffers`: planned with a
+        // physical line. relibc is untested.
         || (matches!(kind, SyscallOpKind::SerialDrain)
             && !matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Solaris))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())

@@ -368,9 +368,9 @@ fn refusals_leave_the_device_untouched() {
     });
 }
 
-/// The engine's own workers, allowed to wait.
+/// One worker of the engine's own, allowed to wait.
 fn waiting_pool(test: impl FnOnce(&mut Engine<'_, Heap>)) {
-    let config = super::config(POOL).with_local_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
+    let config = super::config(POOL).with_workers(1).with_quirks(Quirks::POOL_MAY_WAIT);
     Engine::scope(&PCB, &config, test).expect("engine");
 }
 
@@ -423,5 +423,79 @@ fn a_drain_needs_its_opt_in_and_a_terminal() {
         // An illumos pipe is a stream, which refuses the request itself.
         let not_a_terminal = if cfg!(target_os = "illumos") { libc::EINVAL } else { libc::ENOTTY };
         assert_eq!((error.os_code(), effect), (not_a_terminal, FailureEffect::NoEffect));
+    });
+}
+
+/// A device held back by its unread output: raw, so that nothing is echoed.
+#[cfg(kqueue)]
+fn held_back() -> (OwnedFd, OwnedFd) {
+    let (controller, device, _path) = pty();
+    let mut raw = tcgetattr(&device).expect("tcgetattr");
+    raw.make_raw();
+    rustix::termios::tcsetattr(&device, rustix::termios::OptionalActions::Now, &raw)
+        .expect("raw mode");
+    assert_eq!(rustix::io::write(&device, &[7; 100]), Ok(100));
+    (controller, device)
+}
+
+/// Cancelling withdraws a queued drain only: a started one keeps its worker
+/// until the output is gone, and reports its own result.
+#[cfg(kqueue)]
+#[test]
+fn a_started_drain_ignores_cancellation() {
+    let (controller, device) = held_back();
+    waiting_pool(|engine| {
+        let id = engine.register(device).expect("register").id();
+        let first = engine.submit(SyscallOp::SerialDrain { target: id.into() }).expect("drain");
+        let started = Instant::now();
+        while !engine.pool.as_ref().expect("pool").running(first.cookie()) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        let second = engine.submit(SyscallOp::SerialDrain { target: id.into() }).expect("queued");
+        let (first_cookie, second_cookie) = (first.cookie(), second.cookie());
+        let _canceling = engine.cancel(second);
+        let _canceling = engine.cancel(first);
+        assert!(rustix::io::read(&controller, &mut [0; 128]).expect("read") > 0);
+        let done = only(engine);
+        assert_eq!((done.cookie, done.outcome), (first_cookie, TerminalOutcome::Completed(0)));
+        let done = only(engine);
+        assert_eq!(done.cookie, second_cookie);
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+
+        drop(engine.unregister(id).expect("unregister"));
+        let stale =
+            engine.submit(SyscallOp::SerialDrain { target: id.into() }).expect_err("stale id");
+        assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// Leaving the scope waits for a started drain.
+#[cfg(kqueue)]
+#[test]
+fn teardown_waits_for_a_started_drain() {
+    let (controller, device) = held_back();
+    let read = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        scope.spawn(|| {
+            let receive = receive;
+            receive.recv_timeout(Duration::from_secs(10)).ok();
+            thread::sleep(Duration::from_millis(50));
+            read.store(true, Ordering::Release);
+            rustix::io::read(&controller, &mut [0; 128]).expect("read");
+        });
+        waiting_pool(|engine| {
+            let drain = engine
+                .submit(SyscallOp::SerialDrain { target: device.as_fd().into() })
+                .expect("drain");
+            let started = Instant::now();
+            while !engine.pool.as_ref().expect("pool").running(drain.cookie()) {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            send.send(()).expect("release");
+        });
+        assert!(read.load(Ordering::Acquire), "teardown waited");
     });
 }
