@@ -1588,7 +1588,7 @@ fn exec_transform_to_slice(
 }
 
 #[cfg(feature = "rayon")]
-pub(crate) use parallel::{CpuPool, CpuSpawner, start_pool};
+pub(crate) use parallel::{Closures, CpuPool, CpuSpawner, start_pool};
 
 /// Without `rayon` there is no `CpuBound` side: the engine's is always
 /// `None`, and its uses compile unchanged.
@@ -1653,7 +1653,7 @@ impl crate::sys::Driver for CpuPool<'_> {
 mod parallel {
     use alloc::collections::VecDeque;
     use core::panic::AssertUnwindSafe;
-    use portable_atomic::{AtomicBool, Ordering};
+    use portable_atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::panic::catch_unwind;
 
     use crossbeam_channel::{Receiver, Sender};
@@ -1750,6 +1750,48 @@ mod parallel {
         scope: &'a rayon::Scope<'scope>,
         done: &'scope Sender<Event>,
         remote: &'scope RemoteShared,
+        closures: Option<Closures<'scope>>,
+    }
+
+    /// The caller's closures on rayon's threads, counted for every engine
+    /// on one `ProcessControlBlock`.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Closures<'scope> {
+        unfinished: &'scope AtomicUsize,
+        most: usize,
+    }
+
+    impl<'scope> Closures<'scope> {
+        /// All of the global pool's threads but one. `None` on a rayon
+        /// thread: the engine blocks it while it waits, so that the free
+        /// one could be the engine's own.
+        pub(crate) fn new(unfinished: &'scope AtomicUsize) -> Option<Self> {
+            if rayon::current_thread_index().is_some() {
+                return None;
+            }
+            Some(Self { unfinished, most: rayon::current_num_threads().saturating_sub(1) })
+        }
+
+        #[cfg(test)]
+        pub(crate) const fn with_most(unfinished: &'scope AtomicUsize, most: usize) -> Self {
+            Self { unfinished, most }
+        }
+
+        /// Only the count itself is shared, so relaxed is enough.
+        fn claim(self) -> bool {
+            self.unfinished
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |unfinished| {
+                    (unfinished < self.most).then(|| unfinished.saturating_add(1))
+                })
+                .is_ok()
+        }
+
+        fn run(self, closure: crate::offload::Closure) {
+            let ended = closure.run();
+            // Before the end, so that the scope finds its place free.
+            self.unfinished.fetch_sub(1, Ordering::Relaxed);
+            drop(ended);
+        }
     }
 
     impl core::fmt::Debug for CpuSpawner<'_, '_> {
@@ -1764,12 +1806,16 @@ mod parallel {
             scope: &'a rayon::Scope<'scope>,
             done: &'scope Sender<Event>,
             remote: &'scope RemoteShared,
+            closures: Option<Closures<'scope>>,
         ) -> Self {
-            Self { scope, done, remote }
+            Self { scope, done, remote, closures }
         }
     }
 
     pub(crate) trait CpuScope: core::fmt::Debug {
+        /// `None` if rayon takes no closures.
+        fn closures(&self) -> Option<Closures<'_>>;
+        fn spawn_closure(&self, closure: crate::offload::Closure);
         fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie);
         #[cfg(feature = "compression")]
         fn spawn_compression(&self, job: super::CompressionRequest, cookie: CompletionCookie);
@@ -1782,6 +1828,16 @@ mod parallel {
     }
 
     impl CpuScope for CpuSpawner<'_, '_> {
+        fn closures(&self) -> Option<Closures<'_>> {
+            self.closures
+        }
+
+        fn spawn_closure(&self, closure: crate::offload::Closure) {
+            if let Some(closures) = self.closures {
+                self.scope.spawn(move |_| closures.run(closure));
+            }
+        }
+
         fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie) {
             let (done, remote) = (self.done, self.remote);
             self.scope.spawn(move |_| copy_and_post(copy, cookie, done, remote));
@@ -1831,6 +1887,22 @@ mod parallel {
         /// A side dispatching into `spawner` and receiving events on `results`.
         pub(crate) const fn new(spawner: &'env dyn CpuScope, results: Receiver<Event>) -> Self {
             Self { spawner, results, outstanding: 0 }
+        }
+
+        /// Whether rayon takes closures.
+        pub(crate) fn takes_closures(&self) -> bool {
+            self.spawner.closures().is_some()
+        }
+
+        /// Counts a closure, which the caller must then
+        /// [`offload`](Self::offload), unless rayon has its most.
+        pub(crate) fn claim_closure(&self) -> bool {
+            self.spawner.closures().is_some_and(Closures::claim)
+        }
+
+        /// Hands a [claimed](Self::claim_closure) closure to rayon.
+        pub(crate) fn offload(&self, closure: crate::offload::Closure) {
+            self.spawner.spawn_closure(closure);
         }
 
         /// The channel the copies' events arrive on, for an engine with no

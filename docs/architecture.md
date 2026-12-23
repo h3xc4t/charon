@@ -297,13 +297,18 @@ for every result it has not received, so buffers outlive the job either way.
 The shared workers never run work that may wait without bound (Q5, Q11,
 `Quirks::POOL_MAY_WAIT`, `Quirks::OFFLOAD_MAY_BLOCK`).
 
-`Engine::scoped_offload` runs a caller's closures on the engine's own workers. They
-have no slot, cookie or completion. The queue has room for as many of them as the engine
-has slots, beside a job per slot, so a job still always fits. The scope counts the
-closures it handed over and waits for that many ends before it returns. A worker drops the
-closure, posts its result and only then its end, through a channel the worker owns. While
-the scope waits it drives the engine, and events stay queued for `reap`. A scope that
-unwinds, or an engine that cannot wait, leaves the join to the workers alone.
+`Engine::scoped_offload` runs a caller's closures in the places each call allows: rayon's
+threads while closures hold fewer than all but one of them, else the engine's own workers.
+Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures. An
+engine on a rayon thread does not use that place, since its wait may hold the free thread.
+
+A closure has no slot, cookie or completion. The engine's own queue has room for as many of
+them as the engine has slots, beside a job per slot, so a job still always fits. The scope
+admits no more, counts the closures it handed over and waits for that many ends before it
+returns. A thread drops the closure, posts its result and only then its end, through a
+channel that the closure's way back keeps alive. While the scope waits it drives the
+engine, and events stay queued for `reap`. A scope that unwinds, or an engine that cannot
+wait, leaves the join to those threads alone.
 
 `Config::local_workers` gives an engine scoped threads of its own beside
 them, which take that work. All other pool work goes to an idle shared

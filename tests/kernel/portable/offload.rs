@@ -21,10 +21,22 @@ use crate::{
 /// A pool without an engine around it, whose wait can be made to fail.
 struct Bare<'run> {
     pool: Pool<'run>,
+    ends: Ends,
+    #[cfg(feature = "rayon")]
+    cpu: Option<CpuPool<'run>>,
     drives: bool,
 }
 
 impl Host for Bare<'_> {
+    fn ends(&self) -> Option<&Ends> {
+        Some(&self.ends)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn cpu(&self) -> Option<&CpuPool<'_>> {
+        self.cpu.as_ref()
+    }
+
     fn pool(&self) -> Option<&Pool<'_>> {
         Some(&self.pool)
     }
@@ -44,8 +56,15 @@ fn bare<'run>(
 ) -> Bare<'run> {
     let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
     let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
+    let ends = Ends::new(4, Arc::clone(&remote));
     let pool = Pool::start(spawner, process, threads, 4, remote, quirks).expect("pool");
-    Bare { pool, drives: true }
+    Bare {
+        pool,
+        ends,
+        #[cfg(feature = "rayon")]
+        cpu: None,
+        drives: true,
+    }
 }
 
 const ONE: Threads = Threads { workers: 1, local: 0, elastic: 0, idle: Duration::ZERO };
@@ -364,5 +383,47 @@ fn a_refused_thread_queues_or_returns_the_closure() {
             assert_eq!((rejected.closure)(), 5);
         });
         assert_eq!(host.pool.crew(), (0, 0));
+    });
+}
+
+/// Rayon comes first, up to its limit; the engine's own workers take the
+/// next if the caller allows them.
+#[cfg(feature = "rayon")]
+#[test]
+fn rayon_takes_closures_up_to_its_limit() {
+    use crate::cpu::{Closures, CpuSpawner};
+    const RAYON: OffloadPlaces = OffloadPlaces::RAYON;
+    fn on_rayon() -> bool {
+        rayon::current_thread_index().is_some()
+    }
+    fn again(scope: &mut OffloadScope<'_, '_>) {
+        let handle = scope.spawn(RAYON, on_rayon).expect("free again");
+        assert_eq!(scope.join(handle), Ok(true));
+    }
+    let unfinished = AtomicUsize::new(0);
+    let (done, results) = crossbeam_channel::bounded(1);
+    let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+    let remote = RemoteShared::new(sys::Notifier::None, wake);
+    let process = ProcessPool::new();
+    let threads = Some(Closures::with_most(&unfinished, 1));
+    thread::scope(|workers| {
+        rayon::in_place_scope(|scope| {
+            let spawner = CpuSpawner::new(scope, &done, &remote, threads);
+            let mut host = bare(&workers, &process, ONE, Quirks::OFFLOAD_MAY_BLOCK);
+            host.cpu = Some(CpuPool::new(&spawner, results));
+            let (go, wait) = mpsc::channel::<()>();
+            scoped(&mut host, |scope| {
+                let first = scope.spawn(RAYON | LOCAL, move || (wait.recv().is_ok(), on_rayon()));
+                let next = scope.spawn(RAYON | LOCAL, on_rayon).expect("a local worker");
+                assert_eq!(scope.join(next), Ok(false));
+                let rejected = scope.spawn(RAYON, || 5).expect_err("rayon has its most");
+                assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+                assert_eq!((rejected.closure)(), 5);
+                go.send(()).expect("the closure waits");
+                assert_eq!(scope.join(first.expect("rayon")), Ok((true, true)));
+                (0..20).for_each(|_| again(scope));
+            });
+            assert_eq!(unfinished.load(Ordering::Relaxed), 0);
+        });
     });
 }
