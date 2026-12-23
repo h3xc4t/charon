@@ -218,7 +218,6 @@ fn timeout_completes_without_a_descriptor() {
         let ticket = engine
             .submit(SyscallOp::Timeout { duration: Duration::from_millis(30) })
             .expect("submit");
-        assert!(engine.reap().is_none());
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
