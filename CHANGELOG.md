@@ -13,6 +13,18 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
+  workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
+  `ProcessControlBlock::with_rayon_offload`.
+- `Config::with_elastic_workers` lets an engine add own workers under load and end
+  them when idle.
+- Unix terminal devices: `SerialDrain` waits on the pool until every written byte
+  is sent, behind `Quirks::POOL_MAY_WAIT`.
+- Linux: `XdpParts::Many` sends and receives `AF_XDP` frames of several parts, and
+  `PacketReceiveRing::join_fanout` shares an interface's frames between rings.
+- Event ports, `/dev/poll` and `poll` run `SendHandles` and `RecvHandles`.
+- `SetOption` takes the socket options of one system, in variants that exist only
+  there.
 - `ChildCommand::cgroup` starts a child in a Linux control group and
   `ChildCommand::job` in a Windows job object.
 - Windows 11 and Windows Server 2022: IOCP runs `PollReady` on registered
@@ -210,6 +222,8 @@ pushed (docs/releasing.md).
 
 ### Fixed
 
+- Windows: a receive on a Unix-domain stream no longer hangs when the peer's close
+  races its start.
 - Windows: a receive on a Unix-domain socket no longer waits forever when the
   peer closes as it starts, on IOCP and on the pool.
 - Linux: `FutexWake` with `max_waiters` 0 no longer wakes a waiter.

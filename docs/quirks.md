@@ -21,8 +21,8 @@ pinning tests yet; until it lands, its route is refused as described.
 | `SignalWait` on Apple systems and OpenBSD, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
 | NetBSD kernel AIO through a claimed real-time signal (`BsdKernelAio`) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal`; without it the driver does not start. Verified natively on NetBSD 11.1 ([kernel AIO](#kernel-aio)) |
 | Darwin POSIX AIO via a claimed process signal (`DarwinPosixAio` on macOS before 26) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal(Signal)`; without it the driver stays inactive when `SIGEV_KEVENT` is unsupported. `SignalWait` rejects collisions with `Busy`. Verified via forced fallback on macOS 27.3 arm64; macOS 15 native check pending ([kernel AIO](#kernel-aio)) |
-| `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
-| `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
+| `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; the check for the opt-in is tested on Windows, a real close, log-off or shutdown is not |
+| `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; the check for the opt-in is tested on Windows, a real Ctrl-C is not |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows IOCP needs none (it resolves natively, pending native Windows verification); the Windows pool resolves behind it through `GetAddrInfoExW` without an `OVERLAPPED`, both sides tested on Windows 11 arm64 (`the_windows_pool_resolves_behind_q5`) |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
@@ -1125,8 +1125,8 @@ exact range of an earlier lock. Unix byte ranges must fit `off_t`; a range
 past it is refused (`InvalidInput`) before any call.
 
 A Unix lock that waits would block a thread, so `LockWait::Wait` is refused
-there (`Unsupported`); see the planned opt-in for operations that wait on
-another party in [opt-ins](#opt-ins). Windows waits on the completion port;
+there (`Unsupported`) unless `Quirks::POOL_MAY_WAIT` lets the pool wait for a
+registered file ([opt-ins](#opt-ins)). Windows waits on the completion port;
 cancelling a pending wait takes no lock. With `LOCKFILE_FAIL_IMMEDIATELY`,
 a conflict fails with `ERROR_LOCK_VIOLATION` (`WouldBlock`) and queues no
 packet. `Inline` makes that call for a registered overlapped handle to a
@@ -1563,8 +1563,8 @@ it supports (`docs/sockets.md`):
 - **`SendZeroCopy` per family:** `IORING_OP_SEND_ZC` does not run on
   every socket family (pinned as `Unsupported` for `AF_UNIX` and
   `AF_NETLINK`; `AF_CAN` and `AF_ALG` *unverified* until built) and returns
-  `Unsupported` rather than falling back to a copying send unless the
-  planned T1 opt-in is set.
+  `Unsupported` rather than falling back to a copying send unless
+  `Quirks::COPY_ZERO_COPY_SEND` is set.
 - **`RecvZeroCopy` kernel primitives:** `SyscallOp::RecvZeroCopy` models
   modern RX zero-copy mechanisms via `RecvZeroCopyMode` (`IoUringIfq` for
   Linux 6.15+ `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` /
