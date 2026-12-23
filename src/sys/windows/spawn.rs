@@ -166,7 +166,7 @@ impl<'a> Attributes<'a> {
             UpdateProcThreadAttribute(
                 list,
                 0,
-                usize::try_from(PROC_THREAD_ATTRIBUTE_HANDLE_LIST).unwrap_or(usize::MAX),
+                crate::num::usize_from(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
                 handles.as_ptr().cast(),
                 size_of_val(handles),
                 ptr::null_mut(),

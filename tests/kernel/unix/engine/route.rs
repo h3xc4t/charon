@@ -488,6 +488,10 @@ mod route_tests {
         });
     }
 
+    #[cfg_attr(
+        any(target_os = "netbsd", target_os = "openbsd"),
+        ignore = "typed datagram sockets cannot be registered here"
+    )]
     #[test]
     fn route_registration_restores_duplicate_blocking_mode() {
         each(&POLLERS, |engine| {

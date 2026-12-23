@@ -204,7 +204,10 @@ fn exclusive_access_refuses_other_opens() {
         if cfg!(target_vendor = "apple") {
             drop(second.expect("macOS does not enforce TIOCEXCL on a pseudoterminal"));
         } else {
-            assert_eq!(second.err(), Some(rustix::io::Errno::BUSY));
+            // SAFETY: `geteuid` takes no pointers and always succeeds.
+            let superuser = unsafe { libc::geteuid() == 0 };
+            // The superuser can still open an exclusive device.
+            assert!(superuser || second.err() == Some(rustix::io::Errno::BUSY));
         }
         assert_eq!(
             control(engine, device.as_fd().into(), SerialControl::Access(SerialAccess::Shared)),

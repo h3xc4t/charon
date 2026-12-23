@@ -14,6 +14,8 @@ fn can_socket() -> Result<Option<std::os::fd::OwnedFd>, Error> {
         {
             Ok(None)
         }
+        // The kernel was built without CAN.
+        Err(error) if error.os_code() == libc::EAFNOSUPPORT => Ok(None),
         Err(error) => Err(error),
     }
 }
