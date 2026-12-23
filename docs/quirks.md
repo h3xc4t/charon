@@ -40,7 +40,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages of the size mapping it (base or huge), the range rounded out to the pages it touches | T1 | P10 (advice reaches the memory beside the buffer in its first and last page) | `Quirks::MEM_ADVISE_ROUNDS_OUT`; tested on Linux io_uring, epoll and pool, macOS kqueue and pool (`rounded_advice_keeps_both_halves_of_the_page`), on a hugetlb slab on every Linux primary (`rounded_advice_covers_the_whole_huge_page`, with the vouched `DontNeed`; needs `vm.nr_hugepages`) and Windows (`windows_discard_and_populate_take_their_opt_ins`) |
 | Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | `Quirks::WINDOWS_DISCARD_MAY_KEEP_BYTES`; both sides tested on Windows 11 arm64 (`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` without, `windows_discard_and_populate_take_their_opt_ins` with) |
 | Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | `Quirks::WINDOWS_POPULATE_MAY_FAULT_LATER`; both sides tested on Windows 11 arm64, as the row above |
-| `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
+| `VmDecommit` by fixed replacement on kqueue systems and Redox (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | `vm::Vouch` with `Quirks::MAP_MAY_LOSE_GRANULES` on macOS, FreeBSD and DragonFly; a refused wiring reports `LimitReached` and restores the reservation |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
@@ -379,17 +379,17 @@ without (`work_that_may_wait_needs_local_workers`).
 ## Q6: a commit may give access without memory
 
 Linux can populate writable pages and report allocation failure. On
-macOS, FreeBSD and DragonFly the pool can grant access only. Windows charges
+macOS, FreeBSD, DragonFly and Redox the pool can grant access only. Windows charges
 the commit through `MEM_COMMIT`.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD, DragonFly and Redox have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
 | `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
 
 Linux decommit first removes access, then discards pages. Partial ranges
 can increase the mapping count. Strict overcommit may retain charge until
-unmap. Kqueue systems refuse decommit by default because their discard
+unmap. Kqueue systems and Redox refuse decommit by default because their discard
 hint can retain data. Q15 covers decommit by replacement. Tests cover Linux
 residency and advice probing, lazy commitment, and buffer transfers. Memory exhaustion
 and strict-overcommit accounting remain unverified.
@@ -919,6 +919,32 @@ page also moves the word, and a wake can then miss the waiter. Tests:
 `futex_wake_counts_waiters_inline_and_on_the_pool`,
 `futex_wait_needs_the_waiting_opt_in` and
 `futex_wait_cancels_only_while_queued_and_teardown_waits`.
+
+### Calls Redox does not carry out
+
+The engine refuses these with `Unsupported`; no opt-in enables them. The
+results come from a guest of image build 615 (kernel `85743b65`) with the
+paired relibc.
+
+| Operation | What Redox offers |
+|---|---|
+| `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect` | No flag bypasses the cache |
+| `FileAdvise`, `SyncFileRange`, `GetXattr`, `SetXattr`, `FGetXattr`, `FSetXattr`, `CopyFileRange` | relibc exports no such function |
+| `Fallocate` | `posix_fallocate` only sets the length: 64 MiB changed neither the block count nor the free space, and 1 TiB succeeded on a disk of less than 1 GiB |
+| `MemAdvise` | `madvise` returns 0 and does nothing; memory kept its bytes after `MADV_DONTNEED` |
+| `SetOption` | `setsockopt` returns 0 without effect: afterwards TCP and UDP buffer sizes are unchanged, and `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, `IP_TTL` and `IP_TOS` cannot be read back |
+| `PipeDisconnect` | A Windows named-pipe call |
+
+`mlock` also returns 0 for any range, a range of 1 TiB included. A mapped
+file view cannot be wired, so `MemMap` and `MemUnmap` stay planned. The
+kernel still reads a page after `mprotect(PROT_NONE)`: `write` from one
+succeeds where other systems report `EFAULT`. The reservation API hands out
+no such range.
+
+A nonblocking Unix-domain `connect` returns `EAGAIN` until the listener
+accepts, the socket polls writable at once, and a path whose listener is gone
+returns `EAGAIN` too. A driver cannot tell a pending connection from a
+refused one, so `Connect` is declined for Unix-domain peers as well.
 
 On Linux, `flock` locks and open file description locks do not see each
 other, so a whole-file lock and a byte-range lock on one file never
@@ -1723,7 +1749,7 @@ cancelled with `CancelEffect::NoEffect` instead of corrupting record framing.
 
 ## Q15: fixed decommit may lose its granules
 
-On kqueue systems `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
+On kqueue systems and Redox `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
 with a private anonymous no-access mapping. Recommit restores access at
 the same address with fresh zeroed pages. A failed fixed replacement may
 have removed the old mapping. The engine reports `Uncertain`, poisons the

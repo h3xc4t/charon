@@ -117,7 +117,7 @@ bitflags! {
         /// promises memory: by default it maps every page before it
         /// completes, so a shortage fails the commit. Linux does so with
         /// `MADV_POPULATE_WRITE`, Windows by charging the memory
-        /// (`MEM_COMMIT`); macOS, FreeBSD and DragonFly have no call that
+        /// (`MEM_COMMIT`); macOS, FreeBSD, DragonFly and Redox have no call that
         /// reports the failure, so there a commit is refused with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
         ///
@@ -236,7 +236,7 @@ bitflags! {
         /// No effect on ordinary handles or other systems.
         const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
 
-        /// Q15: a kqueue-system decommit can lose its granules if replacing
+        /// Q15: a decommit on kqueue systems and Redox can lose its granules if replacing
         /// the mapping fails. By default such a decommit is refused.
         ///
         /// With this flag a failed replacement reports an uncertain effect.

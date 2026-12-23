@@ -587,9 +587,7 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
     ) && !matches!(os, Os::Linux))
         || (matches!((kind, backend), (SyscallOpKind::CopyFileRange, Backend::BlockingPool))
             && matches!(os, Os::Apple | Os::Windows))
-        || (matches!(os, Os::Redox)
-            && matches!(kind, SyscallOpKind::LockFile | SyscallOpKind::UnlockFile)
-            && matches!(backend, Backend::Inline | Backend::BlockingPool))
+        || (matches!(os, Os::Redox) && redox_absent(kind, backend))
         || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
         || (matches!((kind, backend), (SyscallOpKind::RawIoctl, Backend::BlockingPool))
             && !os.is_unix())
@@ -597,12 +595,38 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && !matches!(os, Os::Windows))
 }
 
+/// Calls Redox lacks, or that relibc answers with success and no effect
+/// (`docs/quirks.md`, "Calls Redox does not carry out").
+const fn redox_absent(kind: SyscallOpKind, backend: Backend) -> bool {
+    use SyscallOpKind as K;
+    let everywhere = matches!(kind, K::LockFile | K::UnlockFile);
+    let inline = matches!(kind, K::SetOption | K::PipeDisconnect);
+    let pool = matches!(
+        kind,
+        K::ReadDirect
+            | K::WriteDirect
+            | K::ReadvDirect
+            | K::WritevDirect
+            | K::Fallocate
+            | K::FileAdvise
+            | K::SyncFileRange
+            | K::GetXattr
+            | K::SetXattr
+            | K::FGetXattr
+            | K::FSetXattr
+            | K::CopyFileRange
+            | K::MemAdvise
+    );
+    (matches!(backend, Backend::Inline) && (everywhere || inline))
+        || (matches!(backend, Backend::BlockingPool) && (everywhere || pool))
+}
+
 /// Routing-table entries whose mechanism the backend has, where every
 /// route through it gives up a promise: refused unless the caller takes
 /// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
 /// can resolve a name, but the resolver may wait without bound (Q5); the
-/// pool of the kqueue systems can allow access to a reservation, but not
+/// pool of the kqueue systems and Redox can allow access to a reservation, but not
 /// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
 /// can receive descriptors, but not atomically close-on-exec (Q13).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
@@ -615,7 +639,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         || (matches!(
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
-        ) && matches!(os, Os::Apple | Os::Bsd))
+        ) && matches!(os, Os::Apple | Os::Bsd | Os::Redox))
         || (matches!(
             (kind, backend),
             (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
@@ -715,7 +739,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
-        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd | Os::Redox) => {
             Some(built(OptInTier::T1))
         }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).

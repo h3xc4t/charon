@@ -412,7 +412,7 @@ enum Work {
         commit: crate::vm::Commit,
     },
     /// Returns committed pages while keeping the virtual range reserved.
-    #[cfg(any(target_os = "linux", kqueue, windows))]
+    #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
     VmDecommit {
         range: sys::RawRange,
     },
@@ -625,7 +625,7 @@ impl Work {
         if let Self::VmCommit { range, commit } = *self {
             return commit_granules(range, commit);
         }
-        #[cfg(any(target_os = "linux", kqueue, windows))]
+        #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
@@ -803,7 +803,7 @@ impl Work {
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(target_os = "linux", kqueue, windows))]
@@ -1051,7 +1051,7 @@ impl Work {
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::ResolveDns { .. } => return Err(invalid()),
@@ -1156,7 +1156,7 @@ fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u
 }
 
 /// Decommits granules, saying whether a failure left them as they were.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
 fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`.
     match unsafe { sys::os::decommit(range) } {
@@ -1668,7 +1668,8 @@ impl Pool {
     /// Whether the pool can release pages while keeping the reservation.
     const fn decommits(&self) -> bool {
         cfg!(any(target_os = "linux", windows))
-            || (cfg!(kqueue) && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
+            || (cfg!(any(kqueue, target_os = "redox"))
+                && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
     }
 
     /// The job for an admitted reservation change.
@@ -1685,7 +1686,7 @@ impl Pool {
         match change {
             #[cfg(any(unix, windows))]
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, target_os = "redox", windows))]
             Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
@@ -1693,7 +1694,7 @@ impl Pool {
             Change::Unmap => self.maps().then_some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
-            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, target_os = "redox", windows)))]
             Change::Decommit => None,
             #[cfg(not(any(target_os = "linux", kqueue, windows)))]
             Change::Unmap => None,

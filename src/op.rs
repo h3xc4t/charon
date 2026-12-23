@@ -2597,7 +2597,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the commit charge until the reservation is dropped, though the
     /// pages are freed (Q6).
     ///
-    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// Linux and Windows use the blocking pool. On kqueue systems and Redox,
     /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
     /// allows fixed anonymous replacement (Q15). A failed replacement
     /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].

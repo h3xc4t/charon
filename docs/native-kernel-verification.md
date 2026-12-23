@@ -600,7 +600,8 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [ ] QUIC on Redox: pass shared memory between processes.
 - [x] Library tests on x86-64 KVM (image build 615, kernel 0.5.12
   `85743b65`): 260 passed in debug and release at `4e7c57b8`.
-- [x] Futex: run the `futex` tests in debug and release on the KVM guest.
+- [x] Futex, `statx`, stream and reservation tests in debug and release on
+  the KVM guest.
 
 ## CI and sign-off
 

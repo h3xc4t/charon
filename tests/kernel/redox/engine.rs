@@ -597,3 +597,50 @@ fn streams_recycle_buffers_end_cancel_and_tear_down() {
     })
     .expect("engine");
 }
+
+#[expect(clippy::expect_used, reason = "test helper")]
+const fn first_granules(region: VmId<'_>, count: u32) -> VmRange<'_> {
+    VmRange { region, first: 0, count: core::num::NonZeroU32::new(count).expect("count") }
+}
+
+#[test]
+fn reservations_commit_and_decommit_only_behind_their_opt_ins() {
+    let order = crate::slab::GranuleOrder::new(16).expect("order");
+    let reservation = Reservation::new(order, 2).expect("reserve");
+    let config = Config::default().with_capacity(1);
+    Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let refused =
+            engine.submit(SyscallOp::VmCommit { range: first_granules(id, 1) }).expect_err("Q6");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        assert!(!engine.supports(SyscallOpKind::VmDecommit));
+    })
+    .expect("engine");
+
+    let quirks = Quirks::LAZY_COMMIT | Quirks::DECOMMIT_MAY_LOSE_GRANULES;
+    Engine::<VmSlice<'_>>::scope(&PCB, &config.with_quirks(quirks), |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let mut change = |op| {
+            let _ticket = engine.submit(op).expect("change");
+            engine.wait().expect("wait").expect("completion").outcome
+        };
+        let commit = SyscallOp::VmCommit { range: first_granules(id, 2) };
+        assert_eq!(change(commit), TerminalOutcome::Completed(0));
+        let mut first = IoBuf::new(reservation.take(0).expect("committed"));
+        let mut neighbour = IoBuf::new(reservation.take(1).expect("neighbour"));
+        first.fill_from(b"old");
+        neighbour.fill_from(b"keep");
+        drop(first);
+        let decommit = SyscallOp::VmDecommit { range: first_granules(id, 1) };
+        assert_eq!(change(decommit), TerminalOutcome::Completed(0));
+        assert!(reservation.take(0).is_none());
+        assert_eq!(neighbour.as_slice(), b"keep");
+        let commit = SyscallOp::VmCommit { range: first_granules(id, 1) };
+        assert_eq!(change(commit), TerminalOutcome::Completed(0));
+        let first = reservation.take(0).expect("recommitted");
+        // SAFETY: the commit made this owned page accessible, and a fresh
+        // anonymous mapping starts zeroed.
+        assert_eq!(unsafe { first.as_ptr().as_ptr().read() }, 0);
+    })
+    .expect("engine");
+}

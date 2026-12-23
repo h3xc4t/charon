@@ -142,12 +142,12 @@ operation's admission and routing as shown in the matrix.
 | `Write` | N | N | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
 | `Readv` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
 | `Writev` | – | – | N | N | – | N T1 | N | N | N T1 | N T1 | N | N T1 | – | P | P T1 | – | N T1 |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | P | N | N |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | – | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | P | – | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P | – | – | – | – | N |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | N | – | – | N | – | N |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | N | – | N |
@@ -157,12 +157,12 @@ operation's admission and routing as shown in the matrix.
 | `Truncate` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | N |
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
-| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `FileAdvise` | – | – | N | – | – | N | – | – | P | N | – | P | – | – | – | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | P | P | – | P | – | – | – | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | – | – | P |
 | `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
@@ -187,15 +187,15 @@ operation's admission and routing as shown in the matrix.
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | N | P |
 | `PipeConnect` | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
-| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | P | – | – | N | – |
+| `PipeDisconnect` | P | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `Splice` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
 | `Tee` | – | – | N | P | – | P | – | – | – | – | – | – | – | – | – | – | – |
-| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | P | – | – |
+| `CopyFileRange` | – | – | – | – | – | N T1 | – | – | – | N | – | P | – | – | – | – | – |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1 | N | N | N T1 | N T1 | N | N T1 | N | N | N T1 | N | N T1 |
-| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | P | – | N T2 |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | P T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
+| `MemAdvise` | – | – | N T2 | – | – | N T2 | – | – | N T1 | N T1 | – | P | – | – | – | – | N T2 |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | P T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | R T1 | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | R T2 | R T2 | – | P T2? | – | – | P T2? | – | N T2 |
 | `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P | – | – | P | – | N |
 | `Timeout` | N | N | N | N | – | R T1 | N | N | R T1 | R T1 | N | R T1 | N | N | R T1 | N | R T1 |
@@ -210,7 +210,7 @@ operation's admission and routing as shown in the matrix.
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | P | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Hash` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -647,7 +647,10 @@ sockets, and `Timeout`. The engine builds `RecvMultishot` and
 the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
 for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
 changing the descriptor's mode. Task adapters monitor the event queue fd.
-Direct I/O has no mechanism. Vectored transfers await a kernel-safe route:
+Direct I/O and several other calls [have no working
+mechanism](quirks.md#calls-redox-does-not-carry-out). `VmCommit` needs
+`Quirks::LAZY_COMMIT` and `VmDecommit` needs
+`Quirks::DECOMMIT_MAY_LOSE_GRANULES`. Vectored transfers await a kernel-safe route:
 relibc gathers and scatters buffers through userspace, including read
 destinations. File locks are unavailable because relibc's `flock` reports
 success without locking. Datagram, terminal, listener acceptance and connect

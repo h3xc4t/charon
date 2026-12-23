@@ -492,7 +492,7 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 ///
 /// The caller owns the entire range, and its granules are marked
 /// changing. No references into the old mapping exist.
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox"))]
 pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     // SAFETY: the caller owns the changing range exclusively.
     unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
@@ -510,7 +510,7 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     unsafe { replace_with_reservation(range) }
 }
 
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_os = "redox"))]
 unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
     use rustix::mm::MapFlags;
 
