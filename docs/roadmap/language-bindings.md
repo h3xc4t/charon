@@ -16,23 +16,30 @@ record sizes and alignment, and version negotiation before publishing. Use
 fixed-width integers for ABI tags and status codes, validate caller-supplied
 tags and lengths, and test how old clients behave with a newer library.
 
-Start with engine setup and teardown, capability queries, a bounded set of
-representative operations such as file read and write, and completion retrieval
-and cancellation. Specify the ownership, validity and thread rules of every
+The finished ABI covers the entire inventory: every operation kind, typed option,
+socket family, backend control and opt-in of the Rust API, the task adapters and both
+forms of [offload](scoped-offload.md). Build it in steps. Start with engine setup and
+teardown, capability queries, file read and write, and completion retrieval and
+cancellation. Specify the ownership, validity and thread rules of every
 opaque handle. Keep each engine on its owning thread. Preserve the distinction
 between immediate rejection and terminal outcomes, including partial effects,
 normalized errors and raw OS codes. Prevent Rust unwinding across the ABI.
 Use the [engine contract](../architecture.md#contract) and
-[backend coverage](../coverage.md) to decide which operations to expose next.
+[backend coverage](../coverage.md) to order the rest.
+
+Pin completeness by a test: each operation kind, option and opt-in is exposed in the C
+header and in every binding, or listed with the reason the language cannot express it.
+A new Rust operation then fails the test until the bindings follow. An operation the
+target lacks reports `Unsupported`, as in Rust. Opt-ins keep their tier. One that needs
+`unsafe` in Rust gets a name that says so in languages without that keyword.
 
 Use native-owned buffers for the first asynchronous operations. Copy input
 from foreign memory during the call and expose output only after terminal
 completion. A cancel request or dropped wrapper leaves in-flight storage
 owned by the engine. Define how close drains and releases resources on the
 owner thread, including how a caller retries or finishes close if draining
-cannot complete immediately. Keep callbacks, borrowed zero-copy buffers and
-unsafe opt-ins out of the initial ABI until each has its own lifetime and
-safety contract.
+cannot complete immediately. Callbacks, borrowed zero-copy buffers and unsafe
+opt-ins follow the first step, each once it has its own lifetime and safety contract.
 
 ## 2. Build idiomatic bindings over the C ABI
 
@@ -43,14 +50,45 @@ language task has already stopped waiting. Use the shipped engine readiness
 interface where available. Otherwise, drive the engine on a dedicated owner
 thread and deliver completions through the language's scheduler.
 
-| API | Proposed interop and distribution | First checks |
-|---|---|---|
-| C | Public header and native library, with link and installation instructions | Compile, link and run a standalone C client against the installed artifacts |
-| Java and Kotlin/JVM | Java Foreign Function & Memory API, shared JVM artifact, Kotlin coroutine wrapper where async is exposed | Run Java and Kotlin clients separately. Check arena lifetime, explicit close and coroutine cancellation. [FFM](https://docs.oracle.com/en/java/javase/25/core/foreign-function-and-memory-api.html), [Kotlin Java interop](https://kotlinlang.org/docs/java-interop.html) |
-| Go | cgo package in a Go module with documented native library installation | Keep pending memory in native allocations. Test context cancellation and verify that the native side retains no Go pointer. [cgo](https://pkg.go.dev/cmd/cgo) |
-| Python | Evaluate a thin FFI wrapper or CPython extension. Produce wheels for verified platform and runtime combinations | Install in a clean environment. Check explicit close, asyncio cancellation and runtime-thread handoff. Use `abi3` only if the extension meets the Limited API requirements. [CPython ABI](https://docs.python.org/3/c-api/stable.html), [wheel tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/) |
-| C#/.NET | Source-generated `LibraryImport`, `SafeHandle` for native handle lifetime and a NuGet package with platform-specific assets | Verify `Dispose` and `CancellationToken` races. Route engine teardown to its owner thread, including if a `SafeHandle` release starts elsewhere. [.NET native interop](https://learn.microsoft.com/en-us/dotnet/standard/native-interop/best-practices) |
-| Swift | Import the C header as a Clang module in a Swift Package Manager package and wrap it in Swift | Build a package consumer and check task cancellation, buffer lifetime and close. Swift tasks can move between threads, so engine calls must stay on the native owner thread. [Swift Package Manager](https://www.swift.org/documentation/package-manager/) |
+Every operation has a synchronous form, and an asynchronous one where the language
+supports it.
+
+### Choice of interop
+
+Use the established Rust crate for each language. Write interop by hand only where no
+crate meets the needs below, and record what was missing. A candidate must:
+
+- keep the engine on its owning thread;
+- return an unfinished operation's buffers only after its terminal completion;
+- map cancellation without freeing native state early;
+- run on every advertised target;
+- be maintained and pass [`deny.toml`](../../deny.toml).
+
+These are candidates, not decisions. Test each on a file read, a cancellation and an
+offload before adopting it.
+
+| API | Candidate crate | Asynchronous form | First checks |
+|---|---|---|---|
+| C | [`cbindgen`](https://crates.io/crates/cbindgen) for the header | Completion queue and readiness handle | Compile, link and run a standalone client against the installed artifacts |
+| Zig | `cbindgen` header through Zig's C translation, with a Zig package over it. [`uniffi-bindgen-zig`](https://crates.io/crates/uniffi-bindgen-zig) is new and little used | `std.Io` | Error unions, allocator and buffer ownership, cancellation through `std.Io`. Pin the Zig version |
+| Python | [`pyo3`](https://crates.io/crates/pyo3), wheels built with [`maturin`](https://crates.io/crates/maturin) | `asyncio` awaitables, through [`pyo3-async-runtimes`](https://crates.io/crates/pyo3-async-runtimes) if it fits an engine on its own thread | Clean install, explicit close, `asyncio` cancellation, runtime-thread handoff. Use `abi3` only if the extension meets the [Limited API](https://docs.python.org/3/c-api/stable.html) |
+| Java | [`jni`](https://crates.io/crates/jni). Compare the [FFM API](https://docs.oracle.com/en/java/javase/25/core/foreign-function-and-memory-api.html) over the C header | `CompletableFuture` | Buffer lifetime, explicit close, thread attachment |
+| Kotlin/JVM | The Java artifact, or [`uniffi`](https://crates.io/crates/uniffi) | `suspend` functions | Coroutine cancellation, run separately from Java |
+| Swift | `uniffi`. Compare [`swift-bridge`](https://crates.io/crates/swift-bridge) | `async` functions | Task cancellation, buffer lifetime and close. Tasks move between threads, engine calls must not |
+| C#/.NET | [`csbindgen`](https://crates.io/crates/csbindgen) or [`interoptopus`](https://crates.io/crates/interoptopus), with `SafeHandle` | `Task` and `ValueTask` | `Dispose` and `CancellationToken` races. Teardown reaches the owner thread even if a release starts elsewhere |
+| Go | No crate chosen. [cgo](https://pkg.go.dev/cmd/cgo) over the C header unless one qualifies | Blocking calls with `context.Context`, which goroutines make concurrent | Context cancellation. The native side keeps no Go pointer |
+
+### Offload
+
+`offload` is an asynchronous function in every language that has them. Its closure is a
+callback in that language, which runs on a charon worker:
+
+- Attach the worker to the runtime where one is needed (Python, JVM), and detach it.
+- Report an exception, panic or thrown error as the result. Never unwind across the ABI.
+- Keep the callback and its captures alive until it returns, even after cancellation.
+
+`scoped_offload` is a blocking call. Only Rust checks its borrows, so the other languages
+state the rule in their documentation.
 
 Choose minimum runtime versions and supported OS/architecture pairs after
 the native verification phase. Publish that matrix per binding. A working C
@@ -67,8 +105,10 @@ require their own backend and packaging verification.
 - [ ] Run the same key lifecycle cases through C and every binding. Cover
   success, rejection with ownership intact, unsupported capabilities, stale
   handles, capacity exhaustion, cancel/complete races, partial outcomes where
-  supported, and shutdown with work in flight. Exercise wrong-thread calls at
+  supported, and shutdown with work in flight. Run them through the synchronous and the
+  asynchronous form. Exercise wrong-thread calls at
   the C boundary and dropping an async result in each managed wrapper.
+- [ ] Check every binding against the inventory test, with no unexplained gap.
 - [ ] Build, install and run an external smoke client on every advertised
   OS/architecture/runtime combination. Record the kernel, backend, toolchain
   and tested commit. Use native results for a platform support claim.

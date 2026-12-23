@@ -1,21 +1,37 @@
 # Scoped offload
 
-Planned: `scoped_offload` runs a caller's blocking closure on pool workers. Submitting
-returns at once and the result arrives as an ordinary completion. Names here are
-provisional.
+Planned: a caller's blocking closures on pool workers. Names here are provisional.
+
+## Forms
+
+Both use the same workers and opt-ins. `scoped_offload` is built first: it brings its own
+lifetimes and leaves the signature of `Engine::scope` as it is.
+
+| Form | May borrow | Result | Waits for running closures |
+|---|---|---|---|
+| `scoped_offload` | Locals around the call, as in `std::thread::scope` | From each join handle, or when the scope ends | At the end of the call |
+| `offload` | Data from outside `Engine::scope` | An ordinary completion, or the output of an `async fn` in the task adapters | At the end of `Engine::scope` |
+
+`scoped_offload` is a synchronous call. The scope never leaves it, so every exit, including
+unwinding, joins the closures before a borrow ends. While it waits, the engine keeps
+driving its other operations and queues their completions. There is no async form: a
+future can be leaked, which would skip the join.
+
+Dropping the future of the async `offload` withdraws a queued closure. A running one goes
+on and its result is discarded, so it owns what it uses or borrows it from outside
+`Engine::scope`.
 
 ## Contract
 
 - **Tier:** T1. charon cannot bound a caller's closure, so it relaxes P8, as
   `Quirks::POOL_MAY_WAIT` does. Without the opt-in a submit is `Unsupported` and returns
   the closure.
-- **Safe interface:** the closure is `Send` and may borrow from outside `Engine::scope`.
-  The compiler checks the lifetime.
+- **Safe interface:** the closure is `Send` and the compiler checks its borrows.
 - **Cancellation:** a queued closure can be withdrawn. A running one cannot be stopped
   and reports its real result.
 - **Panic:** caught on the worker and reported as an error.
-- **Teardown:** leaving `Engine::scope` waits for running closures. One that waits for its
-  own engine deadlocks there, which the documentation must say.
+- **Deadlock:** a closure that waits for its own engine blocks the join for ever, which the
+  documentation must say.
 
 ## Where a closure runs
 
@@ -45,9 +61,12 @@ therefore covers its own workers only. `ProcessControlBlock` holds two further T
 
 ## Open work
 
-- [ ] Settle the lifetime on `Engine::scope`. A job for a shared worker needs its lifetime
-  erased, which is sound only if teardown joins the job on every path, including unwinding
-  and a failed drain. Test it under Miri.
+- [ ] Erase the closure's lifetime for workers that outlive the borrow. This is sound only
+  if the scope joins the closure on every path, including unwinding and a failed drain.
+  Test it under Miri.
+- [ ] Settle the lifetime that `offload` needs on `Engine::scope`.
+- [ ] Add the `async fn` form of `offload` to the task adapters. Test a dropped future with
+  the closure queued and running.
 - [ ] Model the idle count, and an elastic worker that times out while a job arrives, with
   loom.
 - [ ] Decide whether closures may take every local worker. They would then delay name

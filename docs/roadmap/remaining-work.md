@@ -39,7 +39,7 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 - [ ] The planned opt-in for operations that wait on another party on the pool.
 - [ ] Connect fields, options set after creation and graph ports that produce
   descriptors ([engine contracts](engine-contracts.md)).
-- [ ] `scoped_offload`: a caller's blocking closures on the pool, behind T1 opt-ins
+- [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
 - [ ] The `HandleBuf` proofs that [verification](../verification.md) lists as planned.
 
@@ -74,7 +74,8 @@ a mechanism and charon has not built it. Submitting one returns `Unsupported`.
 
 ## Language APIs
 
-- [ ] The C ABI and the bindings over it
+- [ ] The C ABI and bindings for the entire inventory, with asynchronous forms: C, Zig, Python,
+  Java, Kotlin, Swift, C# and Go
   ([language APIs and bindings](language-bindings.md)). They start after the native
   sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware, and
   after the other entries here.
