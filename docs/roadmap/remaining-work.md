@@ -44,8 +44,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Processes
 
-- [ ] Start a child in a cgroup with `CLONE_INTO_CGROUP`.
-- [ ] Start a child in a Windows job object.
 - [ ] Run the `spawn` test target on Solaris.
 
 ## Devices and Redox
