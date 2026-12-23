@@ -44,7 +44,10 @@ before sending, FreeBSD and macOS refuse it
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
-macOS and FreeBSD.
+macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
+FreeBSD, extended attributes on FreeBSD and NetBSD, `SyncFileRange` on NetBSD,
+and `FutexWait` and `FutexWake` on NetBSD and OpenBSD; the other BSDs return
+`Unsupported`.
 
 The [buffer backing catalogue](buffer-allocation.md#backings) records
 platform allocation, ownership and registration support independently of
@@ -158,11 +161,11 @@ operation's admission and routing as shown in the matrix.
 | `SymlinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `LinkAt` | – | – | N | – | – | N | – | – | N | N | – | N | – | – | N | – | P |
 | `FileAdvise` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
-| `SyncFileRange` | – | – | N | – | – | N | – | – | – | P | – | P | – | – | P | – | P |
-| `GetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
-| `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P | – | – | P | – | P |
+| `SyncFileRange` | – | – | N | – | – | N | – | – | – | N | – | P | – | – | P | – | P |
+| `GetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `SetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `FGetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
+| `FSetXattr` | – | – | N | – | – | N | – | – | N | N | – | P | – | – | P | – | P |
 | `LockFile` | N | P | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | – |
 | `UnlockFile` | N | N | – | – | – | – | – | – | – | – | – | – | – | – | – | N | – |
 | `SerialControl` | N | P | – | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
@@ -204,8 +207,8 @@ operation's admission and routing as shown in the matrix.
 | `Pipe` | N | N | P | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | P | – | N |
-| `FutexWait` | – | – | N | – | – | P | – | – | P | P | – | P | – | – | P | – | P |
-| `FutexWake` | N | P | N | – | – | P | – | – | P | P | – | P | P | – | P | – | P |
+| `FutexWait` | – | – | N | – | – | P | – | – | P | R T1 | – | P | – | – | P | – | P |
+| `FutexWake` | N | P | N | – | – | P | – | – | P | N | – | P | P | – | P | – | P |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | N | R T1 |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | N T3 | N T2 | – | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3 | – | – | R T3 | R T3 | – |

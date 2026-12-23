@@ -503,9 +503,19 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::FSetXattr,
         ]));
     }
-    // FreeBSD/NetBSD: posix_fadvise; FreeBSD only: copy_file_range(2).
+    // FreeBSD: posix_fadvise and copy_file_range(2). NetBSD: fsync_range(2).
+    // Both: extended attributes. NetBSD and OpenBSD: futexes.
     if matches!(os, Os::Bsd) {
-        set = set.union(KindSet::of(&[K::CopyFileRange, K::FileAdvise]));
+        set = set.union(KindSet::of(&[
+            K::CopyFileRange,
+            K::FileAdvise,
+            K::SyncFileRange,
+            K::GetXattr,
+            K::SetXattr,
+            K::FGetXattr,
+            K::FSetXattr,
+            K::FutexWake,
+        ]));
     }
     if os.is_unix() {
         if !matches!(os, Os::Redox) {
@@ -611,6 +621,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind))
+        || matches!((kind, backend, os), (SyscallOpKind::FutexWait, Backend::BlockingPool, Os::Bsd))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
@@ -727,6 +738,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             Some(built(OptInTier::T1))
         }
         (K::LockFile, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
+        (K::FutexWait, B::BlockingPool) if matches!(os, Os::Bsd) => Some(built(OptInTier::T1)),
         (
             K::Recv
             | K::Send

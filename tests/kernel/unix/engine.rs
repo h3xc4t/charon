@@ -4354,6 +4354,9 @@ pub(in crate::engine) mod serial;
 ))]
 #[path = "engine/bluetooth.rs"]
 mod bluetooth;
+#[cfg(all(kqueue, not(target_vendor = "apple")))]
+#[path = "../kqueue/engine/bsd.rs"]
+mod bsd;
 #[cfg(target_os = "freebsd")]
 #[path = "../freebsd/engine/hyperv.rs"]
 mod hyperv;

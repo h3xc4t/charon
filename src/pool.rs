@@ -123,6 +123,11 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind) -> bool {
     )
 }
 
+/// [`waiting_kind`]s, and the ones only this system's pool runs so.
+pub(crate) const fn waits_here(kind: SyscallOpKind) -> bool {
+    waiting_kind(kind) || (cfg!(bsd_futex) && matches!(kind, SyscallOpKind::FutexWait))
+}
+
 /// The address of a connect must outlive the submission's borrow.
 #[cfg(any(target_os = "linux", kqueue))]
 #[derive(Debug, Clone, Copy)]
@@ -304,20 +309,20 @@ enum Work {
         len: u64,
         advice: crate::op::FileAdvice,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     SyncFileRange {
         descriptor: HeldDescriptor,
         offset: u64,
         len: u64,
         flags: crate::op::SyncRangeFlags,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(xattr)]
     FGetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(xattr)]
     FSetXattr {
         descriptor: HeldDescriptor,
         name: RawPath,
@@ -434,6 +439,17 @@ enum Work {
         setup: crate::process::PipeSetup,
         out: sys::RawPipeOut,
     },
+    /// Sleeps until a wake, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(bsd_futex)]
+    FutexWait {
+        word: crate::process::FutexWord,
+        expected: u32,
+    },
+    #[cfg(bsd_futex)]
+    FutexWake {
+        word: crate::process::FutexWord,
+        max_waiters: u32,
+    },
     /// The command belongs to the engine's slot. Starting a program reads
     /// its file, as opening one does, and never waits for the child to end.
     #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
@@ -548,13 +564,13 @@ enum Work {
         new_path: RawPath,
         symlinks: Symlinks,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(xattr)]
     GetXattr {
         path: RawPath,
         name: RawPath,
         buf: RawBuf,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(xattr)]
     SetXattr {
         path: RawPath,
         name: RawPath,
@@ -585,6 +601,8 @@ impl Work {
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
+            #[cfg(bsd_futex)]
+            Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
             | Self::Write { may_wait, .. }
             | Self::Readv { may_wait, .. }
@@ -656,6 +674,12 @@ impl Work {
             }
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => Err(Error::new(ErrorKind::InvalidInput)),
+            #[cfg(bsd_futex)]
+            Self::FutexWait { ref word, expected } => {
+                sys::os::futex_wait(word, expected).map(|()| 0)
+            }
+            #[cfg(bsd_futex)]
+            Self::FutexWake { ref word, max_waiters } => sys::os::futex_wake(word, max_waiters),
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
             Self::Pipe { setup, out } => {
@@ -831,7 +855,7 @@ impl Work {
                 )
                 .map(|()| 0)
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::GetXattr { path, name, buf } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
@@ -841,7 +865,7 @@ impl Work {
                 let n = unsafe { sys::os::getxattr(path, name, buf)? };
                 Ok(u32::try_from(n).unwrap_or(u32::MAX))
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::SetXattr { path, name, value, flags } => {
                 // SAFETY: the engine holds `path` until this job reports its result.
                 let path = unsafe { path.as_c_str() };
@@ -875,9 +899,9 @@ impl Work {
             | Self::Truncate { .. } => self.run_on_descriptor(local),
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::FileAdvise { .. } => self.run_on_descriptor(local),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::SyncFileRange { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::FGetXattr { .. } | Self::FSetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(any(
                 target_os = "linux",
@@ -908,6 +932,8 @@ impl Work {
             Self::Lock { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => return Err(invalid()),
+            #[cfg(bsd_futex)]
+            Self::FutexWait { .. } | Self::FutexWake { .. } => return Err(invalid()),
             Self::Read { ref descriptor, buf, offset, .. } => {
                 (descriptor, Request::Read { target: target(descriptor), buf, offset })
             }
@@ -945,16 +971,16 @@ impl Work {
                 descriptor,
                 Request::FileAdvise { target: target(descriptor), offset, len, advice },
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Self::SyncFileRange { ref descriptor, offset, len, flags } => (
                 descriptor,
                 Request::SyncFileRange { target: target(descriptor), offset, len, flags },
             ),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::FGetXattr { ref descriptor, name, buf } => {
                 (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::FSetXattr { ref descriptor, name, value, flags } => {
                 (descriptor, Request::FSetXattr { target: target(descriptor), name, value, flags })
             }
@@ -999,7 +1025,7 @@ impl Work {
             Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
                 return Err(invalid());
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::Statx { .. } => return Err(invalid()),
@@ -1241,13 +1267,13 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 })
             })
         }
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr)]
         Request::GetXattr { path, name, buf } => Ok(Work::GetXattr { path, name, buf }),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr)]
         Request::SetXattr { path, name, value, flags } => {
             Ok(Work::SetXattr { path, name, value, flags })
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(xattr))]
         Request::GetXattr { .. } | Request::SetXattr { .. } => return None,
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
@@ -1696,6 +1722,7 @@ impl Pool {
             return false;
         }
         matches!(kind, K::Timeout)
+            || (cfg!(bsd_futex) && matches!(kind, K::FutexWait))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(any(target_os = "linux", kqueue, windows))
@@ -1725,6 +1752,10 @@ impl Pool {
                 .checked_add(duration)
                 .ok_or(Error::new(ErrorKind::InvalidInput))?;
             return Ok(Some(Work::Sleep(deadline)));
+        }
+        #[cfg(bsd_futex)]
+        if let Request::FutexWait { word, expected } = *request {
+            return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
         }
         #[cfg(unix)]
         if let Request::LockFile { target, mode, range, wait: crate::op::LockWait::Wait } = *request
@@ -2107,6 +2138,16 @@ impl Driver for Pool {
             // `Os::Bsd` lists FreeBSD's; the other BSDs have no such call.
             && (kind != SyscallOpKind::CopyFileRange
                 || cfg!(any(target_os = "linux", target_os = "freebsd")))
+            && (kind != SyscallOpKind::SyncFileRange
+                || cfg!(any(target_os = "linux", target_os = "netbsd")))
+            && (!matches!(
+                kind,
+                SyscallOpKind::GetXattr
+                    | SyscallOpKind::SetXattr
+                    | SyscallOpKind::FGetXattr
+                    | SyscallOpKind::FSetXattr
+            ) || cfg!(xattr))
+            && (kind != SyscallOpKind::FutexWake || cfg!(any(target_os = "linux", bsd_futex)))
             && (kind != SyscallOpKind::FileAdvise
                 || cfg!(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
@@ -2126,7 +2167,11 @@ impl Driver for Pool {
         reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        if waiting_kind(request.kind()) {
+        #[cfg(bsd_futex)]
+        if let Request::FutexWake { word, max_waiters } = *request {
+            return self.enqueue(cookie, Work::FutexWake { word: word.clone(), max_waiters });
+        }
+        if waits_here(request.kind()) {
             return self.offer(cookie, self.waiting_work(request).transpose());
         }
         let (target, offset) = match *request {
@@ -2160,15 +2205,15 @@ impl Driver for Pool {
             Request::FileAdvise { target, .. } => (target, Some(0)),
             #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Request::SyncFileRange { target, .. } => (target, Some(0)),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Request::FGetXattr { target, .. } | Request::FSetXattr { target, .. } => {
                 (target, Some(0))
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(xattr))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
@@ -2399,19 +2444,19 @@ impl Driver for Pool {
             }
             #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::FileAdvise { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "netbsd"))]
             Request::SyncFileRange { offset, len, flags, .. } => {
                 Work::SyncFileRange { descriptor, offset, len, flags }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
             Request::SyncFileRange { .. } => return Start::Declined,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(xattr)]
             Request::FSetXattr { name, value, flags, .. } => {
                 Work::FSetXattr { descriptor, name, value, flags }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(xattr))]
             Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             #[cfg(any(
                 target_os = "linux",

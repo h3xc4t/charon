@@ -1066,81 +1066,54 @@ pub(crate) enum Request<'a> {
     },
     SyncFileRange {
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd")),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd")),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         len: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "netbsd")),
+            expect(dead_code, reason = "no range writeback here")
+        )]
         flags: crate::op::SyncRangeFlags,
     },
     GetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     SetXattr {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         path: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FGetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         buf: RawBuf,
     },
     FSetXattr {
         target: Target<'a>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         name: RawPath,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         value: RawBuf,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "Linux and Apple only")
-        )]
+        #[cfg_attr(not(xattr), expect(dead_code, reason = "no extended attributes here"))]
         flags: crate::op::XattrFlags,
     },
     FsSync {
@@ -1370,26 +1343,26 @@ pub(crate) enum Request<'a> {
     /// Wait on a heap-pinned futex word while it equals `expected`.
     FutexWait {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            not(any(target_os = "linux", bsd_futex)),
+            expect(dead_code, reason = "no driver here waits on a futex")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+            not(any(target_os = "linux", bsd_futex)),
+            expect(dead_code, reason = "no driver here waits on a futex")
         )]
         expected: u32,
     },
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     FutexWake {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
+            not(any(target_os = "linux", bsd_futex)),
+            expect(dead_code, reason = "no driver here wakes a futex")
         )]
         word: &'a crate::process::FutexWord,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux implements FutexWake")
+            not(any(target_os = "linux", bsd_futex)),
+            expect(dead_code, reason = "no driver here wakes a futex")
         )]
         max_waiters: u32,
     },

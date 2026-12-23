@@ -5,8 +5,16 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+#[cfg(any(bsd_futex, all(xattr, not(any(target_os = "linux", target_vendor = "apple")))))]
+mod bsd;
 #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 pub(crate) mod message;
+#[cfg(all(xattr, not(any(target_os = "linux", target_vendor = "apple"))))]
+use bsd::{fgetxattr, fsetxattr};
+#[cfg(bsd_futex)]
+pub(crate) use bsd::{futex_wait, futex_wake};
+#[cfg(all(xattr, not(any(target_os = "linux", target_vendor = "apple"))))]
+pub(crate) use bsd::{getxattr, setxattr};
 #[cfg(target_os = "redox")]
 pub(super) mod redox;
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
@@ -1240,18 +1248,23 @@ pub(crate) fn perform_blocking(
             sync_file_range(fd, offset, len, flags)?;
             0
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "netbsd")]
+        Request::SyncFileRange { offset, len, .. } => {
+            bsd::sync_file_range(fd, offset, len)?;
+            0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
         Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr)]
         Request::FGetXattr { name, buf, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
             // SAFETY: the engine holds `buf` exclusively until terminal completion.
             unsafe { fgetxattr(fd, name, buf)? }
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(xattr))]
         Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(xattr)]
         Request::FSetXattr { name, value, flags, .. } => {
             // SAFETY: the engine holds `name` until terminal completion.
             let name = unsafe { name.as_c_str() };
@@ -1259,7 +1272,7 @@ pub(crate) fn perform_blocking(
             unsafe { fsetxattr(fd, name, value, flags)? };
             0
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(xattr))]
         Request::FSetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         // Pipes can wait forever; the pool takes neither. It copies file
         // ranges with `copy_file_range`, which takes two descriptors.

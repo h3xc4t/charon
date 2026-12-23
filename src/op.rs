@@ -1175,6 +1175,8 @@ bitflags::bitflags! {
 }
 
 /// Creation policy for [`SyscallOp::SetXattr`] and [`SyscallOp::FSetXattr`].
+/// FreeBSD takes only [`ReplaceOrCreate`](Self::ReplaceOrCreate); the others
+/// are rejected there with [`ErrorKind::Unsupported`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum XattrFlags {
     /// Create the attribute if absent, or replace it if present.
@@ -2186,7 +2188,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
     /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
     /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
-    /// or metadata barriers. Linux only.
+    /// or metadata barriers. Linux, and NetBSD (`fsync_range(2)`), where
+    /// `flags` must hold [`SyncRangeFlags::WRITE`] and
+    /// [`SyncRangeFlags::WAIT_AFTER`]; other flags are rejected with
+    /// [`ErrorKind::Unsupported`].
     SyncFileRange {
         /// The file whose dirty pages to write back.
         target: TargetDescriptor<'e, 'fd>,
@@ -2197,7 +2202,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Writeback control flags.
         flags: SyncRangeFlags,
     },
-    /// Read extended attribute `name` on `path` into `buf`.
+    /// Read extended attribute `name` on `path` into `buf`. A value longer
+    /// than the buffer fails. The four attribute operations are available
+    /// on Linux, Apple systems, NetBSD and FreeBSD, whose names start with
+    /// `user.` or `system.`.
     GetXattr {
         /// Path to the file.
         path: KernelPath,
@@ -2856,6 +2864,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`Ordering::Release`](core::sync::atomic::Ordering::Release) stores
     /// before [`Self::FutexWake`] and [`Ordering::Acquire`](core::sync::atomic::Ordering::Acquire)
     /// loads after completion.
+    ///
+    /// Linux io_uring runs it, and with
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT) the
+    /// blocking pool of NetBSD and OpenBSD, where each wait holds an
+    /// engine-local worker until its wake.
     FutexWait {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,
@@ -2865,6 +2878,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Wake up to `max_waiters` waiters sleeping on `word`.
     ///
     /// Completes with the number of waiters woken in the outcome count.
+    /// Available on Linux, NetBSD and OpenBSD, whose calls count them.
     FutexWake {
         /// Heap-pinned atomic wait word.
         word: crate::process::FutexWord,

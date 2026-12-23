@@ -30,7 +30,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). Terminal drain/line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames), `FutexWait` on NetBSD and OpenBSD. Terminal drain/line waits remain refused. |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned on event ports |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -839,6 +839,40 @@ check the chain without a link timeout is accepted).
 `tests/integration/portable/spawn.rs` pins these on each primary, and
 `a_reaped_child_is_gone` the last one.
 
+### Futex words
+
+`FutexWake` completes with the number of waiters it woke, so a system whose
+call does not count them has no route.
+
+| System | Call | Count |
+|---|---|---|
+| Linux | `futex(2)` | Exact |
+| NetBSD | `__futex`, through `syscall(2)` | Exact |
+| OpenBSD | [`futex(2)`](https://man.openbsd.org/futex.2) | Exact |
+| macOS 14.4 | [`os_sync_wake_by_address_any`](https://developer.apple.com/documentation/os/os_sync_wake_by_address_any) | None. It also succeeds for a waiter already woken that has not returned yet ([XNU `ulock_wake`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_ulock.c)), so waking one at a time until `ENOENT` counts too many: with four waiters, 999 of 1000 rounds on macOS 27.3 |
+| FreeBSD | [`_umtx_op(2)`](https://man.freebsd.org/cgi/man.cgi?query=_umtx_op&sektion=2) | None: `UMTX_OP_WAKE` returns zero |
+
+On NetBSD and OpenBSD the blocking pool runs both operations. `FutexWait`
+needs `Quirks::POOL_MAY_WAIT`: each wait holds an engine-local worker until
+its wake, a cancel withdraws it only while it is queued, and teardown waits
+for the wake. A `FutexWake` queued behind the last free worker waits with
+it. Apple systems, FreeBSD and DragonFly return `Unsupported`.
+
+### Extended attributes
+
+| System | Names | Policies | Buffer too small |
+|---|---|---|---|
+| Linux, Apple | The system's own | All, in the kernel | `ERANGE` |
+| NetBSD | `user.` and `system.` prefixes | All, in the kernel | The call cuts the value short without an error |
+| FreeBSD | The `user.` or `system.` prefix selects the `extattr(2)` namespace; any other name is `Unsupported` | `ReplaceOrCreate`; the call cannot tell a new attribute from an old one, so `Create` and `Replace` are `Unsupported` at submit | As NetBSD |
+
+Where the call cuts a value short, a read that filled the buffer is repeated
+into one byte more, and a longer value fails with `ERANGE` instead of a
+partial success. OpenBSD has no such calls and DragonFly has no route, so both
+return `Unsupported` at submit. On NetBSD the file system decides: tmpfs, for
+one, completes with `Unsupported`. Pinned by
+`attributes_round_trip_and_never_come_back_cut_short`.
+
 ### File access advice and range writeback
 
 `FileAdvise` is `posix_fadvise(2)` on Linux and FreeBSD. Apple systems have
@@ -856,6 +890,12 @@ mapping would write the range, but `vm_map_msync` discards the result of the
 write, so a wait could not report a failure
 ([XNU `vm_object_sync`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/memory_object.c));
 use `FsSync` there.
+
+NetBSD's `fsync_range(2)` with `FDATASYNC` writes a range and waits for it
+without flushing the disk's cache. It cannot do either half alone, so the
+flags must hold `WRITE` and `WAIT_AFTER`; others are `Unsupported`. The
+descriptor must be open for writing (`EBADF`). FreeBSD, OpenBSD and DragonFly
+have no range call. Pinned by `a_range_is_written_back_and_waited_for`.
 
 `PipeDisconnect` names a client of a Windows named pipe. A FIFO's openers are
 anonymous and leave only by closing it, and `Shutdown` ends a socket

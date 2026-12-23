@@ -58,13 +58,17 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::CopyFileRange,
         #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         K::FileAdvise,
-        #[cfg(target_vendor = "apple")]
+        #[cfg(target_os = "netbsd")]
+        K::SyncFileRange,
+        #[cfg(bsd_futex)]
+        K::FutexWake,
+        #[cfg(xattr)]
         K::GetXattr,
-        #[cfg(target_vendor = "apple")]
+        #[cfg(xattr)]
         K::SetXattr,
-        #[cfg(target_vendor = "apple")]
+        #[cfg(xattr)]
         K::FGetXattr,
-        #[cfg(target_vendor = "apple")]
+        #[cfg(xattr)]
         K::FSetXattr,
         #[cfg(feature = "crypto")]
         K::AeadEncrypt,

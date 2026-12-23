@@ -6190,7 +6190,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn has_candidate(&self, kind: SyscallOpKind) -> bool {
-        let active = if pool::waiting_kind(kind)
+        let active = if pool::waits_here(kind)
             && !self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
         {
             self.active.difference(BackendMask::BLOCKING_POOL)
@@ -9950,6 +9950,13 @@ fn describe<'a, S: KernelSource>(
             if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            // `fsync_range(2)` writes and waits, and does no part of it alone.
+            #[cfg(target_os = "netbsd")]
+            if !flags
+                .contains(crate::op::SyncRangeFlags::WRITE | crate::op::SyncRangeFlags::WAIT_AFTER)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
             Request::SyncFileRange { target: resolve(files, target)?, offset, len, flags }
         }
         SyscallOp::GetXattr { ref path, ref name, ref buf } => Request::GetXattr {
@@ -9957,6 +9964,13 @@ fn describe<'a, S: KernelSource>(
             name: RawPath::new(name),
             buf: raw(buf, Flow::In)?,
         },
+        // `extattr_set_file(2)` cannot tell a new attribute from an old one.
+        #[cfg(target_os = "freebsd")]
+        SyscallOp::SetXattr { flags, .. } | SyscallOp::FSetXattr { flags, .. }
+            if flags != crate::op::XattrFlags::ReplaceOrCreate =>
+        {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         SyscallOp::SetXattr { ref path, ref name, ref value, flags } => Request::SetXattr {
             path: RawPath::new(path),
             name: RawPath::new(name),
