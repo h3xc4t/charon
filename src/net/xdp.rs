@@ -238,8 +238,9 @@ impl XdpSocket {
     /// Longest part, or frame of one part, that can be sent.
     pub const FRAME_LIMIT: usize = usize_from(CHUNK);
 
-    /// Most parts of a frame to send. Linux's own limit depends on its configuration
-    /// (`CONFIG_MAX_SKB_FRAGS`) and is never lower.
+    /// Most parts of a frame to send. In [`XdpMode::Copy`] Linux takes at least that
+    /// many (`CONFIG_MAX_SKB_FRAGS`). In [`XdpMode::ZeroCopy`] the interface sets the
+    /// limit, which can be lower, and Linux drops a frame that exceeds it.
     pub const PARTS_LIMIT: u32 = 17;
 
     /// Take over a queue of the named interface. Needs `CAP_NET_RAW`, `CAP_NET_ADMIN`

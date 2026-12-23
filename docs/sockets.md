@@ -95,6 +95,8 @@ needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
   memory of its own. Receive until `XdpReceived::continues` is false. To send, call
   `commit_part` for every part but the last and `commit` for that one, up to
   `XdpSocket::PARTS_LIMIT` parts. Linux sends nothing of a frame before its last part.
+  With `XdpMode::ZeroCopy` the interface can allow fewer parts, and Linux drops a frame
+  that has more.
 
 #### RDMA connections (Linux)
 
