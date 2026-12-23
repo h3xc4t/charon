@@ -92,6 +92,9 @@ fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
         Attempt::SendMsg(_) => Ok(true),
         #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(_) => Ok(true),
+        // An engine routes a graph to kernel TLS whatever its primary is.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsSend { .. } | Attempt::TlsRecv { .. } => Ok(true),
         Attempt::Transfer(Transfer::Read { .. } | Transfer::Write { .. }, _)
         | Attempt::Vectored { .. } => super::unix::is_nonblocking(fd),
         // No driver that shares this code lists them.
@@ -101,7 +104,5 @@ fn bounded(fd: BorrowedFd<'_>, attempt: &Attempt) -> Result<bool, Error> {
             darwin_msg_nosignal
         ))]
         Attempt::SendHandles(_) | Attempt::RecvHandles(_) => Ok(false),
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        Attempt::TlsSend { .. } | Attempt::TlsRecv { .. } => Ok(false),
     }
 }
