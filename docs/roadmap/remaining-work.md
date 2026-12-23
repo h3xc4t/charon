@@ -15,15 +15,15 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Options and engine contracts
 
-- [ ] Tier 2 and tier 3 `SetOption` values, and the option families that the
-  [option catalogue](../options.md) lists as planned.
+- [ ] The option families that the [option catalogue](../options.md) lists as
+  planned.
 - [ ] io_uring setup flags listed there, each probed by attempt.
 - [ ] `RecvHandles` on event ports, behind the planned opt-in in the
   [quirks catalogue](../quirks.md).
 - [ ] Terminal output drain and modem-line waits on the pool, behind
   `Quirks::POOL_MAY_WAIT`.
-- [ ] Connect fields, options set after creation and graph ports that produce
-  descriptors ([engine contracts](engine-contracts.md)).
+- [ ] Graph ports that produce descriptors
+  ([engine contracts](engine-contracts.md)).
 - [ ] `scoped_offload` and `offload`: a caller's blocking closures on the pool, behind T1 opt-ins
   ([scoped offload](scoped-offload.md)).
 
