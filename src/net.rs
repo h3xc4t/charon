@@ -55,8 +55,8 @@ pub use rdma::{
 pub use route::*;
 #[cfg(target_os = "linux")]
 pub use xdp::{
-    XdpConfig, XdpMode, XdpNotForwarded, XdpParts, XdpReceived, XdpSocket, XdpStatistics,
-    XdpTransmit,
+    XdpConfig, XdpInstruction, XdpMode, XdpNotForwarded, XdpParts, XdpProgram, XdpReceived,
+    XdpSocket, XdpStatistics, XdpTransmit,
 };
 
 use crate::buf::{IoBuf, KernelSource};

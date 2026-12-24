@@ -108,6 +108,13 @@ the sockets opened together with it. It needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and
   `send` sends it. The other socket gives a free frame in exchange, so neither ever has
   fewer. A refused frame comes back in `XdpNotForwarded`; `Busy` means that the other
   socket has no free frame.
+- **Receive time stamps:** `XdpSocket::open_stamped` takes an `XdpProgram` that asks the
+  interface when it received each frame. `XdpReceived::timestamp` returns that in
+  nanoseconds of the interface's own clock, or `None` if it does not say. It needs Linux
+  6.3 with BTF and a driver that runs XDP programs itself. The interface must also be set
+  to stamp frames. Linux lets only programs under a GPL-compatible licence ask, so charon
+  holds none: [`charon-xdp-timestamps`](../xdp-timestamps/README.md) in this repository is
+  one, under the GPL. A veth interface runs it and gives no stamp.
 
 #### RDMA connections (Linux)
 

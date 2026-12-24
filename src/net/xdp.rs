@@ -4,6 +4,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ffi::CStr;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ops::Range;
@@ -195,6 +196,69 @@ pub struct XdpConfig {
     pub parts: XdpParts,
 }
 
+/// One instruction of an [`XdpProgram`], as `struct bpf_insn` has it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpInstruction {
+    code: u8,
+    registers: u8,
+    offset: i16,
+    immediate: i32,
+}
+
+impl XdpInstruction {
+    /// An instruction that writes to register `to` and reads register `from`.
+    #[must_use]
+    pub const fn new(code: u8, to: u8, from: u8, offset: i16, immediate: i32) -> Self {
+        let (to, from) = (to & 0xf, from & 0xf);
+        let registers =
+            if cfg!(target_endian = "little") { from << 4 | to } else { to << 4 | from };
+        Self { code, registers, offset, immediate }
+    }
+
+    /// Load the map of [`XdpProgram`] to register `to`. It takes two places.
+    #[must_use]
+    pub const fn load_map(to: u8) -> [Self; 2] {
+        [Self::new(LOAD_WIDE, to, MAP, 0, 0), Self::new(0, 0, 0, 0, 0)]
+    }
+
+    /// Call the kernel function `bpf_xdp_metadata_rx_timestamp`.
+    #[must_use]
+    pub const fn call_timestamp() -> Self {
+        Self::new(CALL, 0, KERNEL_FUNCTION, 0, 0)
+    }
+
+    const fn source(self) -> u8 {
+        if cfg!(target_endian = "little") { self.registers >> 4 } else { self.registers & 0xf }
+    }
+}
+
+/// `BPF_LD | BPF_IMM | BPF_DW` and, as its source, `BPF_PSEUDO_MAP_FD`.
+const LOAD_WIDE: u8 = 0x18;
+const MAP: u8 = 1;
+/// `BPF_JMP | BPF_CALL` and, as its source, `BPF_PSEUDO_KFUNC_CALL`.
+const CALL: u8 = 0x85;
+const KERNEL_FUNCTION: u8 = 2;
+
+/// An XDP program that stamps frames, for [`XdpSocket::open_stamped`].
+///
+/// Its map is a `BPF_MAP_TYPE_XSKMAP` that holds the socket under the number of its queue.
+/// It must redirect the queue's frames to that map with 8 bytes of metadata right before
+/// each: when the interface received the frame, in the host's byte order, or 0 if it does
+/// not know. It must pass on a frame for which it finds no room for them. Of another
+/// program [`XdpReceived::timestamp`] returns meaningless numbers.
+///
+/// Linux lets only programs under a licence compatible with the GPL ask an interface for
+/// its time stamps, so charon holds none. The crate `charon-xdp-timestamps` in charon's
+/// repository does, under the GPL.
+#[derive(Debug, Clone, Copy)]
+pub struct XdpProgram<'program> {
+    /// The instructions. The kernel verifies them.
+    pub instructions: &'program [XdpInstruction],
+    /// The licence, in the words that Linux knows (`license_is_gpl_compatible`).
+    pub license: &'program CStr,
+}
+
 /// What an [`XdpSocket`] lost since it was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XdpStatistics {
@@ -228,6 +292,10 @@ pub struct XdpSocket {
     parts: XdpParts,
     /// Committed parts of a frame whose last part is not.
     open: u32,
+    /// Whether the program puts a time stamp before each frame.
+    stamped: bool,
+    /// Whether the next received part belongs to the frame of the last one.
+    within: bool,
     /// Chunks in the whole memory.
     chunks: u32,
     memory: Arc<Mapping>,
@@ -283,6 +351,33 @@ impl XdpSocket {
         queues: [(&str, u32); N],
         config: XdpConfig,
     ) -> Result<[Self; N], Error> {
+        Self::open_all(queues, config, None)
+    }
+
+    /// As [`open`](Self::open), with a program that tells when the interface received each
+    /// frame: see [`XdpReceived::timestamp`].
+    ///
+    /// Needs Linux 6.3 with BTF (`CONFIG_DEBUG_INFO_BTF`) and a driver that runs XDP
+    /// programs itself.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open). `Unsupported` if the program asks for time stamps that this
+    /// kernel does not have. `EINVAL` or `EACCES` also for a program that the kernel does
+    /// not accept, and `EINVAL` or `EOPNOTSUPP` for a driver without support.
+    pub fn open_stamped(
+        interface: &str,
+        config: XdpConfig,
+        program: XdpProgram<'_>,
+    ) -> Result<Self, Error> {
+        let [socket] = Self::open_all([(interface, config.queue)], config, Some(program))?;
+        Ok(socket)
+    }
+
+    fn open_all<const N: usize>(
+        queues: [(&str, u32); N],
+        config: XdpConfig,
+        program: Option<XdpProgram<'_>>,
+    ) -> Result<[Self; N], Error> {
         const { assert!(N > 0, "no socket to open") };
         let XdpConfig { frames, mode, parts, .. } = config;
         if !frames.is_power_of_two() || frames.get() > 1 << 15 {
@@ -304,7 +399,8 @@ impl XdpSocket {
         let mut chunk = 0;
         for (interface, queue) in queues {
             let bound = sockets.first().map_or(Umem::New(flags), |first| Umem::Of(&first.socket));
-            let socket = Self::open_one((interface, queue), bound, &memory, chunk, config)?;
+            let socket =
+                Self::open_one((interface, queue), bound, &memory, chunk, (config, program))?;
             sockets.push(socket);
             chunk = chunk.strict_add(frames.get().strict_mul(2));
         }
@@ -318,7 +414,7 @@ impl XdpSocket {
         umem: Umem<'_>,
         memory: &Arc<Mapping>,
         first: u32,
-        XdpConfig { frames, parts, .. }: XdpConfig,
+        (XdpConfig { frames, parts, .. }, stamps): (XdpConfig, Option<XdpProgram<'_>>),
     ) -> Result<Self, Error> {
         // SAFETY: takes no pointers.
         let socket = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
@@ -353,7 +449,10 @@ impl XdpSocket {
         }
         bind(&socket, umem, index, queue)?;
         let map = bpf::socket_map(queue, &socket)?;
-        let program = bpf::redirect(&map, index, parts)?;
+        let program = match stamps {
+            None => bpf::redirect(&map, index, parts)?,
+            Some(program) => bpf::stamp(&map, index, parts, program)?,
+        };
         Ok(Self {
             _program: program,
             _map: map,
@@ -365,6 +464,8 @@ impl XdpSocket {
             free,
             parts,
             open: 0,
+            stamped: stamps.is_some(),
+            within: false,
             chunks: u32::try_from(memory.len.strict_div(usize_from(CHUNK)))
                 .map_err(|_| invalid())?,
             memory: Arc::clone(memory),
@@ -396,8 +497,24 @@ impl XdpSocket {
             core::slice::from_raw_parts_mut(first.as_ptr(), range.len())
         };
         let continues = descriptor.options & libc::XDP_PKT_CONTD != 0;
+        let is_first = !core::mem::replace(&mut self.within, continues);
+        let stamp = if self.stamped && is_first { self.stamp_before(range.start)? } else { None };
         let (fill, memory) = (&mut self.fill, &self.memory);
-        Ok(Some(XdpReceived { bytes, continues, address: descriptor.addr, fill, memory }))
+        Ok(Some(XdpReceived { bytes, continues, stamp, address: descriptor.addr, fill, memory }))
+    }
+
+    /// The time stamp before the frame that starts at `start`, unless its chunk has no room
+    /// for one.
+    fn stamp_before(&self, start: usize) -> Result<Option<u64>, Error> {
+        const LEN: usize = size_of::<u64>();
+        if start.checked_rem(usize_from(CHUNK)).is_none_or(|room| room < LEN) {
+            return Ok(None);
+        }
+        let first = self.memory.at::<[u8; LEN]>(start.strict_sub(LEN))?;
+        // SAFETY: the bytes lie inside the memory, as `at` checked, in the chunk of a frame
+        // that the kernel gave to this socket. Nothing writes to it until a ring has it.
+        let stamp = u64::from_ne_bytes(unsafe { first.read() });
+        Ok((stamp != 0).then_some(stamp))
     }
 
     /// Ask the driver to look at the fill ring.
@@ -503,6 +620,7 @@ impl XdpSocket {
 pub struct XdpReceived<'socket> {
     bytes: &'socket mut [u8],
     continues: bool,
+    stamp: Option<u64>,
     /// Where `bytes` starts. The fill ring gets its chunk.
     address: u64,
     fill: &'socket mut Ring<u64>,
@@ -536,6 +654,14 @@ impl<'socket> XdpReceived<'socket> {
     #[must_use]
     pub const fn continues(&self) -> bool {
         self.continues
+    }
+
+    /// When the interface received the frame, in nanoseconds of its own clock. `None` if it
+    /// does not say, for a later part of a frame, and for a socket that
+    /// [`XdpSocket::open_stamped`] did not open.
+    #[must_use]
+    pub const fn timestamp(&self) -> Option<u64> {
+        self.stamp
     }
 
     /// Queue the frame on another socket for [`XdpSocket::send`], without a copy. The two
@@ -748,9 +874,12 @@ fn bind(socket: &OwnedFd, umem: Umem<'_>, interface: u32, queue: u32) -> Result<
     if result < 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }
 }
 
+mod btf;
+
 /// The program that sends a queue's frames to its socket.
 mod bpf {
-    use super::{Error, OwnedFd, XdpParts, invalid, owned};
+    use super::{CALL, KERNEL_FUNCTION, LOAD_WIDE, MAP};
+    use super::{CStr, Error, OwnedFd, XdpInstruction, XdpParts, XdpProgram, btf, invalid, owned};
     use std::os::fd::AsRawFd as _;
 
     const MAP_CREATE: libc::c_long = 0;
@@ -767,6 +896,8 @@ mod bpf {
     const XDP_PASS: i32 = 2;
     /// `BPF_F_XDP_HAS_FRAGS`: the program takes frames of several parts.
     const HAS_FRAGS: u32 = 1 << 5;
+    /// `BPF_F_XDP_DEV_BOUND_ONLY`: the program may ask the driver of its one interface.
+    const DEVICE_BOUND: u32 = 1 << 6;
     /// `offsetof(struct xdp_md, rx_queue_index)`.
     const QUEUE: i16 = 16;
 
@@ -796,6 +927,10 @@ mod bpf {
         log: u64,
         kernel_version: u32,
         flags: u32,
+        name: [u8; 16],
+        /// Zero for a program of no particular interface.
+        interface: u32,
+        attach: u32,
     }
     #[repr(C)]
     struct Link {
@@ -804,17 +939,10 @@ mod bpf {
         attach: u32,
         flags: u32,
     }
-    #[repr(C)]
-    struct Instruction {
-        code: u8,
-        registers: u8,
-        offset: i16,
-        immediate: i32,
-    }
     const _: () = {
         assert!(size_of::<Map>() == 16 && size_of::<Update>() == 32);
-        assert!(size_of::<Program>() == 48 && size_of::<Link>() == 16);
-        assert!(size_of::<Instruction>() == 8);
+        assert!(size_of::<Program>() == 72 && size_of::<Link>() == 16);
+        assert!(size_of::<XdpInstruction>() == 8);
     };
 
     /// # Safety
@@ -863,10 +991,8 @@ mod bpf {
         interface: u32,
         parts: XdpParts,
     ) -> Result<OwnedFd, Error> {
-        const fn op(code: u8, to: u8, from: u8, offset: i16, immediate: i32) -> Instruction {
-            let registers =
-                if cfg!(target_endian = "little") { from << 4 | to } else { to << 4 | from };
-            Instruction { code, registers, offset, immediate }
+        const fn op(code: u8, to: u8, from: u8, offset: i16, immediate: i32) -> XdpInstruction {
+            XdpInstruction::new(code, to, from, offset, immediate)
         }
         let instructions = [
             // r2 = context->rx_queue_index
@@ -880,27 +1006,70 @@ mod bpf {
             op(0x85, 0, 0, 0, REDIRECT_MAP),
             op(0x95, 0, 0, 0, 0),
         ];
+        attach(&instructions, c"MIT OR Apache-2.0", interface, flags(parts), 0)
+    }
+
+    /// Attach the caller's program with its map and kernel function filled in, as
+    /// [`redirect`] does.
+    pub(super) fn stamp(
+        map: &OwnedFd,
+        interface: u32,
+        parts: XdpParts,
+        program: XdpProgram<'_>,
+    ) -> Result<OwnedFd, Error> {
+        let mut instructions = crate::fallible::vec(program.instructions.len())?;
+        instructions.extend_from_slice(program.instructions);
+        let mut second = false;
+        for instruction in &mut instructions {
+            // The second place of a wide load is no instruction.
+            if core::mem::take(&mut second) {
+                continue;
+            }
+            second = instruction.code == LOAD_WIDE;
+            match (instruction.code, instruction.source()) {
+                (LOAD_WIDE, MAP) => instruction.immediate = map.as_raw_fd(),
+                (CALL, KERNEL_FUNCTION) => {
+                    instruction.immediate = btf::function("bpf_xdp_metadata_rx_timestamp")?;
+                }
+                _ => {}
+            }
+        }
+        attach(&instructions, program.license, interface, flags(parts) | DEVICE_BOUND, interface)
+    }
+
+    const fn flags(parts: XdpParts) -> u32 {
+        match parts {
+            XdpParts::One => 0,
+            XdpParts::Many => HAS_FRAGS,
+        }
+    }
+
+    /// Load a program for the interface `bound`, or any with 0, and attach it.
+    fn attach(
+        instructions: &[XdpInstruction],
+        license: &CStr,
+        interface: u32,
+        flags: u32,
+        bound: u32,
+    ) -> Result<OwnedFd, Error> {
         let request = Program {
             kind: XDP_PROGRAM,
             count: u32::try_from(instructions.len()).map_err(|_| invalid())?,
-            instructions: pointer(&instructions)?,
-            license: pointer(
-                c"MIT OR Apache-2.0".to_bytes_with_nul().first().ok_or_else(invalid)?,
-            )?,
+            instructions: pointer(instructions.first().ok_or_else(invalid)?)?,
+            license: pointer(license.to_bytes_with_nul().first().ok_or_else(invalid)?)?,
             log_level: 0,
             log_size: 0,
             log: 0,
             kernel_version: 0,
-            flags: match parts {
-                XdpParts::One => 0,
-                XdpParts::Many => HAS_FRAGS,
-            },
+            flags,
+            name: [0; 16],
+            interface: bound,
+            attach: XDP_ATTACH,
         };
         // SAFETY: `Program` is what the command reads. The instructions and the license,
         // which ends in NUL, outlive the call.
         let program = owned(unsafe { call(PROGRAM_LOAD, &request) })?;
-        let program = number(&program).map(|number| (program, number))?;
-        let request = Link { program: program.1, interface, attach: XDP_ATTACH, flags: 0 };
+        let request = Link { program: number(&program)?, interface, attach: XDP_ATTACH, flags: 0 };
         // SAFETY: `Link` is what the command reads, and it holds no address.
         owned(unsafe { call(LINK_CREATE, &request) })
     }

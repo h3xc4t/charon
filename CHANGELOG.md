@@ -36,6 +36,9 @@ pushed (docs/releasing.md).
   memory, and `XdpReceived::forward` passes a frame between them without a copy.
 - Linux: `XdpParts::Many` sends and receives `AF_XDP` frames of several parts, and
   `PacketReceiveRing::join_fanout` shares an interface's frames between rings.
+- Linux: `XdpSocket::open_stamped` runs a caller's program that stamps received frames,
+  and `XdpReceived::timestamp` returns the stamp. The separate GPL crate
+  `charon-xdp-timestamps` holds a program that asks the interface.
 - Event ports, `/dev/poll` and `poll` run `SendHandles` and `RecvHandles`.
 - `SetOption` takes the socket options of one system, in variants that exist only
   there.

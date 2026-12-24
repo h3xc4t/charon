@@ -152,6 +152,9 @@ Licensed under either of
 
 at your option.
 
+Only the separate crate in [`xdp-timestamps`](xdp-timestamps/README.md) is under the GPL,
+version 2 or later. charon does not depend on it.
+
 ### Contribution
 
 Unless you explicitly state otherwise, any contribution intentionally

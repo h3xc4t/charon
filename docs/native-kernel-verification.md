@@ -133,7 +133,8 @@ summary checklist in the PR body to record sign-off.
   [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then `XdpSocket` in zero-copy mode on a spare interface whose
-  driver supports it, with `XdpReceived::forward` between two cards, and
+  driver supports it, with `XdpReceived::forward` between two cards, `XdpSocket::open_stamped`
+  with `charon-xdp-timestamps` on a card that stamps every frame, and
   `RdmaConnection` with `share`, `write_remote` and `read_remote` between two adapters
   or against another host. Record each probe and run independently.
   [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/124)
