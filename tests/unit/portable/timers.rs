@@ -24,8 +24,11 @@ fn fires_in_deadline_order_and_skips_cancelled() {
 
     let wait = timers.next_timeout().expect("one timer left");
     assert!(wait <= Duration::from_millis(20));
-    std::thread::sleep(wait);
-    timers.expire(&mut out);
+    // Redox can end a sleep early.
+    while out.is_empty() {
+        std::thread::sleep(timers.next_timeout().expect("one timer left"));
+        timers.expire(&mut out);
+    }
     assert_eq!(out.pop_front().map(|event| event.cookie), Some(cookie(1)));
     assert_eq!(timers.next_timeout(), None);
 }

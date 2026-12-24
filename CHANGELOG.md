@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Redox: `SendMsg` and `RecvMsg` on IPv4 UDP sockets, which `quic::Endpoint` uses, and
+  registration of UDP sockets.
 - Linux: `quic::RdmaLink` carries QUIC packets over an `RdmaConnection`.
 - `SyscallOp::socket` takes a socket family and type from `net::family`. A pair that the
   system does not have does not compile.

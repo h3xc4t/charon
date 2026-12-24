@@ -1000,13 +1000,26 @@ pub(crate) const fn is_inline_device(_fd: BorrowedFd<'_>) -> Result<bool, Error>
     Ok(false)
 }
 
-/// What carries `fd`'s bytes, by `fstat`.
+/// What `fd` is, by `fstat`. Redox's network schemes do not implement it,
+/// so there an answer to `SO_TYPE` says that `fd` is a socket.
+fn file_type(fd: BorrowedFd<'_>) -> Result<FileType, Error> {
+    match rustix::fs::fstat(fd) {
+        Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode)),
+        #[cfg(target_os = "redox")]
+        Err(Errno::OPNOTSUPP) if rustix::net::sockopt::socket_type(fd).is_ok() => {
+            Ok(FileType::Socket)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What carries `fd`'s bytes, by its file type.
 ///
 /// # Errors
 ///
-/// If `fstat` fails.
+/// If the type cannot be read.
 pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
-    Ok(match FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) {
+    Ok(match file_type(fd)? {
         FileType::Socket => super::Medium::Socket,
         FileType::Fifo => super::Medium::Pipe,
         FileType::RegularFile
@@ -1018,12 +1031,11 @@ pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
     })
 }
 
-/// What `fd` is, for registration: `fstat`, then for a
+/// What `fd` is, for registration: its file type, then for a
 /// socket `SO_TYPE` and the listener flag. macOS reads the flag through
 /// `proc_pidfdinfo` because it has no `SO_ACCEPTCONN` socket option.
 pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    match FileType::from_raw_mode(stat.st_mode) {
+    match file_type(fd)? {
         FileType::RegularFile | FileType::BlockDevice => Ok(ResourceKind::Seekable),
         FileType::Directory => Ok(ResourceKind::Directory),
         // `Unknown` is an anonymous inode (eventfd, epoll, timerfd,

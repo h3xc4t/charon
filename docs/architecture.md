@@ -524,8 +524,8 @@ which also drops an event the port already queued. Wakeups are `port_send` user
 events, and timers bound `port_getn`. `/dev/poll` has no driver; see
 [coverage](coverage.md#event-ports).
 
-Redox uses `/scheme/event` as a readiness primary for nonblocking pipes
-and connected stream sockets, with the blocking pool for regular files and
+Redox uses `/scheme/event` as a readiness primary for nonblocking pipes,
+connected stream sockets and IPv4 UDP messages, with the blocking pool for regular files and
 namespace operations. Each operation registers its own descriptor duplicate
 and a generation-tagged cookie. The driver unregisters at terminal completion;
 queued events cannot complete a reused slot. A nonblocking pipe carries remote

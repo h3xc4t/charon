@@ -774,7 +774,13 @@ fn portable_chain_cancels_pending_suffix() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    darwin_msg_nosignal,
+    target_os = "redox",
+    windows
+))]
 #[path = "net_ops.rs"]
 mod net_ops;
 #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]

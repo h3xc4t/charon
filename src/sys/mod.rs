@@ -417,7 +417,14 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports, windows)),
+    not(any(
+        target_os = "linux",
+        bsd_dstaddr,
+        darwin_msg_nosignal,
+        event_ports,
+        target_os = "redox",
+        windows
+    )),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
@@ -433,7 +440,14 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, event_ports, windows)),
+        not(any(
+            target_os = "linux",
+            target_os = "macos",
+            bsd_dstaddr,
+            event_ports,
+            target_os = "redox",
+            windows
+        )),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
@@ -1825,14 +1839,15 @@ const fn fence_result(code: u32) -> Result<u32, Error> {
 }
 
 /// A successful readiness attempt.
-#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
 pub(crate) struct Ready {
     pub(crate) bytes: u32,
     pub(crate) message: Option<crate::net::ReceivedMessage>,
+    #[cfg_attr(target_os = "redox", expect(dead_code, reason = "Redox has no kernel TLS"))]
     pub(crate) tls_record_type: Option<crate::net::TlsContentType>,
 }
 
-#[cfg(any(target_os = "linux", kqueue, event_ports))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
 impl From<u32> for Ready {
     fn from(bytes: u32) -> Self {
         Self { bytes, message: None, tls_record_type: None }

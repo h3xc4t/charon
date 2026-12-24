@@ -36,7 +36,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 ## Devices and Redox
 
 - [ ] USB bulk transfers.
-- [ ] Redox UDP endpoints and shared memory between processes, and
+- [ ] Redox shared memory between processes, and
   [scheme rings](redox-rings.md) once an image serves them.
 
 ## Language APIs

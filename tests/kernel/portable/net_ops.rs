@@ -8,6 +8,7 @@ use crate::net::{NetOp, ReceiveControl, SendSegmentation};
 use crate::op::{SocketDomain, SocketType};
 use crate::resource::{Datagram, Listener, Sequential};
 
+#[cfg_attr(target_os = "redox", ignore = "the event scheme has no Connect")]
 #[test]
 fn net_op_tcp_round_trip() {
     each(&POLLERS.map(|backend| backend.union(BackendMask::INLINE)), |engine| {
@@ -54,8 +55,12 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
     each(&POLLERS, |engine| {
         let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP receiver");
         let peer = receiver.local_addr().expect("receiver address");
-        let receiver = engine.register_as::<Datagram>(receiver).expect("register receiver");
         let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP sender");
+        // Redox's registration leaves the mode to the caller.
+        for socket in [&receiver, &sender] {
+            socket.set_nonblocking(true).expect("nonblocking");
+        }
+        let receiver = engine.register_as::<Datagram>(receiver).expect("register receiver");
         let sender = engine.register_as::<Datagram>(sender).expect("register sender");
 
         for payload in [b"abc".as_slice(), b""] {
@@ -98,5 +103,70 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
             assert_eq!(bufs.first().expect("receive payload").as_slice(), expected);
             assert_eq!(message.payload_truncated, !payload.is_empty());
         }
+    });
+}
+
+/// What the scheme cannot carry is refused at submission: an oversized
+/// datagram would be lost or stop the system's networking.
+#[cfg(target_os = "redox")]
+#[test]
+fn redox_udp_refuses_what_the_scheme_loses_and_waits_for_the_rest() {
+    use crate::error::ErrorKind;
+
+    each(&POLLERS, |engine| {
+        let [receiver, sender] = [(); 2].map(|()| {
+            let socket = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP socket");
+            socket.set_nonblocking(true).expect("nonblocking");
+            socket
+        });
+        let peer = receiver.local_addr().expect("receiver address");
+        let from = sender.local_addr().expect("sender address");
+        let receiver = engine.register_as::<Datagram>(receiver).expect("register receiver");
+        let sender = engine.register_as::<Datagram>(sender).expect("register sender");
+        let send = |bytes: &[u8], peer| NetOp::SendDatagram {
+            socket: sender,
+            bufs: [filled(bytes)].into_iter().collect(),
+            peer: Some(peer),
+            packet_info: None,
+            segmentation: SendSegmentation::Socket,
+            transmit_time: None,
+        };
+        let receive = || NetOp::ReceiveDatagram {
+            socket: receiver,
+            bufs: [IoBuf::try_heap(4).expect("heap"), IoBuf::try_heap(2000).expect("heap")]
+                .into_iter()
+                .collect(),
+            control: ReceiveControl::PacketInfo,
+        };
+
+        let rejected = engine.submit(send(&[1; 1459], peer).lower()).expect_err("too large");
+        assert_eq!(rejected.error.os_code(), libc::EMSGSIZE);
+        let v6 = (core::net::Ipv6Addr::LOCALHOST, peer.port()).into();
+        let rejected = engine.submit(send(b"x", v6).lower()).expect_err("no IPv6");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        // Either would pass a length shorter than the datagram on.
+        let buf = || IoBuf::try_heap(1).expect("heap");
+        let recv = SyscallOp::Recv { target: receiver.into(), buf: buf() };
+        assert!(engine.submit(recv).is_err(), "Recv on UDP");
+        let read = SyscallOp::Read { target: receiver.into(), buf: buf(), offset: None };
+        assert!(engine.submit(read).is_err(), "Read on UDP");
+
+        let ticket = engine.submit(receive().lower()).expect("receive to cancel");
+        let _canceling = engine.cancel(ticket);
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+
+        let waiting = engine.submit(receive().lower()).expect("waiting receive").cookie();
+        let _send = engine.submit(send(&[7; 1458], peer).lower()).expect("largest datagram");
+        let (first, second) = (only(engine), only(engine));
+        let arrival = if first.cookie == waiting { first } else { second };
+        assert_eq!(arrival.outcome, TerminalOutcome::Completed(1458));
+        let Done::RecvMsg { bufs, message: Some(message) } = arrival.done else {
+            panic!("UDP receive completion");
+        };
+        assert_eq!(bufs.iter().map(|buf| buf.as_slice().len()).collect::<Vec<_>>(), [4, 1454]);
+        assert!(bufs.iter().all(|buf| buf.as_slice().iter().all(|&byte| byte == 7)));
+        assert_eq!(message.source, Some(from));
+        assert!(!message.payload_truncated);
     });
 }

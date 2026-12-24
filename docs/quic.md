@@ -713,7 +713,7 @@ primitives and packet/header protection uses the selected TLS suite:
   ([Q8](quirks.md#q8-a-sockets-blocking-mode-is-shared-by-its-duplicates)).
 - **Redox:** `Local` works over nonblocking pipes, Unix streams and IPv4 TCP, always
   with framed packets, and `SharedQueue` between mappings in one process. `Endpoint`
-  does not work, because the engine has no UDP messages there. Schemes other than pipes and sockets promise
+  works over IPv4 with a nonblocking UDP socket. Schemes other than pipes and sockets promise
   no packet boundaries: treat one as a byte stream, with `LocalRead::Bytes`, and only
   if it has a reply direction. Completions come from the event scheme.
 
