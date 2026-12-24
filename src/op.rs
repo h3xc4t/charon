@@ -1835,7 +1835,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         backlog: u32,
     },
     /// Change one typed option on a registered IPv4 or IPv6 TCP stream. The Linux
-    /// options `Vsock`, `Netlink` and `Tipc` take a registered socket of that family.
+    /// options `Vsock`, `Netlink`, `Tipc`, `Packet` and `CanRaw` take a registered socket of
+    /// that family.
     /// Any other socket is rejected with `InvalidInput` before a change.
     /// Runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and
     /// Apple systems. It does not wait for unrelated in-flight operations. Use

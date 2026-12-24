@@ -975,6 +975,7 @@ pub mod linux {
 
     use super::{BpfMapInfo, SockArrayValueKind, bpf_map_info, copy_fixed_name, map_sockopt_errno};
     use crate::error::{Error, ErrorKind};
+    use crate::net::InterfaceIndex;
     use crate::num::usize_from;
     use crate::op::BorrowedDescriptor;
 
@@ -1312,6 +1313,11 @@ pub mod linux {
         Netlink(NetlinkOption),
         /// An option of a TIPC socket (`AF_TIPC`).
         Tipc(TipcOption),
+        /// An option of a packet socket (`AF_PACKET`).
+        Packet(PacketOption),
+        /// An option of a raw CAN socket (`AF_CAN`). The kernel refuses it on a CAN socket
+        /// of another protocol.
+        CanRaw(CanRawOption),
     }
 
     impl LinuxOption {
@@ -1322,6 +1328,8 @@ pub mod linux {
                 Self::Vsock(_) => Some(AddressFamily::VSOCK),
                 Self::Netlink(_) => Some(AddressFamily::NETLINK),
                 Self::Tipc(_) => Some(AddressFamily::TIPC),
+                Self::Packet(_) => Some(AddressFamily::PACKET),
+                Self::CanRaw(_) => Some(AddressFamily::CAN),
                 Self::BusyPoll(_)
                 | Self::PreferBusyPoll(_)
                 | Self::BusyPollBudget(_)
@@ -1377,6 +1385,51 @@ pub mod linux {
         /// How long a connect waits for the peer (`TIPC_CONN_TIMEOUT`). Rounded up to a
         /// millisecond.
         ConnectTimeout(Duration),
+    }
+
+    /// Options of a packet socket (`AF_PACKET`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum PacketOption {
+        /// Have an interface accept more frames (`PACKET_ADD_MEMBERSHIP`). It ends with
+        /// [`PacketOption::Leave`] or when the socket closes.
+        Join(InterfaceIndex, PacketMembership),
+        /// Undo one [`PacketOption::Join`] (`PACKET_DROP_MEMBERSHIP`). The kernel accepts it
+        /// without effect if there was none.
+        Leave(InterfaceIndex, PacketMembership),
+        /// Send past the interface's queueing discipline (`PACKET_QDISC_BYPASS`). Traffic
+        /// shaping does not see these frames, and a full device queue drops them.
+        QdiscBypass(bool),
+        /// Do not receive frames that this machine sends (`PACKET_IGNORE_OUTGOING`).
+        IgnoreOutgoing(bool),
+    }
+
+    /// Which frames an interface accepts beyond its own.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum PacketMembership {
+        /// All of them (`PACKET_MR_PROMISC`).
+        Promiscuous,
+        /// All multicast frames (`PACKET_MR_ALLMULTI`).
+        AllMulticast,
+        /// One Ethernet multicast address (`PACKET_MR_MULTICAST`).
+        Multicast([u8; 6]),
+    }
+
+    /// Options of a raw CAN socket (`include/uapi/linux/can/raw.h`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum CanRawOption {
+        /// Which error classes arrive as error frames (`CAN_RAW_ERR_FILTER`); zero for none.
+        ErrorFilter(u32),
+        /// Give sent frames to the other sockets of this machine (`CAN_RAW_LOOPBACK`).
+        Loopback(bool),
+        /// Receive the socket's own frames too (`CAN_RAW_RECV_OWN_MSGS`). It needs
+        /// [`CanRawOption::Loopback`].
+        ReceiveOwn(bool),
+        /// Send and receive CAN FD frames (`CAN_RAW_FD_FRAMES`).
+        FdFrames(bool),
+        /// Take only frames that pass every filter, not any (`CAN_RAW_JOIN_FILTERS`).
+        JoinFilters(bool),
     }
 
     /// Importance of the messages a TIPC socket sends (`include/uapi/linux/tipc.h`).
@@ -2813,6 +2866,8 @@ mod os {
             O::Vsock(option) => return set_vsock_option(fd, option),
             O::Netlink(option) => return set_netlink_option(fd, option),
             O::Tipc(option) => return set_tipc_option(fd, option),
+            O::Packet(option) => return set_packet_option(fd, option),
+            O::CanRaw(option) => return set_can_raw_option(fd, option),
         }
         apply_linux_shared(fd, opts)
     }
@@ -2862,6 +2917,62 @@ mod os {
             O::StrictCheck(on) => (libc::NETLINK_GET_STRICT_CHK, u32::from(on)),
         };
         setsockopt_val(fd, libc::SOL_NETLINK, name, &value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_packet_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::PacketOption,
+    ) -> Result<(), Error> {
+        use super::linux::{PacketMembership, PacketOption as O};
+        let (name, value) = match option {
+            O::Join(interface, frames) | O::Leave(interface, frames) => {
+                let mut request = libc::packet_mreq {
+                    mr_ifindex: interface.get(),
+                    mr_type: 0,
+                    mr_alen: 0,
+                    mr_address: [0; 8],
+                };
+                let kind = match frames {
+                    PacketMembership::Promiscuous => libc::PACKET_MR_PROMISC,
+                    PacketMembership::AllMulticast => libc::PACKET_MR_ALLMULTI,
+                    PacketMembership::Multicast(address) => {
+                        request.mr_alen = 6;
+                        request.mr_address[..6].copy_from_slice(&address);
+                        libc::PACKET_MR_MULTICAST
+                    }
+                };
+                request.mr_type = libc::c_ushort::try_from(kind)
+                    .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                let name = if matches!(option, O::Join(..)) {
+                    libc::PACKET_ADD_MEMBERSHIP
+                } else {
+                    libc::PACKET_DROP_MEMBERSHIP
+                };
+                return setsockopt_val(fd, libc::SOL_PACKET, name, &request);
+            }
+            O::QdiscBypass(on) => (libc::PACKET_QDISC_BYPASS, on),
+            O::IgnoreOutgoing(on) => (libc::PACKET_IGNORE_OUTGOING, on),
+        };
+        setsockopt_cint(fd, libc::SOL_PACKET, name, libc::c_int::from(value))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_can_raw_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::CanRawOption,
+    ) -> Result<(), Error> {
+        use super::linux::CanRawOption as O;
+        // `include/uapi/linux/can/raw.h`.
+        const SOL_CAN_RAW: libc::c_int = 101;
+        let (name, value) = match option {
+            O::ErrorFilter(classes) => (2, classes),
+            O::Loopback(on) => (3, u32::from(on)),
+            O::ReceiveOwn(on) => (4, u32::from(on)),
+            O::FdFrames(on) => (5, u32::from(on)),
+            O::JoinFilters(on) => (6, u32::from(on)),
+        };
+        setsockopt_val(fd, SOL_CAN_RAW, name, &value)
     }
 
     #[cfg(target_os = "linux")]

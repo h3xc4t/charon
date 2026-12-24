@@ -8,7 +8,7 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: options for `AF_PACKET`, `AF_CAN`, `AF_BLUETOOTH` and the other non-IP families that
+Planned: options for `AF_BLUETOOTH` and the other non-IP families that
 the tables below mark *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
@@ -107,6 +107,8 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | `Linux(LinuxOption::Vsock)` | tier 3, `AF_VSOCK` sockets | `BufferSize`, `BufferMin`, `BufferMax`, `ConnectTimeout` |
   | `Linux(LinuxOption::Netlink)` | tier 3, `AF_NETLINK` sockets | `Join`, `Leave`, `ExtendedAck`, `CapAck`, `StrictCheck` |
   | `Linux(LinuxOption::Tipc)` | tier 3, `AF_TIPC` sockets | `Importance`, `ConnectTimeout` |
+  | `Linux(LinuxOption::Packet)` | tier 3, `AF_PACKET` sockets | `Join`, `Leave`, `QdiscBypass`, `IgnoreOutgoing` |
+  | `Linux(LinuxOption::CanRaw)` | tier 3, `AF_CAN` sockets | `ErrorFilter`, `Loopback`, `ReceiveOwn`, `FdFrames`, `JoinFilters` |
   | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
   | `Apple(AppleOption)` | tier 3 | `NoPush` |
 
@@ -228,10 +230,12 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Transmit timestamps | `SO_TIMESTAMPING` software transmit reports (`LinuxFlags::TX_TIMESTAMP`), read with `ReceiveControl::TransmitTimestamps` ([sockets](sockets.md)) | libc (`linux_uapi`) |
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
-| `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_VERSION`, `PACKET_QDISC_BYPASS`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | *unverified* |
+| `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_QDISC_BYPASS`, `PACKET_IGNORE_OUTGOING` | `SetOption` with `LinuxOption::Packet` |
+| `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PACKET_LOSS` is *unverified* |
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
-| `AF_CAN` Linux extensions | `CAN_RAW_JOIN_FILTERS`, `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
+| `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
+| `AF_CAN` Linux extensions | `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
 | `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK` | `SetOption` with `LinuxOption::Netlink`. `NETLINK_PKTINFO` and `NETLINK_NO_ENOBUFS`, which hides lost messages, are not offered |
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | `SetOption` with `LinuxOption::Vsock` |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified*, except that `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS` |

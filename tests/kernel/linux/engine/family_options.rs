@@ -9,11 +9,17 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with, sockopt};
 
 use super::*;
 use crate::options::SocketOption;
-use crate::options::linux::{LinuxOption, NetlinkOption, TipcImportance, TipcOption, VsockOption};
+use crate::options::linux::{
+    CanRawOption, LinuxOption, NetlinkOption, PacketMembership, PacketOption, TipcImportance,
+    TipcOption, VsockOption,
+};
 
 /// A socket, or `None` if this kernel lacks the family.
 fn socket(family: AddressFamily, kind: SocketType) -> Option<OwnedFd> {
-    let made = socket_with(family, kind, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None);
+    // CAN has no default protocol; 1 is `CAN_RAW`.
+    let protocol =
+        (family == AddressFamily::CAN).then(|| rustix::net::Protocol::from_raw(NonZeroU32::MIN));
+    let made = socket_with(family, kind, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, protocol);
     if matches!(made, Err(rustix::io::Errno::AFNOSUPPORT)) {
         None
     } else {
@@ -156,6 +162,8 @@ fn an_option_refuses_a_socket_of_another_family() {
     let size = SocketOption::Linux(LinuxOption::Vsock(VsockOption::BufferMin(1)));
     let importance = TipcOption::Importance(TipcImportance::High);
     let importance = SocketOption::Linux(LinuxOption::Tipc(importance));
+    let bypass = SocketOption::Linux(LinuxOption::Packet(PacketOption::QdiscBypass(true)));
+    let loopback = SocketOption::Linux(LinuxOption::CanRaw(CanRawOption::Loopback(false)));
     each(&with_inline(), |engine| {
         let (_listener, address) = listener();
         let tcp = std::net::TcpStream::connect(address).expect("connect");
@@ -167,6 +175,8 @@ fn an_option_refuses_a_socket_of_another_family() {
             (tcp.into(), strict),
             (tcp.into(), size),
             (tcp.into(), importance),
+            (tcp.into(), bypass),
+            (netlink.into(), loopback),
             (netlink.into(), size),
             (netlink.into(), SocketOption::TcpNoDelay(true)),
             (borrowed.as_fd().into(), strict),
@@ -178,4 +188,66 @@ fn an_option_refuses_a_socket_of_another_family() {
         }
         assert_eq!(sockopt::socket_type(&borrowed), Ok(SocketType::RAW));
     });
+}
+
+/// What `ip` prints about the interface.
+fn ip(arguments: &str) -> String {
+    let output =
+        std::process::Command::new("ip").args(arguments.split(' ')).output().expect("run ip");
+    assert!(output.status.success(), "ip {arguments}: {output:?}");
+    String::from_utf8(output.stdout).expect("text")
+}
+
+#[test]
+#[ignore = "requires root in a disposable network namespace"]
+fn packet_options_reach_the_kernel() {
+    use PacketMembership as M;
+    use PacketOption as O;
+    const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 0x12, 0x34, 0x56];
+    ip("link add chopt0 type dummy");
+    ip("link set chopt0 up");
+    let index = ip("-o link show chopt0");
+    let index = index.split(':').next().expect("index").parse().expect("number");
+    let index = crate::net::InterfaceIndex::new(index).expect("positive");
+    let socket = socket(AddressFamily::PACKET, SocketType::RAW).expect("packet socket");
+    let set = |option| set_all(&socket, &[LinuxOption::Packet(option)], done);
+    for (frames, shown) in [
+        (M::Promiscuous, "promiscuity 1"),
+        (M::AllMulticast, "allmulti 1"),
+        (M::Multicast(GROUP), "01:00:5e:12:34:56"),
+    ] {
+        let active = || {
+            let state = ip("-d link show chopt0") + &ip("maddress show dev chopt0");
+            state.contains(shown)
+        };
+        assert!(!active(), "{frames:?}");
+        set(O::Join(index, frames));
+        assert!(active(), "{frames:?}");
+        set(O::Leave(index, frames));
+        assert!(!active(), "{frames:?}");
+    }
+    for on in [1, 0] {
+        for (option, name) in [
+            (O::QdiscBypass(on == 1), libc::PACKET_QDISC_BYPASS),
+            (O::IgnoreOutgoing(on == 1), libc::PACKET_IGNORE_OUTGOING),
+        ] {
+            set(option);
+            assert_eq!(i32::from_ne_bytes(read(&socket, libc::SOL_PACKET, name)), on);
+        }
+    }
+}
+
+#[test]
+fn raw_can_options_reach_the_kernel() {
+    use CanRawOption as O;
+    const SOL_CAN_RAW: i32 = 101;
+    let Some(socket) = socket(AddressFamily::CAN, SocketType::RAW) else { return };
+    let value = |name| u32::from_ne_bytes(read(&socket, SOL_CAN_RAW, name));
+    for on in [false, true, false] {
+        let options = [O::Loopback(on), O::ReceiveOwn(on), O::FdFrames(on), O::JoinFilters(on)];
+        set_all(&socket, &options.map(LinuxOption::CanRaw), done);
+        assert_eq!([3, 4, 5, 6].map(value), [u32::from(on); 4]);
+    }
+    set_all(&socket, &[LinuxOption::CanRaw(O::ErrorFilter(0x1ff))], done);
+    assert_eq!(value(2), 0x1ff);
 }
