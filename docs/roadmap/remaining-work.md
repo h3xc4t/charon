@@ -41,10 +41,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] Redox UDP endpoints and shared memory between processes, and
   [scheme rings](redox-rings.md) once an image serves them.
 
-## Targets
-
-- [ ] The open items for [additional kqueue targets](additional-kqueue-targets.md).
-
 ## Language APIs
 
 - [ ] The C ABI and bindings for the entire inventory, with asynchronous forms: C, C++,

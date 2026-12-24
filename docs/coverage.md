@@ -602,8 +602,8 @@ server, 17), `iphlpapi` (address and route change notifications, 7),
 On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
 `Connect` route and applies its [supported options](options.md#after-creation)
 before success. Native runs cover macOS, FreeBSD, NetBSD 11.1, an OpenBSD
-8.0 snapshot and DragonFly 6.4.2 amd64; the OpenBSD and DragonFly runs use
-packaged Rust below the MSRV ([native runs](native-runs.md#recorded-runs)).
+8.0 snapshot and DragonFly 6.4.2 amd64; the DragonFly runs use packaged
+Rust below the MSRV ([native runs](native-runs.md#recorded-runs)).
 Apple's other systems follow their kernel sources; iOS passes
 cross-target Clippy, and tvOS, watchOS and visionOS are not compiled.
 
