@@ -17,19 +17,13 @@ const CA: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/ca.der");
 const LEAF: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.der");
 const KEY: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.key.der");
 
-#[cfg_attr(
-    any(target_os = "netbsd", target_os = "openbsd", target_os = "redox"),
-    ignore = "typed UDP sockets cannot be registered here"
-)]
+#[cfg_attr(target_os = "redox", ignore = "the engine has no UDP messages here")]
 #[test]
 fn quic_loopback_through_the_engine() {
     udp_exchange("127.0.0.1");
 }
 
-#[cfg_attr(
-    any(target_os = "netbsd", target_os = "openbsd", target_os = "redox"),
-    ignore = "typed UDP sockets cannot be registered here"
-)]
+#[cfg_attr(target_os = "redox", ignore = "the engine has no UDP messages here")]
 #[test]
 fn quic_ipv6_loopback_through_the_engine() {
     udp_exchange("::1");
@@ -41,6 +35,11 @@ fn udp_exchange(address: &str) {
         let client_socket = UdpSocket::bind(local).expect("client UDP");
         let server_socket = UdpSocket::bind(local).expect("server UDP");
         let peer = server_socket.local_addr().expect("server address");
+        // NetBSD and OpenBSD give an internet socket no identity, so the engine takes only
+        // one that needs no mode change (Q8).
+        for socket in [&client_socket, &server_socket] {
+            socket.set_nonblocking(true).expect("nonblocking");
+        }
         let client_socket = engine.register_as::<Datagram>(client_socket).expect("client socket");
         let server_socket = engine.register_as::<Datagram>(server_socket).expect("server socket");
 
