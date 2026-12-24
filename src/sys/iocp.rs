@@ -602,6 +602,8 @@ pub(crate) struct Driver<'env> {
     addresses: RawArray<AddressRoom>,
     /// Winsock datagram metadata retained by slot through completion.
     messages: RawArray<message::Room>,
+    /// What `WaitCommEvent` saw, by slot.
+    serial_events: RawArray<u32>,
     handle_rooms: RawArray<HandleRoom>,
     handle_flights: BySlot<HandleFlight>,
     /// Accepts and connects in flight, by slot.
@@ -1111,6 +1113,27 @@ impl<'env> Driver<'env> {
         })
     }
 
+    /// `WaitCommEvent` on a registered communication port. Cancelling it (`CancelIoEx`)
+    /// loses no event.
+    fn start_serial_wait(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        events: crate::op::SerialEvents,
+    ) -> Start {
+        // The events are read when the packet arrives, so there must be one.
+        if super::windows::skips_port_on_success(target.descriptor.as_raw_handle()) != Some(false) {
+            return Start::Declined;
+        }
+        let Some(seen) = self.serial_events.get(usize_from(cookie.slot().value())) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        self.issue_overlapped(cookie, target, 0, None, |handle, entry| {
+            // SAFETY: as for `LockFileEx`, and the slot's events stay live with it.
+            unsafe { super::windows::serial::wait_event(handle, events, seen, entry) }
+        })
+    }
+
     /// `ConnectNamedPipe` on a registered server end. A client that opened
     /// the pipe first makes the call fail with `ERROR_PIPE_CONNECTED` and
     /// no packet: that is this operation's success.
@@ -1203,6 +1226,7 @@ impl<'env> Driver<'env> {
             segments: RawArray::new(capacity)?,
             addresses: RawArray::new(capacity)?,
             messages: RawArray::new(capacity)?,
+            serial_events: RawArray::new(capacity)?,
             handle_rooms: RawArray::new(capacity)?,
             handle_flights: BySlot::new(capacity)?,
             socket_calls: BySlot::new(capacity)?,
@@ -2211,6 +2235,24 @@ impl<'env> Driver<'env> {
         }
     }
 
+    /// The number that a packet's operation ends with, which is not always the packet's
+    /// `bytes`.
+    fn outcome_of(&self, cookie: CompletionCookie, status: i32, bytes: u32) -> u32 {
+        match cookie.kind() {
+            Some(SyscallOpKind::SerialWait) if status >= 0 => {
+                let seen = self.serial_events.get(usize_from(cookie.slot().value()));
+                // SAFETY: this terminal packet returns ownership of the slot's events.
+                seen.map_or(0, |seen| unsafe { seen.read() })
+            }
+            // LockFileEx, ConnectNamedPipe and WaitCommEvent transfer no payload. Their
+            // packet byte count can be arbitrary, including on cancellation.
+            Some(
+                SyscallOpKind::LockFile | SyscallOpKind::PipeConnect | SyscallOpKind::SerialWait,
+            ) => 0,
+            _ => bytes,
+        }
+    }
+
     /// Turns one dequeued packet into an event, if it is one of ours.
     pub(crate) fn receive_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
         if packet.key == IORING_KEY {
@@ -2307,12 +2349,7 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, result));
             return;
         }
-        // LockFileEx and ConnectNamedPipe transfer no payload. Their packet
-        // byte count can be arbitrary, including on cancellation.
-        let transferred = match cookie.kind() {
-            Some(SyscallOpKind::LockFile | SyscallOpKind::PipeConnect) => 0,
-            _ => packet.transferred,
-        };
+        let transferred = self.outcome_of(cookie, status, packet.transferred);
         let result = if status >= 0 {
             Ok(transferred)
         } else {
@@ -2455,6 +2492,7 @@ impl DriverTrait for Driver<'_> {
                 self.start_lock(cookie, target, mode, range, wait)
             }
             Request::PipeConnect { target } => self.start_pipe_connect(cookie, target),
+            Request::SerialWait { target, events } => self.start_serial_wait(cookie, target, events),
             // Neither call waits or queues a packet: run them here, as
             // `shutdown`, for an engine without `Inline`.
             Request::UnlockFile { target, range } if target.registered.is_some() => {

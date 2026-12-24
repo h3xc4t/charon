@@ -1021,6 +1021,14 @@ pub(crate) enum Request<'a> {
     SerialDrain {
         target: Target<'a>,
     },
+    SerialWait {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(dead_code, reason = "no other system waits for line events")
+        )]
+        events: crate::op::SerialEvents,
+    },
     OpenAt {
         dir: Option<Target<'a>>,
         path: RawPath,
@@ -1522,6 +1530,7 @@ impl<'a> Request<'a> {
             | Self::PipeDisconnect { .. }
             | Self::LockFile { .. }
             | Self::SerialDrain { .. }
+            | Self::SerialWait { .. }
             | Self::UnlockFile { .. }
             | Self::SerialControl { .. }
             | Self::I2cControl { .. }
@@ -1624,6 +1633,7 @@ impl<'a> Request<'a> {
             Self::PollReady { .. } => SyscallOpKind::PollReady,
             Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::SerialDrain { .. } => SyscallOpKind::SerialDrain,
+            Self::SerialWait { .. } => SyscallOpKind::SerialWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,

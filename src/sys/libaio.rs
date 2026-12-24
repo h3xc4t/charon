@@ -362,6 +362,7 @@ impl DriverTrait for Driver<'_> {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::SerialDrain { .. }
+            | Request::SerialWait { .. }
             | Request::I2cControl { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };

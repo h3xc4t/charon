@@ -276,6 +276,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::SerialControl => B::INLINE,
         // Sleeps until the line has taken every byte.
         K::SerialDrain => B::BLOCKING_POOL,
+        // `WaitCommEvent` on the port, or `TIOCMIWAIT` on a worker.
+        K::SerialWait => B::WIN_IOCP.union(B::BLOCKING_POOL),
         // The caller's closure, behind an opt-in for each.
         K::Offload => B::CPU_BOUND.union(B::BLOCKING_POOL),
         // `I2C_FUNCS` and `I2C_SLAVE` never wait; an SMBus transaction waits

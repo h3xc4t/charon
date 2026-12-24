@@ -129,6 +129,7 @@ fn io_uring_only() {
                 | K::UnlockFile
                 | K::SerialControl
                 | K::SerialDrain
+                | K::SerialWait
                 | K::Offload
                 | K::I2cControl
                 | K::PipeConnect

@@ -11,7 +11,8 @@ use windows_sys::Win32::Devices::Communication::{
 
 use super::*;
 use crate::op::{
-    DataBits, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl, SerialQueue, StopBits,
+    DataBits, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl, SerialEvents,
+    SerialQueue, StopBits,
 };
 
 fn dcb(port: &File) -> DCB {
@@ -258,5 +259,77 @@ fn a_drain_waits_for_the_line() {
         }
         let done = [TerminalOutcome::Completed(100), TerminalOutcome::Completed(0)];
         assert_eq!(outcomes, done.map(Some));
+    });
+}
+
+/// What a wait reports, or `None` for the write of four bytes beside it.
+fn events_of(done: &Completion<Heap>) -> Option<SerialEvents> {
+    let Done::SerialWait(events) = done.done else {
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        return None;
+    };
+    events
+}
+
+/// `CHARON_TEST_SERIAL` as for [`serial_ports_are_configured_and_transfer`].
+#[test]
+#[ignore = "needs a communication port with an echoing peer"]
+fn serial_waits_report_line_events() {
+    let name = std::env::var("CHARON_TEST_SERIAL").expect("CHARON_TEST_SERIAL");
+    each(&with_inline(), |engine| {
+        let port = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(format!(r"\\.\{name}"))
+            .expect("port");
+        let id = engine.register(port).expect("register").id();
+        let wait = |events| SyscallOp::SerialWait { target: id.into(), events };
+        if !engine.active.contains(BackendMask::WIN_IOCP) {
+            assert!(!engine.supports(SyscallOpKind::SerialWait));
+            engine.submit(wait(SerialEvents::INPUT)).expect_err("the pool waits for no event");
+            return;
+        }
+        let rejected = engine.submit(wait(SerialEvents::empty())).expect_err("no event");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let done = run(engine, id, SerialControl::Configure(config(115_200)));
+        assert_eq!(done, TerminalOutcome::Completed(0));
+        let write = || {
+            let mut bytes = IoBuf::try_heap(4).expect("heap");
+            bytes.fill_from(b"ping");
+            SyscallOp::Write { target: id.into(), buf: bytes, offset: None }
+        };
+        let both = |engine: &mut Engine<'_, Heap>| {
+            // The write and the wait can end in either order.
+            [only(engine), only(engine)].iter().find_map(events_of)
+        };
+        for events in [SerialEvents::OUTPUT_EMPTY, SerialEvents::INPUT] {
+            let _t = engine.submit(wait(events)).expect("wait");
+            thread::sleep(Duration::from_millis(50));
+            assert!(engine.reap().is_none(), "nothing happened yet");
+            let _t = engine.submit(write()).expect("write");
+            assert_eq!(both(engine), Some(events));
+            // The echo must not count for the next wait.
+            thread::sleep(Duration::from_millis(100));
+        }
+        // The port remembers what happens while nobody waits.
+        let _t = engine.submit(write()).expect("write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        thread::sleep(Duration::from_millis(100));
+        let _t = engine.submit(wait(SerialEvents::INPUT)).expect("wait");
+        core::assert_matches!(only(engine).done, Done::SerialWait(Some(SerialEvents::INPUT)));
+
+        // One wait at a time. Another for the same event fails, one for others ends the first.
+        let _t = engine.submit(wait(SerialEvents::BREAK)).expect("wait");
+        let _t = engine.submit(wait(SerialEvents::BREAK)).expect("submit");
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Failed { .. });
+        let last = engine.submit(wait(SerialEvents::RING)).expect("wait");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::SerialWait(None));
+        let _canceling = engine.cancel(last);
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+        // Teardown ends one nobody cancelled.
+        let _t = engine.submit(wait(SerialEvents::BREAK)).expect("wait");
     });
 }

@@ -30,8 +30,10 @@ pushed (docs/releasing.md).
   the engine. `task::Driver::offload` returns it as a future.
 - `Config::with_elastic_workers` lets an engine add own workers under load and end
   them when idle.
-- Unix terminal devices: `SerialDrain` waits on the pool until every written byte
-  is sent, behind `Quirks::POOL_MAY_WAIT`.
+- Terminal devices and Windows communication ports: `SerialDrain` waits on the pool until
+  every written byte is sent, behind `Quirks::POOL_MAY_WAIT`.
+- `SerialWait` waits for line events: every kind on Windows communication ports, and
+  changes of the modem lines on Linux behind `Quirks::POOL_MAY_WAIT`.
 - Linux: `XdpSocket::open_shared` opens sockets of several interfaces over one frame
   memory, and `XdpReceived::forward` passes a frame between them without a copy.
 - Linux: `XdpParts::Many` sends and receives `AF_XDP` frames of several parts, and

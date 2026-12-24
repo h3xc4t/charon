@@ -404,6 +404,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::UnlockFile,
             K::PipeConnect,
             K::PipeDisconnect,
+            K::SerialWait,
             K::Read,
             K::Write,
             K::ReadDirect,
@@ -650,6 +651,10 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
             && matches!(os, Os::Apple))
         // `sync_file` is a Linux object.
         || (matches!(kind, SyscallOpKind::FenceWait) && !matches!(os, Os::Linux))
+        // The BSDs, macOS, illumos and Solaris wait for no modem line. Windows waits on
+        // its port.
+        || (matches!((kind, backend), (SyscallOpKind::SerialWait, Backend::BlockingPool))
+            && !matches!(os, Os::Linux))
         // relibc is untested.
         || (matches!(kind, SyscallOpKind::SerialDrain)
             && matches!(os, Os::Redox | Os::Other))
@@ -864,13 +869,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::PollReady, B::BlockingPool) if matches!(os, Os::Linux | Os::Apple | Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
-        (K::FenceWait, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T1)),
         (K::SerialDrain, B::BlockingPool) if !matches!(os, Os::Redox | Os::Other) => {
             Some(built(OptInTier::T1))
         }
-        // Waiting on a pipe's peer, a waker or a GPU, as above (P8); a bounded
-        // positional user-space copy after Linux EXDEV (P10).
-        (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait, B::BlockingPool)
+        // Waiting on a pipe's peer, a waker, a GPU or a modem line, as above (P8); a
+        // bounded positional user-space copy after Linux EXDEV (P10).
+        (K::Splice | K::Tee | K::CopyFileRange | K::FenceWait | K::SerialWait, B::BlockingPool)
             if matches!(os, Os::Linux) =>
         {
             Some(built(OptInTier::T1))

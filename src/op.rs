@@ -202,6 +202,8 @@ flat_enum! {
         FenceWait,
         /// Wait until a terminal device has sent what was written to it.
         SerialDrain,
+        /// Wait for an event on a serial line.
+        SerialWait,
         /// Create a socket.
         Socket,
         /// Accept a connection.
@@ -2388,6 +2390,31 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The open terminal device.
         target: TargetDescriptor<'e, 'fd>,
     },
+    /// Wait until one of `events` happens on a serial line. The outcome carries those
+    /// that did, as bits of [`SerialEvents`], which [`Done::SerialWait`] decodes.
+    ///
+    /// **Windows** (`WaitCommEvent`): every event, on a registered communication port
+    /// opened with `FILE_FLAG_OVERLAPPED`. The port remembers events from the first wait
+    /// on, so one that happens between two waits for the same events ends the second at
+    /// once. It takes one wait at a time: another one for the same events fails, and one
+    /// for other events ends the first with none.
+    ///
+    /// **Linux** (`TIOCMIWAIT`): the modem lines [`CTS`](SerialEvents::CTS),
+    /// [`DSR`](SerialEvents::DSR), [`CARRIER`](SerialEvents::CARRIER) and
+    /// [`RING`](SerialEvents::RING). Others are refused. A line can stay as it is for
+    /// ever, so only an engine's own pool workers run this, with
+    /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT). Cancelling
+    /// cannot stop a wait that has started: it keeps its worker, and reports its own
+    /// result. A change before the wait starts does not count. A device without modem
+    /// lines, such as a pseudoterminal, fails (`ENOTTY`).
+    ///
+    /// Other systems refuse it.
+    SerialWait {
+        /// The open serial device.
+        target: TargetDescriptor<'e, 'fd>,
+        /// What to wait for: at least one event.
+        events: SerialEvents,
+    },
     /// Query an I²C adapter (`/dev/i2c-N`), select the device later
     /// transfers address, or run one SMBus transaction on Linux. Queries
     /// and selection run at once (`Inline`); a transaction drives the bus
@@ -3539,6 +3566,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SerialDrain { target: t }
             }
+            Self::SerialWait { target, events } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SerialWait { target, events });
+                };
+                SyscallOp::SerialWait { target: t, events }
+            }
             Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
@@ -3818,6 +3851,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::PollReady { .. }
             | Self::FenceWait { .. }
             | Self::SerialDrain { .. }
+            | Self::SerialWait { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -3895,6 +3929,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::PollReady { target, .. }
             | Self::FenceWait { target }
             | Self::SerialDrain { target }
+            | Self::SerialWait { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::Truncate { target, .. }
@@ -4036,6 +4071,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::PollReady { .. } => SyscallOpKind::PollReady,
             Self::FenceWait { .. } => SyscallOpKind::FenceWait,
             Self::SerialDrain { .. } => SyscallOpKind::SerialDrain,
+            Self::SerialWait { .. } => SyscallOpKind::SerialWait,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -4142,6 +4178,30 @@ bitflags::bitflags! {
     }
 }
 
+bitflags::bitflags! {
+    /// Events of a serial line, for [`SyscallOp::SerialWait`]. The bits are those of
+    /// Windows' `WaitCommEvent`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SerialEvents: u32 {
+        /// A byte arrived (`EV_RXCHAR`).
+        const INPUT = 0x1;
+        /// The last byte to send left the buffer (`EV_TXEMPTY`).
+        const OUTPUT_EMPTY = 0x4;
+        /// Clear to send changed (`EV_CTS`).
+        const CTS = 0x8;
+        /// Data set ready changed (`EV_DSR`).
+        const DSR = 0x10;
+        /// Carrier detect changed (`EV_RLSD`).
+        const CARRIER = 0x20;
+        /// The peer sent a break (`EV_BREAK`).
+        const BREAK = 0x40;
+        /// A byte arrived broken or was lost (`EV_ERR`).
+        const ERROR = 0x80;
+        /// The line rang (`EV_RING`), or stopped to.
+        const RING = 0x100;
+    }
+}
+
 /// What an operation hands back once the kernel is done with it.
 #[derive(Debug)]
 pub enum Done<S: KernelSource> {
@@ -4226,6 +4286,9 @@ pub enum Done<S: KernelSource> {
     /// Everything written to the terminal device was sent, if the outcome is
     /// success.
     SerialDrain,
+    /// What happened on the serial line. `None` after a failure, and if something
+    /// else ended the wait with no event.
+    SerialWait(Option<SerialEvents>),
     /// A closure of [`Engine::offload`](crate::engine::Engine::offload) ended. Its result
     /// is in the ticket's [`output`](crate::offload::OffloadTicket::output).
     Offload,

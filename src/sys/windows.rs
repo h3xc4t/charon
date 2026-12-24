@@ -1551,6 +1551,7 @@ pub(crate) fn perform_blocking(
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::I2cControl { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
