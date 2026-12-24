@@ -39,6 +39,8 @@ use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
+#[cfg(target_os = "linux")]
+use crate::op::SerialEvents;
 use crate::op::Symlinks;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue, target_os = "redox", event_ports))]
@@ -1348,6 +1350,7 @@ pub(crate) fn perform_blocking(
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -3759,6 +3762,7 @@ pub(crate) fn perform_ready(
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }
@@ -4584,6 +4588,63 @@ fn i2c_control(fd: BorrowedFd<'_>, control: crate::op::I2cControl) -> Result<u32
 pub(crate) fn drain_serial(fd: BorrowedFd<'_>) -> Result<u32, Error> {
     rustix::io::retry_on_intr(|| rustix::termios::tcdrain(fd))?;
     Ok(0)
+}
+
+/// The events [`wait_modem_lines`] takes.
+#[cfg(target_os = "linux")]
+pub(crate) const MODEM_LINES: SerialEvents = SerialEvents::CTS
+    .union(SerialEvents::DSR)
+    .union(SerialEvents::CARRIER)
+    .union(SerialEvents::RING);
+
+/// Waits until one of `events` changes on serial device `fd`, and returns the bits of
+/// those that did.
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_modem_lines(fd: BorrowedFd<'_>, events: SerialEvents) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd as _;
+
+    /// The start of `struct serial_icounter_struct`, whose fields are all `int`: how often
+    /// CTS, DSR, RNG and DCD changed.
+    const COUNTERS: usize = 20;
+    let counts = || {
+        let mut counts = [0; COUNTERS];
+        // SAFETY: the request fills the struct, which has the size of `counts`.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGICOUNT, counts.as_mut_ptr()) } == -1 {
+            return Err(Error::from(std::io::Error::last_os_error()));
+        }
+        let [cts, dsr, ring, carrier, ..]: [libc::c_int; COUNTERS] = counts;
+        Ok([cts, dsr, ring, carrier])
+    };
+    let mut lines: libc::c_ulong = 0;
+    for (event, line) in [
+        (SerialEvents::CTS, libc::TIOCM_CTS),
+        (SerialEvents::DSR, libc::TIOCM_DSR),
+        (SerialEvents::RING, libc::TIOCM_RNG),
+        (SerialEvents::CARRIER, libc::TIOCM_CAR),
+    ] {
+        if events.contains(event) {
+            lines |= libc::c_ulong::from(line.cast_unsigned());
+        }
+    }
+    let before = counts()?;
+    loop {
+        // SAFETY: the request takes the lines by value.
+        let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCMIWAIT, lines) };
+        let failed = (result == -1).then(|| Error::from(std::io::Error::last_os_error()));
+        if let Some(error) = failed.filter(|error| error.os_code() != libc::EINTR) {
+            return Err(error);
+        }
+        let mut seen = SerialEvents::empty();
+        let order =
+            [SerialEvents::CTS, SerialEvents::DSR, SerialEvents::RING, SerialEvents::CARRIER];
+        for (event, (before, now)) in order.into_iter().zip(before.into_iter().zip(counts()?)) {
+            seen.set(event, before != now);
+        }
+        let seen = seen.intersection(events);
+        if !seen.is_empty() {
+            return Ok(seen.bits());
+        }
+    }
 }
 
 /// Runs a `SerialControl` on terminal device `fd` at once. A configuration

@@ -1045,6 +1045,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::PollReady(_)
         | Done::FenceWait
         | Done::SerialDrain
+        | Done::SerialWait(_)
         | Done::Offload
         | Done::Close(_)
         | Done::Statx { .. }

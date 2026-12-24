@@ -116,6 +116,7 @@ pub(crate) const fn supports_feature(kind: crate::op::SyscallOpKind) -> bool {
         | K::UnlockFile
         | K::SerialControl
         | K::SerialDrain
+        | K::SerialWait
         | K::Offload
         | K::I2cControl
         | K::PollReady

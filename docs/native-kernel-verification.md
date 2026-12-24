@@ -281,8 +281,8 @@ separately on a NIC that supports launch time.
   (`device_controls::*`). Done on Windows 11 Pro 25H2 arm64 (10.0.26200,
   NTFS) at `0bf7fb4` in debug and release: 338 library, 11 integration and
   81 doc tests. Passed on Windows Server 2025 x86_64 at `fa761eeb`.
-- [ ] Route and verify Windows communication ports (`SetCommState`,
-  `WaitCommEvent`). The Windows 11 arm64 guest binds its PL011 UART as a
+- [x] Verify Windows communication ports (`SetCommState`, `WaitCommEvent`): an emulated
+  16550 on Windows Server 2025 x86_64. The Windows 11 arm64 guest binds its PL011 UART as a
   SerCx2 controller with no communication port, so it cannot run them. At
   `72254dd` the suite passes in debug and release (338 library tests), with
   `SerialControl` declined.

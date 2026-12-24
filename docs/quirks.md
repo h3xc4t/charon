@@ -1251,11 +1251,18 @@ line has taken every byte written, which flow control can put off for ever, so
 it needs `Quirks::POOL_MAY_WAIT` and engine-local workers. On a pseudoterminal
 it waits for the controller to read on macOS and the BSDs, and ends at once on
 Linux, whose pseudoterminals pass bytes on without an output queue
-(`a_drain_waits_for_the_output`). Modem-line waits (`TIOCMIWAIT`) are planned
-with a physical line. Break, parity and framing errors arrive in-band on
-Unix (`PARMRK`), and no pseudoterminal produces them, so line events are
-planned with a physical fixture. The error a pending transfer and later controls see
-when a USB serial adapter is unplugged is planned with such an adapter.
+(`a_drain_waits_for_the_output`).
+
+`SerialWait` waits for a change of the modem lines on Linux (`TIOCMIWAIT`) under the
+same conditions as a drain. The kernel compares the lines with their state when the wait
+starts, so a change before that does not count, and nothing but a change ends the wait.
+Which line changed comes from the driver's counters (`TIOCGICOUNT`).
+`modem_line_waits_report_the_line_that_changed` covers a PL011 on Linux 6.18 whose lines
+loop back inside (`TIOCM_LOOP`). The BSDs, macOS, illumos and Solaris have no such wait.
+
+Break, parity and framing errors arrive in-band on Unix (`PARMRK`), and no
+pseudoterminal produces them, so they are not tested. The error a pending transfer and
+later controls see when a USB serial adapter is unplugged is planned with such an adapter.
 Native tests cover configuration, rollback,
 discarding, exclusive access, transfers, short writes, hangup, stale ids
 and refusals on pseudoterminals.
@@ -1276,7 +1283,14 @@ the inbox driver on an emulated 16550 in Windows Server 2025 x64; USB
 adapters are not tested. `SerialDrain` (`FlushFileBuffers`) has the conditions it
 has on Unix. It waits for the driver to finish the writes before it, also while the
 peer holds the line up (`a_drain_waits_for_the_line`). The inbox driver finishes a write
-once the port's hardware has the last bytes, so these can still be on their way. Port events (`WaitCommEvent`) are planned.
+once the port's hardware has the last bytes, so these can still be on their way.
+
+`SerialWait` (`WaitCommEvent`) completes on the port with the events that happened. The
+port remembers events from the first wait on, so one that happens between two waits for
+the same events ends the second at once. A wait for other events forgets them. The port
+takes one wait at a time: another for the same events fails, and one for other events
+ends the first with no event. A handle set to skip the completion port on success is
+declined. `serial_waits_report_line_events` covers the inbox driver.
 [`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
 [`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 

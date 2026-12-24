@@ -228,6 +228,7 @@ operation's admission and routing as shown in the matrix.
 | `PollReady` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | – |
 | `FenceWait` | – | – | N | N | – | R T1 | – | – | – | – | – | – | – | – | – | – | – |
 | `SerialDrain` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | – | – | R T1 |
+| `SerialWait` | – | – | – | – | – | R T1 | – | – | – | – | – | – | – | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Accept` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `AcceptMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
@@ -575,7 +576,6 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 | `DisconnectNamedPipe` (synchronous, on `Inline` or at once on the port driver) | `PipeDisconnect` |
 | `TransactNamedPipe`, `CallNamedPipeW` | Compositions of `Write` and `Read` on a message-mode pipe |
 | `SetCommState`, `SetCommTimeouts`, `PurgeComm` | `SerialControl` on `Inline` ([serial devices](quirks.md#serial-devices)) |
-| `WaitCommEvent` | Planned serial line events ([serial devices](quirks.md#serial-devices)) |
 | `WSARecvFrom`, `WSASendTo` | Absent: `WSARecvMsg` and `WSASendMsg` serve `RecvMsg` and `SendMsg` with control data |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |

@@ -154,6 +154,7 @@ pub(crate) const fn waiting_kind(kind: SyscallOpKind, os: Os) -> bool {
                 | K::PollReady
                 | K::FenceWait
                 | K::SerialDrain
+                | K::SerialWait
         )
 }
 
@@ -258,6 +259,12 @@ enum Work {
     #[cfg(not(target_os = "redox"))]
     Drain {
         descriptor: HeldDescriptor,
+    },
+    /// `TIOCMIWAIT`, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(target_os = "linux")]
+    LineWait {
+        descriptor: HeldDescriptor,
+        events: crate::op::SerialEvents,
     },
     #[cfg(unix)]
     Lock {
@@ -655,6 +662,8 @@ impl Work {
             #[cfg(not(target_os = "redox"))]
             Self::Drain { .. } => true,
             #[cfg(target_os = "linux")]
+            Self::LineWait { .. } => true,
+            #[cfg(target_os = "linux")]
             Self::PipeMove(_) => true,
             Self::FutexWait { .. } => true,
             Self::Read { may_wait, .. }
@@ -731,6 +740,10 @@ impl Work {
             }
             #[cfg(not(target_os = "redox"))]
             Self::Drain { ref descriptor } => sys::os::drain_serial(descriptor.borrow()),
+            #[cfg(target_os = "linux")]
+            Self::LineWait { ref descriptor, events } => {
+                sys::os::wait_modem_lines(descriptor.borrow(), events)
+            }
             #[cfg(unix)]
             Self::Lock { ref descriptor, mode, range } => {
                 sys::os::lock_file(descriptor.borrow(), Some(mode), range, true)
@@ -1031,6 +1044,8 @@ impl Work {
             Self::Lock { .. } => return Err(invalid()),
             #[cfg(not(target_os = "redox"))]
             Self::Drain { .. } => return Err(invalid()),
+            #[cfg(target_os = "linux")]
+            Self::LineWait { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => return Err(invalid()),
             Self::Read { ref descriptor, buf, offset, .. } => {
@@ -1468,6 +1483,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::PollReady { .. }
         | Request::FenceWait { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::WatchVnode { .. } => return None,
     };
     Some(work)
@@ -2039,6 +2055,7 @@ impl<'run> Pool<'run> {
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
             || (cfg!(not(target_os = "redox")) && matches!(kind, K::SerialDrain))
+            || (cfg!(target_os = "linux") && matches!(kind, K::SerialWait))
             || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
             || (cfg!(any(target_os = "linux", kqueue)) && matches!(kind, K::PollReady))
@@ -2081,6 +2098,13 @@ impl<'run> Pool<'run> {
         #[cfg(not(target_os = "redox"))]
         if let Request::SerialDrain { target } = *request {
             return Ok(Some(Work::Drain { descriptor: target.persist()? }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Request::SerialWait { target, events } = *request {
+            if !sys::os::MODEM_LINES.contains(events) {
+                return Ok(None);
+            }
+            return Ok(Some(Work::LineWait { descriptor: target.persist()?, events }));
         }
         if let Request::FutexWait { word, expected } = *request {
             return Ok(Some(Work::FutexWait { word: word.clone(), expected }));
@@ -2777,6 +2801,7 @@ impl Driver for Pool<'_> {
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
             | Request::SerialDrain { .. }
+            | Request::SerialWait { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
@@ -2947,6 +2972,7 @@ impl Driver for Pool<'_> {
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
             | Request::SerialDrain { .. }
+            | Request::SerialWait { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }

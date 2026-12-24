@@ -4,14 +4,18 @@
 use super::*;
 use crate::op::{
     DataBits, FailureEffect, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl,
-    SerialQueue, StopBits,
+    SerialEvents, SerialQueue, StopBits,
 };
 use alloc::ffi::CString;
 use core::num::NonZeroU32;
 use rustix::fs::{Mode, OFlags};
 use rustix::pty::{OpenptFlags, grantpt, openpt, unlockpt};
 use rustix::termios::{ControlModes, LocalModes, tcgetattr};
+#[cfg(target_os = "linux")]
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd as _;
 
 /// Every primary, with `Inline` active: it runs `SerialControl`.
 fn with_inline() -> Vec<BackendMask> {
@@ -497,5 +501,114 @@ fn teardown_waits_for_a_started_drain() {
             send.send(()).expect("release");
         });
         assert!(read.load(Ordering::Acquire), "teardown waited");
+    });
+}
+
+/// `TIOCM_LOOP` of `asm/termios.h`.
+#[cfg(target_os = "linux")]
+const LOOP: libc::c_int = 0x8000;
+/// `TIOCM_OUT1`, likewise.
+#[cfg(target_os = "linux")]
+const OUT1: libc::c_int = 0x2000;
+
+/// Set or clear modem lines of `device`.
+#[cfg(target_os = "linux")]
+fn lines(device: &File, request: libc::Ioctl, lines: libc::c_int) {
+    // SAFETY: the request reads one integer.
+    let result = unsafe { libc::ioctl(device.as_raw_fd(), request, &raw const lines) };
+    assert_eq!(result, 0, "{:?}", std::io::Error::last_os_error());
+}
+
+/// `CHARON_MODEM` names an unused UART that can loop its lines back inside
+/// (`TIOCM_LOOP`), so that RTS moves CTS, DTR moves DSR and OUT1 moves the carrier.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CHARON_MODEM=<a UART with a loopback mode>"]
+fn modem_line_waits_report_the_line_that_changed() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let path = std::env::var("CHARON_MODEM").expect("CHARON_MODEM");
+    let device = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)
+        .expect("device");
+    lines(&device, libc::TIOCMSET, LOOP);
+    let all = SerialEvents::CTS | SerialEvents::DSR | SerialEvents::CARRIER | SerialEvents::RING;
+    waiting_pool(|engine| {
+        assert!(engine.supports(SyscallOpKind::SerialWait));
+        for (line, event) in [
+            (libc::TIOCM_RTS, SerialEvents::CTS),
+            (libc::TIOCM_DTR, SerialEvents::DSR),
+            (OUT1, SerialEvents::CARRIER),
+        ] {
+            for (request, events) in [(libc::TIOCMBIS, all), (libc::TIOCMBIC, event)] {
+                let wait = SyscallOp::SerialWait { target: device.as_fd().into(), events };
+                let _t = engine.submit(wait).expect("wait");
+                thread::sleep(Duration::from_millis(100));
+                assert!(engine.reap().is_none(), "no line changed yet");
+                lines(&device, request, line);
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(event.bits()));
+                core::assert_matches!(done.done, Done::SerialWait(Some(seen)) if seen == event);
+            }
+        }
+        // A change of another line does not end the wait.
+        let events = SerialEvents::DSR;
+        let _t = engine
+            .submit(SyscallOp::SerialWait { target: device.as_fd().into(), events })
+            .expect("wait");
+        thread::sleep(Duration::from_millis(100));
+        lines(&device, libc::TIOCMBIS, libc::TIOCM_RTS);
+        thread::sleep(Duration::from_millis(100));
+        assert!(engine.reap().is_none(), "CTS is not DSR");
+        lines(&device, libc::TIOCMBIS, libc::TIOCM_DTR);
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(events.bits()));
+        lines(&device, libc::TIOCMBIC, libc::TIOCM_RTS | libc::TIOCM_DTR);
+    });
+    lines(&device, libc::TIOCMSET, libc::TIOCM_RTS | libc::TIOCM_DTR);
+}
+
+const fn wait_op<'e, 'fd>(
+    target: TargetDescriptor<'e, 'fd>,
+    events: SerialEvents,
+) -> SyscallOp<'e, 'fd, Heap> {
+    SyscallOp::SerialWait { target, events }
+}
+
+#[test]
+fn a_line_wait_needs_its_opt_in_and_modem_lines() {
+    let (_controller, device, _path) = pty();
+    each(&with_inline(), |engine| {
+        assert!(!engine.supports(SyscallOpKind::SerialWait));
+        let refused = engine
+            .submit(wait_op(device.as_fd().into(), SerialEvents::CTS))
+            .expect_err("a wait may last");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(refused.op, SyscallOp::SerialWait { .. });
+    });
+    waiting_pool(|engine| {
+        if !cfg!(target_os = "linux") {
+            assert!(!engine.supports(SyscallOpKind::SerialWait));
+            engine
+                .submit(wait_op(device.as_fd().into(), SerialEvents::CTS))
+                .expect_err("no such wait here");
+            return;
+        }
+        let refused = engine
+            .submit(wait_op(device.as_fd().into(), SerialEvents::empty()))
+            .expect_err("no event");
+        assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        for events in [SerialEvents::INPUT, SerialEvents::CTS | SerialEvents::BREAK] {
+            let refused =
+                engine.submit(wait_op(device.as_fd().into(), events)).expect_err("no modem line");
+            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        }
+        let _t = engine.submit(wait_op(device.as_fd().into(), SerialEvents::CTS)).expect("wait");
+        let TerminalOutcome::Failed { error, effect } = only(engine).outcome else {
+            panic!("a pseudoterminal has no modem lines")
+        };
+        assert_eq!((error.os_code(), effect), (libc::ENOTTY, FailureEffect::NoEffect));
     });
 }

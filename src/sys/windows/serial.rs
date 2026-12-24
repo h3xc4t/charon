@@ -3,15 +3,20 @@
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 
 use windows_sys::Win32::Devices::Communication::{
-    COMMTIMEOUTS, DCB, EVENPARITY, GetCommState, GetCommTimeouts, NOPARITY, ODDPARITY, ONESTOPBIT,
-    PURGE_RXCLEAR, PURGE_TXCLEAR, PurgeComm, SetCommState, SetCommTimeouts, TWOSTOPBITS,
+    COMMTIMEOUTS, DCB, EVENPARITY, GetCommMask, GetCommState, GetCommTimeouts, NOPARITY, ODDPARITY,
+    ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR, PurgeComm, SetCommMask, SetCommState,
+    SetCommTimeouts, TWOSTOPBITS, WaitCommEvent,
 };
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::core::BOOL;
 
 use super::check;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
-    DataBits, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl, SerialQueue, StopBits,
+    DataBits, FlowControl, Parity, SerialAccess, SerialConfig, SerialControl, SerialEvents,
+    SerialQueue, StopBits,
 };
 use crate::sys::Moved;
 
@@ -115,6 +120,31 @@ pub(crate) fn drain_serial(handle: BorrowedHandle<'_>) -> Result<u32, Error> {
     // SAFETY: the handle is open for the call.
     check(unsafe { FlushFileBuffers(handle.as_raw_handle()) }).map_err(Error::from_win32)?;
     Ok(0)
+}
+
+/// Starts a wait for `events` on a communication port, which `entry` completes. The port
+/// stores what happened in `seen`. Returns 0 with the error in place on failure.
+///
+/// # Safety
+/// `entry` and `seen` must stay valid, and unused by others, until the wait completes.
+pub(crate) unsafe fn wait_event(
+    handle: HANDLE,
+    events: SerialEvents,
+    seen: *mut u32,
+    entry: *mut OVERLAPPED,
+) -> BOOL {
+    let mut now = 0;
+    // SAFETY: the handle is open for the call, and `now` is writable.
+    if unsafe { GetCommMask(handle, &raw mut now) } == 0 {
+        return 0;
+    }
+    // Setting it also forgets what happened since the last wait.
+    // SAFETY: the handle is open for the call.
+    if now != events.bits() && unsafe { SetCommMask(handle, events.bits()) } == 0 {
+        return 0;
+    }
+    // SAFETY: the caller vouches for both.
+    unsafe { WaitCommEvent(handle, seen, entry) }
 }
 
 /// `SetCommState` in raw mode and [`TIMEOUTS`], then a read-back of every

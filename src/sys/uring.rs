@@ -1443,6 +1443,7 @@ impl<'env> Driver<'env> {
             | Request::UnlockFile { .. }
             | Request::SerialControl { .. }
             | Request::SerialDrain { .. }
+            | Request::SerialWait { .. }
             | Request::I2cControl { .. }
             | Request::Spawn { .. }
             | Request::ResolveDns { .. }
@@ -2620,6 +2621,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::I2cControl { .. }
         | Request::Timeout { .. } => true,
         // `io_openat_force_async`: creating or truncating forces a worker.
@@ -2761,6 +2763,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::UnlockFile
         | K::SerialControl
         | K::SerialDrain
+        | K::SerialWait
         | K::I2cControl
         | K::SetOption => None,
     }
@@ -2937,6 +2940,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }
@@ -3057,6 +3061,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::UnlockFile { .. }
         | Request::SerialControl { .. }
         | Request::SerialDrain { .. }
+        | Request::SerialWait { .. }
         | Request::I2cControl { .. }
         | Request::ResolveDns { .. }
         | Request::PollReady { .. }

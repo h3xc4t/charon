@@ -91,8 +91,8 @@ use crate::offload::{
 };
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
-    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SignalInfo,
-    SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
+    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SerialEvents,
+    SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
 };
 use crate::options::{AcceptSetup, ConnectSetup};
 use crate::parcel;
@@ -552,6 +552,7 @@ enum Held<S: KernelSource, P: Phase> {
     PollReady,
     FenceWait,
     SerialDrain,
+    SerialWait,
     /// A caller's closure. The worker has it, and its output goes to the caller's ticket.
     Offload,
     OpenAt {
@@ -792,6 +793,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::PollReady { .. } => Self::PollReady,
             SyscallOp::FenceWait { .. } => Self::FenceWait,
             SyscallOp::SerialDrain { .. } => Self::SerialDrain,
+            SyscallOp::SerialWait { .. } => Self::SerialWait,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -990,6 +992,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
             | SyscallOp::SerialDrain { .. }
+            | SyscallOp::SerialWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -1084,6 +1087,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::PollReady => Held::PollReady,
             Self::FenceWait => Held::FenceWait,
             Self::SerialDrain => Held::SerialDrain,
+            Self::SerialWait => Held::SerialWait,
             Self::Offload => Held::Offload,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
@@ -1245,6 +1249,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::SerialWait
             | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -1333,6 +1338,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::PollReady => SyscallOpKind::PollReady,
             Self::FenceWait => SyscallOpKind::FenceWait,
             Self::SerialDrain => SyscallOpKind::SerialDrain,
+            Self::SerialWait => SyscallOpKind::SerialWait,
             Self::Offload => SyscallOpKind::Offload,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
@@ -1459,6 +1465,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::SerialWait
             | Self::Offload
             | Self::WatchVnode
             | Self::Close(_)
@@ -1584,6 +1591,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::SerialWait
             | Self::Offload
             | Self::WatchVnode
             | Self::Statx { .. }
@@ -1717,6 +1725,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::SerialWait
             | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -1882,6 +1891,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             ),
             Self::FenceWait => Done::FenceWait,
             Self::SerialDrain => Done::SerialDrain,
+            Self::SerialWait => Done::SerialWait(
+                Some(SerialEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
+            ),
             Self::Offload => Done::Offload,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
@@ -2468,6 +2480,7 @@ impl Expect {
             | Request::PollReady { .. }
             | Request::FenceWait { .. }
             | Request::SerialDrain { .. }
+            | Request::SerialWait { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -3009,6 +3022,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::PollReady { .. } => Done::PollReady(None),
         SyscallOp::FenceWait { .. } => Done::FenceWait,
         SyscallOp::SerialDrain { .. } => Done::SerialDrain,
+        SyscallOp::SerialWait { .. } => Done::SerialWait(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -9077,6 +9091,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::PollReady(_)
             | Done::FenceWait
             | Done::SerialDrain
+            | Done::SerialWait(_)
             | Done::Offload
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
@@ -10018,6 +10033,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::PollReady { target, .. }
         | Request::FenceWait { target }
         | Request::SerialDrain { target }
+        | Request::SerialWait { target, .. }
         | Request::FsSync { target, .. }
         | Request::Truncate { target, .. }
         | Request::FileAdvise { target, .. }
@@ -10297,6 +10313,12 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::SerialDrain { target } => {
             Request::SerialDrain { target: resolve(files, target)? }
+        }
+        SyscallOp::SerialWait { target, events } => {
+            if events.is_empty() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::SerialWait { target: resolve(files, target)?, events }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             let dir = resolve_dir(files, dir)?;
@@ -11789,6 +11811,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::PollReady { .. }
             | SyscallOp::FenceWait { .. }
             | SyscallOp::SerialDrain { .. }
+            | SyscallOp::SerialWait { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
@@ -12119,6 +12142,7 @@ fn chain_candidate<'a, S: KernelSource>(
                 // The kernel would start what follows a failed fence.
                 | Request::FenceWait { .. }
                 | Request::SerialDrain { .. }
+                | Request::SerialWait { .. }
         );
     let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
         Some((node, len))
