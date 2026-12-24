@@ -273,6 +273,7 @@ with either address, so only TLS tells who the peer is.
 |---|---|---|---|
 | Linux | `PacketSocket` (`AF_PACKET`) | An interface name | `CAP_NET_RAW` |
 | Linux | `PacketRings` (`PACKET_MMAP`) | An interface name | `CAP_NET_RAW` |
+| Linux | `Xdp` (`AF_XDP`) | An interface name, a queue and an `XdpMode` | `CAP_NET_RAW`, `CAP_NET_ADMIN`, `CAP_BPF` |
 | macOS, FreeBSD, NetBSD, OpenBSD | `Bpf` | An interface name | Access to `/dev/bpf*` |
 | macOS | `Ndrv` (`AF_NDRV`) | An interface name | Root |
 | FreeBSD | `Netmap` | A netmap port, such as `ix0` or `vale0:1` | Access to `/dev/netmap` |
@@ -284,7 +285,7 @@ with either address, so only TLS tells who the peer is.
    `Local::new` and `LocalMode::Record`.
 3. Send what `poll` returns with `send`, and report the full length to `written`
    on success. On `WouldBlock` wait for writable readiness, or with `PacketRings`
-   retry on a timer. On `ENOBUFS` the interface's queue is full: retry on a timer.
+   and `Xdp` retry on a timer. On `ENOBUFS` the interface's queue is full: retry on a timer.
 4. Wait for readable readiness through `AsFd`. Then pass what `recv` returns to
    `receive_from` with `LocalRead::End`, until `recv` reports `WouldBlock`. A BPF
    read returns several frames, and those left over make nothing ready.
@@ -297,8 +298,8 @@ packet in a frame of more than 64 bytes, which needs no padding.
 
 `recv` refuses frames of another form with `InvalidInput`. Read on after one.
 Linux and BPF devices drop other stations and protocols, and the frames this end
-sent, in the kernel. A netmap port has no filter, so those take up ring space.
-NDRV filters by frame type only and takes no VLAN.
+sent, in the kernel. A netmap port and an `AF_XDP` queue have no filter, so those take
+up ring space. NDRV filters by frame type only and takes no VLAN.
 
 The devices do not change the interface. It must accept frames for the link's
 local address. A full receive queue drops frames, which QUIC sends again. An
@@ -309,6 +310,13 @@ when it is up. `ENXIO` on a send means it is gone: drop the path.
 the kernel, so reading takes no system call per packet. The kernel hands over a block
 of frames when it is full or a millisecond old, which adds to the round trip. A failed
 send leaves no frame in the ring.
+
+`Xdp` takes one queue of the interface for itself: the host gets none of the frames
+that arrive there. It misses the peer's frames that arrive on another queue, so give
+the interface one queue or steer the peer's frames to it. A VLAN tag that offload keeps
+outside the frame does not reach the queue: turn VLAN offload off for a link with a
+VLAN. After a failed send one packet can still go out later, which QUIC drops as a
+duplicate.
 
 `Netmap` takes its port for itself. On a network interface that cuts off the host
 until the value is dropped. A VALE port affects nothing else.

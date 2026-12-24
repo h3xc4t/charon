@@ -5,17 +5,17 @@ use std::process::Command;
 use super::{Bpf, ErrorKind, EthernetLink, PACKET_LIMIT, TAG, cross, kind, next};
 use crate::quic::PacketRings;
 
-fn ip(arguments: &str) {
+pub(super) fn ip(arguments: &str) {
     let status = Command::new("ip").args(arguments.split(' ')).status().expect("ip");
     assert!(status.success(), "ip {arguments}");
 }
 
-fn code<T: core::fmt::Debug>(result: Result<T, crate::error::Error>) -> i32 {
+pub(super) fn code<T: core::fmt::Debug>(result: Result<T, crate::error::Error>) -> i32 {
     result.expect_err("failure").os_code()
 }
 
-const A: [u8; 6] = [2, 0, 0, 0, 0x13, 0x5a];
-const B: [u8; 6] = [2, 0, 0, 0, 0x13, 0x5b];
+pub(super) const A: [u8; 6] = [2, 0, 0, 0, 0x13, 0x5a];
+pub(super) const B: [u8; 6] = [2, 0, 0, 0, 0x13, 0x5b];
 
 /// A lost carrier is an outage. A lost interface is the end.
 #[test]
@@ -61,7 +61,7 @@ fn a_vlan_interface_meets_a_tagged_link() {
 }
 
 /// Make a veth pair whose ends have the addresses [`A`] and [`B`].
-fn pair(a: &str, b: &str) {
+pub(super) fn pair(a: &str, b: &str) {
     ip(&format!(
         "link add {a} address 02:00:00:00:13:5a type veth peer name {b} address 02:00:00:00:13:5b"
     ));

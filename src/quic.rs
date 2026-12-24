@@ -50,6 +50,8 @@ mod shared;
 mod tipc;
 #[cfg(all(unix, not(target_os = "redox")))]
 mod tunnel;
+#[cfg(target_os = "linux")]
+mod xdp;
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "redox"))))]
 pub use bpf::Bpf;
@@ -99,6 +101,8 @@ pub use tipc::{TipcRead, recv_tipc, resolve_tipc};
 pub use tunnel::Tap;
 #[cfg(all(unix, not(target_os = "redox")))]
 pub use tunnel::Tunnel;
+#[cfg(target_os = "linux")]
+pub use xdp::Xdp;
 
 /// Configure a TLS 1.3 QUIC client using the OS trust store.
 #[must_use = "the configuration is required to connect"]
