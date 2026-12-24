@@ -284,6 +284,7 @@ operation's admission and routing as shown in the matrix.
 | `KeyExchange` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricSeal` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
 | `AsymmetricOpen` | N | N | – | – | N | N | – | – | N | N | – | N | N | – | N | – | N |
+| `Offload` | – | – | – | – | R T1 | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
 <!-- matrix:end -->
 
 Linux native AIO is an additional secondary route, not a primary column in

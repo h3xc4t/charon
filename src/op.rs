@@ -320,6 +320,10 @@ flat_enum! {
         AsymmetricSeal,
         /// Open an HPKE-sealed buffer using an asymmetric private key (`crypto` feature).
         AsymmetricOpen,
+        /// Run a caller's closure on another thread
+        /// ([`Engine::offload`](crate::engine::Engine::offload)). It has no [`SyscallOp`],
+        /// so no chain or graph takes one.
+        Offload,
     }
 }
 
@@ -4222,6 +4226,9 @@ pub enum Done<S: KernelSource> {
     /// Everything written to the terminal device was sent, if the outcome is
     /// success.
     SerialDrain,
+    /// A closure of [`Engine::offload`](crate::engine::Engine::offload) ended. Its result
+    /// is in the ticket's [`output`](crate::offload::OffloadTicket::output).
+    Offload,
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {

@@ -277,6 +277,196 @@ fn an_offload_scope_drives_the_engine() {
     }
 }
 
+/// An offloaded closure is an operation: it takes a slot, its completion carries the
+/// ticket's cookie, and the output has a result that may borrow from outside.
+#[test]
+fn an_offload_ends_with_a_completion() {
+    let words = ["blocking", "work"];
+    for backends in ALL {
+        Engine::<Heap>::scope_with(&PCB, &offloading(backends), |engine, _outside| {
+            assert!(engine.supports(SyscallOpKind::Offload));
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let longest = move || {
+                wait.recv().expect("go");
+                *words.iter().max_by_key(|word| word.len()).expect("words")
+            };
+            let offload = engine.offload(OffloadPlaces::LOCAL, longest).expect("offload");
+            let cookie = offload.ticket.cookie();
+            assert_eq!((engine.in_flight(), cookie.kind()), (1, Some(SyscallOpKind::Offload)));
+            assert_eq!(engine.backend_of(cookie), Some(Backend::BlockingPool));
+            let output = offload.output.take().expect_err("it waits");
+            go.send(()).expect("it waits");
+            let done = only(engine);
+            assert_eq!((done.cookie, done.outcome), (cookie, TerminalOutcome::Completed(0)));
+            core::assert_matches!(done.done, Done::Offload);
+            assert_eq!(output.take().expect("finished"), "blocking");
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+}
+
+/// With its one worker held, a queued closure can be withdrawn and is dropped unrun. One
+/// that runs ends with its real result, and one that panics leaves the worker alive.
+#[test]
+fn an_offload_is_withdrawn_only_while_it_is_queued() {
+    for backends in ALL {
+        let dropped = Arc::new(());
+        Engine::<Heap>::scope(&PCB, &offloading(backends).with_workers(1), |engine| {
+            withdraw_a_queued_offload(engine, &dropped);
+        })
+        .expect("engine");
+    }
+}
+
+fn withdraw_a_queued_offload(engine: &mut Engine<'_, Heap>, dropped: &Arc<()>) {
+    let (started, starts) = std::sync::mpsc::channel::<()>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let run = move || {
+        started.send(()).expect("the test waits");
+        wait.recv().is_ok()
+    };
+    let running = engine.offload(OffloadPlaces::LOCAL, run).expect("running");
+    starts.recv().expect("it starts");
+    let held = Arc::clone(dropped);
+    let never = move || drop(held);
+    let queued = engine.offload(OffloadPlaces::LOCAL, never).expect("queued");
+    let cookies = [running.ticket.cookie(), queued.ticket.cookie()];
+    let _canceling = [engine.cancel(running.ticket), engine.cancel(queued.ticket)];
+    go.send(()).expect("it waits");
+    for _ in cookies {
+        let done = only(engine);
+        let expected =
+            if done.cookie == cookies[0] { TerminalOutcome::Completed(0) } else { SKIPPED };
+        assert_eq!(done.outcome, expected);
+    }
+    assert!(running.output.take().expect("finished"));
+    assert!(queued.output.take().is_err(), "it never ran");
+    assert_eq!(Arc::strong_count(dropped), 1);
+
+    let panics = || std::panic::resume_unwind(crate::fallible::boxed(1).expect("payload"));
+    let panicked = engine.offload::<_, ()>(OffloadPlaces::LOCAL, panics).expect("panics");
+    core::assert_matches!(
+        only(engine).outcome,
+        TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+            if error.kind() == ErrorKind::Other
+    );
+    assert!(panicked.output.take().is_err(), "it has no result");
+    let next = engine.offload(OffloadPlaces::LOCAL, || 5).expect("next");
+    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+    assert_eq!(next.output.take().expect("finished"), 5);
+}
+
+/// A refusal returns the closure. A full engine is busy, but a place that is not
+/// available stays unsupported.
+#[test]
+fn a_refused_offload_returns_the_closure() {
+    let refused = |engine: &mut Engine<'_, Heap>, places, kind| {
+        let refused = engine.offload(places, || 5).expect_err("refused");
+        assert_eq!((refused.error.kind(), (refused.closure)()), (kind, 5));
+    };
+    each(&ALL, |engine| {
+        assert!(!engine.supports(SyscallOpKind::Offload));
+        refused(engine, OffloadPlaces::LOCAL, ErrorKind::Unsupported);
+    });
+    for backends in ALL {
+        let config = offloading(backends).with_capacity(1);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            refused(engine, OffloadPlaces::empty(), ErrorKind::InvalidInput);
+            for _ in 0..3 {
+                let _first = engine.offload(OffloadPlaces::LOCAL, || ()).expect("room");
+                refused(engine, OffloadPlaces::LOCAL, ErrorKind::Busy);
+                refused(engine, OffloadPlaces::all().complement(), ErrorKind::InvalidInput);
+                refused(engine, OffloadPlaces::from_bits_retain(1 << 7), ErrorKind::Unsupported);
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            }
+        })
+        .expect("engine");
+    }
+}
+
+/// The engine joins what runs before the borrowed data can go, also when its function
+/// unwinds, and drops what is queued.
+#[test]
+fn teardown_joins_a_running_offload() {
+    /// Leaves one closure running and one queued.
+    fn leave<'env, 'data>(
+        engine: &mut Engine<'env, Heap>,
+        _outside: Outside<'env, 'data>,
+        [ran, never]: [&'data AtomicBool; 2],
+    ) {
+        let (started, starts) = std::sync::mpsc::channel::<()>();
+        let run = move || {
+            started.send(()).expect("the test waits");
+            thread::sleep(Duration::from_millis(30));
+            ran.store(true, Ordering::Relaxed);
+        };
+        let _running = engine.offload(OffloadPlaces::LOCAL, run).expect("running");
+        let store = || never.store(true, Ordering::Relaxed);
+        let _queued = engine.offload(OffloadPlaces::LOCAL, store).expect("queued");
+        starts.recv().expect("it starts");
+    }
+    for (backends, unwinds) in ALL.into_iter().flat_map(|one| [(one, false), (one, true)]) {
+        let (ran, never) = (AtomicBool::new(false), AtomicBool::new(false));
+        let config = offloading(backends).with_workers(1);
+        let scope = || {
+            Engine::<Heap>::scope_with(&PCB, &config, |engine, outside| {
+                leave(engine, outside, [&ran, &never]);
+                assert!(!unwinds, "unwinds with both in flight");
+            })
+        };
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(scope));
+        assert_eq!(result.is_err(), unwinds);
+        assert!(ran.load(Ordering::Relaxed) && !never.load(Ordering::Relaxed));
+    }
+}
+
+/// The future of an offload resolves to the closure's result. Dropping it withdraws a
+/// queued closure and lets a running one go on.
+#[test]
+fn an_offload_is_a_future() {
+    for backends in ALL {
+        Engine::<Heap>::scope(&PCB, &offloading(backends).with_workers(1), |engine| {
+            await_offloads(engine);
+        })
+        .expect("engine");
+    }
+}
+
+fn await_offloads(engine: &mut Engine<'_, Heap>) {
+    let driver = crate::task::Driver::try_new(engine).expect("driver");
+    let sum = async {
+        let first = driver.offload(OffloadPlaces::LOCAL, || 2).expect("first").await?;
+        let second = driver.offload(OffloadPlaces::LOCAL, move || i32::strict_add(first, 3));
+        second.expect("second").await
+    };
+    assert_eq!(driver.block_on(sum).expect("drive"), Ok(5));
+
+    let (started, starts) = std::sync::mpsc::channel::<()>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (ran, runs) = std::sync::mpsc::channel::<&str>();
+    let end = ran.clone();
+    let run = move || {
+        started.send(()).expect("the test waits");
+        wait.recv().expect("go");
+        ran.send("running").expect("the test waits");
+    };
+    let running = driver.offload(OffloadPlaces::LOCAL, run).expect("running");
+    starts.recv().expect("it starts");
+    let queue = move || end.send("queued").expect("the test waits");
+    drop(driver.offload(OffloadPlaces::LOCAL, queue).expect("queued"));
+    drop(running);
+    go.send(()).expect("it waits");
+    let last = driver.offload(OffloadPlaces::LOCAL, || ()).expect("last");
+    assert_eq!(driver.block_on(last).expect("drive"), Ok(()));
+    assert_eq!(runs.iter().collect::<Vec<_>>(), ["running"]);
+
+    let panics = || std::panic::resume_unwind(crate::fallible::boxed(1).expect("payload"));
+    let panicked = driver.offload::<_, ()>(OffloadPlaces::LOCAL, panics).expect("panics");
+    let result = driver.block_on(panicked).expect("drive");
+    assert_eq!(result.map_err(|error| error.kind()), Err(ErrorKind::Other));
+}
+
 /// Closures run on the engine's own workers only, and only with the opt-in.
 #[test]
 fn an_offload_scope_needs_its_opt_in_and_local_workers() {
@@ -353,6 +543,45 @@ fn rayon_offload_needs_its_opt_in() {
     assert_eq!(attempt(&pcb, BackendMask::CPU_BOUND), taken);
     let (nested, ()) = rayon::join(|| attempt(&pcb, BackendMask::CPU_BOUND), || {});
     assert_eq!(nested, Err(ErrorKind::Unsupported), "on a rayon thread");
+}
+
+/// Rayon runs an offloaded closure for an engine with and without a primary, and up to
+/// its limit.
+#[cfg(feature = "rayon")]
+#[test]
+fn rayon_runs_an_offload() {
+    fn fill(engine: &mut Engine<'_, Heap>, room: usize) {
+        let (go, wait) = crossbeam_channel::bounded::<()>(0);
+        for _ in 0..room {
+            let wait = wait.clone();
+            let _held =
+                engine.offload(OffloadPlaces::RAYON, move || wait.recv().is_err()).expect("room");
+        }
+        let refused = engine.offload(OffloadPlaces::RAYON, || 5).expect_err("rayon has its most");
+        assert_eq!((refused.error.kind(), (refused.closure)()), (ErrorKind::Busy, 5));
+        drop(go);
+        for _ in 0..room {
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+    }
+    let pcb = ProcessControlBlock::new().with_rayon_offload();
+    let room = rayon::current_num_threads().saturating_sub(1);
+    let alone = [BackendMask::CPU_BOUND];
+    for backends in ALL.iter().map(|one| *one | BackendMask::CPU_BOUND).chain(alone) {
+        let config = config(backends).with_capacity(256);
+        Engine::<Heap>::scope(&pcb, &config, |engine| {
+            assert!(engine.supports(SyscallOpKind::Offload));
+            (0..3).for_each(|_| fill(engine, room));
+            if room > 0 {
+                let on_rayon = || rayon::current_thread_index().is_some();
+                let one = engine.offload(OffloadPlaces::RAYON, on_rayon).expect("room");
+                assert_eq!(engine.backend_of(one.ticket.cookie()), Some(Backend::CpuBound));
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                assert!(one.output.take().expect("finished"));
+            }
+        })
+        .expect("engine");
+    }
 }
 
 #[test]

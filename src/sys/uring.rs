@@ -2752,6 +2752,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::KeyExchange
         | K::AsymmetricSeal
         | K::AsymmetricOpen
+        | K::Offload
         // Lowered at submit to one of the kinds above.
         | K::Transfer
         | K::PipeConnect

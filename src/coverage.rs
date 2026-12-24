@@ -709,7 +709,8 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
             | (SyscallOpKind::WatchVnode, Backend::SolarisEventPorts)
             // Every wait runs the application's APCs.
             | (_, Backend::WinApc)
-    ) || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
+    ) || matches!(kind, SyscallOpKind::Offload)
+        || (matches!(backend, Backend::BlockingPool) && crate::pool::waiting_kind(kind, os))
         || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!(
             (kind, backend),
@@ -792,7 +793,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // Copying sends on other routes additionally relax P10.
         // A futex wait holds a scoped, engine-local worker (P8). A watch on
         // event ports misses truncations (P10). An alertable wait runs the
-        // application's APCs (P10).
+        // application's APCs (P10). Nothing bounds a caller's closure (P8).
         (
             K::SendZeroCopy | K::SendMsgZeroCopy,
             B::LinuxIoUring
@@ -803,6 +804,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | B::WinRio,
         )
         | (K::FutexWait, B::BlockingPool)
+        | (K::Offload, B::BlockingPool | B::CpuBound)
         | (K::WatchVnode, B::SolarisEventPorts)
         | (K::Read | K::Write | K::ReadDirect | K::WriteDirect, B::WinApc)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)

@@ -151,7 +151,7 @@ fn a_dropped_cpu_side_waits_for_its_copies() {
     };
     let copy = MemCopy::new(&from, &to, u32::try_from(len).expect("small")).expect("valid");
     rayon::in_place_scope(|scope| {
-        let spawner = crate::cpu::CpuSpawner::new(scope, &done, &remote, None);
+        let spawner = crate::cpu::CpuSpawner::new(scope, &done, &remote, None, &[]);
         let mut cpu = CpuPool::new(&spawner, results);
         let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
         assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
