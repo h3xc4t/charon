@@ -738,7 +738,8 @@ above:
   `PacketTransmitRing`](sockets.md#packet-rings-linux), outside the engine.
 - **Linux RDMA:** reliable messages and one-sided reads and writes are
   [`RdmaConnection`](sockets.md#rdma-connections-linux), outside the engine, with the
-  `rdma` feature. Datagrams are absent.
+  `rdma` feature. [`RdmaDatagramSocket`](sockets.md#rdma-datagrams-linux) sends unreliable
+  datagrams.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.

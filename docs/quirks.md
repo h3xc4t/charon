@@ -772,6 +772,22 @@ Tests: `messages_cross_in_order_both_ways`, `arming_reports_the_next_message`,
 `a_window_refuses_what_its_owner_did_not_allow` on Linux 7.3 x86-64, all over
 `rdma_rxe`. No RDMA hardware has run them.
 
+### RDMA datagrams (Linux)
+
+- **The sender's address has two forms.** The device writes 40 bytes before each
+  datagram: an InfiniBand or IPv6 header, or 20 bytes without meaning and an IPv4 header.
+  Nothing says which. charon decides as Linux does (`ib_get_rdma_header_version`):
+  by the version in the first byte and, if that is 6, by the checksum of an IPv4 header.
+- **Half of all keys are privileged.** Linux refuses a key with the highest bit to a
+  process without `CAP_NET_RAW`. charon refuses it to all.
+- **An address handle must outlive its sends.** `remove_peer` counts what the device still
+  has and is `Busy` until then.
+
+Tests: `datagrams_name_a_sender_that_can_be_answered`, `arming_reports_the_next_datagram`,
+`a_lost_datagram_ends_nothing` and `bad_sizes_and_peers_are_refused` in
+`net::rdma::datagram`, on Linux 7.3 x86-64 between two sockets of one `rdma_rxe` device with
+an IPv4 address. IPv6 and InfiniBand headers have unit tests only.
+
 ### Link timeouts on worker-only operations
 
 The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it

@@ -1,4 +1,4 @@
-//! Reliable RDMA connections over `libibverbs`, with messages in registered memory.
+//! RDMA connections and datagrams over `libibverbs`, with messages in registered memory.
 #![allow(unsafe_code, reason = "libibverbs calls and memory shared with the device")]
 
 use alloc::collections::VecDeque;
@@ -15,8 +15,13 @@ use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 
+mod datagram;
 mod verbs;
-use verbs::{Raw, Verbs};
+pub use datagram::{
+    RdmaDatagram, RdmaDatagramAddress, RdmaDatagramConfig, RdmaDatagramMessage, RdmaDatagramSocket,
+    RdmaPeer,
+};
+use verbs::{Raw, Service, Verbs};
 
 const fn invalid() -> Error {
     Error::new(ErrorKind::InvalidInput)
@@ -176,6 +181,16 @@ impl Queue {
         self.raw.post_receive(index, address, self.size).map_err(|error| self.fail(error))
     }
 
+    /// Have the descriptor become readable when the next message arrives.
+    fn arm(&mut self) -> Result<(), Error> {
+        self.check()?;
+        while self.raw.take_event()? {
+            // Destroying the queue waits for this.
+            self.raw.acknowledge();
+        }
+        self.raw.arm()
+    }
+
     /// Sort every message that the device is done with into free ones and finished reads.
     fn collect(&mut self) -> Result<(), Error> {
         self.check()?;
@@ -234,7 +249,8 @@ impl RdmaEndpoint {
             usize_from(count.strict_mul(2)).checked_mul(usize_from(size)).ok_or_else(invalid)?;
         let library = Verbs::load()?;
         let memory = Memory::new(len)?;
-        let (raw, port) = Raw::open(library, device, config, (memory.base, len))?;
+        let (raw, port) =
+            Raw::open(library, device, config, Service::Connection, (memory.base, len))?;
         let mut free = crate::fallible::vec(usize_from(count))?;
         free.extend(count..count.strict_mul(2));
         let mut reads = crate::fallible::vec(usize_from(count))?;
@@ -349,12 +365,7 @@ impl RdmaConnection {
     /// # Errors
     /// The connection's first error, or the OS error.
     pub fn arm(&mut self) -> Result<(), Error> {
-        self.queue.check()?;
-        while self.queue.raw.take_event()? {
-            // Dropping the connection waits for this.
-            self.queue.raw.acknowledge();
-        }
-        self.queue.raw.arm()
+        self.queue.arm()
     }
 
     /// Take the next message without waiting. Dropping it frees its memory for another.

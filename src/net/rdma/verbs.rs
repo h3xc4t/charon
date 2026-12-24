@@ -1,5 +1,6 @@
 //! The part of `libibverbs` that reliable messages need, loaded at run time.
 
+use alloc::vec::Vec;
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
@@ -16,12 +17,16 @@ const ACCESS_LOCAL_WRITE: c_int = 1;
 pub(super) const ACCESS_REMOTE_WRITE: u8 = 2;
 pub(super) const ACCESS_REMOTE_READ: u8 = 4;
 const PORT_ACTIVE: u32 = 4;
+/// `enum ibv_qp_type`.
 const RELIABLE: u32 = 2;
+const DATAGRAM: u32 = 4;
 /// `enum ibv_wr_opcode`.
 const WRITE: u32 = 0;
 const SEND: u32 = 2;
 const READ: u32 = 4;
 const SIGNALED: c_uint = 2;
+/// `IBV_WC_GRH`.
+const HAS_HEADER: c_uint = 1;
 /// `enum ibv_qp_state`.
 const INIT: u32 = 1;
 const READY_TO_RECEIVE: u32 = 2;
@@ -36,6 +41,10 @@ const RECEIVER_NOT_READY: u32 = 13;
 
 /// `enum ibv_qp_attr_mask`: what each step to a connection sets.
 const INIT_MASK: c_int = 1 | 8 | 16 | 32;
+/// The steps of a queue pair for datagrams, which has no peer.
+const DATAGRAM_INIT_MASK: c_int = 1 | 16 | 32 | 64;
+const DATAGRAM_RECEIVE_MASK: c_int = 1;
+const DATAGRAM_SEND_MASK: c_int = 1 | 1 << 16;
 const RECEIVE_MASK: c_int = 1 | 128 | 256 | 4096 | 1 << 15 | 1 << 17 | 1 << 20;
 /// Added to [`RECEIVE_MASK`] to let the peer reach memory.
 const ACCESS_MASK: c_int = 8;
@@ -93,7 +102,15 @@ struct Completion {
     opcode: u32,
     vendor_error: u32,
     len: u32,
-    rest: [u32; 6],
+    immediate: u32,
+    pair: u32,
+    /// The sender's queue pair, for datagrams only.
+    source: u32,
+    flags: c_uint,
+    key_index: u16,
+    /// The sender's local identifier, for datagrams only.
+    lid: u16,
+    rest: [u8; 4],
 }
 #[repr(C)]
 struct Segment {
@@ -117,11 +134,14 @@ struct SendRequest {
     opcode: u32,
     flags: c_uint,
     immediate: u32,
-    /// The peer's memory, for one-sided operations.
+    /// The peer's memory, for one-sided operations. For datagrams, the address handle and
+    /// the peer's queue pair.
     remote_address: u64,
     remote_key: u32,
+    /// The peer's key, for datagrams only.
+    datagram_key: u32,
     /// Only for other operations.
-    rest: [u32; 19],
+    rest: [u32; 18],
 }
 #[repr(C)]
 struct PairRequest {
@@ -208,15 +228,18 @@ const _: () = {
     assert!(offset_of!(Region, remote_key) == 40);
     assert!(offset_of!(Channel, fd) == 8);
     assert!(size_of::<Completion>() == 48 && offset_of!(Completion, len) == 20);
+    assert!(offset_of!(Completion, source) == 32 && offset_of!(Completion, lid) == 42);
     assert!(size_of::<Segment>() == 16 && size_of::<ReceiveRequest>() == 32);
     assert!(size_of::<SendRequest>() == 128 && offset_of!(SendRequest, flags) == 32);
     assert!(offset_of!(SendRequest, remote_address) == 40);
     assert!(offset_of!(SendRequest, remote_key) == 48);
+    assert!(offset_of!(SendRequest, datagram_key) == 52);
     assert!(offset_of!(PairAttributes, max_reads) == 126);
     assert!(size_of::<PairRequest>() == 64 && offset_of!(PairRequest, kind) == 52);
     assert!(size_of::<Path>() == 32 && offset_of!(Path, lid) == 24);
     assert!(offset_of!(Path, gid_index) == 20 && offset_of!(Path, port) == 30);
     assert!(size_of::<PairAttributes>() == 144 && offset_of!(PairAttributes, path) == 56);
+    assert!(offset_of!(PairAttributes, key) == 16);
     assert!(offset_of!(PairAttributes, key_index) == 120);
     assert!(offset_of!(PairAttributes, not_ready_retries) == 132);
     assert!(offset_of!(PortAttributes, max_message) == 20);
@@ -285,6 +308,8 @@ library! {
     acknowledge: c"ibv_ack_cq_events", fn(*mut Completions, c_uint);
     create_pair: c"ibv_create_qp", fn(*mut c_void, *mut PairRequest) -> *mut Pair;
     destroy_pair: c"ibv_destroy_qp", fn(*mut Pair) -> c_int;
+    create_handle: c"ibv_create_ah", fn(*mut c_void, *mut Path) -> *mut c_void;
+    destroy_handle: c"ibv_destroy_ah", fn(*mut c_void) -> c_int;
     modify_pair: c"ibv_modify_qp", fn(*mut Pair, *mut PairAttributes, c_int) -> c_int;
 }
 
@@ -325,6 +350,18 @@ pub(super) struct Port {
 pub(super) struct Done {
     pub index: u32,
     pub len: u32,
+    /// The sender's queue pair and local identifier, for datagrams only.
+    pub source: (u32, u16),
+    /// Whether the network header before a datagram was written.
+    pub has_header: bool,
+}
+
+/// What a queue pair is for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Service {
+    Connection,
+    /// Datagrams from every sender that knows this key.
+    Datagrams(u32),
 }
 
 /// What the device does with a message of this end.
@@ -335,6 +372,12 @@ pub(super) enum Action {
     Write(u64, u32),
     /// Read it from the peer's memory.
     Read(u64, u32),
+    /// Send it to the queue pair behind this address handle.
+    Datagram {
+        slot: usize,
+        queue: u32,
+        key: u32,
+    },
 }
 
 /// One queue pair with everything it needs. Every pointer is null or live.
@@ -350,6 +393,8 @@ pub(super) struct Raw {
     sent: *mut Completions,
     received: *mut Completions,
     pair: *mut Pair,
+    /// Address handles of datagram peers. Null ones are free slots.
+    handles: Vec<*mut c_void>,
 }
 
 impl Drop for Raw {
@@ -365,6 +410,7 @@ impl Drop for Raw {
         // stays, so must all it depends on. The kernel pins the memory's pages, so
         // unmapping them is safe in any case.
         let _all_gone = gone(self.pair, library.destroy_pair)
+            && self.handles.iter().all(|handle| gone(*handle, library.destroy_handle))
             && gone(self.sent, library.destroy_completions)
             && gone(self.received, library.destroy_completions)
             && gone(self.channel, library.destroy_channel)
@@ -409,6 +455,7 @@ impl Raw {
         library: &'static Verbs,
         device: &CStr,
         config: RdmaConfig,
+        service: Service,
         (memory, len): (NonNull<u8>, usize),
     ) -> Result<(Self, Port), Error> {
         let mut raw = Self {
@@ -421,6 +468,7 @@ impl Raw {
             sent: null_mut(),
             received: null_mut(),
             pair: null_mut(),
+            handles: Vec::new(),
         };
         let mut port = PortAttributes::default();
         // SAFETY: the context is live, and `port` has room for what the library writes.
@@ -464,14 +512,27 @@ impl Raw {
             max_send_segments: 1,
             max_receive_segments: 1,
             max_inline: 0,
-            kind: RELIABLE,
+            kind: match service {
+                Service::Connection => RELIABLE,
+                Service::Datagrams(_) => DATAGRAM,
+            },
             signal_all: 0,
         };
         // SAFETY: the domain and both queues are live, and `request` is writable.
         raw.pair = made(unsafe { (library.create_pair)(raw.domain, &raw mut request) })?;
         let mut attributes =
             PairAttributes { state: INIT, port: config.port, ..PairAttributes::default() };
-        raw.modify(&mut attributes, INIT_MASK)?;
+        match service {
+            Service::Connection => raw.modify(&mut attributes, INIT_MASK)?,
+            Service::Datagrams(key) => {
+                attributes.key = key;
+                raw.modify(&mut attributes, DATAGRAM_INIT_MASK)?;
+                attributes.state = READY_TO_RECEIVE;
+                raw.modify(&mut attributes, DATAGRAM_RECEIVE_MASK)?;
+                attributes.state = READY_TO_SEND;
+                raw.modify(&mut attributes, DATAGRAM_SEND_MASK)?;
+            }
+        }
         let mtu = u8::try_from(port.mtu).map_err(|_| invalid())?;
         Ok((raw, Port { gid, lid: port.lid, mtu }))
     }
@@ -545,6 +606,46 @@ impl Raw {
         self.modify(&mut send, SEND_MASK)
     }
 
+    /// Resolve the way to a datagram peer. Returns the slot of its handle.
+    pub(super) fn add_handle(
+        &mut self,
+        (port, gid_index): (u8, u8),
+        (gid, lid): (Gid, u16),
+    ) -> Result<usize, Error> {
+        let free = self.handles.iter().position(|handle| handle.is_null());
+        let slot = if let Some(slot) = free {
+            slot
+        } else {
+            self.handles.try_reserve(1)?;
+            self.handles.push(null_mut());
+            self.handles.len().strict_sub(1)
+        };
+        let mut path = Path {
+            gid: zerocopy::transmute!(gid),
+            gid_index,
+            hops: 64,
+            lid,
+            // A peer on the same InfiniBand subnet can do without a global identifier.
+            global: (gid != Gid::default()).into(),
+            port,
+            ..Path::default()
+        };
+        // SAFETY: the domain is live, and the library only reads `path`.
+        let handle = made(unsafe { (self.library.create_handle)(self.domain, &raw mut path) })?;
+        *self.handles.get_mut(slot).ok_or_else(invalid)? = handle;
+        Ok(slot)
+    }
+
+    /// Destroy the handle in `slot`. The device must be done with every datagram to it.
+    pub(super) fn remove_handle(&mut self, slot: usize) -> Result<(), Error> {
+        let handle = self.handles.get_mut(slot).filter(|handle| !handle.is_null());
+        let handle = handle.ok_or_else(invalid)?;
+        // SAFETY: the handle is live, and the caller has no send under way that uses it.
+        returned(unsafe { (self.library.destroy_handle)(*handle) })?;
+        *handle = null_mut();
+        Ok(())
+    }
+
     pub(super) fn number(&self) -> u32 {
         // SAFETY: the pair is live, and its number does not change.
         unsafe { (*self.pair).number }
@@ -596,10 +697,15 @@ impl Raw {
         len: u32,
     ) -> Result<(), Error> {
         let mut segment = self.segment(address, len)?;
-        let (opcode, remote_address, remote_key) = match action {
-            Action::Send => (SEND, 0, 0),
-            Action::Write(address, key) => (WRITE, address, key),
-            Action::Read(address, key) => (READ, address, key),
+        let (opcode, remote_address, remote_key, datagram_key) = match action {
+            Action::Send => (SEND, 0, 0, 0),
+            Action::Write(address, key) => (WRITE, address, key, 0),
+            Action::Read(address, key) => (READ, address, key, 0),
+            Action::Datagram { slot, queue, key } => {
+                let handle = self.handles.get(slot).filter(|handle| !handle.is_null());
+                let handle = handle.ok_or_else(invalid)?.expose_provenance();
+                (SEND, u64::try_from(handle).map_err(|_| invalid())?, queue, key)
+            }
         };
         let mut request = SendRequest {
             id: id.into(),
@@ -611,7 +717,8 @@ impl Raw {
             immediate: 0,
             remote_address,
             remote_key,
-            rest: [0; 19],
+            datagram_key,
+            rest: [0; 18],
         };
         let post = self.operations().send.ok_or_else(invalid)?;
         let mut bad = null_mut();
@@ -639,7 +746,12 @@ impl Raw {
         let kind = match done.status {
             0 => {
                 let index = u32::try_from(done.id).map_err(|_| invalid())?;
-                return Ok(Some(Done { index, len: done.len }));
+                return Ok(Some(Done {
+                    index,
+                    len: done.len,
+                    source: (done.source, done.lid),
+                    has_header: done.flags & HAS_HEADER != 0,
+                }));
             }
             REMOTE_INVALID_REQUEST | REMOTE_ACCESS => ErrorKind::PermissionDenied,
             RETRY_EXCEEDED => ErrorKind::TimedOut,
