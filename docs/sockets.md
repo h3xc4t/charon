@@ -70,6 +70,9 @@ engine operations.
   returns `None`. The frames of a block stay valid until the next call to
   `next_packet`; dropping the block gives it back. The kernel copies each frame into the
   ring. When every block is full it drops frames, and `statistics` counts them.
+- **Hardware time stamps:** `PacketReceiveRing::prefer_hardware_time` takes a frame's time
+  from the interface's clock, and `RingPacket::hardware_time` tells whether it did. The
+  interface must be set to stamp received frames, which charon does not change.
 - **Fanout:** `join_fanout` puts receive rings of one interface and protocol in a
   group, for instance one ring per thread. Each frame then goes to one ring, which
   `PacketFanout` picks: by flow hash, in turn, by CPU or device queue, at random, or

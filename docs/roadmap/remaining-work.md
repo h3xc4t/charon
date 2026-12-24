@@ -27,7 +27,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 - [ ] Remaining QUIC message contracts
   ([QUIC datagram transports](quic-datagram-transports.md)).
-- [ ] Packet rings: hardware time stamps.
 - [ ] `XdpSocket`: transmit time stamps (Linux 6.8 `XDP_TX_METADATA`). They need a network
   card whose driver gives them
   ([#161](https://github.com/h3xc4t/charon/issues/161)).

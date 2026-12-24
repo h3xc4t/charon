@@ -299,3 +299,72 @@ fn bad_configurations_are_refused() {
     let error = open(1000, Duration::from_millis(1)).expect_err("block size");
     assert!([libc::EINVAL, libc::EPERM].contains(&error.os_code()));
 }
+
+/// Have `interface` stamp every frame it receives, or none.
+fn stamp_frames(interface: &str, filter: libc::c_uint) {
+    let socket = net::socket(AddressFamily::INET, SocketType::DGRAM, None).expect("socket");
+    let mut config = libc::hwtstamp_config {
+        flags: 0,
+        tx_type: 0,
+        rx_filter: filter.try_into().expect("filter"),
+    };
+    // SAFETY: integers and a union of plain data, for which zero is valid.
+    let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
+    for (to, from) in request.ifr_name.iter_mut().zip(interface.bytes()) {
+        *to = libc::c_char::from_ne_bytes([from]);
+    }
+    request.ifr_ifru.ifru_data = (&raw mut config).cast();
+    // SAFETY: the request names a live `hwtstamp_config`, which the kernel reads and writes.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSHWTSTAMP, &raw mut request) };
+    assert_eq!(result, 0, "{:?}", std::io::Error::last_os_error());
+}
+
+/// Read until `count` frames came from the wire: whether the interface stamped each, and when.
+fn arrivals(ring: &mut PacketReceiveRing, count: usize) -> Vec<(bool, Duration)> {
+    let start = Instant::now();
+    let mut found = Vec::new();
+    while found.len() < count {
+        assert!(start.elapsed().as_secs() < 30, "too quiet: {found:?}");
+        ready(ring);
+        while let Some(mut block) = ring.next_block().expect("block") {
+            while let Some(packet) = block.next_packet().expect("packet") {
+                found.extend((!packet.outgoing).then_some((packet.hardware_time, packet.time)));
+            }
+        }
+    }
+    found
+}
+
+/// A ring uses the interface's clock only when asked, and only for frames that have its
+/// stamp. The interface needs traffic. The test stops the stamps of its frames at the end.
+#[test]
+#[ignore = "requires root and CHARON_HWTSTAMP=<interface with a hardware clock>"]
+fn frames_bring_the_time_of_the_interface() {
+    let interface = std::env::var("CHARON_HWTSTAMP").expect("CHARON_HWTSTAMP");
+    let config = PacketReceiveConfig {
+        block_size: nonzero(65536),
+        blocks: nonzero(8),
+        retire: Duration::from_millis(20),
+    };
+    let open = || PacketReceiveRing::open(&interface, PacketProtocol::All, config).expect("ring");
+    let now = || std::time::SystemTime::UNIX_EPOCH.elapsed().expect("after 1970");
+    let near = |time: Duration| now().abs_diff(time) < Duration::from_secs(60);
+
+    let mut asked = open();
+    asked.prefer_hardware_time().expect("clock");
+    assert!(arrivals(&mut asked, 5).iter().all(|&(hardware, time)| !hardware && near(time)));
+    stamp_frames(&interface, libc::HWTSTAMP_FILTER_ALL);
+    let (mut asked, mut plain) = (open(), open());
+    asked.prefer_hardware_time().expect("clock");
+    let stamped = arrivals(&mut asked, 20);
+    let unasked = arrivals(&mut plain, 20);
+    stamp_frames(&interface, 0);
+    // Frames that arrived just before the setting can come first.
+    let early = stamped.iter().take_while(|(hardware, _)| !hardware).count();
+    let stamped = stamped.get(early..).expect("in range");
+    assert!(early <= 5 && stamped.iter().all(|(hardware, _)| *hardware), "{stamped:?}");
+    assert!(stamped.is_sorted(), "{stamped:?}");
+    let span = stamped.last().expect("last").1.abs_diff(stamped.first().expect("first").1);
+    assert!(!span.is_zero() && span < Duration::from_secs(30), "{span:?}");
+    assert!(unasked.iter().all(|&(hardware, time)| !hardware && near(time)), "{unasked:?}");
+}
