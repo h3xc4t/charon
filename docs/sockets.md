@@ -135,6 +135,8 @@ reliable connection of `libibverbs`. The library is loaded at run time, and with
   finds out that the peer is gone: `TimedOut` if it does not answer, `Busy` if it offers
   no message for too long. An access that the peer did not allow is `PermissionDenied`.
 - The memory is pinned and counts against `RLIMIT_MEMLOCK`.
+- **QUIC:** [`quic::RdmaLink`](quic.md#rdma-connections) carries packets over a connection
+  and limits what is under way.
 
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`

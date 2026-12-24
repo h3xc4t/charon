@@ -161,6 +161,7 @@ fn bad_configurations_and_addresses_are_refused() {
         RdmaAddress { mtu: 0, ..peer },
         RdmaAddress { mtu: 6, ..peer },
         RdmaAddress { message_size: 0, ..peer },
+        RdmaAddress { messages: 0, ..peer },
     ] {
         let (error, same) = a.connect(bad).expect_err("address");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);

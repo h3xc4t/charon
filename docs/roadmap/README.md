@@ -7,7 +7,7 @@ and synchronize the stack after each merge.
 
 ## Feature stack
 
-[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC, Netlink, Ethernet, tunnel, message queue, shared memory and serial line carriers and segmented records.
+[QUIC](../quic.md) covers the provider, fixed-peer API, local channels, IP, VM, Bluetooth, CAN, IEEE 802.15.4, TIPC, Netlink, Ethernet, tunnel, message queue, shared memory, RDMA and serial line carriers and segmented records.
 The [transport inventory](quic-datagram-transports.md)
 separates available socket operations from draft adapters and native checks.
 Each carrier needs a verified two-way path. Fixture-dependent drafts remain
