@@ -43,6 +43,8 @@ macro_rules! device {
     };
 }
 device!(Bpf, EthernetLink, link);
+#[cfg(target_os = "linux")]
+device!(crate::quic::PacketRings, EthernetLink, link);
 #[cfg(target_os = "macos")]
 device!(crate::quic::Ndrv, EthernetLink, link);
 #[cfg(target_os = "freebsd")]

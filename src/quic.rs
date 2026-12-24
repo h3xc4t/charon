@@ -37,6 +37,8 @@ mod netmap;
 #[cfg(target_os = "linux")]
 mod packet;
 #[cfg(target_os = "linux")]
+mod packet_rings;
+#[cfg(target_os = "linux")]
 mod radio;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 mod rdma;
@@ -77,6 +79,8 @@ pub use netlink::Netlink;
 pub use netmap::Netmap;
 #[cfg(target_os = "linux")]
 pub use packet::PacketSocket;
+#[cfg(target_os = "linux")]
+pub use packet_rings::PacketRings;
 pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportConfig, VarInt};
 #[cfg(target_os = "linux")]
 pub use radio::RadioLink;

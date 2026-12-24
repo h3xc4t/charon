@@ -63,18 +63,11 @@ impl PacketSocket {
         let index = net::netdevice::name_to_index(&socket, interface)?;
         let index = InterfaceIndex::new(index.cast_signed()).ok_or_else(invalid)?;
         set(&socket, libc::SOL_PACKET, libc::PACKET_AUXDATA, &1_i32)?;
-        let mut filter = link.filter();
-        let program = libc::sock_fprog {
-            len: u16::try_from(filter.len()).map_err(|_| invalid())?,
-            filter: filter.as_mut_ptr().cast(),
-        };
-        set(&socket, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &program)?;
+        attach(&socket, link)?;
         // A socket for the one protocol would not see which VLAN a frame came
         // from: the kernel clears the tag first.
         net::bind(&socket, &PacketAddress::new(Some(index), PacketProtocol::All))?;
-        if hardware(&socket)? != libc::ARPHRD_ETHER {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        check_ethernet(socket.as_fd())?;
         Ok(Self { socket, link })
     }
 
@@ -139,6 +132,25 @@ impl PacketSocket {
     }
 }
 
+/// Drop frames of other stations and protocols before they are queued.
+pub(super) fn attach(socket: &OwnedFd, link: EthernetLink) -> Result<(), Error> {
+    let mut filter = link.filter();
+    let program = libc::sock_fprog {
+        len: u16::try_from(filter.len()).map_err(|_| invalid())?,
+        filter: filter.as_mut_ptr().cast(),
+    };
+    set(socket, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &program)
+}
+
+/// Refuse an interface without Ethernet frames.
+pub(super) fn check_ethernet(socket: BorrowedFd<'_>) -> Result<(), Error> {
+    if hardware(socket)? == libc::ARPHRD_ETHER {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::Unsupported))
+    }
+}
+
 /// Set an option whose value has the layout that `level` and `name` require.
 fn set<T>(socket: &OwnedFd, level: i32, name: i32, value: &T) -> Result<(), Error> {
     let len = libc::socklen_t::try_from(size_of::<T>()).map_err(|_| invalid())?;
@@ -151,7 +163,7 @@ fn set<T>(socket: &OwnedFd, level: i32, name: i32, value: &T) -> Result<(), Erro
 }
 
 /// The hardware type (`ARPHRD_*`) of the interface a socket is bound to.
-fn hardware(socket: &OwnedFd) -> Result<u16, Error> {
+fn hardware(socket: BorrowedFd<'_>) -> Result<u16, Error> {
     // SAFETY: sockaddr_ll holds only integers.
     let mut name: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
     let mut len =
