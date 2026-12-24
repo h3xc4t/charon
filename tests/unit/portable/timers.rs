@@ -8,6 +8,7 @@ fn cookie(slot: u32) -> CompletionCookie {
 }
 
 #[test]
+#[cfg_attr(target_os = "redox", ignore = "the monotonic clock can step back by a tick")]
 fn fires_in_deadline_order_and_skips_cancelled() {
     let mut timers = Timers::new(4).expect("allocate");
     assert!(timers.add(cookie(1), Duration::from_millis(20)));
@@ -24,11 +25,8 @@ fn fires_in_deadline_order_and_skips_cancelled() {
 
     let wait = timers.next_timeout().expect("one timer left");
     assert!(wait <= Duration::from_millis(20));
-    // Redox can end a sleep early.
-    while out.is_empty() {
-        std::thread::sleep(timers.next_timeout().expect("one timer left"));
-        timers.expire(&mut out);
-    }
+    std::thread::sleep(wait);
+    timers.expire(&mut out);
     assert_eq!(out.pop_front().map(|event| event.cookie), Some(cookie(1)));
     assert_eq!(timers.next_timeout(), None);
 }

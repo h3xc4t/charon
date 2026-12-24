@@ -1421,10 +1421,20 @@ it supports (`docs/sockets.md`):
   so its `BIOCSETIF` differs. Tests: `other_frames_are_not_packets`,
   `a_vlan_interface_meets_a_tagged_link`, `requests_match_the_headers`.
 - **Redox sockets and shared memory:** a Unix stream `connect` returns only once the
-  listener accepts, so one thread cannot do both. The network stack has no IPv6. An
-  object from `shm_open` maps twice in one process, but a child that inherits its
-  descriptor sees too small a size, and `SharedMemory::from_fd` refuses it. Tests:
+  listener accepts, so one thread cannot do both. The network stack has no IPv6. A
+  `write` to an object from `shm_open` cuts it to the bytes written, and a mapping then
+  fails, so keep its descriptor away from anything that writes. relibc logs to standard
+  error. A `SIGKILL` can be lost: 1 of 15 sent right after the peer's first message had
+  no effect, so repeat it until the process is gone. A process that started another one
+  can hang: its only thread waits for a futex after the child has ended. This happened in
+  4 of 45 runs of `quic_between_processes`, 5 of 30 of
+  `a_killed_peer_hangs_up_its_doorbell`, and 5 of 10 of the whole library suite, in
+  `doorbells_wake_the_other_process`. Those three tests are ignored there. Tests:
   `carrier_over_unix_streams`, `carrier_over_tcp`, `quic_through_two_mappings`.
+- **Redox's monotonic clock:** it can step back by one timer tick. In a guest under QEMU
+  TCG (image build 628), about 340 of 2 million successive readings were earlier than the
+  one before, by up to 4.1 ms. A timer can therefore complete that much late.
+  `fires_in_deadline_order_and_skips_cancelled` compares readings and is ignored there.
 - **Tunnel devices:** NetBSD ignores `O_NONBLOCK` when a program opens `/dev/tun*`,
   so `quic::Tunnel` and `quic::Tap` also set `FIONBIO`. FreeBSD removes an
   interface's addresses when its device closes. NetBSD shows a BPF device every frame
