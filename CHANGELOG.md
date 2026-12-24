@@ -18,6 +18,8 @@ pushed (docs/releasing.md).
 - A graph can create a socket and connect it (`OpBuilder::create_socket`,
   `connect_created`) or create a pipe (`create_pipe`, `read_piped`, `write_piped`) for its
   other nodes. Several nodes can use one descriptor that the graph owns.
+- `RdmaEndpoint::share` gives a peer access to a range of memory, which it uses with
+  `RdmaMessage::write_remote` and `read_remote`.
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.

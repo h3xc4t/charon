@@ -168,3 +168,111 @@ fn bad_configurations_and_addresses_are_refused() {
     }
     a.connect(peer).expect("still usable");
 }
+
+/// Call `next` until it gives something.
+fn wait_for<T>(mut next: impl FnMut() -> Result<Option<T>, Error>) -> Result<T, Error> {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = next()? {
+            return Ok(found);
+        }
+        assert!(start.elapsed().as_secs() < 30, "stuck");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Two connected ends, the second with a window of 256 bytes.
+fn with_window(access: RdmaAccess) -> (RdmaConnection, RdmaConnection, RdmaWindow) {
+    let (a, mut b) = (endpoint(4, 64), endpoint(4, 64));
+    let len = NonZeroU32::new(256).expect("nonzero");
+    let window = b.share(len, access).expect("share");
+    assert_eq!(b.share(len, access).expect_err("second window").kind(), ErrorKind::InvalidInput);
+    let (a, b) = join(a, b);
+    (a, b, window)
+}
+
+/// Write `len` bytes of `value` to the peer's memory.
+fn put(
+    a: &mut RdmaConnection,
+    window: &RdmaWindow,
+    at: (u32, usize),
+    value: u8,
+) -> Result<(), Error> {
+    wait_for(|| a.next_message().map(|free| free.map(drop)))?;
+    let mut message = a.next_message()?.expect("free");
+    message.bytes_mut()?.fill(value);
+    message.write_remote(window, at.0, at.1)
+}
+
+/// The peer sees a write once a message sent after it arrives. A read returns the
+/// memory as its owner wrote it, and messages come free again after both.
+#[test]
+#[ignore = "requires CHARON_RDMA=<device>,<address index>"]
+fn a_window_takes_writes_and_gives_reads() {
+    let (mut a, mut b, window) = with_window(RdmaAccess::ReadWrite);
+    for round in 1..=50 {
+        put(&mut a, &window, (100, 64), round).expect("write");
+        assert!(send(&mut a, u32::from(round), 4).expect("send"));
+        b.arm().expect("arm");
+        loop {
+            if let Some(message) = b.next_received().expect("receive") {
+                check(&message, u32::from(round), 4);
+                break;
+            }
+            assert!(ready(&b, 5));
+        }
+        let mut seen = [0; 66];
+        b.window_read(99, &mut seen).expect("own window");
+        assert_eq!((seen[0], seen[65]), (0, 0), "a write outside its range");
+        assert_eq!(seen[1..65], [round; 64]);
+
+        b.window_write(0, &[round, 7]).expect("own window");
+        for offset in 0..2 {
+            wait_for(|| a.next_message().map(|free| free.map(drop))).expect("free");
+            let message = a.next_message().expect("next").expect("free");
+            message.read_remote(&window, offset, 1).expect("read");
+        }
+        for expected in [round, 7] {
+            let mut byte = None;
+            wait_for(|| {
+                byte = a.next_read()?.map(|read| read.bytes().to_vec());
+                Ok(byte.as_ref().map(|_| ()))
+            })
+            .expect("read");
+            assert_eq!(byte.as_deref(), Some(&[expected][..]));
+        }
+    }
+}
+
+/// Bad ranges and rights are refused here, with the message still free. A peer that lies
+/// about its rights is refused by the device, and the memory stays as it was.
+#[test]
+#[ignore = "requires CHARON_RDMA=<device>,<address index>"]
+fn a_window_refuses_what_its_owner_did_not_allow() {
+    let (mut a, b, window) = with_window(RdmaAccess::Read);
+    let far = RdmaWindow { access: RdmaAccess::Write, ..window };
+    for (window, offset, len) in [(&window, 0, 1), (&far, 0, 0), (&far, 256, 1), (&far, 0, 65)] {
+        let error = put(&mut a, window, (offset, len), 1).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    let mut outside = [0; 2];
+    assert_eq!(b.window_read(255, &mut outside).expect_err("end").kind(), ErrorKind::InvalidInput);
+    assert_eq!(a.window_read(0, &mut outside).expect_err("none").kind(), ErrorKind::InvalidInput);
+
+    put(&mut a, &far, (0, 64), 1).expect("the device has it");
+    assert_eq!(end(&mut a, 1), ErrorKind::PermissionDenied);
+    let mut seen = [1; 64];
+    b.window_read(0, &mut seen).expect("own window");
+    assert_eq!(seen, [0; 64]);
+
+    // Another connection's window, a longer one, and none at all.
+    let (mut a, _b, own) = with_window(RdmaAccess::ReadWrite);
+    let (mut c, _d, other) = with_window(RdmaAccess::ReadWrite);
+    put(&mut a, &other, (0, 1), 1).expect("the device has it");
+    assert_eq!(end(&mut a, 1), ErrorKind::PermissionDenied);
+    put(&mut c, &RdmaWindow { len: 512, ..other }, (250, 64), 1).expect("the device has it");
+    assert_eq!(end(&mut c, 1), ErrorKind::PermissionDenied);
+    let (mut a, _b) = join(endpoint(4, 64), endpoint(4, 64));
+    put(&mut a, &own, (0, 1), 1).expect("the device has it");
+    assert_eq!(end(&mut a, 1), ErrorKind::PermissionDenied);
+}

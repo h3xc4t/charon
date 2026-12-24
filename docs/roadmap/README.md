@@ -45,8 +45,6 @@ opcodes and queue management internal. Land descriptor and buffer ownership
 before dependent graph, registered I/O and packet routes. Probe host and
 device capabilities before enabling a backend.
 
-Verify remote memory permissions before one-sided RDMA.
-
 Typed V4L2 requests need ownership that spans two operations: the driver keeps
 a buffer from `VIDIOC_QBUF` to `VIDIOC_DQBUF`. Decide on them once a consumer
 has a decoder; `PollReady` already waits for finished requests.
