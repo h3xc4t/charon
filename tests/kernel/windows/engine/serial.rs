@@ -5,7 +5,9 @@ use core::time::Duration;
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 use std::time::Instant;
 
-use windows_sys::Win32::Devices::Communication::{DCB, GetCommState};
+use windows_sys::Win32::Devices::Communication::{
+    DCB, EscapeCommFunction, GetCommState, SETXOFF, SETXON,
+};
 
 use super::*;
 use crate::op::{
@@ -178,5 +180,83 @@ fn serial_ports_are_configured_and_transfer() {
             .submit(SyscallOp::SerialControl { target: port.into(), control })
             .expect_err("synchronous");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// Run `test` on each primary with workers that may wait.
+fn waiting(test: impl Fn(&mut Engine<'_, Heap>)) {
+    for backends in with_inline() {
+        let config = super::config(backends).with_quirks(Quirks::POOL_MAY_WAIT);
+        Engine::scope(&PCB, &config, &test).expect("engine");
+    }
+}
+
+#[test]
+fn a_drain_needs_its_opt_in_and_a_port() {
+    let file = scratch_file("drain", 0);
+    each(&with_inline(), |engine| {
+        assert!(!engine.supports(SyscallOpKind::SerialDrain));
+        let refused = engine
+            .submit(SyscallOp::SerialDrain { target: file.as_handle().into() })
+            .expect_err("a drain may wait");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(refused.op, SyscallOp::SerialDrain { .. });
+    });
+    waiting(|engine| {
+        assert!(engine.supports(SyscallOpKind::SerialDrain));
+        let _t = engine
+            .submit(SyscallOp::SerialDrain { target: file.as_handle().into() })
+            .expect("drain");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+        );
+    });
+}
+
+/// While the line is held up, a drain waits with the write before it. It ends once the line
+/// goes on, and at once if nothing waits to be sent.
+#[test]
+#[ignore = "needs a communication port"]
+fn a_drain_waits_for_the_line() {
+    let name = std::env::var("CHARON_TEST_SERIAL").expect("CHARON_TEST_SERIAL");
+    waiting(|engine| {
+        if !engine.active.contains(BackendMask::WIN_IOCP) {
+            return;
+        }
+        let port = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(format!(r"\\.\{name}"))
+            .expect("port");
+        let line = port.try_clone().expect("clone");
+        // SAFETY: the handle is open for the call.
+        let escape = |function| unsafe { EscapeCommFunction(line.as_raw_handle(), function) };
+        let id = engine.register(port).expect("register").id();
+        let done = run(engine, id, SerialControl::Configure(config(115_200)));
+        assert_eq!(done, TerminalOutcome::Completed(0));
+        let drain = || SyscallOp::SerialDrain { target: id.into() };
+        let _t = engine.submit(drain()).expect("drain");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+
+        // As if the peer had sent XOFF.
+        assert_ne!(escape(SETXOFF), 0);
+        let mut bytes = IoBuf::try_heap(100).expect("heap");
+        bytes.fill_from(&[0x55; 100]);
+        let write = SyscallOp::Write { target: id.into(), buf: bytes, offset: None };
+        let _t = engine.submit(write).expect("write");
+        let _t = engine.submit(drain()).expect("drain");
+        thread::sleep(Duration::from_millis(300));
+        assert!(engine.reap().is_none(), "the line is held up");
+        assert_ne!(escape(SETXON), 0);
+        let mut outcomes = [None; 2];
+        for _ in 0..2 {
+            let done = only(engine);
+            let at = usize::from(matches!(done.done, Done::SerialDrain));
+            outcomes[at] = Some(done.outcome);
+        }
+        let done = [TerminalOutcome::Completed(100), TerminalOutcome::Completed(0)];
+        assert_eq!(outcomes, done.map(Some));
     });
 }

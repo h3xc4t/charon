@@ -254,8 +254,8 @@ enum Work {
         attempt: sys::Attempt,
         connect: Option<PeerAddress>,
     },
-    /// `tcdrain`, behind `Quirks::POOL_MAY_WAIT`.
-    #[cfg(all(unix, not(target_os = "redox")))]
+    /// `tcdrain` or `FlushFileBuffers`, behind `Quirks::POOL_MAY_WAIT`.
+    #[cfg(not(target_os = "redox"))]
     Drain {
         descriptor: HeldDescriptor,
     },
@@ -652,7 +652,7 @@ impl Work {
             Self::WinPeer { .. } | Self::WinMessage { .. } | Self::WinHandles { .. } => true,
             #[cfg(unix)]
             Self::Lock { .. } => true,
-            #[cfg(all(unix, not(target_os = "redox")))]
+            #[cfg(not(target_os = "redox"))]
             Self::Drain { .. } => true,
             #[cfg(target_os = "linux")]
             Self::PipeMove(_) => true,
@@ -729,7 +729,7 @@ impl Work {
                 thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
                 Ok(0)
             }
-            #[cfg(all(unix, not(target_os = "redox")))]
+            #[cfg(not(target_os = "redox"))]
             Self::Drain { ref descriptor } => sys::os::drain_serial(descriptor.borrow()),
             #[cfg(unix)]
             Self::Lock { ref descriptor, mode, range } => {
@@ -1029,7 +1029,7 @@ impl Work {
             Self::Sleep(_) => return Err(invalid()),
             #[cfg(unix)]
             Self::Lock { .. } => return Err(invalid()),
-            #[cfg(all(unix, not(target_os = "redox")))]
+            #[cfg(not(target_os = "redox"))]
             Self::Drain { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Peer { .. } => return Err(invalid()),
@@ -2038,7 +2038,7 @@ impl<'run> Pool<'run> {
             || (cfg!(target_os = "linux") && matches!(kind, K::Splice | K::Tee))
             || (cfg!(all(unix, not(any(target_os = "solaris", target_os = "redox"))))
                 && matches!(kind, K::LockFile))
-            || (cfg!(all(unix, not(target_os = "redox"))) && matches!(kind, K::SerialDrain))
+            || (cfg!(not(target_os = "redox")) && matches!(kind, K::SerialDrain))
             || (cfg!(any(target_os = "linux", kqueue, windows))
                 && matches!(kind, K::Recv | K::Accept | K::Connect))
             || (cfg!(any(target_os = "linux", kqueue)) && matches!(kind, K::PollReady))
@@ -2078,7 +2078,7 @@ impl<'run> Pool<'run> {
             sys::os::check_lock_range(range)?;
             return Ok(Some(Work::Lock { descriptor: target.persist()?, mode, range }));
         }
-        #[cfg(all(unix, not(target_os = "redox")))]
+        #[cfg(not(target_os = "redox"))]
         if let Request::SerialDrain { target } = *request {
             return Ok(Some(Work::Drain { descriptor: target.persist()? }));
         }

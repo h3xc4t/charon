@@ -1273,7 +1273,10 @@ this kind: a read that gets nothing for 49 days completes with 0 bytes. A
 port opens for one handle at a time, so exclusive access always holds and
 shared access is refused. `serial_ports_are_configured_and_transfer` covers
 the inbox driver on an emulated 16550 in Windows Server 2025 x64; USB
-adapters are not tested. Port events (`WaitCommEvent`) are planned.
+adapters are not tested. `SerialDrain` (`FlushFileBuffers`) has the conditions it
+has on Unix. It waits for the driver to finish the writes before it, also while the
+peer holds the line up (`a_drain_waits_for_the_line`). The inbox driver finishes a write
+once the port's hardware has the last bytes, so these can still be on their way. Port events (`WaitCommEvent`) are planned.
 [`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
 [`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 

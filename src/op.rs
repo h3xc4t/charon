@@ -2374,14 +2374,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// What to do.
         control: SerialControl,
     },
-    /// Wait until a terminal device has sent every byte written to it
-    /// (`tcdrain`). The line may hold them back for as long as flow control
+    /// Wait until a terminal device or a Windows communication port has sent
+    /// every byte written to it (`tcdrain`, `FlushFileBuffers`). The line may hold them back for as long as flow control
     /// or, on a pseudoterminal, its reader does, so only an engine's own pool
     /// workers run this, with
     /// [`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT).
     /// Cancelling cannot stop a wait that has started: it keeps its worker,
-    /// and reports its own result. A descriptor that is not a terminal fails
-    /// (`ENOTTY`) with no effect. Windows refuses it.
+    /// and reports its own result. A descriptor that is not a terminal or port
+    /// fails (`ENOTTY` on Unix) with no effect.
     ///
     /// Order it after the writes with a graph dependency.
     SerialDrain {
