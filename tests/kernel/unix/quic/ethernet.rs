@@ -45,6 +45,8 @@ macro_rules! device {
 device!(Bpf, EthernetLink, link);
 #[cfg(target_os = "linux")]
 device!(crate::quic::PacketRings, EthernetLink, link);
+#[cfg(target_os = "linux")]
+device!(crate::quic::Xdp, EthernetLink, link);
 #[cfg(target_os = "macos")]
 device!(crate::quic::Ndrv, EthernetLink, link);
 #[cfg(target_os = "freebsd")]
@@ -287,6 +289,9 @@ mod ndrv {
 #[cfg(target_os = "linux")]
 #[path = "../../linux/quic/packet.rs"]
 mod packet;
+#[cfg(target_os = "linux")]
+#[path = "../../linux/quic/xdp.rs"]
+mod xdp;
 
 #[cfg(target_os = "freebsd")]
 #[path = "../../freebsd/quic/netmap.rs"]
