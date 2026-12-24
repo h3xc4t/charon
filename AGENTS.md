@@ -1,6 +1,6 @@
 # Charon agent guide
 
-Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md), [GitHub workflow](docs/github-workflow.md), [agent setup](docs/agent-setup-handbook.md). Source defines signatures and tables.
+Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md), [GitHub workflow](docs/github-workflow.md), [agent setup](docs/agent-setup-handbook.md), [binding languages](docs/coding_guidelines/README.md). Source defines signatures and tables.
 
 Prefer the language server (LSP) for code navigation, including definitions, references and symbol searches. When the LSP is unavailable or cannot answer the query, use `rg` for text or `rg --files` for paths. Skip `grep`.
 
