@@ -31,6 +31,7 @@ pub(crate) mod links;
 pub(crate) mod message;
 pub(crate) mod readiness;
 pub(crate) mod serial;
+pub(crate) use serial::drain_serial;
 pub(crate) mod spawn;
 use crate::slab::PageSize;
 

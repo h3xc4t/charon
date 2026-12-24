@@ -6,6 +6,7 @@ use windows_sys::Win32::Devices::Communication::{
     COMMTIMEOUTS, DCB, EVENPARITY, GetCommState, GetCommTimeouts, NOPARITY, ODDPARITY, ONESTOPBIT,
     PURGE_RXCLEAR, PURGE_TXCLEAR, PurgeComm, SetCommState, SetCommTimeouts, TWOSTOPBITS,
 };
+use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
 
 use super::check;
 use crate::error::{Error, ErrorKind};
@@ -105,6 +106,15 @@ pub(crate) fn serial_control(
         SerialControl::Access(SerialAccess::Shared) => Err(Error::new(ErrorKind::Unsupported)),
     };
     (result.map(|()| 0), Moved::Nothing)
+}
+
+/// Waits until the driver of a communication port has sent what was written to it.
+pub(crate) fn drain_serial(handle: BorrowedHandle<'_>) -> Result<u32, Error> {
+    // Tells a port from a file, whose cache the flush would write out.
+    state(handle)?;
+    // SAFETY: the handle is open for the call.
+    check(unsafe { FlushFileBuffers(handle.as_raw_handle()) }).map_err(Error::from_win32)?;
+    Ok(0)
 }
 
 /// `SetCommState` in raw mode and [`TIMEOUTS`], then a read-back of every
