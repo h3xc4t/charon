@@ -27,6 +27,9 @@ const INIT: u32 = 1;
 const READY_TO_RECEIVE: u32 = 2;
 const READY_TO_SEND: u32 = 3;
 /// `enum ibv_wc_status`.
+/// The peer's queue pair does not take this operation, or no message this long. `connect`
+/// limits the length, so it means a right that the peer did not give.
+const REMOTE_INVALID_REQUEST: u32 = 9;
 const REMOTE_ACCESS: u32 = 10;
 const RETRY_EXCEEDED: u32 = 12;
 const RECEIVER_NOT_READY: u32 = 13;
@@ -638,7 +641,7 @@ impl Raw {
                 let index = u32::try_from(done.id).map_err(|_| invalid())?;
                 return Ok(Some(Done { index, len: done.len }));
             }
-            REMOTE_ACCESS => ErrorKind::PermissionDenied,
+            REMOTE_INVALID_REQUEST | REMOTE_ACCESS => ErrorKind::PermissionDenied,
             RETRY_EXCEEDED => ErrorKind::TimedOut,
             RECEIVER_NOT_READY => ErrorKind::Busy,
             _ => ErrorKind::BrokenPipe,

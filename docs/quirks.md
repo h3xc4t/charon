@@ -759,12 +759,17 @@ copy mode. Zero-copy has run on no interface yet; only its refusal is tested.
   for both.
 - **Closing waits for events.** `ibv_destroy_cq` blocks until every event is
   acknowledged. `RdmaConnection` acknowledges each one as it takes it.
+- **A refused access has two names.** `rdma_rxe` answers with "remote invalid request" if
+  the whole connection lacks the right, and with "remote access error" for a wrong key or
+  range. charon reports both as `PermissionDenied`.
 - **The library's inline functions are not exported.** Sending, receiving and polling
   go through the function table in `struct ibv_context`, whose offsets charon asserts.
 
 Tests: `messages_cross_in_order_both_ways`, `arming_reports_the_next_message`,
 `the_shorter_limit_holds`, `a_lost_peer_ends_the_connection` and
-`bad_configurations_and_addresses_are_refused` in `net::rdma`, on Linux 6.8 arm64 over
+`bad_configurations_and_addresses_are_refused` in `net::rdma`, on Linux 6.8 arm64 and
+7.3 x86-64, and `a_window_takes_writes_and_gives_reads` and
+`a_window_refuses_what_its_owner_did_not_allow` on Linux 7.3 x86-64, all over
 `rdma_rxe`. No RDMA hardware has run them.
 
 ### Link timeouts on worker-only operations

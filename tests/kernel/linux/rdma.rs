@@ -274,5 +274,5 @@ fn a_window_refuses_what_its_owner_did_not_allow() {
     assert_eq!(end(&mut c, 1), ErrorKind::PermissionDenied);
     let (mut a, _b) = join(endpoint(4, 64), endpoint(4, 64));
     put(&mut a, &own, (0, 1), 1).expect("the device has it");
-    assert!(matches!(end(&mut a, 1), ErrorKind::PermissionDenied | ErrorKind::BrokenPipe));
+    assert_eq!(end(&mut a, 1), ErrorKind::PermissionDenied);
 }
