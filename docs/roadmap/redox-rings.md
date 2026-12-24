@@ -10,15 +10,14 @@ and the matching SDK and scheme source to establish the actual ABI.
 
 ## Status
 
-No backend is possible yet. Checked against the server image of 2026-12-18 (build
-620), the December 19 SDK, and the relibc, `redox-rings` and `base` sources of
-2026-12-22:
+No backend is possible yet. Checked on 2026-12-24 against the server image of
+2026-12-23 (build 628), its SDK, and the relibc, `redox-rings` and `base` sources of
+the same days:
 
-- **No scheme serves rings.** `redox_ring_queue_init_with_path` returns
-  `EOPNOTSUPP` for files on RedoxFS and for the `memory`, `shm`, `null`, `rand` and
-  `tcp` schemes, and `EINVAL` for `pipe` and `uds_stream`. Upstream RamFS and the
-  block drivers link `redox-rings`, but the image has no `ramfs` program and its
-  disk scheme is not visible to the test user.
+- **Only RamFS serves rings.** `redox_ring_queue_init_with_path` takes the directory of a
+  scheme, not a file in it. It succeeds for `/scheme/logging`, a RamFS that the image
+  mounts at boot. It returns `EOPNOTSUPP` for RedoxFS and for the AHCI disk scheme. The
+  NVMe driver links `redox-rings` too and is untested.
 - **The C API can only block.** `redox_ring_wait_cqe` waits on a futex with no
   deadline. There is no call that polls, no descriptor to register with the event
   scheme and no cancel. An engine could not poll the ring, and teardown could wait

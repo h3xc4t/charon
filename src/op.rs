@@ -1834,7 +1834,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// How many connections may wait to be accepted.
         backlog: u32,
     },
-    /// Change one typed option on a registered IPv4 or IPv6 TCP stream.
+    /// Change one typed option on a registered IPv4 or IPv6 TCP stream. The Linux
+    /// options `Vsock`, `Netlink` and `Tipc` take a registered socket of that family.
+    /// Any other socket is rejected with `InvalidInput` before a change.
     /// Runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and
     /// Apple systems. It does not wait for unrelated in-flight operations. Use
     /// graph dependencies to order it.

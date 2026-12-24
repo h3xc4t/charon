@@ -8,7 +8,8 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: non-IP family options alongside each family. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: options for `AF_PACKET`, `AF_CAN`, `AF_BLUETOOTH` and the other non-IP families that
+the tables below mark *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -103,6 +104,9 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | `Unix(UnixOption)` | tier 2, Unix | `Congestion` (Linux, FreeBSD), `NotSentLowat` (Linux), `RecvLowat`, `MaxSegment` |
   | `Windows(WindowsOption)` | tier 2, Windows | `AckFrequency`, `KeepAliveVals`, each one `WSAIoctl` call |
   | `Linux(LinuxOption)` | tier 3 | `BusyPoll`, `PreferBusyPoll`, `BusyPollBudget`, `MaxPacingRate`, `Mark`, `Priority`, `QuickAck`, `UserTimeout`, `ThinLinearTimeouts`, `Cork` |
+  | `Linux(LinuxOption::Vsock)` | tier 3, `AF_VSOCK` sockets | `BufferSize`, `BufferMin`, `BufferMax`, `ConnectTimeout` |
+  | `Linux(LinuxOption::Netlink)` | tier 3, `AF_NETLINK` sockets | `Join`, `Leave`, `ExtendedAck`, `CapAck`, `StrictCheck` |
+  | `Linux(LinuxOption::Tipc)` | tier 3, `AF_TIPC` sockets | `Importance`, `ConnectTimeout` |
   | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
   | `Apple(AppleOption)` | tier 3 | `NoPush` |
 
@@ -114,7 +118,8 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   a failure part-way would leave some applied, so only `ConnectSetup` and
   `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
-  checking the socket type, address family and TCP support. A stale
+  checking the socket type, address family and TCP support. The Linux options for
+  another family admit a registered socket of that family (`SO_DOMAIN`). A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible
   descriptors are refused before mutation. A failed option call returns
   its normalized OS error as a completion. Canceling after Inline ran
@@ -227,11 +232,11 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` Linux extensions | `CAN_RAW_JOIN_FILTERS`, `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
-| `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_PKTINFO`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK`, `NETLINK_NO_ENOBUFS` | *unverified* |
-| `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | *unverified* |
+| `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK` | `SetOption` with `LinuxOption::Netlink`. `NETLINK_PKTINFO` and `NETLINK_NO_ENOBUFS`, which hides lost messages, are not offered |
+| `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | `SetOption` with `LinuxOption::Vsock` |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified*, except that `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS` |
 | `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | *unverified* |
-| `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off), `TIPC_CONN_TIMEOUT` | *unverified* |
+| `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_CONN_TIMEOUT`; `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off) | `SetOption` with `LinuxOption::Tipc` |
 | `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified* |
 
 **FreeBSD**

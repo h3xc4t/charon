@@ -46,10 +46,12 @@ fn duration_conversions_round_and_reject_overflow() {
     assert_eq!(duration_to_millis_ceil_u32(Duration::ZERO), Ok(0));
     assert_eq!(duration_to_millis_ceil_u32(Duration::from_nanos(1)), Ok(1));
     assert_eq!(duration_to_millis_ceil_u32(Duration::from_millis(250)), Ok(250));
+    assert_eq!(duration_to_millis_ceil_u32(Duration::from_micros(1_500_001)), Ok(1501));
 
     assert_eq!(duration_to_micros_ceil_i32(Duration::ZERO), Ok(0));
     assert_eq!(duration_to_micros_ceil_i32(Duration::from_nanos(1)), Ok(1));
     assert_eq!(duration_to_micros_ceil_i32(Duration::from_micros(50)), Ok(50));
+    assert_eq!(duration_to_micros_ceil_i32(Duration::from_nanos(50_001)), Ok(51));
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
