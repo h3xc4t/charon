@@ -110,6 +110,7 @@ fn floods_stay_within_the_peers_room() {
 #[ignore = "requires CHARON_RDMA=<device>,<address index>"]
 fn full_ends_recover() {
     let mut ends = links([4, 4]);
+    // By sender, as `sent`: each end reads what the other one sent.
     let mut seen = [0; 2];
     for round in 0..50 {
         // One message can wait for the next before it is reported.
@@ -125,14 +126,14 @@ fn full_ends_recover() {
         assert!(sent.iter().zip(&seen).all(|(sent, seen)| sent - seen <= 3), "over the limit");
         while seen != sent {
             assert!(start.elapsed().as_secs() < 10, "{seen:?} arrived in round {round}");
-            for (end, seen) in ends.iter_mut().zip(&mut seen) {
+            for (end, seen) in ends.iter_mut().zip(seen.iter_mut().rev()) {
                 read_all(end, seen);
             }
         }
         // Take the reports too.
         while !ends.iter().all(RdmaLink::is_idle) {
             assert!(start.elapsed().as_secs() < 10, "no report in round {round}");
-            for (end, seen) in ends.iter_mut().zip(&mut seen) {
+            for (end, seen) in ends.iter_mut().zip(seen.iter_mut().rev()) {
                 read_all(end, seen);
             }
         }

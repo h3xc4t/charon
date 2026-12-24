@@ -839,6 +839,9 @@ mod radio;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 #[path = "../linux/quic/rdma.rs"]
 mod rdma;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+#[path = "../linux/quic/rdma_datagram.rs"]
+mod rdma_datagram;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/tipc.rs"]
 mod tipc;

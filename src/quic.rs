@@ -42,6 +42,8 @@ mod packet_rings;
 mod radio;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 mod rdma;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+mod rdma_datagram;
 mod records;
 #[cfg(target_os = "linux")]
 mod sctp;
@@ -88,6 +90,8 @@ pub use quinn_proto::{ClientConfig, Connection, Event, ServerConfig, TransportCo
 pub use radio::RadioLink;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 pub use rdma::RdmaLink;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+pub use rdma_datagram::RdmaDatagramLink;
 pub use records::{
     DecodedSegment, REASSEMBLER_RECORD_LIMIT, Reassembled, Reassembler, Records,
     SEGMENT_HEADER_LEN, SEGMENT_PAYLOAD_LIMIT, Segment,
