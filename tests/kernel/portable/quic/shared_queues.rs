@@ -136,6 +136,9 @@ fn spawn(
 ) -> (Peer, std::process::ChildStdin, std::process::ChildStdout) {
     let mut command = peer_command(&format!("shared_queues::{test}"), "shared");
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(share(object));
+    // relibc logs to standard error, which is the memory here.
+    #[cfg(target_os = "redox")]
+    command.env("RELIBC_LOG_LEVEL", "OFF");
     let mut child = command.spawn().expect("start the peer");
     let bells = (child.stdin.take().expect("stdin"), child.stdout.take().expect("stdout"));
     (Peer(child), bells.0, bells.1)
@@ -162,7 +165,7 @@ fn quic_through_two_mappings() {
 }
 
 #[test]
-#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
+#[cfg_attr(target_os = "redox", ignore = "a process that started another one can hang here")]
 fn quic_between_processes() {
     if peer_argument().is_some() {
         let object = inherited();
@@ -186,7 +189,7 @@ fn quic_between_processes() {
 /// Both processes sleep on their doorbells whenever a queue is full or empty, so a
 /// lost wakeup hangs the test.
 #[test]
-#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
+#[cfg_attr(target_os = "redox", ignore = "a process that started another one can hang here")]
 fn doorbells_wake_the_other_process() {
     if peer_argument().is_some() {
         let object = inherited();
@@ -226,7 +229,7 @@ fn doorbells_wake_the_other_process() {
 
 /// The memory does not tell that a peer died. Its doorbell does.
 #[test]
-#[cfg_attr(target_os = "redox", ignore = "an inherited object reports no size here")]
+#[cfg_attr(target_os = "redox", ignore = "a process that started another one can hang here")]
 fn a_killed_peer_hangs_up_its_doorbell() {
     if peer_argument().is_some() {
         let object = inherited();
@@ -237,7 +240,11 @@ fn a_killed_peer_hangs_up_its_doorbell() {
     let (mut peer, _bell, mut rings) = spawn("a_killed_peer_hangs_up_its_doorbell", &object);
     let ready = sleep_until(&mut rings, || read(&mut queue));
     assert_eq!(ready, Ok(b"ready".to_vec()));
-    peer.0.kill().expect("kill");
+    // Redox can lose a kill.
+    wait_for("the peer's death", || {
+        peer.0.kill().expect("kill");
+        peer.0.try_wait().expect("status")
+    });
     rings.read_to_end(&mut Vec::new()).expect("the end of the doorbell");
     assert_eq!(kind(read(&mut queue)), ErrorKind::WouldBlock);
     for _ in 0..SLOTS {
