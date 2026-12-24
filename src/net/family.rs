@@ -16,6 +16,9 @@
     doc = include_str!("../../tests/doctest/compile-fail/linux/net/family.md")
 )]
 //!
+//! Families and types are sealed:
+#![doc = include_str!("../../tests/doctest/compile-fail/portable/net/family_sealed.md")]
+//!
 //! The kernel can still refuse a pair that compiles: a module or transport can be missing,
 //! or a privilege.
 
