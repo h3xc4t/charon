@@ -411,7 +411,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         self.drain(out)?;
         self.cancel_error.take().map_or(Ok(()), Err)
     }

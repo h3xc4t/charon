@@ -1937,6 +1937,12 @@ mod parallel {
             self.spawner.closures().is_some_and(Closures::claim)
         }
 
+        /// Whether this engine's own operations can keep a closure waiting: each of
+        /// the threads that take closures has one to run.
+        pub(crate) fn crowded(&self) -> bool {
+            self.spawner.closures().is_some_and(|closures| self.outstanding >= closures.most)
+        }
+
         /// Hands a [claimed](Self::claim_closure) closure to rayon.
         pub(crate) fn offload(&self, closure: crate::offload::Closure) {
             self.spawner.spawn_closure(closure);

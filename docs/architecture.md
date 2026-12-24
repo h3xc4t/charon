@@ -299,7 +299,13 @@ The shared workers never run work that may wait without bound (Q5, Q11,
 
 `Engine::scoped_offload` runs a caller's closures in the places each call allows: rayon's
 threads while closures hold fewer than all but one of them, else the engine's own workers.
-Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures. An
+Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures.
+`CpuBound` operations are bounded, so they do not use up that limit, but a closure waits for
+those queued before it: 70 ms behind 288 copies of 8 MiB on 36 threads (Linux 7.3, x86_64),
+against 0.14 ms on an engine's worker. An engine whose own unreaped operations match the
+limit therefore takes a free worker of its own first, if the call allows it. It does not see
+the load of other engines. A caller's own `rayon::ThreadPool` is not a place, since the
+engine's workers already keep closures apart from `CpuBound` and the program's rayon work. An
 engine on a rayon thread does not use that place, since its wait may hold the free thread.
 
 Such a closure has no slot, cookie or completion. The engine's own queue has room for as many of

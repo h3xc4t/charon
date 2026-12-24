@@ -2190,7 +2190,7 @@ impl<'env> Driver<'env> {
         match notice(packet.transferred, wait.interest) {
             Notice::Ready(events) => {
                 self.end_readiness(cookie, Stage::Seen(events));
-                out.extend(self.ready.drain(..));
+                out.append(&mut self.ready);
             }
             Notice::Removed => {
                 let stage = wait.stage;
@@ -2606,7 +2606,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         self.timers.expire(out);
         self.look_again();
         let timeout = self.timeout(wait, out.is_empty());

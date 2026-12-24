@@ -52,7 +52,10 @@ bitflags::bitflags! {
         /// and [`BackendMask::CPU_BOUND`](crate::backend::BackendMask::CPU_BOUND),
         /// and an engine that does not itself run on a rayon thread.
         ///
-        /// One thread stays free of closures, so a pool of one takes none.
+        /// One thread stays free of closures, so a pool of one takes none. Beside
+        /// [`LOCAL`](Self::LOCAL) this place comes first, unless the engine has an
+        /// unreaped [`CpuBound`](crate::backend::Backend::CpuBound) operation for each of
+        /// the other threads and a worker of its own is free.
         #[cfg(feature = "rayon")]
         const RAYON = 1 << 1;
     }
@@ -273,7 +276,8 @@ pub(crate) trait Host {
     fn drive(&mut self) -> bool;
 }
 
-/// Counts a closure in the first of `places` that takes one more, if there is `room`.
+/// Counts a closure in the first of `places` that takes one more, if there is `room`:
+/// rayon, unless this engine's operations crowd it and a worker of its own is free.
 /// The caller must then hand it over there.
 ///
 /// # Errors
@@ -302,6 +306,14 @@ pub(crate) fn claim(
         .ok_or(Error::new(ErrorKind::Unsupported))?;
     if !room(ends) {
         return Err(Error::new(ErrorKind::Busy));
+    }
+    // Queued operations would run before it on rayon's threads, for tens of milliseconds.
+    #[cfg(feature = "rayon")]
+    if places.contains(OffloadPlaces::all())
+        && rayon.is_some_and(CpuPool::crowded)
+        && local.is_some_and(Pool::claim_free_closure)
+    {
+        return Ok(Place::Local);
     }
     #[cfg(feature = "rayon")]
     if places.contains(OffloadPlaces::RAYON) && rayon.is_some_and(CpuPool::claim_closure) {

@@ -428,6 +428,56 @@ fn rayon_takes_closures_up_to_its_limit() {
     });
 }
 
+/// Operations of the engine that crowd rayon send a closure to a free worker of its own,
+/// if the call allows that. They take none of rayon's room for closures.
+#[cfg(feature = "rayon")]
+#[test]
+fn a_crowded_rayon_comes_after_a_free_worker() {
+    use crate::{
+        buf::{Heap, IoBuf},
+        cpu::{Closures, CpuSpawner, INLINE_COPY_MAX, MemCopy},
+        num::usize_from,
+        op::SyscallOpKind,
+        sys::{Driver as _, Request, Start},
+    };
+    use arbitrary_int::u24;
+    const BOTH: OffloadPlaces = OffloadPlaces::all();
+    fn runs_on_rayon(host: &mut Bare<'_>, places: OffloadPlaces) -> bool {
+        let on_rayon = || rayon::current_thread_index().is_some();
+        scoped(host, |scope| {
+            let handle = scope.spawn(places, on_rayon).expect("room");
+            scope.join(handle).expect("joined")
+        })
+    }
+    const LEN: u32 = INLINE_COPY_MAX + 1;
+    let mut from = IoBuf::<Heap, _>::try_heap(usize_from(LEN)).expect("heap");
+    from.fill_from(&[7; usize_from(LEN)]);
+    let to = IoBuf::<Heap, _>::try_heap(usize_from(LEN)).expect("heap");
+    let copy = MemCopy::new(&from, &to, LEN).expect("valid");
+    let unfinished = AtomicUsize::new(0);
+    let (done, results) = crossbeam_channel::bounded(1);
+    let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+    let remote = RemoteShared::new(sys::Notifier::None, wake);
+    let process = ProcessPool::new();
+    let threads = Some(Closures::with_most(&unfinished, 1));
+    thread::scope(|workers| {
+        rayon::in_place_scope(|scope| {
+            let spawner = CpuSpawner::new(scope, &done, &remote, threads, &[]);
+            let mut host = bare(&workers, &process, ONE, Quirks::OFFLOAD_MAY_BLOCK);
+            let mut cpu = CpuPool::new(&spawner, results);
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
+            assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
+            host.cpu = Some(cpu);
+            assert!(!runs_on_rayon(&mut host, BOTH));
+            assert!(runs_on_rayon(&mut host, OffloadPlaces::RAYON));
+            let cpu = host.cpu.as_mut().expect("rayon");
+            let event = cpu.results().recv().expect("the copy ends");
+            cpu.received(event, &mut alloc::collections::VecDeque::new());
+            assert!(runs_on_rayon(&mut host, BOTH));
+        });
+    });
+}
+
 /// With rayon's one thread held, a queued closure that is an operation can be withdrawn.
 /// It is dropped unrun, and every place is free after the events.
 #[cfg(feature = "rayon")]

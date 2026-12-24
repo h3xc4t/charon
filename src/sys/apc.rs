@@ -368,7 +368,7 @@ impl DriverTrait for Driver {
             // reach only records and the list.
             unsafe { SleepEx(0, 1) };
         }
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         let Some(list) = self.finished.get(0) else { return Ok(()) };
         // SAFETY: the list is live, and routines run only in alertable waits
         // on this thread.
