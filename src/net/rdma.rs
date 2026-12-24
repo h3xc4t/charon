@@ -295,7 +295,12 @@ impl RdmaEndpoint {
             return Err((error, self));
         }
         let limit = self.queue.size.min(peer.message_size);
-        Ok(RdmaConnection { queue: self.queue, limit, peer_messages: peer.messages })
+        Ok(RdmaConnection {
+            queue: self.queue,
+            limit,
+            #[cfg(feature = "quic")]
+            peer_messages: peer.messages,
+        })
     }
 }
 
@@ -312,6 +317,7 @@ pub struct RdmaConnection {
     queue: Queue,
     /// Longest message both ends can hold.
     limit: u32,
+    #[cfg(feature = "quic")]
     peer_messages: u32,
 }
 
