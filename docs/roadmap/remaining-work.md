@@ -16,12 +16,10 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 ## Options and engine contracts
 
 - [ ] The option families that the [option catalogue](../options.md) lists as
-  planned.
+  planned ([setup hooks](engine-contracts.md)).
 - [ ] `SerialDrain` on Windows with `FlushFileBuffers`. It needs a serial line.
 - [ ] Modem-line waits on the pool, behind `Quirks::POOL_MAY_WAIT`. They need a
   serial line ([#161](https://github.com/h3xc4t/charon/issues/161)).
-- [ ] Graph ports that produce descriptors
-  ([engine contracts](engine-contracts.md)).
 - [ ] Compare the count of closures on rayon's threads with the load that `CpuBound`
   operations add, and decide whether a caller's own `rayon::ThreadPool` can be a place.
 

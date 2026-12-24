@@ -1,4 +1,4 @@
-use super::{Ending, HandoffRole, Progress, Step, below, bit, pair_handoff};
+use super::{Ending, HandoffRole, MAX_NODES, Progress, Step, below, bit, plan_handoff};
 
 /// Nodes explored: four hold a diamond (two sides joined by a third
 /// node) beside a lone node, and a chain of three after a root, which
@@ -228,40 +228,55 @@ fn link_chain_keeps_every_rule() {
 }
 
 fn any_role() -> HandoffRole {
-    match kani::any::<u8>() % 3 {
+    match kani::any::<u8>() % 5 {
         0 => HandoffRole::Neither,
         1 => HandoffRole::Producer,
-        _ => HandoffRole::Consumer,
+        2 => HandoffRole::PairProducer,
+        3 => HandoffRole::Consumer,
+        _ => HandoffRole::WriteEndConsumer,
     }
 }
 
-/// A handoff pairs exactly one producer with exactly one consumer, each with
-/// a planned index, and returns those indices; no roles give no handoff, and
-/// every other mix is refused.
+/// A plan has exactly one producer, and each descriptor's users are exactly the nodes with
+/// that role: at least one per descriptor, and none for a write end that does not exist. No
+/// roles give no plan, and every other mix is refused.
 #[kani::proof]
 #[kani::unwind(5)]
-fn handoff_pairs_one_producer_with_one_consumer() {
+fn handoff_plan_has_one_producer_and_a_user_for_each_end() {
     let nodes: [(HandoffRole, Option<usize>); N] = core::array::from_fn(|_| {
         let index: Option<u8> = kani::any();
         (any_role(), index.map(usize::from))
     });
     let count = |role| nodes.iter().filter(|(r, _)| *r == role).count();
-    let find = |role| nodes.iter().find(|(r, _)| *r == role).and_then(|(_, index)| *index);
-    let indexed =
-        nodes.iter().all(|(role, index)| *role == HandoffRole::Neither || index.is_some());
-    let (producers, consumers) = (count(HandoffRole::Producer), count(HandoffRole::Consumer));
-    let result = pair_handoff(nodes);
+    let users = |role| {
+        nodes
+            .iter()
+            .filter(|(r, _)| *r == role)
+            .fold(0, |mask, (_, index)| mask | index.map_or(0, bit))
+    };
+    let indexed = nodes.iter().all(|(role, index)| {
+        *role == HandoffRole::Neither || index.is_some_and(|index| index < MAX_NODES)
+    });
+    let (single, pair) = (count(HandoffRole::Producer), count(HandoffRole::PairProducer));
+    let (first, second) = (count(HandoffRole::Consumer), count(HandoffRole::WriteEndConsumer));
+    let valid = indexed && single + pair == 1 && first > 0 && (pair == 1) == (second > 0);
+    let result = plan_handoff(nodes);
     match result {
-        Ok(None) => assert!(producers == 0 && consumers == 0),
-        Ok(Some((producer, consumer))) => {
-            assert!(producers == 1 && consumers == 1 && indexed);
-            assert_eq!(Some(producer), find(HandoffRole::Producer));
-            assert_eq!(Some(consumer), find(HandoffRole::Consumer));
+        Ok(None) => assert_eq!(single + pair + first + second, 0),
+        Ok(Some((producer, ends))) => {
+            assert!(valid);
+            assert!(nodes.iter().any(|(role, index)| {
+                matches!(role, HandoffRole::Producer | HandoffRole::PairProducer)
+                    && *index == Some(producer)
+            }));
+            // Comparing the arrays would unroll a byte loop.
+            let [read, write] = ends;
+            assert_eq!(read, users(HandoffRole::Consumer));
+            assert_eq!(write, users(HandoffRole::WriteEndConsumer));
         }
-        Err(()) => assert!(
-            !(producers == 0 && consumers == 0 || producers == 1 && consumers == 1 && indexed)
-        ),
+        Err(()) => assert!(!valid && single + pair + first + second > 0),
     }
-    kani::cover!(matches!(result, Ok(Some(_))));
-    kani::cover!(matches!(result, Err(())) && producers == 1 && consumers == 1);
+    kani::cover!(matches!(result, Ok(Some((_, [_, 0])))));
+    kani::cover!(matches!(result, Ok(Some((_, [_, second]))) if second != 0));
+    kani::cover!(matches!(result, Err(())) && single + pair == 1 && first > 0);
 }

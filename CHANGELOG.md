@@ -15,6 +15,9 @@ pushed (docs/releasing.md).
 
 - `SyscallOp::socket` takes a socket family and type from `net::family`. A pair that the
   system does not have does not compile.
+- A graph can create a socket and connect it (`OpBuilder::create_socket`,
+  `connect_created`) or create a pipe (`create_pipe`, `read_piped`, `write_piped`) for its
+  other nodes. Several nodes can use one descriptor that the graph owns.
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.
