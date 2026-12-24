@@ -17,8 +17,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 - [ ] The option families that the [option catalogue](../options.md) lists as
   planned ([setup hooks](engine-contracts.md)).
-- [ ] Compare the count of closures on rayon's threads with the load that `CpuBound`
-  operations add, and decide whether a caller's own `rayon::ThreadPool` can be a place.
 
 ## Sockets and packets
 

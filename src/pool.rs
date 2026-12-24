@@ -2250,8 +2250,14 @@ impl<'run> Pool<'run> {
     /// then [`offload`](Self::offload). `false` if there is none, which is
     /// possible without fixed ones, and no thread for one.
     pub(crate) fn claim_closure(&self) -> bool {
+        self.claim_free_closure()
+            || self.local.as_ref().is_some_and(|local| self.claim(local, Need::Any))
+    }
+
+    /// [Counts a closure](Self::claim_closure) only if a worker can start it at once.
+    pub(crate) fn claim_free_closure(&self) -> bool {
         self.local.as_ref().is_some_and(|local| {
-            [Need::Idle, Need::New, Need::Any].into_iter().any(|need| self.claim(local, need))
+            [Need::Idle, Need::New].into_iter().any(|need| self.claim(local, need))
         })
     }
 
