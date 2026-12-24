@@ -8,8 +8,7 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: options for `AF_BLUETOOTH` and the other non-IP families that
-the tables below mark *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: the options that the tables below mark *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -109,6 +108,10 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | `Linux(LinuxOption::Tipc)` | tier 3, `AF_TIPC` sockets | `Importance`, `ConnectTimeout` |
   | `Linux(LinuxOption::Packet)` | tier 3, `AF_PACKET` sockets | `Join`, `Leave`, `QdiscBypass`, `IgnoreOutgoing` |
   | `Linux(LinuxOption::CanRaw)` | tier 3, `AF_CAN` sockets | `ErrorFilter`, `Loopback`, `ReceiveOwn`, `FdFrames`, `JoinFilters` |
+  | `Linux(LinuxOption::IsoTp)` | tier 3, `AF_CAN` sockets | `FlowControl`, `Frames` |
+  | `Linux(LinuxOption::J1939)` | tier 3, `AF_CAN` sockets | `SendPriority` |
+  | `Linux(LinuxOption::Wpan)` | tier 3, `AF_IEEE802154` sockets | `RequestAck`, `Security`, `SecurityLevel` |
+  | `Linux(LinuxOption::Bluetooth)` | tier 3, `AF_BLUETOOTH` sockets | `Security`, `ReceiveMtu` |
   | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
   | `Apple(AppleOption)` | tier 3 | `NoPush` |
 
@@ -200,7 +203,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Bind to an address not (yet) local | `IP_FREEBIND`, `IP_TRANSPARENT` | `IP_BINDANY` | not in libc | not in libc | libc |
 | Received-on address | `IP_PKTINFO` | `IP_RECVDSTADDR` | `IP_RECVDSTADDR` | `IP_PKTINFO` | libc |
 | `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | *unverified* |
-| `AF_CAN` raw filters & loopback | `CAN_RAW_FILTER`, `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS` | — | — | — (limited NetBSD) | *unverified* |
+| `AF_CAN` raw filters & loopback | `CAN_RAW_FILTER`, `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS` | — | — | — (limited NetBSD) | `SetOption` with `LinuxOption::CanRaw`; `CanLink` sets the filter |
 
 ### Tier 2: Windows
 
@@ -235,13 +238,15 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
-| `AF_CAN` Linux extensions | `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
+| ISO-TP options | `CAN_ISOTP_RECV_FC`, `CAN_ISOTP_LL_OPTS` | `SetOption` with `LinuxOption::IsoTp`. `CAN_ISOTP_OPTS` is left out: `CanLink::iso_tp` checks its one-way flags once |
+| J1939 options | `SO_J1939_SEND_PRIO` | `SetOption` with `LinuxOption::J1939`. `SO_J1939_PROMISC` is left out: `CanLink::j1939` checks it once |
 | `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK` | `SetOption` with `LinuxOption::Netlink`. `NETLINK_PKTINFO` and `NETLINK_NO_ENOBUFS`, which hides lost messages, are not offered |
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | `SetOption` with `LinuxOption::Vsock` |
-| `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified*, except that `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS` |
-| `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | *unverified* |
+| `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_RCVMTU` | `SetOption` with `LinuxOption::Bluetooth` |
+| `AF_BLUETOOTH` set-up and size options | `BT_DEFER_SETUP`, `BT_SNDMTU`, `L2CAP_OPTIONS` | `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS`; the others are *unverified* |
+| `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | `SetOption` with `LinuxOption::Wpan` |
 | `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_CONN_TIMEOUT`; `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off) | `SetOption` with `LinuxOption::Tipc` |
-| `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified* |
+| `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified*. An option value is copied and printed freely, so a key does not belong in one |
 
 **FreeBSD**
 

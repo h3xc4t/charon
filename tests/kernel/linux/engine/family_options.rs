@@ -9,18 +9,18 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with, sockopt};
 
 use super::*;
 use crate::options::SocketOption;
-use crate::options::linux::{
-    CanRawOption, LinuxOption, NetlinkOption, PacketMembership, PacketOption, TipcImportance,
-    TipcOption, VsockOption,
-};
+use crate::options::linux::*;
 
 /// A socket, or `None` if this kernel lacks the family.
 fn socket(family: AddressFamily, kind: SocketType) -> Option<OwnedFd> {
-    // CAN has no default protocol; 1 is `CAN_RAW`.
-    let protocol =
-        (family == AddressFamily::CAN).then(|| rustix::net::Protocol::from_raw(NonZeroU32::MIN));
+    socket_of(family, kind, 0)
+}
+
+/// As [`socket`], for one protocol of the family; zero for the default.
+fn socket_of(family: AddressFamily, kind: SocketType, protocol: u32) -> Option<OwnedFd> {
+    let protocol = NonZeroU32::new(protocol).map(rustix::net::Protocol::from_raw);
     let made = socket_with(family, kind, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, protocol);
-    if matches!(made, Err(rustix::io::Errno::AFNOSUPPORT)) {
+    if matches!(made, Err(rustix::io::Errno::AFNOSUPPORT | rustix::io::Errno::PROTONOSUPPORT)) {
         None
     } else {
         Some(made.expect("socket"))
@@ -63,6 +63,10 @@ fn set_all(
 
 fn done(option: LinuxOption, outcome: TerminalOutcome) {
     assert_eq!(outcome, TerminalOutcome::Completed(0), "{option:?}");
+}
+
+fn refused(option: LinuxOption, outcome: TerminalOutcome) {
+    assert_matches!(outcome, TerminalOutcome::Failed { .. }, "{option:?}");
 }
 
 #[test]
@@ -240,8 +244,9 @@ fn packet_options_reach_the_kernel() {
 #[test]
 fn raw_can_options_reach_the_kernel() {
     use CanRawOption as O;
+    const CAN_RAW: u32 = 1;
     const SOL_CAN_RAW: i32 = 101;
-    let Some(socket) = socket(AddressFamily::CAN, SocketType::RAW) else { return };
+    let Some(socket) = socket_of(AddressFamily::CAN, SocketType::RAW, CAN_RAW) else { return };
     let value = |name| u32::from_ne_bytes(read(&socket, SOL_CAN_RAW, name));
     for on in [false, true, false] {
         let options = [O::Loopback(on), O::ReceiveOwn(on), O::FdFrames(on), O::JoinFilters(on)];
@@ -250,4 +255,99 @@ fn raw_can_options_reach_the_kernel() {
     }
     set_all(&socket, &[LinuxOption::CanRaw(O::ErrorFilter(0x1ff))], done);
     assert_eq!(value(2), 0x1ff);
+}
+
+#[test]
+fn iso_tp_options_reach_the_kernel() {
+    use IsoTpOption as O;
+    const CAN_ISOTP: u32 = 6;
+    const SOL_CAN_ISOTP: i32 = 106;
+    let Some(socket) = socket_of(AddressFamily::CAN, SocketType::DGRAM, CAN_ISOTP) else {
+        return;
+    };
+    let flow = O::FlowControl { block_size: 4, separation: 0xf3, max_wait_frames: 2 };
+    set_all(&socket, &[LinuxOption::IsoTp(flow)], done);
+    assert_eq!(read(&socket, SOL_CAN_ISOTP, 2), [4, 0xf3, 2]);
+    let fast = |length| IsoTpFrames::Fd { length, bit_rate_switch: true };
+    for (frames, stored) in [(fast(64), [72, 64, 1]), (IsoTpFrames::Classic, [16, 8, 0])] {
+        set_all(&socket, &[LinuxOption::IsoTp(O::Frames(frames))], done);
+        assert_eq!(read(&socket, SOL_CAN_ISOTP, 5), stored);
+    }
+    // 63 bytes is no CAN FD length.
+    set_all(&socket, &[LinuxOption::IsoTp(O::Frames(fast(63)))], refused);
+    assert_eq!(read(&socket, SOL_CAN_ISOTP, 5), [16, 8, 0]);
+}
+
+#[test]
+fn j1939_options_reach_the_kernel() {
+    const CAN_J1939: u32 = 7;
+    let Some(socket) = socket_of(AddressFamily::CAN, SocketType::DGRAM, CAN_J1939) else {
+        return;
+    };
+    let priority = |value| LinuxOption::J1939(J1939Option::SendPriority(value));
+    for value in [2, 7] {
+        set_all(&socket, &[priority(value)], done);
+        assert_eq!(i32::from_ne_bytes(read(&socket, 107, 3)), i32::from(value));
+    }
+    set_all(&socket, &[priority(8)], refused);
+    assert_eq!(i32::from_ne_bytes(read(&socket, 107, 3)), 7);
+}
+
+#[test]
+fn wpan_ack_option_reaches_the_kernel() {
+    let Some(socket) = socket(AddressFamily::IEEE802154, SocketType::DGRAM) else { return };
+    for on in [false, true] {
+        set_all(&socket, &[LinuxOption::Wpan(WpanOption::RequestAck(on))], done);
+        assert_eq!(i32::from_ne_bytes(read(&socket, 0, 0)), i32::from(on));
+    }
+}
+
+#[test]
+#[ignore = "requires CAP_NET_RAW in the initial network namespace"]
+fn wpan_security_options_reach_the_kernel() {
+    use WpanOption as O;
+    let socket = socket(AddressFamily::IEEE802154, SocketType::DGRAM).expect("802.15.4 socket");
+    for (option, name, stored) in [
+        (O::Security(WpanSecurity::On), 1, 1),
+        (O::Security(WpanSecurity::Off), 1, 2),
+        (O::Security(WpanSecurity::Interface), 1, 0),
+        (O::SecurityLevel(Some(5)), 2, 5),
+        (O::SecurityLevel(None), 2, -1),
+    ] {
+        set_all(&socket, &[LinuxOption::Wpan(option)], done);
+        assert_eq!(i32::from_ne_bytes(read(&socket, 0, name)), stored, "{option:?}");
+    }
+    set_all(&socket, &[LinuxOption::Wpan(O::SecurityLevel(Some(8)))], refused);
+}
+
+#[test]
+fn bluetooth_options_reach_the_kernel() {
+    use BluetoothOption as O;
+    use BluetoothSecurity as S;
+    const SOL_BLUETOOTH: i32 = 274;
+    const RFCOMM: u32 = 3;
+    for (kind, protocol) in [(SocketType::SEQPACKET, 0), (SocketType::STREAM, RFCOMM)] {
+        let Some(socket) = socket_of(AddressFamily::BLUETOOTH, kind, protocol) else { continue };
+        for (security, level) in [(S::Medium, 2), (S::High, 3), (S::Fips, 4), (S::Low, 1)] {
+            // RFCOMM knows no FIPS level.
+            let check = if (protocol, level) == (RFCOMM, 4) { refused } else { done };
+            set_all(&socket, &[LinuxOption::Bluetooth(O::Security(security))], check);
+            if (protocol, level) != (RFCOMM, 4) {
+                assert_eq!(read::<2>(&socket, SOL_BLUETOOTH, 4)[0], level);
+            }
+        }
+    }
+
+    let Some(socket) = socket(AddressFamily::BLUETOOTH, SocketType::SEQPACKET) else { return };
+    let size = [LinuxOption::Bluetooth(O::ReceiveMtu(700))];
+    set_all(&socket, &size, refused);
+    // `struct sockaddr_l2` for any LE public address: family, PSM, address, channel, type.
+    let mut any = [0_u8; 14];
+    any[..2].copy_from_slice(&31_u16.to_ne_bytes());
+    any[12] = 1;
+    // SAFETY: the kernel reads the 14 bytes that `any` holds.
+    let bound = unsafe { libc::bind(socket.as_raw_fd(), any.as_ptr().cast(), 14) };
+    assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+    set_all(&socket, &size, done);
+    assert_eq!(u16::from_ne_bytes(read(&socket, SOL_BLUETOOTH, 13)), 700);
 }
