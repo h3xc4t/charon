@@ -47,8 +47,9 @@ pub use packet_ring::{
 };
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 pub use rdma::{
-    RdmaAccess, RdmaAddress, RdmaConfig, RdmaConnection, RdmaEndpoint, RdmaMessage, RdmaReceived,
-    RdmaWindow,
+    RdmaAccess, RdmaAddress, RdmaConfig, RdmaConnection, RdmaDatagram, RdmaDatagramAddress,
+    RdmaDatagramConfig, RdmaDatagramMessage, RdmaDatagramSocket, RdmaEndpoint, RdmaMessage,
+    RdmaPeer, RdmaReceived, RdmaWindow,
 };
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]
 pub use route::*;

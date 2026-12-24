@@ -138,6 +138,23 @@ reliable connection of `libibverbs`. The library is loaded at run time, and with
 - **QUIC:** [`quic::RdmaLink`](quic.md#rdma-connections) carries packets over a connection
   and limits what is under way.
 
+#### RDMA datagrams (Linux)
+
+`RdmaDatagramSocket` sends datagrams to any number of peers over one unreliable queue
+pair, under the same conditions as a connection.
+
+- **Open and use:** a socket receives as soon as it is open. Tell others its
+  `RdmaDatagramAddress` by other means, and turn theirs into an `RdmaPeer` with
+  `add_peer`. `remove_peer` is `Busy` while the device still sends to that peer.
+- **Answer:** `RdmaDatagram::sender` is an address for `add_peer`. It assumes that the
+  sender uses this socket's key, and the sender can lie.
+- **The key** keeps other sockets' datagrams out by mistake, not by force: it crosses
+  the network in the clear.
+- **A datagram is lost without a word** if the receiver has no free message or another key,
+  or if it is longer than the MTU of the way. `limit` is this port's MTU. None of
+  this ends the socket.
+- Receiving, sending and pinned memory work as for a connection.
+
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is
 `Unsupported`. The pool binds a path on a registered socket; `Inline`
 listens on an unregistered one, since a registered socket keeps its

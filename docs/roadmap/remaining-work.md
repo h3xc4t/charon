@@ -29,7 +29,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   ([QUIC datagram transports](quic-datagram-transports.md)).
 - [ ] Packet rings: hardware time stamps.
 - [ ] `XdpSocket`: time stamps.
-- [ ] RDMA datagrams (unreliable queue pairs).
 - [ ] `SIO_TIMESTAMPING` on Windows.
 
 ## Processes
