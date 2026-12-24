@@ -375,6 +375,133 @@ fn shared_worker_traffic_wakes_every_kqueue_engine() {
     });
 }
 
+/// A wakeup sent at any moment around the start of a wait ends it. The other thread
+/// sends the next one a growing delay after the engine has seen the last, so wakeups land
+/// before, during and after the engine goes to sleep.
+#[cfg(kqueue)]
+#[test]
+fn no_wakeup_is_lost_when_it_races_the_wait() {
+    use portable_atomic::{AtomicU32, Ordering};
+
+    const ROUNDS: u32 = 20_000;
+
+    Engine::<Heap>::scope(&PCB, &config(KQUEUE), |engine| {
+        // Keeps the engine waiting, and ends the test if a wakeup is lost.
+        let limit = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(120) })
+            .expect("submit limit");
+        let remote = engine.remote();
+        let seen = AtomicU32::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..ROUNDS {
+                    while seen.load(Ordering::Acquire) < round {
+                        core::hint::spin_loop();
+                    }
+                    for _ in 0..(round % 512) * 8 {
+                        core::hint::spin_loop();
+                    }
+                    remote.wake();
+                }
+            });
+            for round in 1..=ROUNDS {
+                let wakeup = engine.wait_or_wake().expect("wait");
+                // Lets the other thread end before the assertion can fail.
+                let lost = !matches!(wakeup, Wakeup::Remote);
+                seen.store(if lost { ROUNDS } else { round }, Ordering::Release);
+                assert!(!lost, "wakeup {round} was lost: {wakeup:?}");
+            }
+        });
+        let _canceling = engine.cancel(limit);
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+    })
+    .expect("engine");
+}
+
+/// More descriptors become ready at once than one wait takes from the kernel (64), while
+/// pool workers trigger the wakeup, first alone and then beside threads that do so all the
+/// time. Every operation completes once, and a wakeup sent afterwards still arrives.
+#[cfg(kqueue)]
+#[test]
+fn a_saturated_kqueue_loses_neither_events_nor_wakeups() {
+    use core::num::NonZeroUsize;
+    use portable_atomic::{AtomicBool, Ordering};
+    use std::io::Write as _;
+
+    const READERS: usize = 96;
+    const WRITES: usize = 16;
+    const ROUNDS: usize = 50;
+
+    let pcb = ProcessControlBlock::new()
+        .with_shared_pool(NonZeroUsize::new(2).expect("nz"), NonZeroUsize::new(32).expect("nz"));
+    let config = config(KQUEUE).with_capacity(256);
+    Engine::<Heap>::scope(&pcb, &config, |engine| {
+        let limit = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(120) })
+            .expect("submit limit");
+        let file = engine.register(scratch_file()).expect("register file");
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        // Each duplicate has its own registration, and one byte is there for each.
+        let readers: Vec<_> =
+            (0..READERS).map(|_| reader.try_clone().expect("duplicate")).collect();
+        let remote = engine.remote();
+        for wakers in [0, 3] {
+            let storm = AtomicBool::new(true);
+            thread::scope(|scope| {
+                for _ in 0..wakers {
+                    scope.spawn(|| {
+                        while storm.load(Ordering::Relaxed) {
+                            remote.wake();
+                        }
+                    });
+                }
+                for _ in 0..ROUNDS {
+                    let mut waiting = Vec::new();
+                    for reader in &readers {
+                        let read = read_op(reader.as_fd().into(), 1);
+                        waiting.push(engine.submit(read).expect("submit read").cookie());
+                    }
+                    writer.write_all(&[7; READERS]).expect("write pipe");
+                    for _ in 0..WRITES {
+                        let mut buf = IoBuf::try_heap(1).expect("heap");
+                        buf.fill_from(b"w");
+                        let write =
+                            SyscallOp::Write { target: file.id().into(), buf, offset: Some(0) };
+                        waiting.push(engine.submit(write).expect("submit write").cookie());
+                    }
+                    while !waiting.is_empty() {
+                        let Wakeup::Completion(done) = engine.wait_or_wake().expect("wait") else {
+                            continue;
+                        };
+                        let at = waiting.iter().position(|cookie| *cookie == done.cookie);
+                        // The other threads must end before a failure can leave the scope.
+                        if at.is_none() || done.outcome != TerminalOutcome::Completed(1) {
+                            storm.store(false, Ordering::Relaxed);
+                        }
+                        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+                        let _cookie = waiting.swap_remove(at.expect("completes once"));
+                    }
+                }
+                storm.store(false, Ordering::Relaxed);
+            });
+        }
+        // At most one wakeup is left over from the storm. This takes it, and the next one
+        // finds the engine asleep.
+        remote.wake();
+        core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                remote.wake();
+            });
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+        });
+        let _canceling = engine.cancel(limit);
+        core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+    })
+    .expect("engine");
+}
+
 /// Counts open descriptors portably via `fcntl(F_GETFD)` across cancellation
 /// and teardown in an isolated child process so parallel tests cannot perturb
 /// the descriptor table.

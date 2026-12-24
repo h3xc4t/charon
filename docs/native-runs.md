@@ -94,8 +94,9 @@ the repository.
 
 ## OpenBSD VM
 
-OpenBSD packages Rust below the MSRV (1.99.1 in snapshots), so this run
-checks the code, not the declared `rust-version`.
+Snapshots for amd64 package Rust 1.100.1, which meets the MSRV. An older package
+needs `--ignore-rust-version`, and then the run checks the code, not the declared
+`rust-version`.
 
 1. Download `install<NN>.img` and `SHA256` from
    `https://cdn.openbsd.org/pub/OpenBSD/snapshots/amd64/`, verify it, and
@@ -105,7 +106,7 @@ checks the code, not the declared `rust-version`.
    image, `sshd` on and root login allowed. Boot the installed system and
    add an SSH key for root over the serial console.
 3. `pkg_add rust git`, copy the tracked tree to `/home` (the largest
-   partition) and run `cargo test --locked --ignore-rust-version` in both
+   partition) and run `cargo test --locked` in both
    profiles with `CARGO_HOME` and `TMPDIR` under `/home`.
 
 ## DragonFly BSD VM
@@ -227,3 +228,4 @@ cargo --config $cfg test --locked --lib buffered_control_pending_slot
 | `XdpSocket` frames of several parts (this row's commit) | Linux 6.8.0-155 arm64 | veth pairs in network namespaces | The seven `xdp` tests passed as root in debug and release, in copy mode. |
 | Repeated look for a close an IOCP receive missed (`0b24699`, a later commit adds this row) | Windows Server 2025 x86_64, Windows 11 ARM64 | none | The library suite passed on both, in debug and release. On Windows Server `an_overlapped_receive_sees_a_racing_close` passed 110 times in a row. Before the change 17 of 61 runs failed. |
 | #183 to #186 together (`a6447b9b`, whose tree is that of `bf080b7f`) | Linux 7.3.9, NetBSD 11.1, OpenBSD 8.0 snapshot, OmniOS r151060 and Windows Server 2025, all x86_64, FreeBSD 15.2 and Windows 11 (10.0.26200), both ARM64 | btrfs, FFS, UFS, ZFS, NTFS | The library suite passed in debug and release on each system listed: 836 tests on Linux, 585 tests on NetBSD, 556 on OpenBSD, 370 on OmniOS, 615 on FreeBSD and 471 on each Windows. OpenBSD had rustc 1.99.1, below the declared minimum, and ran with `--ignore-rust-version`. Every Linux gate passed. On Linux the seven `net::rdma` tests passed over `rdma_rxe` with `CHARON_RDMA=rxe0,1`. With address index 0 of that device `connect` timed out. Kani passed all 123 proofs of the default features and the 13 of `checksum`, `compression` and `crypto`. |
+| kqueue wakeup races and saturation (this row's commit) | OpenBSD 8.0 snapshot x86_64 (GENERIC.MP #206), Rust 1.100.1; macOS 27.3 arm64, FreeBSD 15.2 arm64 and NetBSD 11.1 x86_64 (emulated) | FFS | On OpenBSD `cargo test --locked` passed in debug and release: 559 library tests, 28 of the other targets and 94 doc tests each. On the other systems the two new tests passed in debug and release. |

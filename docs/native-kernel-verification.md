@@ -15,7 +15,7 @@ integration commit.
 | XNU | Apple Silicon MacBook. Intel requires a compatible Mac or hosted image. | macOS arm64 and Intel. |
 | FreeBSD | FreeBSD 15.2 arm64 QEMU guest. Use UFS and ZFS fixtures. | None. |
 | NetBSD | NetBSD 11.1 amd64 QEMU guest ([native runs](native-runs.md#netbsd-vm)). | None. |
-| OpenBSD | OpenBSD 8.0 arm64 QEMU guest. The packaged Rust is below the MSRV. | None. |
+| OpenBSD | OpenBSD 8.0 snapshot QEMU guests. The packaged Rust meets the MSRV on amd64 and is below it on arm64. | None. |
 | DragonFly BSD | DragonFly BSD 6.4.2 amd64 QEMU guest. The packaged Rust is below the MSRV. | None. |
 | illumos | OmniOS r151060 amd64 QEMU guest ([native runs](native-runs.md#illumos-vm)). | None. |
 | Redox | Redox server x86-64 QEMU guest. Cross-link against a matching relibc SDK. | None. |
@@ -470,7 +470,8 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] Run the NetBSD checks on a guest, in both profiles, with packaged
   Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
   `raw_fcntl` and the resolver codes pass.
-- [ ] Repeat at the MSRV once OpenBSD packages it.
+- [x] Repeat at the MSRV: the whole suite passed on amd64 in both profiles with the
+  packaged Rust 1.100.1.
 - [x] Run `locks`, `wait_child`, `pipe` and `futex`, then the full suite.
   Done on OpenBSD 8.0 arm64 at `0bf7fb4` with Rust 1.98.1
   (`--ignore-rust-version`, `box_vec_non_null` enabled) in debug and
