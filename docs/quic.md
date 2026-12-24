@@ -272,6 +272,7 @@ with either address, so only TLS tells who the peer is.
 | System | Device | `open` takes | Needs |
 |---|---|---|---|
 | Linux | `PacketSocket` (`AF_PACKET`) | An interface name | `CAP_NET_RAW` |
+| Linux | `PacketRings` (`PACKET_MMAP`) | An interface name | `CAP_NET_RAW` |
 | macOS, FreeBSD, NetBSD, OpenBSD | `Bpf` | An interface name | Access to `/dev/bpf*` |
 | macOS | `Ndrv` (`AF_NDRV`) | An interface name | Root |
 | FreeBSD | `Netmap` | A netmap port, such as `ix0` or `vale0:1` | Access to `/dev/netmap` |
@@ -282,8 +283,8 @@ with either address, so only TLS tells who the peer is.
 2. Open a device and key a carrier by its `link()`. Wrap the carrier with
    `Local::new` and `LocalMode::Record`.
 3. Send what `poll` returns with `send`, and report the full length to `written`
-   on success. On `WouldBlock` wait for writable readiness. On `ENOBUFS` the
-   interface's queue is full: retry on a timer.
+   on success. On `WouldBlock` wait for writable readiness, or with `PacketRings`
+   retry on a timer. On `ENOBUFS` the interface's queue is full: retry on a timer.
 4. Wait for readable readiness through `AsFd`. Then pass what `recv` returns to
    `receive_from` with `LocalRead::End`, until `recv` reports `WouldBlock`. A BPF
    read returns several frames, and those left over make nothing ready.
@@ -303,6 +304,11 @@ The devices do not change the interface. It must accept frames for the link's
 local address. A full receive queue drops frames, which QUIC sends again. An
 interface that goes down is an outage: Linux reports `ENETDOWN` once and resumes
 when it is up. `ENXIO` on a send means it is gone: drop the path.
+
+`PacketRings` and `PacketSocket` exchange the same frames. The rings share memory with
+the kernel, so reading takes no system call per packet. The kernel hands over a block
+of frames when it is full or a millisecond old, which adds to the round trip. A failed
+send leaves no frame in the ring.
 
 `Netmap` takes its port for itself. On a network interface that cuts off the host
 until the value is dropped. A VALE port affects nothing else.

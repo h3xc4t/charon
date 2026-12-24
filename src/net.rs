@@ -18,7 +18,7 @@ mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
 mod packet_can;
 #[cfg(target_os = "linux")]
-mod packet_ring;
+pub(crate) mod packet_ring;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
 mod rdma;
 #[cfg(any(target_os = "linux", kqueue, target_os = "illumos", target_os = "solaris"))]

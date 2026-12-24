@@ -67,13 +67,14 @@ impl Drop for Ring {
 }
 
 impl Ring {
-    /// Open a socket, give it the ring `request` describes and bind it.
+    /// Open a socket, give it the ring `request` describes, `prepare` it and bind it.
     fn open(
         interface: &str,
         protocol: PacketProtocol,
         option: i32,
         request: &libc::tpacket_req3,
         (size, count): (u32, u32),
+        prepare: impl FnOnce(&OwnedFd) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
         // Without a protocol, nothing arrives before the ring is in place.
@@ -92,6 +93,7 @@ impl Ring {
         }?;
         let base = NonNull::new(base.cast()).ok_or_else(invalid)?;
         let ring = Self { base, len, size: usize_from(size), count, next: 0, socket };
+        prepare(&ring.socket)?;
         net::bind(&ring.socket, &PacketAddress::new(Some(index), protocol))?;
         Ok(ring)
     }
@@ -222,6 +224,16 @@ impl PacketReceiveRing {
         protocol: PacketProtocol,
         config: PacketReceiveConfig,
     ) -> Result<Self, Error> {
+        Self::open_with(interface, protocol, config, |_| Ok(()))
+    }
+
+    /// [`Self::open`], with `prepare` run on the socket before frames arrive.
+    pub(crate) fn open_with(
+        interface: &str,
+        protocol: PacketProtocol,
+        config: PacketReceiveConfig,
+        prepare: impl FnOnce(&OwnedFd) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         /// The kernel only uses it to check the other sizes.
         const FRAME: u32 = 2048;
         let PacketReceiveConfig { block_size, blocks, retire } = config;
@@ -240,7 +252,7 @@ impl PacketReceiveRing {
             tp_feature_req_word: 0,
         };
         let size = (block_size.get(), blocks.get());
-        Ring::open(interface, protocol, libc::PACKET_RX_RING, &request, size).map(Self)
+        Ring::open(interface, protocol, libc::PACKET_RX_RING, &request, size, prepare).map(Self)
     }
 
     /// Share the interface's frames with the other rings of `group`: each frame
@@ -273,6 +285,20 @@ impl PacketReceiveRing {
         let header = unsafe { self.0.at::<libc::tpacket_hdr_v1>(BLOCK_HEADER).read() };
         let (left, offset) = (header.num_pkts, header.offset_to_first_pkt);
         Ok(Some(PacketBlock { ring: &mut self.0, left, offset }))
+    }
+
+    /// [`Self::next_block`], from where [`PacketBlock::pause`] left it.
+    #[cfg(feature = "quic")]
+    pub(crate) fn resume(
+        &mut self,
+        paused: Option<PausedBlock>,
+    ) -> Result<Option<PacketBlock<'_>>, Error> {
+        let mut block = self.next_block()?;
+        if let (Some(block), Some(paused)) = (&mut block, paused) {
+            block.left = paused.left;
+            block.offset = paused.offset;
+        }
+        Ok(block)
     }
 
     /// Read and clear the counters.
@@ -329,7 +355,27 @@ pub struct RingPacket<'block> {
     pub outgoing: bool,
 }
 
+/// Where to go on in a block that is still this process's.
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+pub(crate) struct PausedBlock {
+    left: u32,
+    offset: u32,
+}
+
 impl PacketBlock<'_> {
+    /// Keep the block for [`PacketReceiveRing::resume`], or give it back if no frame
+    /// is left.
+    #[cfg(feature = "quic")]
+    pub(crate) fn pause(self) -> Option<PausedBlock> {
+        let (left, offset) = (self.left, self.offset);
+        if left == 0 {
+            return None;
+        }
+        let _kept = core::mem::ManuallyDrop::new(self);
+        Some(PausedBlock { left, offset })
+    }
+
     /// Frames not read yet.
     #[must_use]
     pub const fn remaining(&self) -> u32 {
@@ -444,7 +490,8 @@ impl PacketTransmitRing {
         };
         // A protocol would make the socket receive.
         let none = PacketProtocol::Unspecified;
-        Ring::open(interface, none, libc::PACKET_TX_RING, &request, (size, count)).map(Self)
+        let size = (size, count);
+        Ring::open(interface, none, libc::PACKET_TX_RING, &request, size, |_| Ok(())).map(Self)
     }
 
     /// Number of frames in the ring.
@@ -475,6 +522,24 @@ impl PacketTransmitRing {
     pub fn send(&mut self) -> Result<(), Error> {
         net::send(&self.0.socket, &[], SendFlags::DONTWAIT)?;
         Ok(())
+    }
+}
+
+#[cfg(feature = "quic")]
+impl PacketTransmitRing {
+    /// Send one frame, or take it back. For a ring that sends in no other way, so that
+    /// the kernel has taken every earlier frame.
+    pub(crate) fn send_one(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let first = self.0.next;
+        let mut frame = self.next_frame().ok_or(Error::new(ErrorKind::WouldBlock))?;
+        frame.bytes_mut().get_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+        frame.commit(bytes.len())?;
+        self.send().inspect_err(|_| {
+            // The kernel looks at the ring only during the call, and an error leaves it
+            // at the frame that failed, which is this one.
+            self.0.next = first;
+            self.0.status(STATUS).store(libc::TP_STATUS_AVAILABLE, Ordering::Release);
+        })
     }
 }
 
