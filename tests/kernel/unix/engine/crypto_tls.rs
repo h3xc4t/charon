@@ -1031,7 +1031,7 @@ fn measure_crypto_dispatch_thresholds() {
             elapsed_ns = start.elapsed().as_nanos();
         })
         .expect("engine");
-        supported.then(|| (elapsed_ns as f64) / (rounds as f64) / 1000.0)
+        supported.then_some((elapsed_ns as f64) / (rounds as f64) / 1000.0)
     };
 
     for (kind, name) in
