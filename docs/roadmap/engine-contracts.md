@@ -1,4 +1,4 @@
-# Setup hooks and graph ports
+# Setup hooks
 
 Remaining engine contracts need native verification.
 
@@ -8,13 +8,6 @@ Remaining engine contracts need native verification.
   [option catalogue](../options.md). Each option is validated before the
   socket is created or connected, and refused intact where the target
   lacks it.
-- [ ] **Descriptor-producing graph ports:** extend the
-  [shipped graph descriptor edges](../architecture.md#graphs-and-streams)
-  to socket and pipe creation. The graph owns the descriptor
-  through the consumer's terminal event, a failed producer cancels its
-  consumers, and a descriptor whose consumer ended first is closed when
-  the producer completes. Pin cancellation at each edge, partial graphs
-  and teardown.
 - [ ] Test success, refusal, exhaustion, cancellation and teardown for
   each slice on every applicable primary.
 

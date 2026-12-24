@@ -63,7 +63,10 @@ impl<S: KernelSource> OpGraph<'_, S> {
                 | GraphOp::ReadOpened { .. }
                 | GraphOp::WriteOpened { .. }
                 | GraphOp::RecvAccepted { .. }
-                | GraphOp::SendAccepted { .. } => {}
+                | GraphOp::SendAccepted { .. }
+                | GraphOp::ConnectCreated { .. }
+                | GraphOp::ReadPiped { .. }
+                | GraphOp::WritePiped { .. } => {}
             }
         }
         holders

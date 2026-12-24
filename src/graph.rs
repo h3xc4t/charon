@@ -63,7 +63,7 @@ use crate::engine::Rejected;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
     CancelEffect, DirectoryDescriptor, Disposition, FailureEffect, FileAccess, FileOffset, MAX_IOV,
-    SyscallOp, SyscallOpKind, TerminalOutcome,
+    SocketDomain, SocketType, SyscallOp, SyscallOpKind, TerminalOutcome,
 };
 use crate::options::OpenSetup;
 use crate::path::KernelPath;
@@ -99,6 +99,10 @@ pub enum Port {
     Seekable,
     /// A sequential stream descriptor (socket, pipe or FIFO).
     Sequential,
+    /// A socket that is not connected yet.
+    Socket,
+    /// Both ends of a pipe.
+    Pipe,
 }
 
 impl Port {
@@ -110,7 +114,7 @@ impl Port {
 }
 
 /// Sealed marker trait for typed graph ports ([`NoData`], [`BufferPort`],
-/// [`SeekablePort`], [`SequentialPort`]).
+/// [`SeekablePort`], [`SequentialPort`], [`SocketPort`], [`PipePort`]).
 pub trait PortKind: sealed::Sealed + sealed::PortRule {}
 
 /// Port marker for execution-order dependencies and sinks with no data output.
@@ -129,10 +133,20 @@ pub enum SeekablePort {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SequentialPort {}
 
+/// Port marker for a new socket, which only [`OpBuilder::connect_created`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SocketPort {}
+
+/// Port marker for a new pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PipePort {}
+
 impl sealed::Sealed for NoData {}
 impl sealed::Sealed for BufferPort {}
 impl sealed::Sealed for SeekablePort {}
 impl sealed::Sealed for SequentialPort {}
+impl sealed::Sealed for SocketPort {}
+impl sealed::Sealed for PipePort {}
 
 impl sealed::PortRule for NoData {
     const PORT: Port = Port::NoData;
@@ -146,11 +160,19 @@ impl sealed::PortRule for SeekablePort {
 impl sealed::PortRule for SequentialPort {
     const PORT: Port = Port::Sequential;
 }
+impl sealed::PortRule for SocketPort {
+    const PORT: Port = Port::Socket;
+}
+impl sealed::PortRule for PipePort {
+    const PORT: Port = Port::Pipe;
+}
 
 impl PortKind for NoData {}
 impl PortKind for BufferPort {}
 impl PortKind for SeekablePort {}
 impl PortKind for SequentialPort {}
+impl PortKind for SocketPort {}
+impl PortKind for PipePort {}
 
 // Lock in the marker trait contract, as in `state.rs`.
 const _: () = {
@@ -160,6 +182,8 @@ const _: () = {
     assert_marker::<BufferPort>();
     assert_marker::<SeekablePort>();
     assert_marker::<SequentialPort>();
+    assert_marker::<SocketPort>();
+    assert_marker::<PipePort>();
 };
 
 /// Whether a node's buffer output is observed by the caller upon completion
@@ -499,7 +523,7 @@ pub enum EdgeKind {
     StreamOrder,
     /// Graph-owned or caller-provided buffer handoff (`Port::Buffer`).
     DataHandoff,
-    /// Descriptor handoff (`Port::Seekable` or `Port::Sequential`).
+    /// Descriptor handoff (every port but `Port::NoData` and `Port::Buffer`).
     DescriptorHandoff,
 }
 
@@ -1138,14 +1162,29 @@ pub enum GraphOp<'e, S: KernelSource> {
         /// Buffer returned on the read's completion.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Receives into the caller's buffer on the graph-owned accepted socket.
+    /// Receives into the caller's buffer on the graph-owned socket.
     RecvAccepted {
         /// Buffer returned on the receive's completion.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Sends the caller's buffer on the graph-owned accepted socket.
+    /// Sends the caller's buffer on the graph-owned socket.
     SendAccepted {
         /// Buffer returned on the send's completion.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Connects the graph-owned socket.
+    ConnectCreated {
+        /// Where to connect to.
+        address: crate::net::SocketAddress<'static>,
+    },
+    /// Reads into the caller's buffer from the graph-owned pipe.
+    ReadPiped {
+        /// Buffer returned on the read's completion.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Writes the caller's buffer to the graph-owned pipe.
+    WritePiped {
+        /// Buffer returned on the write's completion.
         buf: IoBuf<S, Unsubmitted>,
     },
     /// Writes the caller's buffer using the graph-owned descriptor.
@@ -1352,11 +1391,16 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     pub(crate) const fn cookie_kind(&self) -> SyscallOpKind {
         match self {
             Self::Syscall(op) => op.kind(),
-            Self::ReadSeekable { .. } | Self::ReadOpened { .. } => SyscallOpKind::Read,
+            Self::ReadSeekable { .. } | Self::ReadOpened { .. } | Self::ReadPiped { .. } => {
+                SyscallOpKind::Read
+            }
+            Self::ConnectCreated { .. } => SyscallOpKind::Connect,
             Self::RecvSequential { .. } | Self::StreamItem { .. } | Self::RecvAccepted { .. } => {
                 SyscallOpKind::Recv
             }
-            Self::WriteSeekable { .. } | Self::WriteOpened { .. } => SyscallOpKind::Write,
+            Self::WriteSeekable { .. } | Self::WriteOpened { .. } | Self::WritePiped { .. } => {
+                SyscallOpKind::Write
+            }
             Self::SendSequential { .. } | Self::SendAccepted { .. } => SyscallOpKind::Send,
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt { .. } => SyscallOpKind::AeadEncrypt,
@@ -1374,7 +1418,10 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
             | Self::ReadOpened { .. }
             | Self::WriteOpened { .. }
             | Self::RecvAccepted { .. }
-            | Self::SendAccepted { .. } => [None, None],
+            | Self::SendAccepted { .. }
+            | Self::ConnectCreated { .. }
+            | Self::ReadPiped { .. }
+            | Self::WritePiped { .. } => [None, None],
             #[cfg(feature = "crypto")]
             Self::TlsEncrypt { .. } | Self::TlsDecrypt { .. } => [None, None],
             #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
@@ -1397,8 +1444,9 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
 /// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
 /// [`OpBuilder`] accepts standalone [`SyscallOp`]s ([`OpBuilder::add`]) as well
 /// as graph-owned intermediate-buffer handoff stages (`read_seekable`,
-/// `recv_sequential`, `write_seekable`, `send_sequential`) and a single
-/// descriptor handoff (`open_seekable`, `read_opened`). The operations stay
+/// `recv_sequential`, `write_seekable`, `send_sequential`) and one node that
+/// produces a descriptor for others (`open_seekable`, `accept_sequential`,
+/// `create_socket`, `create_pipe`). The operations stay
 /// the caller's until the graph is submitted: dropping an unsubmitted graph
 /// drops them, buffers included, as dropping an unsubmitted operation does.
 ///
@@ -1501,8 +1549,8 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     ///
     /// # Errors
     ///
-    /// As for [`Self::add`]. Graph admission requires exactly one open and
-    /// one read for this handoff.
+    /// As for [`Self::add`]. Graph admission requires one descriptor-producing
+    /// node and at least one node that uses its descriptor.
     #[allow(
         clippy::result_large_err,
         reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
@@ -1553,8 +1601,9 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     }
 
     /// Accepts one connection on `listener`. A paired
-    /// [`Self::recv_accepted`] or [`Self::send_accepted`] consumes the
-    /// accepted socket; the graph owns and closes it. The accept completion
+    /// [`Self::recv_accepted`] or [`Self::send_accepted`] uses the
+    /// accepted socket; the graph owns it, and closes it once every such node
+    /// has ended. The accept completion
     /// returns an empty descriptor field. Windows refuses the graph with
     /// [`ErrorKind::Unsupported`]: the accepted socket is not registered with
     /// the completion port.
@@ -1574,9 +1623,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         self.add_syscall(SyscallOp::Accept { target: listener, setup: None }, after)
     }
 
-    /// Receives into `buf` after the graph's accept succeeds.
+    /// Receives into `buf` after the graph's accept or connect succeeds.
+    /// Nodes on one socket run at the same time unless `after` orders them.
     ///
-    /// The completion returns the buffer even if the accept failed or the
+    /// The completion returns the buffer even if the accept or connect failed or the
     /// receive was cancelled before it started.
     ///
     /// # Errors
@@ -1590,12 +1640,13 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
         let make = |buf| GraphOp::RecvAccepted { buf };
-        self.accepted_consumer(socket, buf, make, SyscallOpKind::Recv, after)
+        self.buffer_consumer(socket, buf, make, SyscallOpKind::Recv, after)
     }
 
-    /// Sends `buf` after the graph's accept succeeds.
+    /// Sends `buf` after the graph's accept or connect succeeds. Nodes on one
+    /// socket run at the same time unless `after` orders them.
     ///
-    /// The completion returns the buffer even if the accept failed or the
+    /// The completion returns the buffer even if the accept or connect failed or the
     /// send was cancelled before it started.
     ///
     /// # Errors
@@ -1609,18 +1660,125 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
         let make = |buf| GraphOp::SendAccepted { buf };
-        self.accepted_consumer(socket, buf, make, SyscallOpKind::Send, after)
+        self.buffer_consumer(socket, buf, make, SyscallOpKind::Send, after)
     }
 
-    fn accepted_consumer(
+    /// Creates a socket with the domain's default protocol. The graph owns it;
+    /// [`Self::connect_created`] connects it. The completion returns an empty
+    /// descriptor field. Windows refuses the graph with
+    /// [`ErrorKind::Unsupported`], as for [`Self::accept_sequential`].
+    ///
+    /// Sending before connecting does not compile:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/graph/unconnected.md")]
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::add`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
+    pub fn create_socket(
         &mut self,
-        socket: NodeId<'g, SequentialPort>,
+        domain: SocketDomain,
+        kind: SocketType,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SocketPort>, Rejected<'e, 'static, S>> {
+        self.add_syscall(SyscallOp::Socket { domain, kind, setup: None }, after)
+    }
+
+    /// Connects the graph's new socket to `address`, then hands it on:
+    /// [`Self::send_accepted`] and [`Self::recv_accepted`] take the connected
+    /// socket. The graph closes it once every node that uses it has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn connect_created(
+        &mut self,
+        socket: NodeId<'g, SocketPort>,
+        address: crate::net::SocketAddress<'static>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SequentialPort>, Error> {
+        self.push_handoff(
+            NodeOp::Syscall(SyscallOpKind::Connect),
+            GraphOp::ConnectCreated { address },
+            &[(socket.index, Port::Socket, EdgeKind::DescriptorHandoff)],
+            after,
+        )
+    }
+
+    /// Creates a pipe that no child process inherits. The graph owns both ends
+    /// and closes each once every node that uses it has ended, so a reader sees
+    /// the end of the data after the last [`Self::write_piped`]. The completion
+    /// returns no descriptors.
+    ///
+    /// Submission refuses the graph with [`ErrorKind::InvalidInput`] unless some
+    /// node uses each end, and with [`ErrorKind::Unsupported`] on Windows or
+    /// where only the blocking pool runs and may not wait
+    /// ([`Quirks::POOL_MAY_WAIT`](crate::quirks::Quirks::POOL_MAY_WAIT)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::add`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
+    pub fn create_pipe(
+        &mut self,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, PipePort>, Rejected<'e, 'static, S>> {
+        self.add_syscall(SyscallOp::Pipe { setup: crate::process::PipeSetup::default() }, after)
+    }
+
+    /// Reads from the graph's pipe into `buf`. A write that fills the pipe waits
+    /// for a reader, so do not order such a write before every read.
+    ///
+    /// The completion returns the buffer even if the pipe was not created or the
+    /// read was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::recv_accepted`].
+    pub fn read_piped(
+        &mut self,
+        pipe: NodeId<'g, PipePort>,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let make = |buf| GraphOp::ReadPiped { buf };
+        self.buffer_consumer(pipe, buf, make, SyscallOpKind::Read, after)
+    }
+
+    /// Writes `buf` to the graph's pipe.
+    ///
+    /// The completion returns the buffer even if the pipe was not created or the
+    /// write was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::recv_accepted`].
+    pub fn write_piped(
+        &mut self,
+        pipe: NodeId<'g, PipePort>,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let make = |buf| GraphOp::WritePiped { buf };
+        self.buffer_consumer(pipe, buf, make, SyscallOpKind::Write, after)
+    }
+
+    fn buffer_consumer<P: PortKind>(
+        &mut self,
+        source: NodeId<'g, P>,
         buf: IoBuf<S, Unsubmitted>,
         make: fn(IoBuf<S, Unsubmitted>) -> GraphOp<'e, S>,
         kind: SyscallOpKind,
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
-        let edges = [(socket.index, Port::Sequential, EdgeKind::DataHandoff)];
+        let edges = [(source.index, P::PORT, EdgeKind::DescriptorHandoff)];
         let dst = match self.shape.check(&edges, after) {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
@@ -1645,7 +1803,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         buf: IoBuf<S, Unsubmitted>,
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
-        let edges = [(file.index, Port::Seekable, EdgeKind::DataHandoff)];
+        let edges = [(file.index, Port::Seekable, EdgeKind::DescriptorHandoff)];
         let dst = match self.shape.check(&edges, after) {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
@@ -1676,7 +1834,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         buf: IoBuf<S, Unsubmitted>,
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
-        let edges = [(file.index, Port::Seekable, EdgeKind::DataHandoff)];
+        let edges = [(file.index, Port::Seekable, EdgeKind::DescriptorHandoff)];
         let dst = match self.shape.check(&edges, after) {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),

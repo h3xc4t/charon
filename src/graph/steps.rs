@@ -278,37 +278,49 @@ impl Progress {
 /// A node's part in a graph's descriptor handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandoffRole {
-    /// Neither produces nor consumes the handed-off descriptor.
+    /// Neither produces nor consumes a handed-off descriptor.
     Neither,
-    /// Produces the descriptor: an open or an accept with a typed output.
+    /// Produces one descriptor: an open, an accept or a socket with a typed output.
     Producer,
-    /// Consumes the producer's descriptor.
+    /// Produces the two ends of a pipe.
+    PairProducer,
+    /// Uses the producer's descriptor, or the read end of its pipe.
     Consumer,
+    /// Uses the write end of the producer's pipe.
+    WriteEndConsumer,
 }
 
-/// Pairs a graph's one descriptor producer with its one consumer, given each
-/// node's role and planned index. Neither side gives `Ok(None)`; a lone side,
-/// a second producer or consumer, or a role without a planned index gives
-/// `Err(())`.
-pub(crate) fn pair_handoff(
+/// Finds a graph's one descriptor producer and the nodes that use each descriptor it
+/// makes, one bit each, given each node's role and planned index. No roles give `Ok(None)`.
+/// A descriptor without a user, a user without its producer, a second producer, or a role
+/// without a planned index below [`MAX_NODES`] gives `Err(())`.
+pub(crate) fn plan_handoff(
     nodes: impl IntoIterator<Item = (HandoffRole, Option<usize>)>,
-) -> Result<Option<(usize, usize)>, ()> {
+) -> Result<Option<(usize, [u64; 2])>, ()> {
     let mut producer = None;
-    let mut consumer = None;
+    let (mut first, mut second) = (0, 0);
     for (role, index) in nodes {
-        let slot = match role {
-            HandoffRole::Neither => continue,
-            HandoffRole::Producer => &mut producer,
-            HandoffRole::Consumer => &mut consumer,
-        };
-        if slot.replace(index.ok_or(())?).is_some() {
-            return Err(());
+        if role == HandoffRole::Neither {
+            continue;
+        }
+        let index = index.filter(|&index| index < MAX_NODES).ok_or(())?;
+        match role {
+            HandoffRole::Neither => {}
+            HandoffRole::Producer | HandoffRole::PairProducer => {
+                if producer.replace((index, role == HandoffRole::PairProducer)).is_some() {
+                    return Err(());
+                }
+            }
+            HandoffRole::Consumer => first |= bit(index),
+            HandoffRole::WriteEndConsumer => second |= bit(index),
         }
     }
-    match (producer, consumer) {
-        (None, None) => Ok(None),
-        (Some(producer), Some(consumer)) => Ok(Some((producer, consumer))),
-        _ => Err(()),
+    match producer {
+        None if first | second == 0 => Ok(None),
+        Some((producer, pair)) if first != 0 && pair == (second != 0) => {
+            Ok(Some((producer, [first, second])))
+        }
+        None | Some(_) => Err(()),
     }
 }
 

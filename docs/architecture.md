@@ -727,19 +727,28 @@ properties for copy/splice fusion and compatible vectored chains. Map fused
 byte counts and outcomes back to each original node. Preserve Inline priority
 and split io_uring links at the supported chain length.
 
-An operation graph can hand one descriptor from an open to one positional
-consumer. `OpBuilder::open_seekable` opens an existing file read-only;
-`OpBuilder::open_seekable_for` takes any `FileAccess` and `Disposition`.
-Both use cached access. `OpBuilder::read_opened` or `OpBuilder::write_opened`
-consumes the descriptor. `OpBuilder::accept_sequential` hands an accepted
-socket to `OpBuilder::recv_accepted` or `OpBuilder::send_accepted` the same
-way; Windows refuses that graph with `Unsupported`, because the accepted
-socket is not registered with the completion port. The graph owns the
-descriptor through the consumer's terminal event, and the producer's
-completion leaves its descriptor field empty. A failed or cancelled producer
-cancels the dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
-when the open completes. Descriptor edges wait for userspace completion
-before the consumer can enter a backend.
+One node of an operation graph can produce a descriptor for other nodes. Submission
+refuses a second such node, and a descriptor that no node uses, with `InvalidInput`.
+
+| Producer | Users |
+|---|---|
+| `OpBuilder::open_seekable` (existing file, read-only), `open_seekable_for` (any `FileAccess` and `Disposition`), both with cached access | `read_opened`, `write_opened` |
+| `accept_sequential` | `recv_accepted`, `send_accepted` |
+| `create_socket` | `connect_created`, whose result `recv_accepted` and `send_accepted` take |
+| `create_pipe` | `read_piped` and `write_piped`, at least one of each |
+
+Users of one descriptor run at the same time unless `after` orders them. The graph owns
+the descriptor and closes it once every user has ended. Each end of a pipe closes on its
+own, so a reader sees the end of the data after the last writer. The producer's completion
+leaves its descriptor field empty. A failed or cancelled producer cancels its users and
+returns their buffers. If every user ends before the producer, the descriptor closes when
+the producer completes. A user enters a backend only after the producer's completion
+reaches userspace.
+
+Windows refuses graphs with a socket or a pipe with `Unsupported`, because the descriptor is
+not registered with the completion port. An engine with only the blocking pool refuses
+`create_socket` with `connect_created`, and refuses a pipe unless
+`Quirks::POOL_MAY_WAIT` is set.
 
 Accept and receive streams keep a slot until the terminal event. io_uring uses
 multishot requests and provided buffer rings where supported. Other supported
@@ -900,7 +909,6 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   [typed socket families](roadmap/typed-socket-families.md)).
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement graph handoffs from socket
-  and pipe creation, hardware sparse memory driver bindings and operation
+- Implement hardware sparse memory driver bindings and operation
   routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

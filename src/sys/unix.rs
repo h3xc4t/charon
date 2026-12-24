@@ -2778,10 +2778,6 @@ pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 }
 
 /// Sets or clears `O_NONBLOCK` on `fd`.
-#[cfg_attr(
-    not(any(target_os = "linux", kqueue, event_ports)),
-    expect(dead_code, reason = "no readiness driver on this target")
-)]
 pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error> {
     use rustix::fs::OFlags;
     let flags = rustix::fs::fcntl_getfl(fd)?;

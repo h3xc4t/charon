@@ -2549,10 +2549,10 @@ fn graph_descriptor_creates_and_writes_at_an_explicit_offset() {
     });
 }
 
-/// An invalid graph gives all operands back. An accepted graph whose open
-/// fails cancels the dependent read and returns its buffer without writes.
+/// A second producer or a producer without a consumer gives all operands back. An accepted
+/// graph whose open fails cancels every dependent read and returns its buffer.
 #[test]
-fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
+fn graph_descriptor_refuses_a_bad_plan_and_propagates_open_failure() {
     use crate::op::FileOffset;
     use crate::resource::Directory;
 
@@ -2562,28 +2562,36 @@ fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
             .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
             .expect("register directory");
         let offset = FileOffset::new(0).expect("offset");
-        let bad = OpGraph::build(|build| {
-            let file =
-                build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
-            for cap in [4, 8] {
-                build
-                    .read_opened(file, offset, IoBuf::try_heap(cap).expect("heap"), &[])
-                    .expect("read node");
-            }
-            Ok::<_, Error>(())
-        })
-        .expect("graph");
-        let rejected = engine.submit_graph(bad).expect_err("fan-out");
-        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-        assert_eq!(rejected.graph.ops().len(), 3);
-        assert!(engine.reap().is_none());
+        for opens in [1, 2] {
+            let bad = OpGraph::build(|build| {
+                for _ in 0..opens {
+                    let file = build
+                        .open_seekable(Some(dir.into()), path("missing"), &[])
+                        .expect("open node");
+                    if opens == 2 {
+                        build
+                            .read_opened(file, offset, IoBuf::try_heap(4).expect("heap"), &[])
+                            .expect("read node");
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let nodes = bad.ops().len();
+            let rejected = engine.submit_graph(bad).expect_err("bad plan");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(rejected.graph.ops().len(), nodes);
+            assert!(engine.reap().is_none());
+        }
 
         let graph = OpGraph::build(|build| {
             let file =
                 build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
-            build
-                .read_opened(file, offset, IoBuf::try_heap(4).expect("heap"), &[])
-                .expect("read node");
+            for _ in 0..2 {
+                build
+                    .read_opened(file, offset, IoBuf::try_heap(4).expect("heap"), &[])
+                    .expect("read node");
+            }
             Ok::<_, Error>(())
         })
         .expect("graph");
@@ -2591,11 +2599,182 @@ fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
         let opened = only(engine);
         assert_eq!(opened.cookie, tickets[0].cookie());
         assert_failed(opened.outcome, ErrorKind::NotFound);
-        let read = only(engine);
-        assert_eq!(read.cookie, tickets[1].cookie());
-        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        for _ in 0..2 {
+            let read = only(engine);
+            assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+            core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        }
         assert!(engine.graphs.is_empty());
+    });
+}
+
+/// Every completion until the engine is idle, in the order of `tickets`.
+fn all_of(engine: &mut Engine<'_, Heap>, tickets: &[Ticket<'_, Running>]) -> Vec<Completion<Heap>> {
+    let mut done: Vec<_> = tickets.iter().map(|_| only(engine)).collect();
+    done.sort_by_key(|event| tickets.iter().position(|ticket| ticket.cookie() == event.cookie));
+    done
+}
+
+/// One graph creates a socket, connects it, sends a request and receives the reply. The graph
+/// closes the socket after its last user. A refused connect cancels what follows.
+#[test]
+fn graph_socket_connects_sends_and_receives() {
+    use crate::op::{SocketDomain, SocketType};
+    use std::io::{Read as _, Write as _};
+
+    each(&ALL, |engine| {
+        let build = |address: core::net::SocketAddr| {
+            OpGraph::build(|build| {
+                let socket = build
+                    .create_socket(SocketDomain::Ipv4, SocketType::Stream, &[])
+                    .expect("socket node");
+                let connected =
+                    build.connect_created(socket, address.into(), &[]).expect("connect node");
+                let sent = build.send_accepted(connected, filled(b"ping"), &[]).expect("send node");
+                build
+                    .recv_accepted(connected, IoBuf::try_heap(4).expect("heap"), &[sent])
+                    .expect("recv node");
+                Ok::<_, Error>(())
+            })
+            .expect("graph")
+        };
+        let (listener, address) = listener();
+        if !engine.supports(SyscallOpKind::Connect) {
+            let rejected = engine.submit_graph(build(address)).expect_err("no connect");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert_eq!(rejected.graph.ops().len(), 4);
+            return;
+        }
+        listener.set_nonblocking(false).expect("blocking listener");
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let (mut peer, _) = listener.accept().expect("accept");
+                peer.set_nonblocking(false).expect("blocking peer");
+                let mut request = [0; 4];
+                peer.read_exact(&mut request).expect("request");
+                peer.write_all(b"pong").expect("reply");
+                assert_eq!(peer.read(&mut [0; 1]).expect("the graph closed its socket"), 0);
+                request
+            });
+            let tickets = engine.submit_graph(build(address)).expect("submit");
+            let done = all_of(engine, &tickets);
+            assert_eq!(done[0].outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done[0].done, Done::Socket(None));
+            core::assert_matches!(done[1].outcome, TerminalOutcome::Completed(_));
+            assert_eq!(done[2].outcome, TerminalOutcome::Completed(4));
+            core::assert_matches!(&done[3].done, Done::Recv(buf) if buf.as_slice() == b"pong");
+            assert!(engine.graphs.is_empty());
+            assert_eq!(&peer.join().expect("peer"), b"ping");
+        });
+
+        drop(listener);
+        let tickets = engine.submit_graph(build(address)).expect("submit");
+        let done = all_of(engine, &tickets);
+        core::assert_matches!(
+            done[1].outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::ConnectionRefused
+        );
+        for event in &done[2..] {
+            assert_eq!(event.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        }
+        core::assert_matches!(&done[2].done, Done::Send(buf) if buf.as_slice() == b"ping");
+        assert!(engine.graphs.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// Nodes of one graph write to and read from its pipe. The write end closes with its last
+/// writer, which ends the data for a later read.
+#[test]
+fn graph_pipe_moves_bytes_and_ends_with_its_last_writer() {
+    each(&ALL, |engine| {
+        let graph = OpGraph::build(|build| {
+            let pipe = build.create_pipe(&[]).expect("pipe node");
+            let wrote = build.write_piped(pipe, filled(b"graph"), &[]).expect("write node");
+            let read = build
+                .read_piped(pipe, IoBuf::try_heap(5).expect("heap"), &[wrote])
+                .expect("read node");
+            build
+                .read_piped(pipe, IoBuf::try_heap(8).expect("heap"), &[wrote, read])
+                .expect("end node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        if engine.active_backends() == POOL {
+            let rejected = engine.submit_graph(graph).expect_err("the pool would wait");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert_eq!(rejected.graph.ops().len(), 4);
+            return;
+        }
+        let tickets = engine.submit_graph(graph).expect("submit");
+        let done = all_of(engine, &tickets);
+        core::assert_matches!(done[0].done, Done::Pipe(None));
+        assert_eq!(done[1].outcome, TerminalOutcome::Completed(5));
+        core::assert_matches!(&done[2].done, Done::Read(buf) if buf.as_slice() == b"graph");
+        assert_eq!(done[3].outcome, TerminalOutcome::Completed(0));
+        assert!(engine.graphs.is_empty());
+
+        // A pipe with an unused end is refused.
+        let graph = OpGraph::build(|build| {
+            let pipe = build.create_pipe(&[]).expect("pipe node");
+            build.write_piped(pipe, filled(b"graph"), &[]).expect("write node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let rejected = engine.submit_graph(graph).expect_err("no reader");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+    });
+}
+
+/// Cancelling the only writer closes the write end, so the pending read ends without data.
+/// Cancelling a pending read leaves nothing behind, and an engine can end while its graph
+/// holds a pipe.
+#[test]
+fn graph_pipe_survives_cancelled_users_and_teardown() {
+    each(&POLLERS, |engine| {
+        let (gate, release) = pipe_for(engine);
+        let gate = engine.register(gate).expect("register gate");
+        for cancel_writer in [true, false] {
+            let graph = OpGraph::build(|build| {
+                let gate = build.add(read_op(gate.into(), 1), &[]).expect("gate node");
+                let pipe = build.create_pipe(&[]).expect("pipe node");
+                build.write_piped(pipe, filled(b"late"), &[gate]).expect("write node");
+                build.read_piped(pipe, IoBuf::try_heap(8).expect("heap"), &[]).expect("read node");
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("submit");
+            let created = only(engine);
+            core::assert_matches!(created.done, Done::Pipe(None));
+            let read = tickets.pop().expect("read");
+            let write = tickets.pop().expect("write");
+            if cancel_writer {
+                let _ticket = engine.cancel(write);
+                let mut done = [only(engine), only(engine)];
+                done.sort_by_key(|event| event.cookie == read.cookie());
+                assert_eq!(done[0].outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                assert_eq!(done[1].outcome, TerminalOutcome::Completed(0));
+            } else {
+                let _ticket = engine.cancel(read);
+                core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+                let _ticket = engine.cancel(write);
+                core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
+            }
+            assert_eq!(rustix::io::write(&release, b"g").expect("release gate"), 1);
+            assert_eq!(only(engine).cookie, tickets[0].cookie());
+            assert!(engine.graphs.is_empty());
+        }
+
+        let graph = OpGraph::build(|build| {
+            let gate = build.add(read_op(gate.into(), 1), &[]).expect("gate node");
+            let pipe = build.create_pipe(&[]).expect("pipe node");
+            build.write_piped(pipe, filled(b"late"), &[gate]).expect("write node");
+            build.read_piped(pipe, IoBuf::try_heap(8).expect("heap"), &[]).expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        engine.submit_graph(graph).expect("submit");
+        core::assert_matches!(only(engine).done, Done::Pipe(None));
     });
 }
 
@@ -2635,7 +2814,8 @@ fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
         assert_eq!(opened.cookie, tickets[0].cookie());
         core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
         let opened_file = |record: &GraphRecord| {
-            record.descriptor.as_ref().is_some_and(|descriptor| descriptor.file.is_some())
+            let descriptor = record.descriptor.as_ref();
+            descriptor.is_some_and(|descriptor| descriptor.ends[0].file.is_some())
         };
         assert!(engine.graphs.iter().any(|(_, _, record)| opened_file(record)));
         let _ticket = engine.cancel(consumer);
