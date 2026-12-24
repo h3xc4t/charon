@@ -134,6 +134,10 @@ Its limits decide where proofs go:
   covers it instead. Proving it would need a stub for `strlen`.
 - **No system calls and no threads.** The drivers, the pool and the
   kernel's behaviour stay with tests, Miri and loom.
+- **No `quic` feature.** Kani 0.69.0 crashes while it compiles the crate with `quic`
+  (`contracts.rs:1306`), so the proofs in `tests/kani/*/quic/` do not run. The
+  proofs of `checksum`, `compression` and `crypto` run with
+  `cargo kani --lib --features <name> --harness <name>::`.
 
 **Lean 4** has two jobs Kani cannot do. The first is proving that an
 opt-in route's input predicate (`AGENTS.md` §18) admits only safe inputs
