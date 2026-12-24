@@ -1318,6 +1318,16 @@ pub mod linux {
         /// An option of a raw CAN socket (`AF_CAN`). The kernel refuses it on a CAN socket
         /// of another protocol.
         CanRaw(CanRawOption),
+        /// An option of an ISO-TP socket (`AF_CAN`). The kernel refuses it on a CAN socket of
+        /// another protocol and once the socket is bound.
+        IsoTp(IsoTpOption),
+        /// An option of a J1939 socket (`AF_CAN`). The kernel refuses it on a CAN socket of
+        /// another protocol.
+        J1939(J1939Option),
+        /// An option of an IEEE 802.15.4 datagram socket (`AF_IEEE802154`).
+        Wpan(WpanOption),
+        /// An option of an L2CAP or RFCOMM socket (`AF_BLUETOOTH`).
+        Bluetooth(BluetoothOption),
     }
 
     impl LinuxOption {
@@ -1329,7 +1339,9 @@ pub mod linux {
                 Self::Netlink(_) => Some(AddressFamily::NETLINK),
                 Self::Tipc(_) => Some(AddressFamily::TIPC),
                 Self::Packet(_) => Some(AddressFamily::PACKET),
-                Self::CanRaw(_) => Some(AddressFamily::CAN),
+                Self::CanRaw(_) | Self::IsoTp(_) | Self::J1939(_) => Some(AddressFamily::CAN),
+                Self::Wpan(_) => Some(AddressFamily::IEEE802154),
+                Self::Bluetooth(_) => Some(AddressFamily::BLUETOOTH),
                 Self::BusyPoll(_)
                 | Self::PreferBusyPoll(_)
                 | Self::BusyPollBudget(_)
@@ -1430,6 +1442,99 @@ pub mod linux {
         FdFrames(bool),
         /// Take only frames that pass every filter, not any (`CAN_RAW_JOIN_FILTERS`).
         JoinFilters(bool),
+    }
+
+    /// Options of an ISO-TP socket (`include/uapi/linux/can/isotp.h`).
+    ///
+    /// The mode flags of `CAN_ISOTP_OPTS` are left out: `quic::CanLink` relies on them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum IsoTpOption {
+        /// What the socket asks of a sender (`CAN_ISOTP_RECV_FC`).
+        FlowControl {
+            /// Frames the sender may send before it waits again; zero for all of them.
+            block_size: u8,
+            /// The `STmin` byte: least time between frames, encoded as in ISO 15765-2.
+            separation: u8,
+            /// Wait frames to accept in a row when sending; zero for none.
+            max_wait_frames: u8,
+        },
+        /// The CAN frames that carry the messages (`CAN_ISOTP_LL_OPTS`).
+        Frames(IsoTpFrames),
+    }
+
+    /// The CAN frames that carry ISO-TP messages.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum IsoTpFrames {
+        /// Classic frames of 8 bytes, the kernel's default.
+        Classic,
+        /// CAN FD frames.
+        Fd {
+            /// Bytes per frame: 8, 12, 16, 20, 24, 32, 48 or 64. The kernel refuses others.
+            length: u8,
+            /// Send the data at the faster bit rate (`CANFD_BRS`).
+            bit_rate_switch: bool,
+        },
+    }
+
+    /// Options of a J1939 socket (`include/uapi/linux/can/j1939.h`).
+    ///
+    /// `SO_J1939_PROMISC` is left out: `quic::CanLink` relies on it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum J1939Option {
+        /// Priority of sent messages, 0 (first) to 7 (`SO_J1939_SEND_PRIO`). Values below 2
+        /// need `CAP_NET_ADMIN`.
+        SendPriority(u8),
+    }
+
+    /// Options of an IEEE 802.15.4 datagram socket (`include/net/af_ieee802154.h`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum WpanOption {
+        /// Ask the receiver to acknowledge each frame (`WPAN_WANTACK`).
+        RequestAck(bool),
+        /// Whether to secure sent frames (`WPAN_SECURITY`). It needs `CAP_NET_ADMIN` or
+        /// `CAP_NET_RAW`.
+        Security(WpanSecurity),
+        /// Security level of sent frames, 0 to 7, or `None` for the interface's
+        /// (`WPAN_SECURITY_LEVEL`). It needs the same capabilities.
+        SecurityLevel(Option<u8>),
+    }
+
+    /// Whether an IEEE 802.15.4 socket secures the frames it sends.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum WpanSecurity {
+        /// As the interface is configured.
+        Interface,
+        /// Always.
+        On,
+        /// Never.
+        Off,
+    }
+
+    /// Options of a Bluetooth socket (`include/net/bluetooth/bluetooth.h`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum BluetoothOption {
+        /// The least security of the connection (`BT_SECURITY`).
+        Security(BluetoothSecurity),
+        /// Largest record to receive on L2CAP over Bluetooth LE (`BT_RCVMTU`). Bind the
+        /// socket to an LE address first.
+        ReceiveMtu(u16),
+    }
+
+    /// The least security a Bluetooth connection must have.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum BluetoothSecurity {
+        /// `BT_SECURITY_LOW`: none required, the kernel's default.
+        Low,
+        /// `BT_SECURITY_MEDIUM`: encrypted.
+        Medium,
+        /// `BT_SECURITY_HIGH`: encrypted, with an authenticated key.
+        High,
+        /// `BT_SECURITY_FIPS`: as `High`, with Secure Connections and a 128-bit key.
+        Fips,
     }
 
     /// Importance of the messages a TIPC socket sends (`include/uapi/linux/tipc.h`).
@@ -2868,6 +2973,13 @@ mod os {
             O::Tipc(option) => return set_tipc_option(fd, option),
             O::Packet(option) => return set_packet_option(fd, option),
             O::CanRaw(option) => return set_can_raw_option(fd, option),
+            O::IsoTp(option) => return set_iso_tp_option(fd, option),
+            O::J1939(super::linux::J1939Option::SendPriority(priority)) => {
+                // `SOL_CAN_J1939` and `SO_J1939_SEND_PRIO`.
+                return setsockopt_cint(fd, 107, 3, libc::c_int::from(priority));
+            }
+            O::Wpan(option) => return set_wpan_option(fd, option),
+            O::Bluetooth(option) => return set_bluetooth_option(fd, option),
         }
         apply_linux_shared(fd, opts)
     }
@@ -2973,6 +3085,67 @@ mod os {
             O::JoinFilters(on) => (6, u32::from(on)),
         };
         setsockopt_val(fd, SOL_CAN_RAW, name, &value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_iso_tp_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::IsoTpOption,
+    ) -> Result<(), Error> {
+        use super::linux::{IsoTpFrames, IsoTpOption as O};
+        // `include/uapi/linux/can/isotp.h`. Both structures are three bytes.
+        const SOL_CAN_ISOTP: libc::c_int = 106;
+        const CAN_ISOTP_RECV_FC: libc::c_int = 2;
+        const CAN_ISOTP_LL_OPTS: libc::c_int = 5;
+        // `CAN_MTU` and `CANFD_MTU`, the sizes of the two frame structures.
+        const CAN_MTU: u8 = 16;
+        const CANFD_MTU: u8 = 72;
+        let (name, value) = match option {
+            O::FlowControl { block_size, separation, max_wait_frames } => {
+                (CAN_ISOTP_RECV_FC, [block_size, separation, max_wait_frames])
+            }
+            O::Frames(IsoTpFrames::Classic) => (CAN_ISOTP_LL_OPTS, [CAN_MTU, 8, 0]),
+            O::Frames(IsoTpFrames::Fd { length, bit_rate_switch }) => {
+                (CAN_ISOTP_LL_OPTS, [CANFD_MTU, length, u8::from(bit_rate_switch)])
+            }
+        };
+        setsockopt_val(fd, SOL_CAN_ISOTP, name, &value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_wpan_option(fd: BorrowedFd<'_>, option: super::linux::WpanOption) -> Result<(), Error> {
+        use super::linux::{WpanOption as O, WpanSecurity};
+        // `include/net/af_ieee802154.h`.
+        const SOL_IEEE802154: libc::c_int = 0;
+        let (name, value) = match option {
+            O::RequestAck(on) => (0, libc::c_int::from(on)),
+            O::Security(WpanSecurity::Interface) => (1, 0),
+            O::Security(WpanSecurity::On) => (1, 1),
+            O::Security(WpanSecurity::Off) => (1, 2),
+            O::SecurityLevel(level) => (2, level.map_or(-1, libc::c_int::from)),
+        };
+        setsockopt_cint(fd, SOL_IEEE802154, name, value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_bluetooth_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::BluetoothOption,
+    ) -> Result<(), Error> {
+        use super::linux::{BluetoothOption as O, BluetoothSecurity};
+        // `include/net/bluetooth/bluetooth.h`.
+        const SOL_BLUETOOTH: libc::c_int = 274;
+        const BT_SECURITY: libc::c_int = 4;
+        const BT_RCVMTU: libc::c_int = 13;
+        let level = match option {
+            O::ReceiveMtu(size) => return setsockopt_val(fd, SOL_BLUETOOTH, BT_RCVMTU, &size),
+            O::Security(BluetoothSecurity::Low) => 1_u8,
+            O::Security(BluetoothSecurity::Medium) => 2,
+            O::Security(BluetoothSecurity::High) => 3,
+            O::Security(BluetoothSecurity::Fips) => 4,
+        };
+        // `struct bt_security`: the level, then a key size that only reads fill in.
+        setsockopt_val(fd, SOL_BLUETOOTH, BT_SECURITY, &[level, 0])
     }
 
     #[cfg(target_os = "linux")]
