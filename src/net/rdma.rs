@@ -1,6 +1,7 @@
 //! Reliable RDMA connections over `libibverbs`, with messages in registered memory.
 #![allow(unsafe_code, reason = "libibverbs calls and memory shared with the device")]
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::marker::PhantomData;
@@ -8,6 +9,7 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use std::os::fd::{AsFd, BorrowedFd};
 
+use portable_atomic::{AtomicU8, Ordering};
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 
 use crate::error::{Error, ErrorKind};
@@ -51,6 +53,54 @@ pub struct RdmaAddress {
     pub message_size: u32,
 }
 
+/// What a peer may do with an [`RdmaWindow`] by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdmaAccess {
+    /// Read it.
+    Read,
+    /// Write it.
+    Write,
+    /// Read and write it.
+    ReadWrite,
+}
+
+impl RdmaAccess {
+    const fn bits(self) -> u8 {
+        match self {
+            Self::Read => verbs::ACCESS_REMOTE_READ,
+            Self::Write => verbs::ACCESS_REMOTE_WRITE,
+            Self::ReadWrite => verbs::ACCESS_REMOTE_READ | verbs::ACCESS_REMOTE_WRITE,
+        }
+    }
+
+    const fn allows(self, other: Self) -> bool {
+        self.bits() & other.bits() == other.bits()
+    }
+}
+
+/// Memory of one end that its connected peer reaches by itself. Send it to the peer, for
+/// instance in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdmaWindow {
+    /// Where the memory starts in its owner's address space.
+    pub address: u64,
+    /// The device's key for the memory. It works on this connection only.
+    pub key: u32,
+    /// The memory's length in bytes.
+    pub len: u32,
+    /// What the peer may do. The device enforces what the owner chose, whatever this says.
+    pub access: RdmaAccess,
+}
+
+impl RdmaWindow {
+    /// The address of `len` bytes at `offset`, for a peer that wants `access`.
+    fn at(&self, offset: u32, len: u32, access: RdmaAccess) -> Result<u64, Error> {
+        let inside = offset.checked_add(len).is_some_and(|end| end <= self.len);
+        (inside && len > 0 && self.access.allows(access)).ok_or_else(invalid)?;
+        self.address.checked_add(offset.into()).ok_or_else(invalid)
+    }
+}
+
 /// Memory of this process's own.
 #[derive(Debug)]
 struct Memory {
@@ -80,10 +130,16 @@ impl Drop for Memory {
 struct Queue {
     raw: Raw,
     memory: Memory,
+    /// The memory of an [`RdmaWindow`]. `raw` goes first and ends the peer's access.
+    window: Option<Memory>,
     size: u32,
     count: u32,
     /// Messages to send that are free. The device has the others.
     free: Vec<u32>,
+    /// Length of the read that message `count + n` waits for.
+    reads: Vec<u32>,
+    /// Finished reads that nobody took yet: message and length.
+    read: VecDeque<(u32, u32)>,
     /// Set by the first failure. The connection is over then.
     failed: Option<Error>,
 }
@@ -118,6 +174,27 @@ impl Queue {
         self.raw.post_receive(index, address, self.size).map_err(|error| self.fail(error))
     }
 
+    /// Sort every message that the device is done with into free ones and finished reads.
+    fn collect(&mut self) -> Result<(), Error> {
+        self.check()?;
+        while let Some(done) = self.raw.poll_send().map_err(|error| self.fail(error))? {
+            // A read's number is `count` above its message's.
+            let read = done.index.checked_sub(self.count).filter(|index| *index >= self.count);
+            let index = read.unwrap_or(done.index);
+            let slot = index.checked_sub(self.count).map(usize_from);
+            let len = slot.and_then(|slot| self.reads.get(slot)).copied();
+            let (Some(len), true) = (len, self.free.len() < usize_from(self.count)) else {
+                return Err(self.fail(Error::new(ErrorKind::InvalidData)));
+            };
+            if read.is_some() {
+                self.read.push_back((index, len));
+            } else {
+                self.free.push(index);
+            }
+        }
+        Ok(())
+    }
+
     fn address(&self, (gid, lid, mtu, sequence): (verbs::Gid, u16, u8, u32)) -> RdmaAddress {
         let (queue, message_size) = (self.raw.number(), self.size);
         RdmaAddress { gid, lid, queue, sequence, mtu, message_size }
@@ -131,11 +208,14 @@ pub struct RdmaEndpoint {
     queue: Queue,
     config: RdmaConfig,
     address: RdmaAddress,
+    /// What the peer may do with this end's window.
+    access: u8,
 }
 
 impl RdmaEndpoint {
-    /// Prepare a connection on the named device. It gets no right to reach memory by
-    /// itself: the peer can only send messages into the ones this end offers.
+    /// Prepare a connection on the named device. Without [`Self::share`] the peer gets no
+    /// right to reach memory by itself: it can only send messages into the ones this end
+    /// offers.
     ///
     /// The memory is pinned and counts against `RLIMIT_MEMLOCK`.
     ///
@@ -155,12 +235,35 @@ impl RdmaEndpoint {
         let (raw, port) = Raw::open(library, device, config, (memory.base, len))?;
         let mut free = crate::fallible::vec(usize_from(count))?;
         free.extend(count..count.strict_mul(2));
-        let mut queue = Queue { raw, memory, size, count, free, failed: None };
+        let mut reads = crate::fallible::vec(usize_from(count))?;
+        reads.resize(usize_from(count), 0);
+        let read = crate::fallible::deque(usize_from(count))?;
+        let window = None;
+        let mut queue = Queue { raw, memory, window, size, count, free, reads, read, failed: None };
         for index in 0..count {
             queue.receive(index)?;
         }
         let address = queue.address((port.gid, port.lid, port.mtu, verbs::sequence()));
-        Ok(Self { queue, config, address })
+        Ok(Self { queue, config, address, access: 0 })
+    }
+
+    /// Give the peer `access` to `len` new, zeroed bytes. An end has one window at most.
+    ///
+    /// Once connected, the peer reaches them at any time, without a word to this process:
+    /// use [`RdmaConnection::window_read`] and [`RdmaConnection::window_write`]. The access
+    /// ends with the connection. The memory is pinned like that of messages.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a second window. Otherwise the OS error.
+    pub fn share(&mut self, len: NonZeroU32, access: RdmaAccess) -> Result<RdmaWindow, Error> {
+        if self.queue.window.is_some() {
+            return Err(invalid());
+        }
+        let memory = Memory::new(usize_from(len.get()))?;
+        let (address, key) = self.queue.raw.share((memory.base, memory.len), access.bits())?;
+        self.queue.window = Some(memory);
+        self.access = access.bits();
+        Ok(RdmaWindow { address, key, len: len.get(), access })
     }
 
     /// What the peer needs to connect to this end.
@@ -185,7 +288,7 @@ impl RdmaEndpoint {
         {
             return Err((invalid(), self));
         }
-        if let Err(error) = self.queue.raw.connect(self.config, self.address, peer) {
+        if let Err(error) = self.queue.raw.connect(self.config, self.access, self.address, peer) {
             return Err((error, self));
         }
         let limit = self.queue.size.min(peer.message_size);
@@ -263,23 +366,70 @@ impl RdmaConnection {
     ///
     /// # Errors
     /// The connection's first error: `TimedOut` if the peer did not answer, `Busy` if it
-    /// had no free message for too long, `BrokenPipe` for any other failure.
+    /// had no free message for too long, `PermissionDenied` if it does not allow a read or
+    /// write of its memory, `BrokenPipe` for any other failure.
     pub fn next_message(&mut self) -> Result<Option<RdmaMessage<'_>>, Error> {
-        self.queue.check()?;
-        while let Some(done) = self.queue.raw.poll_send().map_err(|error| self.queue.fail(error))? {
-            let own = self.queue.count..self.queue.count.strict_mul(2);
-            if !own.contains(&done.index) || self.queue.free.len() >= usize_from(self.queue.count) {
-                return Err(self.queue.fail(Error::new(ErrorKind::InvalidData)));
-            }
-            self.queue.free.push(done.index);
-        }
+        self.queue.collect()?;
         let Some(index) = self.queue.free.pop() else { return Ok(None) };
         let limit = self.limit;
         Ok(Some(RdmaMessage { index, limit, queue: &mut self.queue, _bytes: PhantomData }))
     }
+
+    /// Take the next finished [`RdmaMessage::read_remote`], in the order they started.
+    /// Dropping it frees its message. Nothing signals a finished read: retry on a timer.
+    ///
+    /// # Errors
+    /// As for [`Self::next_message`].
+    pub fn next_read(&mut self) -> Result<Option<RdmaReceived<'_>>, Error> {
+        self.queue.collect()?;
+        let Some((index, len)) = self.queue.read.pop_front() else { return Ok(None) };
+        let first = self.queue.at(index)?;
+        // SAFETY: the device wrote these bytes of the message and is done with it, and it
+        // is not free before the borrow ends.
+        let bytes = unsafe { core::slice::from_raw_parts(first.as_ptr(), usize_from(len)) };
+        Ok(Some(RdmaReceived { bytes, index, queue: &mut self.queue }))
+    }
+
+    /// Copy bytes at `offset` out of this end's window.
+    ///
+    /// The peer can write at the same time, so the copy can mix old and new bytes. A write
+    /// is whole here once a message that the peer sent after it has arrived.
+    ///
+    /// # Errors
+    /// `InvalidInput` without a window, or outside it.
+    pub fn window_read(&self, offset: u32, out: &mut [u8]) -> Result<(), Error> {
+        for (from, to) in self.window(offset, out.len())?.zip(out) {
+            *to = from.load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Copy `bytes` into this end's window at `offset`. The peer can read a mix of old and
+    /// new bytes until a message that tells it about them has arrived.
+    ///
+    /// # Errors
+    /// As for [`Self::window_read`].
+    pub fn window_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
+        for (to, from) in self.window(offset, bytes.len())?.zip(bytes) {
+            to.store(*from, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn window(&self, offset: u32, len: usize) -> Result<impl Iterator<Item = &AtomicU8>, Error> {
+        let window = self.queue.window.as_ref().ok_or_else(invalid)?;
+        let start = usize_from(offset);
+        let end = start.checked_add(len).filter(|end| *end <= window.len).ok_or_else(invalid)?;
+        Ok((start..end).map(|at| {
+            // SAFETY: `at` lies inside the mapping, which lives as long as `self`.
+            let byte = unsafe { window.base.add(at) };
+            // SAFETY: as above. This process reaches the window with atomics only.
+            unsafe { AtomicU8::from_ptr(byte.as_ptr()) }
+        }))
+    }
 }
 
-/// A received message.
+/// A received message, or the bytes of a finished read.
 #[derive(Debug)]
 pub struct RdmaReceived<'connection> {
     bytes: &'connection [u8],
@@ -288,7 +438,7 @@ pub struct RdmaReceived<'connection> {
 }
 
 impl RdmaReceived<'_> {
-    /// The message.
+    /// The bytes.
     #[must_use]
     pub const fn bytes(&self) -> &[u8] {
         self.bytes
@@ -297,6 +447,10 @@ impl RdmaReceived<'_> {
 
 impl Drop for RdmaReceived<'_> {
     fn drop(&mut self) {
+        if self.index >= self.queue.count {
+            self.queue.free.push(self.index);
+            return;
+        }
         // A failure ends the connection, and the next call reports it.
         self.queue.receive(self.index).ok();
     }
@@ -330,12 +484,51 @@ impl RdmaMessage<'_> {
     /// `InvalidInput` for more than [`RdmaConnection::limit`] bytes: the message stays
     /// free. Any other error ends the connection.
     pub fn send(self, len: usize) -> Result<(), Error> {
-        let len = u32::try_from(len).ok().filter(|len| *len <= self.limit).ok_or_else(invalid)?;
+        let len = self.checked(len)?;
+        let id = self.index;
+        self.post(id, verbs::Action::Send, len)
+    }
+
+    /// Write the first `len` bytes to the peer's `window` at `offset`. The peer learns
+    /// nothing of it. Send a message afterwards: once the peer has that, the bytes are there.
+    ///
+    /// # Errors
+    /// `InvalidInput` for zero bytes, more than [`RdmaConnection::limit`], bytes outside the
+    /// window, or a window that the peer may not write: the message stays free. Any
+    /// other error ends the connection.
+    pub fn write_remote(self, window: &RdmaWindow, offset: u32, len: usize) -> Result<(), Error> {
+        let len = self.checked(len)?;
+        let address = window.at(offset, len, RdmaAccess::Write)?;
+        let id = self.index;
+        self.post(id, verbs::Action::Write(address, window.key), len)
+    }
+
+    /// Read `len` bytes at `offset` of the peer's `window` into this message.
+    /// [`RdmaConnection::next_read`] returns them.
+    ///
+    /// # Errors
+    /// As for [`Self::write_remote`], for a window that the peer may read.
+    pub fn read_remote(self, window: &RdmaWindow, offset: u32, len: usize) -> Result<(), Error> {
+        let len = self.checked(len)?;
+        let address = window.at(offset, len, RdmaAccess::Read)?;
+        let count = self.queue.count;
+        let slot = self.index.checked_sub(count).map(usize_from);
+        *slot.and_then(|slot| self.queue.reads.get_mut(slot)).ok_or_else(invalid)? = len;
+        let id = self.index.strict_add(count);
+        self.post(id, verbs::Action::Read(address, window.key), len)
+    }
+
+    fn checked(&self, len: usize) -> Result<u32, Error> {
+        u32::try_from(len).ok().filter(|len| *len <= self.limit).ok_or_else(invalid)
+    }
+
+    fn post(self, id: u32, action: verbs::Action, len: u32) -> Result<(), Error> {
         let address = self.queue.at(self.index)?;
         // Whatever happens, the message is not free again: the device has it, or the
         // connection is over.
         let this = &mut *core::mem::ManuallyDrop::new(self);
-        this.queue.raw.post_send(this.index, address, len).map_err(|error| this.queue.fail(error))
+        let posted = this.queue.raw.post_send(id, action, address, len);
+        posted.map_err(|error| this.queue.fail(error))
     }
 }
 

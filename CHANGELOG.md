@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `RdmaEndpoint::share` gives a peer access to a range of memory, which it uses with
+  `RdmaMessage::write_remote` and `read_remote`.
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.

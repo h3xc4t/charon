@@ -11,22 +11,31 @@ use crate::error::{Error, ErrorKind};
 
 pub(super) type Gid = [u8; 16];
 
+/// `enum ibv_access_flags`.
 const ACCESS_LOCAL_WRITE: c_int = 1;
+pub(super) const ACCESS_REMOTE_WRITE: u8 = 2;
+pub(super) const ACCESS_REMOTE_READ: u8 = 4;
 const PORT_ACTIVE: u32 = 4;
 const RELIABLE: u32 = 2;
+/// `enum ibv_wr_opcode`.
+const WRITE: u32 = 0;
 const SEND: u32 = 2;
+const READ: u32 = 4;
 const SIGNALED: c_uint = 2;
 /// `enum ibv_qp_state`.
 const INIT: u32 = 1;
 const READY_TO_RECEIVE: u32 = 2;
 const READY_TO_SEND: u32 = 3;
 /// `enum ibv_wc_status`.
+const REMOTE_ACCESS: u32 = 10;
 const RETRY_EXCEEDED: u32 = 12;
 const RECEIVER_NOT_READY: u32 = 13;
 
 /// `enum ibv_qp_attr_mask`: what each step to a connection sets.
 const INIT_MASK: c_int = 1 | 8 | 16 | 32;
 const RECEIVE_MASK: c_int = 1 | 128 | 256 | 4096 | 1 << 15 | 1 << 17 | 1 << 20;
+/// Added to [`RECEIVE_MASK`] to let the peer reach memory.
+const ACCESS_MASK: c_int = 8;
 const SEND_MASK: c_int = 1 | 512 | 1024 | 2048 | 8192 | 1 << 16;
 
 /// The parts of `struct ibv_context_ops` that the header's inline functions call.
@@ -65,6 +74,7 @@ struct Region {
     pointers: [usize; 4],
     handle: u32,
     local_key: u32,
+    remote_key: u32,
 }
 /// The start of `struct ibv_comp_channel`.
 #[repr(C)]
@@ -103,8 +113,12 @@ struct SendRequest {
     count: c_int,
     opcode: u32,
     flags: c_uint,
+    immediate: u32,
+    /// The peer's memory, for one-sided operations.
+    remote_address: u64,
+    remote_key: u32,
     /// Only for other operations.
-    rest: [u32; 23],
+    rest: [u32; 19],
 }
 #[repr(C)]
 struct PairRequest {
@@ -188,10 +202,14 @@ const _: () = {
     assert!(offset_of!(Operations, poll) == 88 && offset_of!(Operations, arm) == 96);
     assert!(offset_of!(Operations, send) == 200 && offset_of!(Operations, receive) == 208);
     assert!(offset_of!(Pair, number) == 52 && offset_of!(Region, local_key) == 36);
+    assert!(offset_of!(Region, remote_key) == 40);
     assert!(offset_of!(Channel, fd) == 8);
     assert!(size_of::<Completion>() == 48 && offset_of!(Completion, len) == 20);
     assert!(size_of::<Segment>() == 16 && size_of::<ReceiveRequest>() == 32);
     assert!(size_of::<SendRequest>() == 128 && offset_of!(SendRequest, flags) == 32);
+    assert!(offset_of!(SendRequest, remote_address) == 40);
+    assert!(offset_of!(SendRequest, remote_key) == 48);
+    assert!(offset_of!(PairAttributes, max_reads) == 126);
     assert!(size_of::<PairRequest>() == 64 && offset_of!(PairRequest, kind) == 52);
     assert!(size_of::<Path>() == 32 && offset_of!(Path, lid) == 24);
     assert!(offset_of!(Path, gid_index) == 20 && offset_of!(Path, port) == 30);
@@ -306,6 +324,16 @@ pub(super) struct Done {
     pub len: u32,
 }
 
+/// What the device does with a message of this end.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Action {
+    Send,
+    /// Write it to the peer's memory at this address, with this key.
+    Write(u64, u32),
+    /// Read it from the peer's memory.
+    Read(u64, u32),
+}
+
 /// One queue pair with everything it needs. Every pointer is null or live.
 #[derive(Debug)]
 pub(super) struct Raw {
@@ -313,6 +341,8 @@ pub(super) struct Raw {
     context: *mut Context,
     domain: *mut c_void,
     region: *mut Region,
+    /// Memory that the peer reaches.
+    window: *mut Region,
     channel: *mut Channel,
     sent: *mut Completions,
     received: *mut Completions,
@@ -335,6 +365,7 @@ impl Drop for Raw {
             && gone(self.sent, library.destroy_completions)
             && gone(self.received, library.destroy_completions)
             && gone(self.channel, library.destroy_channel)
+            && gone(self.window, library.deregister)
             && gone(self.region, library.deregister)
             && gone(self.domain, library.destroy_domain)
             && gone(self.context, library.close_device);
@@ -382,6 +413,7 @@ impl Raw {
             context: open_device(library, device)?,
             domain: null_mut(),
             region: null_mut(),
+            window: null_mut(),
             channel: null_mut(),
             sent: null_mut(),
             received: null_mut(),
@@ -406,7 +438,7 @@ impl Raw {
         let entries = c_int::try_from(count).map_err(|_| invalid())?;
         // SAFETY: the context is live.
         raw.domain = made(unsafe { (library.create_domain)(raw.context) })?;
-        // The peer gets no access: only messages this end offers are written to.
+        // The peer gets no access here: only messages this end offers are written to.
         // SAFETY: the domain is live, and the memory stays mapped as long as `raw`.
         raw.region = made(unsafe {
             (library.register)(raw.domain, memory.as_ptr().cast(), len, ACCESS_LOCAL_WRITE)
@@ -446,9 +478,31 @@ impl Raw {
         returned(unsafe { (self.library.modify_pair)(self.pair, attributes, mask) })
     }
 
+    /// Let the peer reach `memory`, which must stay mapped as long as `self`. Returns the
+    /// address and the key that the peer needs.
+    pub(super) fn share(
+        &mut self,
+        (memory, len): (NonNull<u8>, usize),
+        access: u8,
+    ) -> Result<(u64, u32), Error> {
+        if !self.window.is_null() {
+            return Err(invalid());
+        }
+        let address = memory.as_ptr();
+        let flags = ACCESS_LOCAL_WRITE | c_int::from(access);
+        // SAFETY: the domain is live, and the memory stays mapped as long as `self`.
+        self.window =
+            made(unsafe { (self.library.register)(self.domain, address.cast(), len, flags) })?;
+        // SAFETY: the region is live.
+        let key = unsafe { (*self.window).remote_key };
+        Ok((u64::try_from(address.expose_provenance()).map_err(|_| invalid())?, key))
+    }
+
+    /// `access` is what the peer may do with the memory of [`Self::share`].
     pub(super) fn connect(
         &self,
         config: RdmaConfig,
+        access: u8,
         own: RdmaAddress,
         peer: RdmaAddress,
     ) -> Result<(), Error> {
@@ -457,6 +511,8 @@ impl Raw {
             mtu: own.mtu.min(peer.mtu).into(),
             receive_sequence: peer.sequence,
             peer: peer.queue,
+            access: access.into(),
+            max_peer_reads: 1,
             // 0.64 ms between tries while this end has no free message.
             not_ready_timer: 12,
             path: Path {
@@ -470,10 +526,11 @@ impl Raw {
             },
             ..PairAttributes::default()
         };
-        self.modify(&mut receive, RECEIVE_MASK)?;
+        self.modify(&mut receive, RECEIVE_MASK | ACCESS_MASK)?;
         let mut send = PairAttributes {
             state: READY_TO_SEND,
             send_sequence: own.sequence,
+            max_reads: 1,
             // 67 ms per try at least.
             timeout: 14,
             // Seven means forever: for the first by Linux's software device, for the
@@ -527,22 +584,31 @@ impl Raw {
         returned(unsafe { post(self.pair, &raw mut request, &raw mut bad) })
     }
 
-    /// Send a message. It belongs to the device until it is done.
+    /// Use a message. It belongs to the device until `id` is done.
     pub(super) fn post_send(
         &self,
-        index: u32,
+        id: u32,
+        action: Action,
         address: NonNull<u8>,
         len: u32,
     ) -> Result<(), Error> {
         let mut segment = self.segment(address, len)?;
+        let (opcode, remote_address, remote_key) = match action {
+            Action::Send => (SEND, 0, 0),
+            Action::Write(address, key) => (WRITE, address, key),
+            Action::Read(address, key) => (READ, address, key),
+        };
         let mut request = SendRequest {
-            id: index.into(),
+            id: id.into(),
             next: null_mut(),
             segments: &raw mut segment,
             count: 1,
-            opcode: SEND,
+            opcode,
             flags: SIGNALED,
-            rest: [0; 23],
+            immediate: 0,
+            remote_address,
+            remote_key,
+            rest: [0; 19],
         };
         let post = self.operations().send.ok_or_else(invalid)?;
         let mut bad = null_mut();
@@ -572,6 +638,7 @@ impl Raw {
                 let index = u32::try_from(done.id).map_err(|_| invalid())?;
                 return Ok(Some(Done { index, len: done.len }));
             }
+            REMOTE_ACCESS => ErrorKind::PermissionDenied,
             RETRY_EXCEEDED => ErrorKind::TimedOut,
             RECEIVER_NOT_READY => ErrorKind::Busy,
             _ => ErrorKind::BrokenPipe,

@@ -116,15 +116,23 @@ reliable connection of `libibverbs`. The library is loaded at run time, and with
 
 - **Connect:** `open` the device on both ends, exchange each `RdmaAddress` by other
   means, then `connect`. Nothing here proves who the peer is or encrypts a message.
-- **Only messages.** The peer gets no right to read or write memory by itself. Its
-  messages land in the ones this end offers.
+- **Messages** land in the ones this end offers. By default the peer gets no right to
+  read or write memory by itself.
+- **One-sided access:** before connecting, `RdmaEndpoint::share` gives the peer read or
+  write access, or both, to one new range of memory. Send its `RdmaWindow` to the peer,
+  which uses it with `RdmaMessage::write_remote` and `read_remote`, and takes finished
+  reads with `next_read`. The owner copies bytes in and out with `window_read` and
+  `window_write`, since the peer can change them at any time. The access ends with the
+  connection.
+- **A finished write says nothing to the owner.** Send a message after it: once that
+  arrives, the written bytes are there.
 - **Receive:** `arm`, call `next_received` until it returns `None`, then wait until the
   descriptor is readable. Dropping a message offers its memory again.
 - **Send:** `next_message`, write in place, `send`. When no message is free, retry on a
   timer.
 - **The first error ends the connection**, and every later call returns it. Only a send
   finds out that the peer is gone: `TimedOut` if it does not answer, `Busy` if it offers
-  no message for too long.
+  no message for too long. An access that the peer did not allow is `PermissionDenied`.
 - The memory is pinned and counts against `RLIMIT_MEMLOCK`.
 
 On Windows, `Unix` is stream-only: a `Unix` datagram socket is

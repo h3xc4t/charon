@@ -33,8 +33,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
   ([QUIC datagram transports](quic-datagram-transports.md)).
 - [ ] Packet rings: hardware time stamps.
 - [ ] `XdpSocket`: time stamps.
-- [ ] `RdmaConnection`: one-sided access, after its memory permissions and remote
-  completion are pinned, datagrams, and a QUIC carrier.
+- [ ] `RdmaConnection`: datagrams and a QUIC carrier.
 - [ ] `SIO_TIMESTAMPING` on Windows.
 
 ## Processes
