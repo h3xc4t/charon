@@ -129,6 +129,7 @@ fn io_uring_only() {
                 | K::UnlockFile
                 | K::SerialControl
                 | K::SerialDrain
+                | K::Offload
                 | K::I2cControl
                 | K::PipeConnect
                 | K::PipeDisconnect
@@ -178,6 +179,7 @@ fn copies_prefer_cpu_bound_to_the_pool() {
                 | SyscallOpKind::KeyExchange
                 | SyscallOpKind::AsymmetricSeal
                 | SyscallOpKind::AsymmetricOpen
+                | SyscallOpKind::Offload
         );
         assert_eq!(capable(kind).contains(B::CPU_BOUND), expected, "{kind:?}");
     }

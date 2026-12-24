@@ -18,7 +18,7 @@ tags and lengths, and test how old clients behave with a newer library.
 
 The finished ABI covers the entire inventory: every operation kind, typed option,
 socket family, backend control and opt-in of the Rust API, the task adapters and both
-forms of [offload](scoped-offload.md). Build it in steps. Start with engine setup and
+forms of [offload](../architecture.md). Build it in steps. Start with engine setup and
 teardown, capability queries, file read and write, and completion retrieval and
 cancellation. Specify the ownership, validity and thread rules of every
 opaque handle. Keep each engine on its owning thread. Preserve the distinction

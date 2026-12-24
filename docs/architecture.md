@@ -302,13 +302,23 @@ threads while closures hold fewer than all but one of them, else the engine's ow
 Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures. An
 engine on a rayon thread does not use that place, since its wait may hold the free thread.
 
-A closure has no slot, cookie or completion. The engine's own queue has room for as many of
+Such a closure has no slot, cookie or completion. The engine's own queue has room for as many of
 them as the engine has slots, beside a job per slot, so a job still always fits. The scope
 admits no more, counts the closures it handed over and waits for that many ends before it
 returns. A thread drops the closure, posts its result and only then its end, through a
 channel that the closure's way back keeps alive. While the scope waits it drives the
 engine, and events stay queued for `reap`. A scope that unwinds, or an engine that cannot
 wait, leaves the join to those threads alone.
+
+`Engine::offload` makes one closure an operation, `SyscallOpKind::Offload`, in the same
+places and behind the same opt-ins. It takes a slot, and a queued one can be withdrawn
+through its slot's state, as a pool job can. Its event goes through the results channel of
+the pool or of `CpuBound`, after the closure is dropped. A completion cannot name the
+result's type, so the closure puts its result into the `OffloadOutput` that came with the
+ticket. It is no `SyscallOp`, so chains, graphs and repeaters cannot hold one. Its borrows
+must outlive the engine: `Engine::scope_with` hands its function an `Outside`, whose type
+tells the compiler that the caller's data does. Teardown withdraws what is queued and joins
+what runs. `task::Driver::offload` is the same as a future.
 
 `Config::local_workers` gives an engine scoped threads of its own beside
 them, which take that work. All other pool work goes to an idle shared
@@ -901,12 +911,8 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families beyond IPv4/IPv6, Unix-domain,
-  Linux/Apple `AF_VSOCK`, Windows/FreeBSD `AF_HYPERV`, Linux `AF_NETLINK`,
-  and BSD/Apple/System V `AF_ROUTE` sockets, non-IP IOCP extension support,
-  move-on-success ownership, and kqueue
-  identity keys for non-IP families beyond Unix-domain sockets (see
-  [typed socket families](roadmap/typed-socket-families.md)).
+- Move-on-success ownership, and kqueue identity keys for non-IP socket families beyond
+  Unix-domain sockets.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement hardware sparse memory driver bindings and operation

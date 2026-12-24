@@ -12,6 +12,7 @@ pub(crate) mod bluetooth;
 mod system_address;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use system_address::*;
+pub mod family;
 #[cfg(any(unix, windows))]
 mod handles;
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
