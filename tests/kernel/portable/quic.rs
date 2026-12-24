@@ -172,6 +172,9 @@ fn forward(
     }
 }
 
+#[path = "quic/hosts.rs"]
+mod hosts;
+
 use crate::quic::{Carrier, Frame, Local, LocalMode, LocalRead, PACKET_LIMIT};
 #[cfg(any(target_os = "linux", windows))]
 use crate::{
