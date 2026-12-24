@@ -31,6 +31,9 @@ const PACKET_TYPE: usize = 10;
 /// `V3_ALIGNMENT`: of the headers in a block.
 const ALIGNMENT: usize = 8;
 const STATUS: usize = offset_of!(libc::tpacket3_hdr, tp_status);
+/// `PACKET_TIMESTAMP` and `TP_STATUS_TS_RAW_HARDWARE` of `linux/if_packet.h`.
+const PACKET_TIMESTAMP: i32 = 17;
+const HARDWARE_TIME: u32 = 1 << 31;
 /// Where a block's `struct tpacket_hdr_v1` starts. Its first field is the status.
 const BLOCK_HEADER: usize = 8;
 const _: () = {
@@ -271,6 +274,20 @@ impl PacketReceiveRing {
         set(&self.0.socket, libc::SOL_PACKET, libc::PACKET_FANOUT, &value)
     }
 
+    /// Take each frame's time from the interface's clock where it has one. Frames without
+    /// keep the host's time: [`RingPacket::hardware_time`] tells which it is.
+    ///
+    /// The interface must stamp the frames it receives. That is a setting of the interface
+    /// for all of its users, for instance with `hwstamp_ctl -i eth0 -r 1`, and this does not
+    /// change it.
+    ///
+    /// # Errors
+    /// The OS error. An interface that stamps nothing is none.
+    pub fn prefer_hardware_time(&self) -> Result<(), Error> {
+        let clock = libc::SOF_TIMESTAMPING_RAW_HARDWARE;
+        set(&self.0.socket, libc::SOL_PACKET, PACKET_TIMESTAMP, &clock)
+    }
+
     /// Take the next block without waiting. Dropping it gives it back.
     ///
     /// # Errors
@@ -347,8 +364,12 @@ pub struct RingPacket<'block> {
     pub bytes: &'block [u8],
     /// Length of the frame on the wire. More than `bytes` holds if it was cut.
     pub wire_len: u32,
-    /// Arrival, from the Unix epoch.
+    /// Arrival: from the Unix epoch, or with [`hardware_time`](Self::hardware_time) by the
+    /// interface's clock.
     pub time: Duration,
+    /// Whether the interface's own clock gave [`time`](Self::time), after
+    /// [`PacketReceiveRing::prefer_hardware_time`]. That clock can count from any moment.
+    pub hardware_time: bool,
     /// The VLAN tag the kernel took off: its protocol and its control field.
     pub vlan: Option<(u16, u16)>,
     /// Whether this host sent the frame.
@@ -417,6 +438,7 @@ impl PacketBlock<'_> {
             bytes,
             wire_len: header.tp_len,
             time: Duration::new(header.tp_sec.into(), header.tp_nsec),
+            hardware_time: header.tp_status & HARDWARE_TIME != 0,
             vlan: tagged.then_some((header.hv1.tp_vlan_tpid, control)),
             outgoing: kind == libc::PACKET_OUTGOING,
         }))
