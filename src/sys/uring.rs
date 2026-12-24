@@ -2251,7 +2251,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         self.arm_wake();
         self.arm_inotify();
         // Staged entries go to the kernel with this entry at the latest.
@@ -2291,7 +2291,7 @@ impl Driver<'_> {
         if !self.ring.ext_arg {
             return self.poll(out, Wait::Yes);
         }
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         self.arm_wake();
         self.arm_inotify();
         let pending = self.ring.pending();

@@ -296,7 +296,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         self.timers.expire(out);
         let timeout = if wait == Wait::Yes && out.is_empty() {
             self.timers.next_timeout()
