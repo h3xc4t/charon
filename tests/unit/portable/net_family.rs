@@ -40,7 +40,8 @@ fn a_pair_compiles_only_if_a_submission_takes_it() {
     }
 }
 
-/// The kernel has the IP and Unix-domain pairs, but for SCTP, which can be missing.
+/// The kernel has the IP and Unix-domain pairs, but for SCTP, which can be missing,
+/// and IPv6 on Redox.
 #[cfg(unix)]
 #[cfg(not(miri))]
 #[test]
@@ -50,7 +51,8 @@ fn the_kernel_has_the_common_pairs() {
         FAMILIES.iter().flat_map(|(domain, types)| types.iter().map(|kind| (*domain, *kind)));
     for (domain, kind) in pairs {
         let sctp = ip(domain) && kind == SocketType::SeqPacket;
-        if !sctp && (ip(domain) || domain == SocketDomain::Unix) {
+        let missing = cfg!(target_os = "redox") && domain == SocketDomain::Ipv6;
+        if !sctp && !missing && (ip(domain) || domain == SocketDomain::Unix) {
             let socket = crate::sys::unix::new_socket(domain, kind);
             assert!(socket.is_ok(), "{domain:?} {kind:?}: {socket:?}");
         }
