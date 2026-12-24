@@ -86,6 +86,9 @@ use crate::inline::Inline;
 #[cfg(feature = "crypto")]
 use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
+use crate::offload::{
+    OffloadOutput, OffloadPlaces, OffloadRejected, OffloadTicket, Outside, Place,
+};
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
     Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SignalInfo,
@@ -549,6 +552,8 @@ enum Held<S: KernelSource, P: Phase> {
     PollReady,
     FenceWait,
     SerialDrain,
+    /// A caller's closure. The worker has it, and its output goes to the caller's ticket.
+    Offload,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -1079,6 +1084,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::PollReady => Held::PollReady,
             Self::FenceWait => Held::FenceWait,
             Self::SerialDrain => Held::SerialDrain,
+            Self::Offload => Held::Offload,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1239,6 +1245,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1326,6 +1333,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::PollReady => SyscallOpKind::PollReady,
             Self::FenceWait => SyscallOpKind::FenceWait,
             Self::SerialDrain => SyscallOpKind::SerialDrain,
+            Self::Offload => SyscallOpKind::Offload,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1451,6 +1459,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1575,6 +1584,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1707,6 +1717,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1871,6 +1882,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             ),
             Self::FenceWait => Done::FenceWait,
             Self::SerialDrain => Done::SerialDrain,
+            Self::Offload => Done::Offload,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -3520,6 +3532,27 @@ impl<S: KernelSource> Engine<'_, S> {
         config: &Config,
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
+        Self::scope_with(pcb, config, |engine, _outside| f(engine))
+    }
+
+    /// [`scope`](Self::scope) for closures that borrow: `f` also gets the proof that
+    /// everything that outlives this call outlives the engine, so
+    /// [`offload`](Self::offload) takes a closure that borrows it. `f` only has to
+    /// accept the proof as an argument, and to hand it to a function that offloads.
+    ///
+    #[doc = include_str!("../tests/doctest/examples/portable/engine/offload.md")]
+    ///
+    /// A closure cannot borrow what lives only inside `f`:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/offload_borrow.md")]
+    ///
+    /// # Errors
+    ///
+    /// As for [`scope`](Self::scope).
+    pub fn scope_with<'data, R>(
+        pcb: &ProcessControlBlock,
+        config: &Config,
+        f: impl for<'env> FnOnce(&mut Engine<'env, S>, Outside<'env, 'data>) -> R,
+    ) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
         if allowed.contains(BackendMask::LINUX_IO_URING)
             && config.ring_entries > MAX_RING_ENTRIES
@@ -3619,11 +3652,11 @@ struct Parts<'env> {
 }
 
 impl<'env> Parts<'env> {
-    fn run<'scope, S: KernelSource, R>(
+    fn run<'scope, 'data: 'env, S: KernelSource, R>(
         self,
         scope: &'scope Scope<'scope, 'env>,
         drivers: Drivers<'env>,
-        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+        f: impl for<'any> FnOnce(&mut Engine<'any, S>, Outside<'any, 'data>) -> R,
     ) -> Result<R, Error> {
         let mut active = drivers.active();
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
@@ -3656,9 +3689,12 @@ impl<'env> Parts<'env> {
             let (done, results) = crossbeam_channel::bounded(cap_usize);
             let cpu_remote = Arc::clone(&remote);
             let closures = self.pcb.rayon_closures().and_then(crate::cpu::Closures::new);
+            let slots = if closures.is_some() { cap_usize } else { 0 };
+            let states =
+                crate::fallible::boxed_slice(slots, |_| portable_atomic::AtomicU8::new(0))?;
             return rayon::in_place_scope(|rayon_scope| {
                 let cpu_spawner =
-                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures);
+                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures, &states);
                 let cpu = Some(CpuPool::new(&cpu_spawner, results));
                 let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
                 self.finish(active, inline, drivers, pool, cpu, remote, wake, task_scope, f)
@@ -3669,7 +3705,7 @@ impl<'env> Parts<'env> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal handoff inside Engine::scope")]
-    fn finish<'run, S: KernelSource, R>(
+    fn finish<'run, 'data: 'run, S: KernelSource, R>(
         self,
         mut active: BackendMask,
         inline: Option<Inline>,
@@ -3679,7 +3715,7 @@ impl<'env> Parts<'env> {
         remote: Arc<RemoteShared>,
         wake: Receiver<()>,
         task_scope: &'run dyn crate::task::readiness::TaskScope<'run>,
-        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+        f: impl for<'any> FnOnce(&mut Engine<'any, S>, Outside<'any, 'data>) -> R,
     ) -> Result<R, Error>
     where
         'env: 'run,
@@ -3735,7 +3771,7 @@ impl<'env> Parts<'env> {
         };
         // Dropping the engine drains it and disconnects the workers, also
         // while unwinding, so the scope's join cannot hang on them.
-        Ok(f(&mut engine))
+        Ok(f(&mut engine, Outside::<'run, 'data>::new()))
     }
 }
 
@@ -3843,6 +3879,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             && self.supports(copy)
         {
             return true;
+        }
+        if kind == SyscallOpKind::Offload {
+            return self.ends.is_some();
         }
         self.runs_on(kind, self.active)
     }
@@ -4959,6 +4998,96 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         op: SyscallOp<'env, 'fd, S>,
     ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
         self.admit(op, Entry::Now)
+    }
+
+    /// Runs `closure` on another thread as an operation of its own: it takes a slot,
+    /// [`cancel`](Self::cancel) withdraws it while it is queued, and it ends with a
+    /// [`Completion`] whose [`Done`] is [`Done::Offload`]. The closure's result is then in
+    /// the ticket's [`output`](crate::offload::OffloadTicket::output).
+    ///
+    /// The places and their opt-ins are those of
+    /// [`scoped_offload`](Self::scoped_offload). A closure may borrow what outlives the
+    /// engine ([`scope_with`](Self::scope_with)). No chain, graph or repeater takes one.
+    ///
+    /// The completion is:
+    ///
+    /// - [`Completed`](TerminalOutcome::Completed): it returned, and the output has its
+    ///   result.
+    /// - [`Canceled`](TerminalOutcome::Canceled): it never ran. One that has started
+    ///   cannot be stopped and ends as it does without the cancellation.
+    /// - [`Failed`](TerminalOutcome::Failed) with [`ErrorKind::Other`]: it panicked. What
+    ///   it did is unknown.
+    ///
+    /// The engine waits for a running closure when it is torn down. One that waits for
+    /// this engine blocks that for ever.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal returns the closure unrun:
+    ///
+    /// - [`ErrorKind::InvalidInput`]: `places` is empty.
+    /// - [`ErrorKind::Unsupported`]: a place in `places` is not available.
+    /// - [`ErrorKind::Busy`]: the engine is full, or every place is, as for
+    ///   [`OffloadScope::spawn`](crate::offload::OffloadScope::spawn).
+    /// - [`ErrorKind::OutOfMemory`]: no memory for the closure.
+    pub fn offload<F, R>(
+        &mut self,
+        places: OffloadPlaces,
+        closure: F,
+    ) -> Result<OffloadTicket<'env, R>, OffloadRejected<F>>
+    where
+        F: FnOnce() -> R + Send + 'env,
+        R: Send + 'env,
+    {
+        // Before the closure moves, so that a refusal can return it.
+        let admitted = crate::fallible::uninit_box().and_then(|room| {
+            self.admit_offload(places).map(|(cookie, place)| (room, cookie, place))
+        });
+        let (room, cookie, place) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(OffloadRejected { error, closure }),
+        };
+        let output = OffloadOutput::new();
+        let shared = output.share();
+        // SAFETY: the workers that get the box run or drop it. `scope_with` joins the
+        // engine's own ones and rayon's scope before it returns, also when unwinding, and
+        // `'env` outlives both. The process's shared workers get no closure.
+        let run = unsafe { crate::offload::erase(room, move || shared.put(closure())) };
+        let taken = match place {
+            Place::Local => {
+                self.pool.as_mut().is_some_and(|pool| pool.offload_operation(cookie, run))
+            }
+            #[cfg(feature = "rayon")]
+            Place::Rayon => self.cpu.as_mut().is_some_and(|cpu| cpu.offload_operation(cookie, run)),
+        };
+        if !taken {
+            // Its workers are gone. The closure is dropped, which the completion says.
+            self.ready.push_back(Event::new(cookie, Err(Error::new(ErrorKind::Other))));
+        }
+        Ok(OffloadTicket { ticket: Ticket::new(cookie), output })
+    }
+
+    /// Counts a closure in one of `places` and gives it a slot. The caller must then
+    /// hand it over there.
+    fn admit_offload(&mut self, places: OffloadPlaces) -> Result<(CompletionCookie, Place), Error> {
+        let busy = Error::new(ErrorKind::Busy);
+        let headroom = self.active_streams == 0 || self.has_cq_headroom(1, 0);
+        let room = headroom && self.slots.vacant().is_some();
+        // It checks the room itself, so that a full engine still says "never" rather than
+        // "retry" for a place that is not available.
+        let place = crate::offload::claim(self, places, |_| room)?;
+        let vacant = self.slots.vacant().ok_or(busy)?;
+        let (index, generation) = vacant.key();
+        let slot = u24::try_new(index).map_err(|_| busy)?;
+        let backend = match place {
+            Place::Local => Backend::BlockingPool,
+            #[cfg(feature = "rayon")]
+            Place::Rayon => Backend::CpuBound,
+        };
+        let phase = FlightPhase::Running(Held::Offload);
+        let (hold, on) = ([None, None], [None; 2]);
+        vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
+        Ok((CompletionCookie::for_slot(SyscallOpKind::Offload, slot, generation), place))
     }
 
     /// Like [`submit`](Self::submit), but the operation may wait in the
@@ -8882,6 +9011,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::PollReady(_)
             | Done::FenceWait
             | Done::SerialDrain
+            | Done::Offload
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)

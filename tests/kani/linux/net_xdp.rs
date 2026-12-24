@@ -1,10 +1,10 @@
 use super::*;
 
-/// Whatever a descriptor says, its bytes lie inside one receive frame.
+/// Whatever a descriptor says, its bytes lie inside one frame.
 #[kani::proof]
 fn received_bytes_stay_inside_one_frame() {
     let (address, len) = kani::any();
-    let frames = kani::any_where(|frames| *frames <= 1 << 15);
+    let frames = kani::any();
     if let Some(range) = place(address, len, frames) {
         assert_eq!(range.len(), usize_from(len));
         assert!(range.end <= usize_from(frames) * usize_from(CHUNK));

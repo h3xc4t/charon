@@ -103,6 +103,7 @@ fn sockets_send_and_receive() {
                 | Done::UnlockFile
                 | Done::SerialControl
                 | Done::SerialDrain
+                | Done::Offload
                 | Done::I2cControl
                 | Done::ResolveDns { .. }
                 | Done::Readv(_)

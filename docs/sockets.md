@@ -81,8 +81,8 @@ engine operations.
 
 #### AF_XDP sockets (Linux)
 
-`XdpSocket` takes one queue of one interface and has frame memory of its own. It
-needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
+`XdpSocket` takes one queue of one interface. Its frame memory is its own or shared with
+the sockets opened together with it. It needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
 
 - **It takes the queue away from the host.** It attaches an XDP program that sends
   the queue's frames to the socket and passes those of other queues on. Dropping the
@@ -102,6 +102,12 @@ needs `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_BPF`.
   `XdpSocket::PARTS_LIMIT` parts. Linux sends nothing of a frame before its last part.
   With `XdpMode::ZeroCopy` the interface can allow fewer parts, and Linux drops a frame
   that has more.
+- **Forwarding without a copy:** `XdpSocket::open_shared` opens one socket for each of
+  several interfaces over one memory (Linux 5.10). `XdpReceived::forward` queues a
+  received frame on another of them, after a change through `bytes_mut` if wanted, and
+  `send` sends it. The other socket gives a free frame in exchange, so neither ever has
+  fewer. A refused frame comes back in `XdpNotForwarded`; `Busy` means that the other
+  socket has no free frame.
 
 #### RDMA connections (Linux)
 

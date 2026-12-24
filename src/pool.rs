@@ -106,6 +106,32 @@ impl Route {
     fn state(&self, cookie: CompletionCookie) -> Option<&AtomicU8> {
         self.states.get(usize_from(cookie.slot().value()))
     }
+
+    /// Post, then notify (AGENTS §11). Disconnected cannot happen while the engine's
+    /// `Pool` waits for this result; a worker the process shares goes on serving the
+    /// other engines.
+    fn report(&self, event: Event) {
+        if self.done.send(event).is_ok() {
+            self.remote.notify();
+        }
+    }
+}
+
+/// Marks a job of this slot queued. The caller then sends it.
+pub(crate) fn queue_job(state: &AtomicU8) {
+    state.store(QUEUED, Ordering::Release);
+}
+
+/// Whether the worker that has a queued job may start it: nobody withdrew it.
+pub(crate) fn start_job(state: &AtomicU8) -> bool {
+    state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Withdraws a job that no worker has started. The worker that dequeues it reports it
+/// cancelled. One that has started finishes.
+pub(crate) fn withdraw_job(state: &AtomicU8) {
+    // AcqRel pairs with the worker's exchange in `start_job`.
+    state.compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).ok();
 }
 
 /// Kinds whose only pool route is behind the waiting opt-in.
@@ -1553,6 +1579,8 @@ enum Task {
     Job(Job),
     /// Only on an engine's own queue.
     Closure(crate::offload::Closure),
+    /// A closure that is an operation of its own.
+    Offload(CompletionCookie, crate::offload::Erased, Arc<Route>),
 }
 
 /// The workers of a [`ProcessControlBlock`](crate::process::ProcessControlBlock)
@@ -2150,7 +2178,7 @@ impl<'run> Pool<'run> {
         let Some(state) = self.route.state(cookie) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
-        state.store(QUEUED, Ordering::Release);
+        queue_job(state);
         // Idle workers first, the process's before the engine's own, then a
         // new elastic one, then the queues. An engine's own queue holds a
         // job per slot, so it is never full; the process's is when the
@@ -2210,6 +2238,22 @@ impl<'run> Pool<'run> {
         if let Some(local) = &self.local {
             local.send(Task::Closure(closure)).ok();
         }
+    }
+
+    /// Queues a closure [claimed](Self::claim_closure) for the engine's own workers as
+    /// the operation `cookie`. `false` if there are none, and the closure is gone.
+    pub(crate) fn offload_operation(
+        &mut self,
+        cookie: CompletionCookie,
+        closure: crate::offload::Erased,
+    ) -> bool {
+        let (Some(local), Some(state)) = (&self.local, self.route.state(cookie)) else {
+            return false;
+        };
+        queue_job(state);
+        let sent = local.send(Task::Offload(cookie, closure, Arc::clone(&self.route))).is_ok();
+        self.outstanding = self.outstanding.saturating_add(usize::from(sent));
+        sent
     }
 
     /// The channel the workers' results arrive on, for an engine that
@@ -2450,6 +2494,13 @@ impl Worker {
             };
             let Job { cookie, work, route } = match task {
                 Task::Job(job) => job,
+                Task::Offload(cookie, closure, route) => {
+                    let event = closure.run_operation(cookie, route.state(cookie));
+                    // As below.
+                    self.crew.finish();
+                    route.report(event);
+                    continue;
+                }
                 Task::Closure(closure) => {
                     let ended = closure.run();
                     // Before the end, so that the scope finds it idle.
@@ -2458,9 +2509,7 @@ impl Worker {
                     continue;
                 }
             };
-            let started = route.state(cookie).is_some_and(|state| {
-                state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
-            });
+            let started = route.state(cookie).is_some_and(start_job);
             let event = if started {
                 run_worker_job(cookie, &work, &local)
             } else {
@@ -2471,12 +2520,7 @@ impl Worker {
             drop(work);
             // Before the result, so that the engine finds this worker idle.
             self.crew.finish();
-            // Post, then notify (AGENTS §11). Disconnected cannot happen
-            // while the engine's `Pool` waits for this result; a worker
-            // the process shares goes on serving the other engines.
-            if route.done.send(event).is_ok() {
-                route.remote.notify();
-            }
+            route.report(event);
         }
     }
 }
@@ -2939,11 +2983,8 @@ impl Driver for Pool<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        // The worker that dequeues a withdrawn job reports it cancelled.
         if let Some(state) = self.route.state(cookie) {
-            // Failure means a worker already started it; it then finishes.
-            // AcqRel pairs with the worker's start exchange.
-            state.compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).ok();
+            withdraw_job(state);
         }
     }
 

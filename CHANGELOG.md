@@ -18,10 +18,15 @@ pushed (docs/releasing.md).
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.
+- `Engine::offload` runs one such closure as an operation with a completion, and its
+  ticket gives the typed result. `Engine::scope_with` lets it borrow data from outside
+  the engine. `task::Driver::offload` returns it as a future.
 - `Config::with_elastic_workers` lets an engine add own workers under load and end
   them when idle.
 - Unix terminal devices: `SerialDrain` waits on the pool until every written byte
   is sent, behind `Quirks::POOL_MAY_WAIT`.
+- Linux: `XdpSocket::open_shared` opens sockets of several interfaces over one frame
+  memory, and `XdpReceived::forward` passes a frame between them without a copy.
 - Linux: `XdpParts::Many` sends and receives `AF_XDP` frames of several parts, and
   `PacketReceiveRing::join_fanout` shares an interface's frames between rings.
 - Event ports, `/dev/poll` and `poll` run `SendHandles` and `RecvHandles`.
