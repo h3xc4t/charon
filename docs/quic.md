@@ -470,6 +470,26 @@ its messages under way and says in a 4-byte header how many it has taken. An end
 nothing to send reports in an empty message, for which the last free one is kept. A peer
 that breaks the format ends the path with `InvalidData`.
 
+### RDMA datagrams
+
+`RdmaDatagramLink` sends each packet as one datagram of an
+[`RdmaDatagramSocket`](sockets.md#rdma-datagrams-linux) to one peer, with the same
+features as `RdmaLink`. Both ends need this carrier or one with the same format: a
+datagram holds the packet and nothing else.
+
+1. Open both sockets and exchange their addresses over another channel. Then call
+   `RdmaDatagramLink::new` with the peer's. Its port and every one on the way need an MTU
+   of 2048 bytes or more: a QUIC packet has up to 1200 bytes, and the next smaller MTU is
+   1024. Ethernet gets there with jumbo frames.
+2. Use `Local::new` and `LocalMode::Record` as for `RdmaLink`, and call `arm` in the same
+   way. After `send` reports `WouldBlock`, retry on a timer.
+3. When `recv` reports `InvalidInput`, a datagram from another sender or of a wrong length
+   is gone: read on.
+
+A sender can lie about its address, so only TLS tells who the peer is. A datagram that
+finds no free message at its receiver is lost without a word, and QUIC sends its frames
+again.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the
