@@ -50,6 +50,8 @@ language task has already stopped waiting. Use the shipped engine readiness
 interface where available. Otherwise, drive the engine on a dedicated owner
 thread and deliver completions through the language's scheduler.
 
+Follow the [coding guidelines](../coding_guidelines/README.md) of the binding's language.
+
 Every operation has a synchronous form, and an asynchronous one where the language
 supports it.
 
