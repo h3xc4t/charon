@@ -116,6 +116,7 @@ pub(crate) const fn supports_feature(kind: crate::op::SyscallOpKind) -> bool {
         | K::UnlockFile
         | K::SerialControl
         | K::SerialDrain
+        | K::Offload
         | K::I2cControl
         | K::PollReady
         | K::FenceWait
@@ -1653,7 +1654,7 @@ impl crate::sys::Driver for CpuPool<'_> {
 mod parallel {
     use alloc::collections::VecDeque;
     use core::panic::AssertUnwindSafe;
-    use portable_atomic::{AtomicBool, AtomicUsize, Ordering};
+    use portable_atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::panic::catch_unwind;
 
     use crossbeam_channel::{Receiver, Sender};
@@ -1664,6 +1665,7 @@ mod parallel {
     use crate::coverage::{self, Os};
     use crate::engine::RemoteShared;
     use crate::error::{Error, ErrorKind};
+    use crate::num::usize_from;
     use crate::op::SyscallOpKind;
     use crate::sys::{Driver, Event, Moved, Request, Start, Wait};
 
@@ -1751,6 +1753,8 @@ mod parallel {
         done: &'scope Sender<Event>,
         remote: &'scope RemoteShared,
         closures: Option<Closures<'scope>>,
+        /// How far each slot's closure has come, for one that is an operation.
+        states: &'scope [AtomicU8],
     }
 
     /// The caller's closures on rayon's threads, counted for every engine
@@ -1786,6 +1790,15 @@ mod parallel {
                 .is_ok()
         }
 
+        /// Reports the end of a closure that is an operation.
+        fn report(self, event: Event, done: &Sender<Event>, remote: &RemoteShared) {
+            // Before the event, so that the engine finds its place free.
+            self.unfinished.fetch_sub(1, Ordering::Relaxed);
+            if done.send(event).is_ok() {
+                remote.notify();
+            }
+        }
+
         fn run(self, closure: crate::offload::Closure) {
             let ended = closure.run();
             // Before the end, so that the scope finds its place free.
@@ -1807,8 +1820,9 @@ mod parallel {
             done: &'scope Sender<Event>,
             remote: &'scope RemoteShared,
             closures: Option<Closures<'scope>>,
+            states: &'scope [AtomicU8],
         ) -> Self {
-            Self { scope, done, remote, closures }
+            Self { scope, done, remote, closures, states }
         }
     }
 
@@ -1816,6 +1830,10 @@ mod parallel {
         /// `None` if rayon takes no closures.
         fn closures(&self) -> Option<Closures<'_>>;
         fn spawn_closure(&self, closure: crate::offload::Closure);
+        /// `false` if rayon takes no closures, and the closure is gone.
+        fn spawn_offload(&self, closure: crate::offload::Erased, cookie: CompletionCookie) -> bool;
+        /// Withdraws an offloaded closure that has not started.
+        fn withdraw(&self, cookie: CompletionCookie);
         fn spawn_copy(&self, copy: MemCopy, cookie: CompletionCookie);
         #[cfg(feature = "compression")]
         fn spawn_compression(&self, job: super::CompressionRequest, cookie: CompletionCookie);
@@ -1835,6 +1853,24 @@ mod parallel {
         fn spawn_closure(&self, closure: crate::offload::Closure) {
             if let Some(closures) = self.closures {
                 self.scope.spawn(move |_| closures.run(closure));
+            }
+        }
+
+        fn spawn_offload(&self, closure: crate::offload::Erased, cookie: CompletionCookie) -> bool {
+            let state = self.states.get(usize_from(cookie.slot().value()));
+            let (Some(closures), Some(state)) = (self.closures, state) else { return false };
+            crate::pool::queue_job(state);
+            let (done, remote) = (self.done, self.remote);
+            self.scope.spawn(move |_| {
+                let event = closure.run_operation(cookie, Some(state));
+                closures.report(event, done, remote);
+            });
+            true
+        }
+
+        fn withdraw(&self, cookie: CompletionCookie) {
+            if let Some(state) = self.states.get(usize_from(cookie.slot().value())) {
+                crate::pool::withdraw_job(state);
             }
         }
 
@@ -1903,6 +1939,18 @@ mod parallel {
         /// Hands a [claimed](Self::claim_closure) closure to rayon.
         pub(crate) fn offload(&self, closure: crate::offload::Closure) {
             self.spawner.spawn_closure(closure);
+        }
+
+        /// Hands a [claimed](Self::claim_closure) closure to rayon as the operation
+        /// `cookie`. `false` if rayon takes none, and the closure is gone.
+        pub(crate) fn offload_operation(
+            &mut self,
+            cookie: CompletionCookie,
+            closure: crate::offload::Erased,
+        ) -> bool {
+            let taken = self.spawner.spawn_offload(closure, cookie);
+            self.outstanding = self.outstanding.saturating_add(usize::from(taken));
+            taken
         }
 
         /// The channel the copies' events arrive on, for an engine with no
@@ -1975,8 +2023,11 @@ mod parallel {
             Start::Declined
         }
 
-        /// A copy runs to its end: it is bounded, as `Inline`'s is.
-        fn cancel(&mut self, _cookie: CompletionCookie) {}
+        /// Only a closure looks at its slot's state. A copy runs to its end: it is
+        /// bounded, as `Inline`'s is.
+        fn cancel(&mut self, cookie: CompletionCookie) {
+            self.spawner.withdraw(cookie);
+        }
 
         fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
             while let Ok(event) = self.results.try_recv() {

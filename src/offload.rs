@@ -4,6 +4,9 @@
 //! [`Engine::scoped_offload`](crate::engine::Engine::scoped_offload) runs a
 //! function that hands closures to those threads and joins every one of them
 //! before it returns, so a closure can borrow whatever outlives the call.
+//!
+//! [`Engine::offload`](crate::engine::Engine::offload) makes one closure an operation
+//! like any other, which ends with a completion.
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{
@@ -22,10 +25,14 @@ use crossbeam_channel::{Receiver, Sender};
 #[cfg(feature = "rayon")]
 use crate::cpu::CpuPool;
 use crate::{
+    cookie::CompletionCookie,
     engine::RemoteShared,
     error::{Error, ErrorKind},
     fallible,
-    pool::Pool,
+    op::Ticket,
+    pool::{self, Pool},
+    state::Running,
+    sys::{Event, Moved},
 };
 
 bitflags::bitflags! {
@@ -135,8 +142,54 @@ pub struct OffloadHandle<'scope, R> {
 /// closure, with everything it borrows, is gone before its end is signalled,
 /// whether it ran or not.
 pub(crate) struct Closure {
-    run: Box<dyn FnOnce() + Send>,
+    run: Erased,
     ended: Ended,
+}
+
+/// A closure without the lifetime of its borrows, which only [`erase`] makes.
+pub(crate) struct Erased(Box<dyn FnOnce() + Send>);
+
+impl fmt::Debug for Erased {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Erased").finish_non_exhaustive()
+    }
+}
+
+impl Erased {
+    /// Runs the closure and drops it. Never unwinds. `false` if it panicked.
+    fn run(self) -> bool {
+        contained(self.0)
+    }
+
+    /// Runs the closure as the operation `cookie`, unless `state` says that it was
+    /// withdrawn. It is gone, with everything it borrows, when this returns.
+    pub(crate) fn run_operation(
+        self,
+        cookie: CompletionCookie,
+        state: Option<&portable_atomic::AtomicU8>,
+    ) -> Event {
+        if !state.is_some_and(pool::start_job) {
+            contained(|| drop(self));
+            return Event::canceled(cookie);
+        }
+        if self.run() {
+            return Event::new(cookie, Ok(0));
+        }
+        Event { moved: Moved::Unknown, ..Event::new(cookie, Err(Error::new(ErrorKind::Other))) }
+    }
+}
+
+/// Runs the caller's code and keeps it from unwinding. `false` if it panicked.
+///
+/// The drop of a capture, a result or a panic's payload may panic, and so may the drop
+/// of that panic's own payload: leak what a second one leaves, so that the worker goes
+/// on.
+fn contained(run: impl FnOnce()) -> bool {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(run)) else { return true };
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        let _leaked = ManuallyDrop::new(panic);
+    }
+    false
 }
 
 impl fmt::Debug for Closure {
@@ -186,7 +239,7 @@ impl Ends {
 
 /// Where a closure was claimed for.
 #[derive(Debug, Clone, Copy)]
-enum Place {
+pub(crate) enum Place {
     Local,
     #[cfg(feature = "rayon")]
     Rayon,
@@ -197,14 +250,8 @@ impl Closure {
     /// end by dropping what this returns.
     pub(crate) fn run(self) -> Ended {
         let Self { run, ended } = self;
-        // The drop of a capture, a result or a panic's payload may panic, and
-        // so may the drop of that panic's own payload: leak what a second
-        // one leaves, so that the worker goes on.
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(run))
-            && let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
-        {
-            let _leaked = ManuallyDrop::new(panic);
-        }
+        // `Packet::run` caught the closure's own panic.
+        run.run();
         ended
     }
 }
@@ -224,6 +271,104 @@ pub(crate) trait Host {
     /// engine, and keeps what finished for the caller to reap. `false` if
     /// the engine cannot wait.
     fn drive(&mut self) -> bool;
+}
+
+/// Counts a closure in the first of `places` that takes one more, if there is `room`.
+/// The caller must then hand it over there.
+///
+/// # Errors
+///
+/// `InvalidInput` for no place, `Unsupported` for one that is not available, `Busy`
+/// without room.
+pub(crate) fn claim(
+    host: &dyn Host,
+    places: OffloadPlaces,
+    room: impl FnOnce(&Ends) -> bool,
+) -> Result<Place, Error> {
+    if places.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let local = host.pool().filter(|pool| pool.takes_closures());
+    let mut enabled = OffloadPlaces::empty();
+    enabled.set(OffloadPlaces::LOCAL, local.is_some());
+    #[cfg(feature = "rayon")]
+    let rayon = host.cpu().filter(|cpu| cpu.takes_closures());
+    #[cfg(feature = "rayon")]
+    enabled.set(OffloadPlaces::RAYON, rayon.is_some());
+    // `from_bits_retain` can name places that do not exist.
+    let ends = host
+        .ends()
+        .filter(|_| enabled.contains(places))
+        .ok_or(Error::new(ErrorKind::Unsupported))?;
+    if !room(ends) {
+        return Err(Error::new(ErrorKind::Busy));
+    }
+    #[cfg(feature = "rayon")]
+    if places.contains(OffloadPlaces::RAYON) && rayon.is_some_and(CpuPool::claim_closure) {
+        return Ok(Place::Rayon);
+    }
+    if places.contains(OffloadPlaces::LOCAL) && local.is_some_and(Pool::claim_closure) {
+        return Ok(Place::Local);
+    }
+    Err(Error::new(ErrorKind::Busy))
+}
+
+/// Proof that `'data` outlives the engine of lifetime `'env`, so that closures handed to
+/// [`Engine::offload`](crate::engine::Engine::offload) can borrow data of the caller of
+/// [`Engine::scope_with`](crate::engine::Engine::scope_with), which gives it out.
+#[derive(Debug, Clone, Copy)]
+pub struct Outside<'env, 'data>(PhantomData<&'env &'data ()>);
+
+impl<'env, 'data: 'env> Outside<'env, 'data> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// What [`Engine::offload`](crate::engine::Engine::offload) returns: the operation's
+/// ticket, and where the closure's result will be.
+#[derive(Debug)]
+#[must_use = "the ticket matches the completion, and the output has the result"]
+pub struct OffloadTicket<'env, R> {
+    /// The operation, to match its completion or [cancel](crate::engine::Engine::cancel)
+    /// it.
+    pub ticket: Ticket<'env, Running>,
+    /// The closure's result, once the completion says that it finished.
+    pub output: OffloadOutput<R>,
+}
+
+/// The result of one closure. Dropping it drops the result, whether it is there yet or
+/// not.
+#[derive(Debug)]
+#[must_use = "it has the closure's result"]
+pub struct OffloadOutput<R>(Arc<Mutex<Option<R>>>);
+
+impl<R> OffloadOutput<R> {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    /// The same place, for the closure to put its result.
+    pub(crate) fn share(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    pub(crate) fn put(self, result: R) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+    }
+
+    /// Takes the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns `self` if there is none: the closure has not finished, was cancelled or
+    /// panicked. Its completion says which, and after a completion that says
+    /// [`Completed`](crate::op::TerminalOutcome::Completed) there is one.
+    pub fn take(self) -> Result<R, Self> {
+        // No code of the caller's runs under the lock.
+        let result = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        result.ok_or(self)
+    }
 }
 
 /// Hands closures to other threads, inside
@@ -300,7 +445,13 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
         };
         let packet = Arc::new(Packet(Mutex::new(Progress::Queued)));
         let shared = Arc::clone(&packet);
-        let run = erase(room, move || shared.run(closure));
+        // SAFETY: `running` counts the closure, and `Ended` reports it only once the box
+        // is dropped. `scoped` owns the `OffloadScope`, whose `Drop` waits for that
+        // report, also when unwinding, and the brand keeps the caller from moving another
+        // scope into its place. `'data` is a parameter of `scoped`, so it outlives that
+        // wait.
+        #[expect(unsafe_code, reason = "a worker outlives the borrows of the closures it runs")]
+        let run = unsafe { erase(room, move || shared.run(closure)) };
         // From here its end is reported, even if no worker takes it.
         self.running = self.running.saturating_add(1);
         self.unjoined = self.unjoined.saturating_add(1);
@@ -324,33 +475,9 @@ impl<'scope, 'data> OffloadScope<'scope, 'data> {
     /// The first of `places` that takes one more closure, which is counted
     /// there, and its way back.
     fn admit(&self, places: OffloadPlaces) -> Result<(Ended, Place), Error> {
-        if places.is_empty() {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
-        let local = self.host.pool().filter(|pool| pool.takes_closures());
-        let mut enabled = OffloadPlaces::empty();
-        enabled.set(OffloadPlaces::LOCAL, local.is_some());
-        #[cfg(feature = "rayon")]
-        let rayon = self.host.cpu().filter(|cpu| cpu.takes_closures());
-        #[cfg(feature = "rayon")]
-        enabled.set(OffloadPlaces::RAYON, rayon.is_some());
-        // `from_bits_retain` can name places that do not exist.
-        let ends = self
-            .host
-            .ends()
-            .filter(|_| enabled.contains(places))
-            .ok_or(Error::new(ErrorKind::Unsupported))?;
-        if self.running >= ends.room {
-            return Err(Error::new(ErrorKind::Busy));
-        }
-        #[cfg(feature = "rayon")]
-        if places.contains(OffloadPlaces::RAYON) && rayon.is_some_and(CpuPool::claim_closure) {
-            return Ok((ends.one(), Place::Rayon));
-        }
-        if places.contains(OffloadPlaces::LOCAL) && local.is_some_and(Pool::claim_closure) {
-            return Ok((ends.one(), Place::Local));
-        }
-        Err(Error::new(ErrorKind::Busy))
+        let place = claim(self.host, places, |ends| self.running < ends.room)?;
+        let ends = self.host.ends().ok_or(Error::new(ErrorKind::Unsupported))?;
+        Ok((ends.one(), place))
     }
 
     /// Withdraws a closure that no worker has started: it never runs, and
@@ -440,23 +567,22 @@ impl Drop for OffloadScope<'_, '_> {
 }
 
 /// `closure` in `room`, without the lifetime of its borrows.
+///
+/// # Safety
+///
+/// The box must be run or dropped before `'data` ends.
 #[expect(unsafe_code, reason = "a worker outlives the borrows of the closures it runs")]
-fn erase<'data, F: FnOnce() + Send + 'data>(
+pub(crate) unsafe fn erase<'data, F: FnOnce() + Send + 'data>(
     room: Box<MaybeUninit<F>>,
     closure: F,
-) -> Box<dyn FnOnce() + Send> {
+) -> Erased {
     let closure: Box<dyn FnOnce() + Send + 'data> = Box::write(room, closure);
-    // SAFETY: only the lifetime bound changes. The caller, `spawn`, counts
-    // the closure in `running`, and `Ended` reports it only once the box is
-    // dropped. `scoped` owns the `OffloadScope`, whose `Drop` waits for that
-    // report, also when unwinding, and the brand keeps the caller from
-    // moving another scope into its place. `'data` is a parameter of
-    // `scoped`, so it outlives that wait.
-    unsafe {
+    // SAFETY: only the lifetime bound changes, and the caller keeps to it.
+    Erased(unsafe {
         mem::transmute::<Box<dyn FnOnce() + Send + 'data>, Box<dyn FnOnce() + Send + 'static>>(
             closure,
         )
-    }
+    })
 }
 
 #[cfg(test)]

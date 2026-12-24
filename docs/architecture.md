@@ -302,13 +302,23 @@ threads while closures hold fewer than all but one of them, else the engine's ow
 Rayon does not report idle threads, so the `ProcessControlBlock` counts the closures. An
 engine on a rayon thread does not use that place, since its wait may hold the free thread.
 
-A closure has no slot, cookie or completion. The engine's own queue has room for as many of
+Such a closure has no slot, cookie or completion. The engine's own queue has room for as many of
 them as the engine has slots, beside a job per slot, so a job still always fits. The scope
 admits no more, counts the closures it handed over and waits for that many ends before it
 returns. A thread drops the closure, posts its result and only then its end, through a
 channel that the closure's way back keeps alive. While the scope waits it drives the
 engine, and events stay queued for `reap`. A scope that unwinds, or an engine that cannot
 wait, leaves the join to those threads alone.
+
+`Engine::offload` makes one closure an operation, `SyscallOpKind::Offload`, in the same
+places and behind the same opt-ins. It takes a slot, and a queued one can be withdrawn
+through its slot's state, as a pool job can. Its event goes through the results channel of
+the pool or of `CpuBound`, after the closure is dropped. A completion cannot name the
+result's type, so the closure puts its result into the `OffloadOutput` that came with the
+ticket. It is no `SyscallOp`, so chains, graphs and repeaters cannot hold one. Its borrows
+must outlive the engine: `Engine::scope_with` hands its function an `Outside`, whose type
+tells the compiler that the caller's data does. Teardown withdraws what is queued and joins
+what runs. `task::Driver::offload` is the same as a future.
 
 `Config::local_workers` gives an engine scoped threads of its own beside
 them, which take that work. All other pool work goes to an idle shared
@@ -727,19 +737,28 @@ properties for copy/splice fusion and compatible vectored chains. Map fused
 byte counts and outcomes back to each original node. Preserve Inline priority
 and split io_uring links at the supported chain length.
 
-An operation graph can hand one descriptor from an open to one positional
-consumer. `OpBuilder::open_seekable` opens an existing file read-only;
-`OpBuilder::open_seekable_for` takes any `FileAccess` and `Disposition`.
-Both use cached access. `OpBuilder::read_opened` or `OpBuilder::write_opened`
-consumes the descriptor. `OpBuilder::accept_sequential` hands an accepted
-socket to `OpBuilder::recv_accepted` or `OpBuilder::send_accepted` the same
-way; Windows refuses that graph with `Unsupported`, because the accepted
-socket is not registered with the completion port. The graph owns the
-descriptor through the consumer's terminal event, and the producer's
-completion leaves its descriptor field empty. A failed or cancelled producer
-cancels the dependent consumer and returns its buffer. If the reader ends before the open, close the descriptor
-when the open completes. Descriptor edges wait for userspace completion
-before the consumer can enter a backend.
+One node of an operation graph can produce a descriptor for other nodes. Submission
+refuses a second such node, and a descriptor that no node uses, with `InvalidInput`.
+
+| Producer | Users |
+|---|---|
+| `OpBuilder::open_seekable` (existing file, read-only), `open_seekable_for` (any `FileAccess` and `Disposition`), both with cached access | `read_opened`, `write_opened` |
+| `accept_sequential` | `recv_accepted`, `send_accepted` |
+| `create_socket` | `connect_created`, whose result `recv_accepted` and `send_accepted` take |
+| `create_pipe` | `read_piped` and `write_piped`, at least one of each |
+
+Users of one descriptor run at the same time unless `after` orders them. The graph owns
+the descriptor and closes it once every user has ended. Each end of a pipe closes on its
+own, so a reader sees the end of the data after the last writer. The producer's completion
+leaves its descriptor field empty. A failed or cancelled producer cancels its users and
+returns their buffers. If every user ends before the producer, the descriptor closes when
+the producer completes. A user enters a backend only after the producer's completion
+reaches userspace.
+
+Windows refuses graphs with a socket or a pipe with `Unsupported`, because the descriptor is
+not registered with the completion port. An engine with only the blocking pool refuses
+`create_socket` with `connect_created`, and refuses a pipe unless
+`Quirks::POOL_MAY_WAIT` is set.
 
 Accept and receive streams keep a slot until the terminal event. io_uring uses
 multishot requests and provided buffer rings where supported. Other supported
@@ -892,15 +911,10 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families beyond IPv4/IPv6, Unix-domain,
-  Linux/Apple `AF_VSOCK`, Windows/FreeBSD `AF_HYPERV`, Linux `AF_NETLINK`,
-  and BSD/Apple/System V `AF_ROUTE` sockets, non-IP IOCP extension support,
-  move-on-success ownership, and kqueue
-  identity keys for non-IP families beyond Unix-domain sockets (see
-  [typed socket families](roadmap/typed-socket-families.md)).
+- Move-on-success ownership, and kqueue identity keys for non-IP socket families beyond
+  Unix-domain sockets.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
-- Implement graph handoffs from socket
-  and pipe creation, hardware sparse memory driver bindings and operation
+- Implement hardware sparse memory driver bindings and operation
   routes as their platform contracts become verifiable. The [coverage matrix](coverage.md)
   and [option catalogue](options.md) track status.

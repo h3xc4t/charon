@@ -86,6 +86,9 @@ use crate::inline::Inline;
 #[cfg(feature = "crypto")]
 use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
+use crate::offload::{
+    OffloadOutput, OffloadPlaces, OffloadRejected, OffloadTicket, Outside, Place,
+};
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
     Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, PollEvents, SignalInfo,
@@ -549,6 +552,8 @@ enum Held<S: KernelSource, P: Phase> {
     PollReady,
     FenceWait,
     SerialDrain,
+    /// A caller's closure. The worker has it, and its output goes to the caller's ticket.
+    Offload,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -1079,6 +1084,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::PollReady => Held::PollReady,
             Self::FenceWait => Held::FenceWait,
             Self::SerialDrain => Held::SerialDrain,
+            Self::Offload => Held::Offload,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -1239,6 +1245,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1326,6 +1333,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::PollReady => SyscallOpKind::PollReady,
             Self::FenceWait => SyscallOpKind::FenceWait,
             Self::SerialDrain => SyscallOpKind::SerialDrain,
+            Self::Offload => SyscallOpKind::Offload,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1451,6 +1459,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1575,6 +1584,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -1707,6 +1717,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::PollReady
             | Self::FenceWait
             | Self::SerialDrain
+            | Self::Offload
             | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -1871,6 +1882,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             ),
             Self::FenceWait => Done::FenceWait,
             Self::SerialDrain => Done::SerialDrain,
+            Self::Offload => Done::Offload,
             Self::OpenAt { path, .. } => {
                 #[cfg(windows)]
                 // SAFETY: the result belongs to this file open, as required by the caller.
@@ -2324,12 +2336,42 @@ enum GraphMemory {
     Stream { source: StreamId, lease: Option<crate::sys::pbuf::GraphLease> },
 }
 
-/// Descriptor output held from the open until its consumer ends.
+/// The descriptors that one node of a graph produces for others: one, or the read and write
+/// end of a pipe.
 #[derive(Debug)]
 struct GraphDescriptor {
     producer: usize,
-    consumer: usize,
+    ends: [GraphEnd; 2],
+}
+
+/// A descriptor held from its producer's completion until every node in `users` has ended.
+#[derive(Debug)]
+struct GraphEnd {
+    users: u64,
     file: Option<OwnedDescriptor>,
+}
+
+impl GraphDescriptor {
+    fn new((producer, users): (usize, [u64; 2])) -> Self {
+        Self { producer, ends: users.map(|users| GraphEnd { users, file: None }) }
+    }
+
+    /// Closes each descriptor whose users are all in `ended`.
+    fn release(&mut self, ended: u64) {
+        for end in &mut self.ends {
+            if end.users & !ended == 0 {
+                drop(end.file.take());
+            }
+        }
+    }
+
+    /// The descriptor that `node` uses, once it is there.
+    fn for_node(&self, node: usize) -> Option<&OwnedDescriptor> {
+        self.ends
+            .iter()
+            .find(|end| end.users & steps::bit(node) != 0)
+            .and_then(|end| end.file.as_ref())
+    }
 }
 
 /// A graph with a node not yet ended: its edges, its nodes' cookies,
@@ -2870,6 +2912,9 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
         PlannedOp::Direct(GraphOp::WriteOpened { buf, .. }) => Done::Write(buf.unsent()),
         PlannedOp::Direct(GraphOp::RecvAccepted { buf }) => Done::Recv(buf.unread()),
         PlannedOp::Direct(GraphOp::SendAccepted { buf }) => Done::Send(buf.unsent()),
+        PlannedOp::Direct(GraphOp::ConnectCreated { .. }) => Done::Connect,
+        PlannedOp::Direct(GraphOp::ReadPiped { buf }) => Done::Read(buf.unread()),
+        PlannedOp::Direct(GraphOp::WritePiped { buf }) => Done::Write(buf.unsent()),
         #[cfg(feature = "crypto")]
         PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), .. })
         | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Buf(buf), .. } => {
@@ -3520,6 +3565,27 @@ impl<S: KernelSource> Engine<'_, S> {
         config: &Config,
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
+        Self::scope_with(pcb, config, |engine, _outside| f(engine))
+    }
+
+    /// [`scope`](Self::scope) for closures that borrow: `f` also gets the proof that
+    /// everything that outlives this call outlives the engine, so
+    /// [`offload`](Self::offload) takes a closure that borrows it. `f` only has to
+    /// accept the proof as an argument, and to hand it to a function that offloads.
+    ///
+    #[doc = include_str!("../tests/doctest/examples/portable/engine/offload.md")]
+    ///
+    /// A closure cannot borrow what lives only inside `f`:
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/offload_borrow.md")]
+    ///
+    /// # Errors
+    ///
+    /// As for [`scope`](Self::scope).
+    pub fn scope_with<'data, R>(
+        pcb: &ProcessControlBlock,
+        config: &Config,
+        f: impl for<'env> FnOnce(&mut Engine<'env, S>, Outside<'env, 'data>) -> R,
+    ) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
         if allowed.contains(BackendMask::LINUX_IO_URING)
             && config.ring_entries > MAX_RING_ENTRIES
@@ -3619,11 +3685,11 @@ struct Parts<'env> {
 }
 
 impl<'env> Parts<'env> {
-    fn run<'scope, S: KernelSource, R>(
+    fn run<'scope, 'data: 'env, S: KernelSource, R>(
         self,
         scope: &'scope Scope<'scope, 'env>,
         drivers: Drivers<'env>,
-        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+        f: impl for<'any> FnOnce(&mut Engine<'any, S>, Outside<'any, 'data>) -> R,
     ) -> Result<R, Error> {
         let mut active = drivers.active();
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity))).transpose()?;
@@ -3656,9 +3722,12 @@ impl<'env> Parts<'env> {
             let (done, results) = crossbeam_channel::bounded(cap_usize);
             let cpu_remote = Arc::clone(&remote);
             let closures = self.pcb.rayon_closures().and_then(crate::cpu::Closures::new);
+            let slots = if closures.is_some() { cap_usize } else { 0 };
+            let states =
+                crate::fallible::boxed_slice(slots, |_| portable_atomic::AtomicU8::new(0))?;
             return rayon::in_place_scope(|rayon_scope| {
                 let cpu_spawner =
-                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures);
+                    crate::cpu::CpuSpawner::new(rayon_scope, &done, &cpu_remote, closures, &states);
                 let cpu = Some(CpuPool::new(&cpu_spawner, results));
                 let task_scope: &dyn crate::task::readiness::TaskScope<'_> = &spawner;
                 self.finish(active, inline, drivers, pool, cpu, remote, wake, task_scope, f)
@@ -3669,7 +3738,7 @@ impl<'env> Parts<'env> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal handoff inside Engine::scope")]
-    fn finish<'run, S: KernelSource, R>(
+    fn finish<'run, 'data: 'run, S: KernelSource, R>(
         self,
         mut active: BackendMask,
         inline: Option<Inline>,
@@ -3679,7 +3748,7 @@ impl<'env> Parts<'env> {
         remote: Arc<RemoteShared>,
         wake: Receiver<()>,
         task_scope: &'run dyn crate::task::readiness::TaskScope<'run>,
-        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+        f: impl for<'any> FnOnce(&mut Engine<'any, S>, Outside<'any, 'data>) -> R,
     ) -> Result<R, Error>
     where
         'env: 'run,
@@ -3735,7 +3804,7 @@ impl<'env> Parts<'env> {
         };
         // Dropping the engine drains it and disconnects the workers, also
         // while unwinding, so the scope's join cannot hang on them.
-        Ok(f(&mut engine))
+        Ok(f(&mut engine, Outside::<'run, 'data>::new()))
     }
 }
 
@@ -3843,6 +3912,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             && self.supports(copy)
         {
             return true;
+        }
+        if kind == SyscallOpKind::Offload {
+            return self.ends.is_some();
         }
         self.runs_on(kind, self.active)
     }
@@ -4961,6 +5033,96 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.admit(op, Entry::Now)
     }
 
+    /// Runs `closure` on another thread as an operation of its own: it takes a slot,
+    /// [`cancel`](Self::cancel) withdraws it while it is queued, and it ends with a
+    /// [`Completion`] whose [`Done`] is [`Done::Offload`]. The closure's result is then in
+    /// the ticket's [`output`](crate::offload::OffloadTicket::output).
+    ///
+    /// The places and their opt-ins are those of
+    /// [`scoped_offload`](Self::scoped_offload). A closure may borrow what outlives the
+    /// engine ([`scope_with`](Self::scope_with)). No chain, graph or repeater takes one.
+    ///
+    /// The completion is:
+    ///
+    /// - [`Completed`](TerminalOutcome::Completed): it returned, and the output has its
+    ///   result.
+    /// - [`Canceled`](TerminalOutcome::Canceled): it never ran. One that has started
+    ///   cannot be stopped and ends as it does without the cancellation.
+    /// - [`Failed`](TerminalOutcome::Failed) with [`ErrorKind::Other`]: it panicked. What
+    ///   it did is unknown.
+    ///
+    /// The engine waits for a running closure when it is torn down. One that waits for
+    /// this engine blocks that for ever.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal returns the closure unrun:
+    ///
+    /// - [`ErrorKind::InvalidInput`]: `places` is empty.
+    /// - [`ErrorKind::Unsupported`]: a place in `places` is not available.
+    /// - [`ErrorKind::Busy`]: the engine is full, or every place is, as for
+    ///   [`OffloadScope::spawn`](crate::offload::OffloadScope::spawn).
+    /// - [`ErrorKind::OutOfMemory`]: no memory for the closure.
+    pub fn offload<F, R>(
+        &mut self,
+        places: OffloadPlaces,
+        closure: F,
+    ) -> Result<OffloadTicket<'env, R>, OffloadRejected<F>>
+    where
+        F: FnOnce() -> R + Send + 'env,
+        R: Send + 'env,
+    {
+        // Before the closure moves, so that a refusal can return it.
+        let admitted = crate::fallible::uninit_box().and_then(|room| {
+            self.admit_offload(places).map(|(cookie, place)| (room, cookie, place))
+        });
+        let (room, cookie, place) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(OffloadRejected { error, closure }),
+        };
+        let output = OffloadOutput::new();
+        let shared = output.share();
+        // SAFETY: the workers that get the box run or drop it. `scope_with` joins the
+        // engine's own ones and rayon's scope before it returns, also when unwinding, and
+        // `'env` outlives both. The process's shared workers get no closure.
+        let run = unsafe { crate::offload::erase(room, move || shared.put(closure())) };
+        let taken = match place {
+            Place::Local => {
+                self.pool.as_mut().is_some_and(|pool| pool.offload_operation(cookie, run))
+            }
+            #[cfg(feature = "rayon")]
+            Place::Rayon => self.cpu.as_mut().is_some_and(|cpu| cpu.offload_operation(cookie, run)),
+        };
+        if !taken {
+            // Its workers are gone. The closure is dropped, which the completion says.
+            self.ready.push_back(Event::new(cookie, Err(Error::new(ErrorKind::Other))));
+        }
+        Ok(OffloadTicket { ticket: Ticket::new(cookie), output })
+    }
+
+    /// Counts a closure in one of `places` and gives it a slot. The caller must then
+    /// hand it over there.
+    fn admit_offload(&mut self, places: OffloadPlaces) -> Result<(CompletionCookie, Place), Error> {
+        let busy = Error::new(ErrorKind::Busy);
+        let headroom = self.active_streams == 0 || self.has_cq_headroom(1, 0);
+        let room = headroom && self.slots.vacant().is_some();
+        // It checks the room itself, so that a full engine still says "never" rather than
+        // "retry" for a place that is not available.
+        let place = crate::offload::claim(self, places, |_| room)?;
+        let vacant = self.slots.vacant().ok_or(busy)?;
+        let (index, generation) = vacant.key();
+        let slot = u24::try_new(index).map_err(|_| busy)?;
+        let backend = match place {
+            Place::Local => Backend::BlockingPool,
+            #[cfg(feature = "rayon")]
+            Place::Rayon => Backend::CpuBound,
+        };
+        let phase = FlightPhase::Running(Held::Offload);
+        let (hold, on) = ([None, None], [None; 2]);
+        vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
+        Ok((CompletionCookie::for_slot(SyscallOpKind::Offload, slot, generation), place))
+    }
+
     /// Like [`submit`](Self::submit), but the operation may wait in the
     /// primary's submission queue until the next [`flush`](Self::flush),
     /// [`submit`](Self::submit), [`cancel`](Self::cancel), [`reap`](Self::reap)
@@ -6042,6 +6204,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Ok(())
     }
 
+    /// Refuses a pipe transfer that only the blocking pool could run, unless it may wait.
+    #[cfg(not(windows))]
+    fn takes_pipe(&self, kind: SyscallOpKind) -> Result<(), Error> {
+        let waits = !self
+            .active
+            .difference(BackendMask::INLINE.union(BackendMask::BLOCKING_POOL))
+            .is_empty()
+            || self.quirks.contains(Quirks::POOL_MAY_WAIT);
+        (waits && self.supports(kind)).ok_or(Error::new(ErrorKind::Unsupported))
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per graph node kind: exhaustive validation")]
     fn check_unfused_node(
         &self,
@@ -6076,10 +6249,28 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.supports(SyscallOpKind::Write).ok_or(Error::new(ErrorKind::Unsupported))?;
                 raw(buf, Flow::Out)?;
             }
-            // The accepted socket is not registered with the completion port.
+            // A descriptor that the graph produced is not registered with the completion port.
             #[cfg(windows)]
-            GraphOp::RecvAccepted { .. } | GraphOp::SendAccepted { .. } => {
+            GraphOp::RecvAccepted { .. }
+            | GraphOp::SendAccepted { .. }
+            | GraphOp::ConnectCreated { .. }
+            | GraphOp::ReadPiped { .. }
+            | GraphOp::WritePiped { .. } => {
                 return Err(Error::new(ErrorKind::Unsupported));
+            }
+            #[cfg(not(windows))]
+            GraphOp::ConnectCreated { .. } => {
+                self.supports(SyscallOpKind::Connect).ok_or(Error::new(ErrorKind::Unsupported))?;
+            }
+            #[cfg(not(windows))]
+            GraphOp::ReadPiped { buf } => {
+                self.takes_pipe(SyscallOpKind::Read)?;
+                raw(buf, Flow::In)?;
+            }
+            #[cfg(not(windows))]
+            GraphOp::WritePiped { buf } => {
+                self.takes_pipe(SyscallOpKind::Write)?;
+                raw(buf, Flow::Out)?;
             }
             #[cfg(not(windows))]
             GraphOp::RecvAccepted { buf } => {
@@ -6747,9 +6938,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.release_graph_buffers(key);
         if let Some(record) = self.graphs.get_mut(key.0, key.1)
             && let Some(descriptor) = &mut record.descriptor
-            && record.progress.ended() & steps::bit(descriptor.consumer) != 0
         {
-            drop(descriptor.file.take());
+            descriptor.release(record.progress.ended());
         }
         let done = self
             .graphs
@@ -8764,21 +8954,26 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(member) = member else { return };
         let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else { return };
         let Some(descriptor) = &mut record.descriptor else { return };
-        if member.node == descriptor.producer
-            && let Done::OpenAt { file, .. } = done
-        {
-            let file = file.take();
-            if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
-                descriptor.file = file;
-            }
-        } else if member.node == descriptor.producer
-            && let Done::Accept(socket) = done
-        {
-            let socket = socket.take();
-            if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
-                descriptor.file = socket;
-            }
+        if member.node != descriptor.producer {
+            return;
         }
+        let files =
+            if let Done::OpenAt { file, .. } | Done::Accept(file) | Done::Socket(file) = done {
+                [file.take(), None]
+            } else if let Done::Pipe(pair) = done
+                && let Some((read, write)) = pair.take()
+            {
+                #[cfg(unix)]
+                prepare_pipe(self.active, [&read, &write]);
+                [Some(read), Some(write)]
+            } else {
+                return;
+            };
+        for (end, file) in descriptor.ends.iter_mut().zip(files) {
+            end.file = file;
+        }
+        // A user can end before the producer.
+        descriptor.release(record.progress.ended());
     }
 
     const fn accept_setup_of(phase: &FlightPhase<'_, S>) -> Option<AcceptSetup> {
@@ -8882,6 +9077,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::PollReady(_)
             | Done::FenceWait
             | Done::SerialDrain
+            | Done::Offload
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
@@ -9307,6 +9503,19 @@ const fn finish_wait_child(
         child.mark_reaped();
     }
     Some(crate::process::ExitStatus::decode(encoded))
+}
+
+/// Makes a graph's pipe nonblocking for the primaries that take nothing else. If that fails,
+/// they refuse the transfer.
+#[cfg(unix)]
+fn prepare_pipe(active: BackendMask, ends: [&OwnedDescriptor; 2]) {
+    let nonblocking_only =
+        BackendMask::POSIX_POLL.union(BackendMask::SOLARIS_DEVPOLL).union(BackendMask::REDOX_EVENT);
+    if active.intersects(nonblocking_only) {
+        for end in ends {
+            crate::sys::unix::set_nonblocking(std::os::fd::AsFd::as_fd(end), true).ok();
+        }
+    }
 }
 
 fn take_pipe_out<S: KernelSource>(
@@ -10721,6 +10930,9 @@ fn vectored_member_meta<'e, S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. }
         | GraphOp::WriteSeekable { .. }
@@ -10905,33 +11117,49 @@ fn node_splice_flags<S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_) => (false, false),
     }
 }
 
-/// An open or accept with a typed descriptor output must have exactly one
-/// consumer ([`steps::pair_handoff`]).
+/// A node with a typed descriptor output must have a user for each descriptor
+/// ([`steps::plan_handoff`]).
 fn graph_descriptor_plan<S: KernelSource>(
     graph: &OpGraph<'_, S>,
     planned: &PlannedGraph,
 ) -> Result<Option<GraphDescriptor>, Error> {
+    use crate::graph::Port;
     let roles =
         graph.shape().nodes().iter().zip(graph.ops()).enumerate().map(|(idx, (shape, op))| {
-            let accepts = shape.output_port == crate::graph::Port::Sequential
-                && matches!(op, GraphOp::Syscall(SyscallOp::Accept { .. }));
-            let role = if shape.output_port == crate::graph::Port::Seekable || accepts {
-                steps::HandoffRole::Producer
-            } else if matches!(
-                op,
+            let role = match op {
+                GraphOp::Syscall(_) => match shape.output_port {
+                    Port::Seekable | Port::Sequential | Port::Socket => {
+                        steps::HandoffRole::Producer
+                    }
+                    Port::Pipe => steps::HandoffRole::PairProducer,
+                    Port::NoData | Port::Buffer => steps::HandoffRole::Neither,
+                },
                 GraphOp::ReadOpened { .. }
-                    | GraphOp::WriteOpened { .. }
-                    | GraphOp::RecvAccepted { .. }
-                    | GraphOp::SendAccepted { .. }
-            ) {
-                steps::HandoffRole::Consumer
-            } else {
-                steps::HandoffRole::Neither
+                | GraphOp::WriteOpened { .. }
+                | GraphOp::RecvAccepted { .. }
+                | GraphOp::SendAccepted { .. }
+                | GraphOp::ConnectCreated { .. }
+                | GraphOp::ReadPiped { .. } => steps::HandoffRole::Consumer,
+                GraphOp::WritePiped { .. } => steps::HandoffRole::WriteEndConsumer,
+                GraphOp::StreamItem { .. }
+                | GraphOp::ReadSeekable { .. }
+                | GraphOp::RecvSequential { .. }
+                | GraphOp::WriteSeekable { .. }
+                | GraphOp::SendSequential { .. } => steps::HandoffRole::Neither,
+                #[cfg(feature = "crypto")]
+                GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => {
+                    steps::HandoffRole::Neither
+                }
+                #[cfg(any(feature = "compression", feature = "checksum", feature = "crypto"))]
+                GraphOp::Transform { .. } => steps::HandoffRole::Neither,
             };
             let index = match planned.outcome_map().get(idx) {
                 Some(OutcomeTarget::Direct(index)) => Some(usize::from(*index)),
@@ -10939,8 +11167,8 @@ fn graph_descriptor_plan<S: KernelSource>(
             };
             (role, index)
         });
-    let pair = steps::pair_handoff(roles).map_err(|()| Error::new(ErrorKind::InvalidInput))?;
-    Ok(pair.map(|(producer, consumer)| GraphDescriptor { producer, consumer, file: None }))
+    let plan = steps::plan_handoff(roles).map_err(|()| Error::new(ErrorKind::InvalidInput))?;
+    Ok(plan.map(GraphDescriptor::new))
 }
 
 fn planned_sources(planned: &PlannedGraph) -> PlanSources {
@@ -11133,6 +11361,9 @@ fn record_buffer_holder<S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. }
         | GraphOp::Syscall(_) => {}
@@ -11386,6 +11617,9 @@ const fn handoff_in_end<'e, S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. } => None,
     }
@@ -11407,6 +11641,9 @@ const fn handoff_out_end<'e, S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -11675,6 +11912,9 @@ const fn handoff_source_mut<'a, S: KernelSource>(
         | GraphOp::WriteOpened { .. }
         | GraphOp::RecvAccepted { .. }
         | GraphOp::SendAccepted { .. }
+        | GraphOp::ConnectCreated { .. }
+        | GraphOp::ReadPiped { .. }
+        | GraphOp::WritePiped { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -11913,6 +12153,28 @@ fn planned_bounce_plan<S: KernelSource>(
     }
 }
 
+/// The graph-owned descriptor that `member` uses. Without it, [`ErrorKind::Busy`] keeps the
+/// node out of a kernel link with its producer.
+fn graph_target(graphs: &Slots<GraphRecord>, member: Option<Member>) -> Result<Target<'_>, Error> {
+    let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let file = graphs
+        .get(member.graph.0, member.graph.1)
+        .and_then(|record| record.descriptor.as_ref())
+        .and_then(|descriptor| descriptor.for_node(member.node))
+        .ok_or(Error::new(ErrorKind::Busy))?;
+    let descriptor = core::cfg_select! {
+        unix => { std::os::fd::AsFd::as_fd(file) }
+        windows => { file.as_handle() }
+    };
+    Ok(Target { descriptor, registered: None })
+}
+
+#[expect(clippy::large_types_passed_by_value, reason = "returns the request it takes")]
+const fn with_expect(request: Request<'_>) -> (Request<'_>, Expect) {
+    let expect = Expect::of(&request);
+    (request, expect)
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -11947,66 +12209,33 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::StreamItem { .. }) => Err(Error::new(ErrorKind::Unsupported)),
-        PlannedOp::Direct(GraphOp::RecvAccepted { buf } | GraphOp::SendAccepted { buf }) => {
-            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
-            let socket = graphs
-                .get(member.graph.0, member.graph.1)
-                .and_then(|record| record.descriptor.as_ref())
-                .filter(|descriptor| descriptor.consumer == member.node)
-                .and_then(|descriptor| descriptor.file.as_ref())
-                .ok_or(Error::new(ErrorKind::Busy))?;
-            let descriptor = core::cfg_select! {
-                unix => { std::os::fd::AsFd::as_fd(socket) }
-                windows => { socket.as_handle() }
-            };
-            let target = Target { descriptor, registered: None };
-            let request = if matches!(op, PlannedOp::Direct(GraphOp::RecvAccepted { .. })) {
-                Request::Recv { target, buf: raw(buf, Flow::In)? }
-            } else {
-                Request::Send { target, buf: raw(buf, Flow::Out)? }
-            };
-            let expect = Expect::of(&request);
-            Ok((request, expect))
+        PlannedOp::Direct(GraphOp::RecvAccepted { buf }) => {
+            let target = graph_target(graphs, member)?;
+            Ok(with_expect(Request::Recv { target, buf: raw(buf, Flow::In)? }))
         }
-        PlannedOp::Direct(GraphOp::WriteOpened { offset, buf }) => {
-            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
-            let file = graphs
-                .get(member.graph.0, member.graph.1)
-                .and_then(|record| record.descriptor.as_ref())
-                .filter(|descriptor| descriptor.consumer == member.node)
-                .and_then(|descriptor| descriptor.file.as_ref())
-                .ok_or(Error::new(ErrorKind::Busy))?;
-            let descriptor = core::cfg_select! {
-                unix => { std::os::fd::AsFd::as_fd(file) }
-                windows => { file.as_handle() }
-            };
-            let request = Request::Write {
-                target: Target { descriptor, registered: None },
-                buf: raw(buf, Flow::Out)?,
-                offset: Some(offset.get()),
-            };
-            let expect = Expect::of(&request);
-            Ok((request, expect))
+        PlannedOp::Direct(GraphOp::SendAccepted { buf }) => {
+            let target = graph_target(graphs, member)?;
+            Ok(with_expect(Request::Send { target, buf: raw(buf, Flow::Out)? }))
+        }
+        PlannedOp::Direct(GraphOp::ConnectCreated { address }) => {
+            let target = graph_target(graphs, member)?;
+            Ok(with_expect(Request::Connect { target, address: *address }))
+        }
+        PlannedOp::Direct(GraphOp::ReadPiped { buf }) => {
+            let target = graph_target(graphs, member)?;
+            Ok(with_expect(Request::Read { target, buf: raw(buf, Flow::In)?, offset: None }))
+        }
+        PlannedOp::Direct(GraphOp::WritePiped { buf }) => {
+            let target = graph_target(graphs, member)?;
+            Ok(with_expect(Request::Write { target, buf: raw(buf, Flow::Out)?, offset: None }))
         }
         PlannedOp::Direct(GraphOp::ReadOpened { offset, buf }) => {
-            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
-            let file = graphs
-                .get(member.graph.0, member.graph.1)
-                .and_then(|record| record.descriptor.as_ref())
-                .filter(|descriptor| descriptor.consumer == member.node)
-                .and_then(|descriptor| descriptor.file.as_ref())
-                .ok_or(Error::new(ErrorKind::Busy))?;
-            let descriptor = core::cfg_select! {
-                unix => { std::os::fd::AsFd::as_fd(file) }
-                windows => { file.as_handle() }
-            };
-            let request = Request::Read {
-                target: Target { descriptor, registered: None },
-                buf: raw(buf, Flow::In)?,
-                offset: Some(offset.get()),
-            };
-            let expect = Expect::of(&request);
-            Ok((request, expect))
+            let (target, offset) = (graph_target(graphs, member)?, Some(offset.get()));
+            Ok(with_expect(Request::Read { target, buf: raw(buf, Flow::In)?, offset }))
+        }
+        PlannedOp::Direct(GraphOp::WriteOpened { offset, buf }) => {
+            let (target, offset) = (graph_target(graphs, member)?, Some(offset.get()));
+            Ok(with_expect(Request::Write { target, buf: raw(buf, Flow::Out)?, offset }))
         }
         PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
             let request =
@@ -12344,6 +12573,9 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::Direct(GraphOp::WriteOpened { buf, .. }) => Held::Write(buf.submit()),
         PlannedOp::Direct(GraphOp::RecvAccepted { buf }) => Held::Recv(buf.submit()),
         PlannedOp::Direct(GraphOp::SendAccepted { buf }) => Held::Send(buf.submit()),
+        PlannedOp::Direct(GraphOp::ConnectCreated { .. }) => Held::Connect(None),
+        PlannedOp::Direct(GraphOp::ReadPiped { buf }) => Held::Read(buf.submit()),
+        PlannedOp::Direct(GraphOp::WritePiped { buf }) => Held::Write(buf.submit()),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
         PlannedOp::Direct(GraphOp::StreamItem { .. } | GraphOp::RecvSequential { .. }) => {
             Held::HandoffRecv
@@ -12501,6 +12733,9 @@ fn handoff_producer_len<S: KernelSource>(
             | GraphOp::WriteOpened { .. }
             | GraphOp::RecvAccepted { .. }
             | GraphOp::SendAccepted { .. }
+            | GraphOp::ConnectCreated { .. }
+            | GraphOp::ReadPiped { .. }
+            | GraphOp::WritePiped { .. }
             | GraphOp::WriteSeekable { .. }
             | GraphOp::SendSequential { .. },
         )

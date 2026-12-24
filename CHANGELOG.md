@@ -13,11 +13,19 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `SyscallOp::socket` takes a socket family and type from `net::family`. A pair that the
+  system does not have does not compile.
+- A graph can create a socket and connect it (`OpBuilder::create_socket`,
+  `connect_created`) or create a pipe (`create_pipe`, `read_piped`, `write_piped`) for its
+  other nodes. Several nodes can use one descriptor that the graph owns.
 - `RdmaEndpoint::share` gives a peer access to a range of memory, which it uses with
   `RdmaMessage::write_remote` and `read_remote`.
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.
+- `Engine::offload` runs one such closure as an operation with a completion, and its
+  ticket gives the typed result. `Engine::scope_with` lets it borrow data from outside
+  the engine. `task::Driver::offload` returns it as a future.
 - `Config::with_elastic_workers` lets an engine add own workers under load and end
   them when idle.
 - Unix terminal devices: `SerialDrain` waits on the pool until every written byte

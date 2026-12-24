@@ -36,6 +36,7 @@ use std::thread::{self, Thread};
 use crate::buf::KernelSource;
 use crate::engine::{Engine, Rejected, Remote, Wakeup};
 use crate::error::{Error, ErrorKind};
+use crate::offload::{OffloadOutput, OffloadPlaces, OffloadRejected, OffloadTicket};
 use crate::op::{Completion, SyscallOp, Ticket};
 use crate::slots::BySlot;
 use crate::state::Running;
@@ -145,13 +146,42 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     ) -> Result<Operation<'e, 'env, S>, Rejected<'env, 'fd, S>> {
         let mut shared = self.shared.borrow_mut();
         let ticket = shared.engine.submit(op)?;
+        Ok(self.watch(&mut shared, ticket))
+    }
+
+    /// Runs `closure` on another thread ([`Engine::offload`]). It is queued when this
+    /// returns, whether or not the future is ever polled.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Engine::offload`]: the closure comes back unrun.
+    pub fn offload<F, R>(
+        &self,
+        places: OffloadPlaces,
+        closure: F,
+    ) -> Result<Offload<'e, 'env, S, R>, OffloadRejected<F>>
+    where
+        F: FnOnce() -> R + Send + 'env,
+        R: Send + 'env,
+    {
+        let mut shared = self.shared.borrow_mut();
+        let OffloadTicket { ticket, output } = shared.engine.offload(places, closure)?;
+        Ok(Offload { operation: self.watch(&mut shared, ticket), output: Some(output) })
+    }
+
+    /// The future of the operation behind `ticket`, which was just submitted.
+    fn watch(
+        &self,
+        shared: &mut Shared<'e, 'env, S>,
+        ticket: Ticket<'env, Running>,
+    ) -> Operation<'e, 'env, S> {
         // A finished future can outlive the engine slot it occupied. Give
         // it its own result cell so reusing the slot cannot discard it.
         let watch = Rc::new(RefCell::new(Watch { waker: None, result: None }));
         let inserted = shared.watches.insert(ticket.cookie(), Rc::clone(&watch));
         debug_assert!(inserted.is_ok(), "a new flight has no watch");
         shared.engine.notify_task_waiter();
-        Ok(Operation { shared: Rc::clone(&self.shared), watch, ticket: Some(ticket) })
+        Operation { shared: Rc::clone(&self.shared), watch, ticket: Some(ticket) }
     }
 
     /// Delivers finished operations to their futures. With `wait`, blocks
@@ -356,6 +386,33 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
             drop(shared.engine.cancel(ticket));
             shared.engine.notify_task_waiter();
         }
+    }
+}
+
+/// A closure on another thread ([`Driver::offload`]); resolves to its result.
+///
+/// The error is [`ErrorKind::Other`] if the closure panicked. Dropping the future
+/// withdraws a closure that has not started. One that has goes on, its result is
+/// dropped, and the engine waits for it when it is torn down.
+#[derive(Debug)]
+#[must_use = "dropping it withdraws the closure"]
+pub struct Offload<'e, 'env, S: KernelSource, R> {
+    operation: Operation<'e, 'env, S>,
+    /// `None` once the result has been handed out.
+    output: Option<OffloadOutput<R>>,
+}
+
+impl<S: KernelSource, R> Future for Offload<'_, '_, S, R> {
+    type Output = Result<R, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Poll::Ready(completion) = Pin::new(&mut self.operation).poll(context) else {
+            return Poll::Pending;
+        };
+        let output = self.output.take();
+        Poll::Ready(completion.outcome.to_result().and_then(|_| {
+            output.and_then(|output| output.take().ok()).ok_or(Error::new(ErrorKind::Other))
+        }))
     }
 }
 
