@@ -836,6 +836,9 @@ mod netlink;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/radio.rs"]
 mod radio;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "rdma"))]
+#[path = "../linux/quic/rdma.rs"]
+mod rdma;
 #[cfg(target_os = "linux")]
 #[path = "../linux/quic/tipc.rs"]
 mod tipc;

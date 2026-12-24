@@ -434,6 +434,28 @@ the object kills this process with `SIGBUS`.
 System V segments have no identifier to pass on here. Use `SharedMemory`, which every
 system with such segments has.
 
+### RDMA connections
+
+`RdmaLink` sends each packet as one message of an
+[`RdmaConnection`](sockets.md#rdma-connections-linux), on 64-bit Linux with the `quic`
+and `rdma` features. Both ends need this carrier.
+
+1. Open both `RdmaEndpoint`s with a `message_size` of at least `RdmaLink::MESSAGE_SIZE`
+   and four or more `messages`. Connect them, then call `RdmaLink::new`.
+2. Wrap the carrier with `Local::new` and `LocalMode::Record`. Send what `poll` returns
+   with `send`, and report the full length to `written` on success. Pass what `recv`
+   returns to `receive_from` with `LocalRead::End`.
+3. Call `arm`, then `recv` until it reports `WouldBlock`, then wait until the descriptor
+   is readable. Keep calling `recv` when there is nothing but packets to send: it also
+   takes the peer's reports.
+4. After `send` reports `WouldBlock`, retry when the descriptor is readable and on a
+   timer. The device does not signal that a message is free again.
+
+An RDMA connection fails if a message finds no free one at the peer. So each end counts
+its messages under way and says in a 4-byte header how many it has taken. An end that has
+nothing to send reports in an empty message, for which the last free one is kept. A peer
+that breaks the format ends the path with `InvalidData`.
+
 ### IP carriers
 
 Use `Endpoint` over UDP for standard QUIC on IPv4 or IPv6. Keep the

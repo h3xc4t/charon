@@ -13,6 +13,7 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux: `quic::RdmaLink` carries QUIC packets over an `RdmaConnection`.
 - `SyscallOp::socket` takes a socket family and type from `net::family`. A pair that the
   system does not have does not compile.
 - A graph can create a socket and connect it (`OpBuilder::create_socket`,

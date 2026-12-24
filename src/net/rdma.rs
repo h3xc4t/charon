@@ -51,6 +51,8 @@ pub struct RdmaAddress {
     pub mtu: u8,
     /// The longest message this end receives.
     pub message_size: u32,
+    /// How many messages this end offers to receive into.
+    pub messages: u32,
 }
 
 /// What a peer may do with an [`RdmaWindow`] by itself.
@@ -197,7 +199,7 @@ impl Queue {
 
     fn address(&self, (gid, lid, mtu, sequence): (verbs::Gid, u16, u8, u32)) -> RdmaAddress {
         let (queue, message_size) = (self.raw.number(), self.size);
-        RdmaAddress { gid, lid, queue, sequence, mtu, message_size }
+        RdmaAddress { gid, lid, queue, sequence, mtu, message_size, messages: self.count }
     }
 }
 
@@ -285,6 +287,7 @@ impl RdmaEndpoint {
             || peer.sequence >= limit
             || !(1..=5).contains(&peer.mtu)
             || peer.message_size == 0
+            || peer.messages == 0
         {
             return Err((invalid(), self));
         }
@@ -292,7 +295,12 @@ impl RdmaEndpoint {
             return Err((error, self));
         }
         let limit = self.queue.size.min(peer.message_size);
-        Ok(RdmaConnection { queue: self.queue, limit })
+        Ok(RdmaConnection {
+            queue: self.queue,
+            limit,
+            #[cfg(feature = "quic")]
+            peer_messages: peer.messages,
+        })
     }
 }
 
@@ -309,6 +317,8 @@ pub struct RdmaConnection {
     queue: Queue,
     /// Longest message both ends can hold.
     limit: u32,
+    #[cfg(feature = "quic")]
+    peer_messages: u32,
 }
 
 /// Use only for readiness, after [`RdmaConnection::arm`].
@@ -323,6 +333,12 @@ impl RdmaConnection {
     #[must_use]
     pub const fn limit(&self) -> u32 {
         self.limit
+    }
+
+    /// How many messages this end and the peer offer to receive into.
+    #[cfg(feature = "quic")]
+    pub(crate) const fn offered(&self) -> (u32, u32) {
+        (self.queue.count, self.peer_messages)
     }
 
     /// Have the descriptor become readable when the next message arrives.
