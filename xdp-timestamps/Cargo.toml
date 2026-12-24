@@ -1,0 +1,21 @@
+[package]
+name = "charon-xdp-timestamps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The BPF program that stamps frames for charon's XdpSocket"
+# Not charon's licence. See README.md.
+license = "GPL-2.0-or-later"
+repository = "https://github.com/h3xc4t/charon"
+readme = "README.md"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+charon-io = { version = "0.1.0", path = ".." }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

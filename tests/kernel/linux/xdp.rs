@@ -398,26 +398,132 @@ fn forwarded_parts_stay_one_frame() {
     });
 }
 
+/// The first error but `EBUSY`: Linux gives the queue of a closed socket back a
+/// little later.
+fn settled<T>(mut open: impl FnMut() -> Result<T, Error>) -> Result<T, i32> {
+    let start = Instant::now();
+    loop {
+        match open().map_err(|error| error.os_code()) {
+            Err(libc::EBUSY) if start.elapsed().as_secs() < 5 => {}
+            result => return result,
+        }
+    }
+}
+
 /// If one socket cannot open, none stays. An interface can appear once.
 #[test]
 #[ignore = "requires root"]
 fn a_failed_shared_open_leaves_no_socket() {
-    /// The first error but `EBUSY`: Linux gives the queue of a closed socket back a
-    /// little later.
-    fn settled<T>(mut open: impl FnMut() -> Result<T, Error>) -> Result<T, i32> {
-        let start = Instant::now();
-        loop {
-            match open().map_err(|error| error.os_code()) {
-                Err(libc::EBUSY) if start.elapsed().as_secs() < 5 => {}
-                result => return result,
-            }
-        }
-    }
     isolated(|| {
         for (second, code) in [("chxdp9", libc::ENODEV), ("chxdp0", libc::EINVAL)] {
             let shared = || XdpSocket::open_shared([("chxdp0", 0), (second, 0)], config(8));
             assert_eq!(settled(shared).map(drop), Err(code), "{second}");
             settled(|| XdpSocket::open("chxdp0", config(8))).expect("the queue is free");
         }
+    });
+}
+
+/// A program that stamps frames with the host's clock, which needs no licence of the
+/// kernel's kind.
+fn host_clock() -> Vec<XdpInstruction> {
+    let op = XdpInstruction::new;
+    let [map, rest] = XdpInstruction::load_map(1);
+    vec![
+        // r6 = context, r8 = context->rx_queue_index
+        op(0xbf, 6, 1, 0, 0),
+        op(0x61, 8, 6, 16, 0),
+        // if adjust_meta(context, -8) fails, pass the frame on
+        op(0xb7, 2, 0, 0, -8),
+        op(0x85, 0, 0, 0, 54),
+        op(0x55, 0, 0, 14, 0),
+        // r7 = ktime_get_ns()
+        op(0x85, 0, 0, 0, 5),
+        op(0xbf, 7, 0, 0, 0),
+        // r1 = context->data_meta, r2 = context->data, with room for 8 bytes between
+        op(0x61, 1, 6, 8, 0),
+        op(0x61, 2, 6, 0, 0),
+        op(0xbf, 3, 1, 0, 0),
+        op(0x07, 3, 0, 0, 8),
+        op(0x2d, 3, 2, 7, 0),
+        op(0x7b, 1, 7, 0, 0),
+        // return redirect_map(map, r8, XDP_PASS)
+        map,
+        rest,
+        op(0xbf, 2, 8, 0, 0),
+        op(0xb7, 3, 0, 0, 2),
+        op(0x85, 0, 0, 0, 51),
+        op(0x95, 0, 0, 0, 0),
+        op(0xb7, 0, 0, 0, 2),
+        op(0x95, 0, 0, 0, 0),
+    ]
+}
+
+fn monotonic() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let [seconds, nanos] = [now.tv_sec, now.tv_nsec].map(|part| u64::try_from(part).expect("time"));
+    seconds.strict_mul(1_000_000_000).strict_add(nanos)
+}
+
+/// Every frame comes with the program's own stamp, while the ring wraps and frames of all
+/// lengths reuse the memory. Only the first part of a long frame has one.
+#[test]
+#[ignore = "requires root and creates a network namespace"]
+fn frames_bring_the_stamp_of_their_program() {
+    isolated(|| {
+        for name in ["chxdp0", "chxdp1"] {
+            ip(&format!("link set {name} mtu 9000"));
+        }
+        let config = XdpConfig { parts: XdpParts::Many, ..config(8) };
+        let mut from = XdpSocket::open("chxdp0", config).expect("sender");
+        let instructions = host_clock();
+        let program = XdpProgram { instructions: &instructions, license: c"MIT OR Apache-2.0" };
+        let mut to = XdpSocket::open_stamped("chxdp1", config, program).expect("receiver");
+        let mut last = monotonic();
+        for (number, len) in (0..100).zip([60, 1500, 3000].into_iter().cycle()) {
+            assert!(queue(&mut from, number, len));
+            from.send().expect("send");
+            assert!(ready(&to), "frame {number}");
+            let frame = to.next_received().expect("receive").expect("frame");
+            assert_eq!((tag(&frame), frame.bytes().len()), (number, len));
+            let stamp = frame.timestamp().expect("stamp");
+            let now = monotonic();
+            assert!((last..=now).contains(&stamp), "{last} {stamp} {now}");
+            last = now;
+        }
+        queue_parts(&mut from, 2, 3000);
+        from.send().expect("send");
+        assert!(ready(&to));
+        let first = to.next_received().expect("receive").expect("first part");
+        assert!(first.continues() && first.timestamp().is_some_and(|stamp| stamp >= last));
+        drop(first);
+        let second = to.next_received().expect("receive").expect("second part");
+        assert_eq!((second.continues(), second.timestamp()), (false, None));
+        drop(second);
+        // The plain program stamps nothing.
+        assert!(queue(&mut to, 1, 60));
+        to.send().expect("send");
+        assert!(ready(&from));
+        assert_eq!(from.next_received().expect("receive").expect("frame").timestamp(), None);
+    });
+}
+
+/// The kernel checks the program and its licence, and the queue stays free after a refusal.
+#[test]
+#[ignore = "requires root and creates a network namespace"]
+fn a_refused_program_leaves_the_queue_free() {
+    isolated(|| {
+        let open = |instructions: &[XdpInstruction]| {
+            let program = XdpProgram { instructions, license: c"MIT OR Apache-2.0" };
+            settled(|| XdpSocket::open_stamped("chxdp0", config(8), program)).map(drop)
+        };
+        // Refused before the kernel sees it.
+        assert_eq!(open(&[]), Err(0));
+        let mut endless = host_clock();
+        endless.pop();
+        assert_eq!(open(&endless), Err(libc::EINVAL));
+        let mut asks = host_clock();
+        *asks.get_mut(5).expect("clock") = XdpInstruction::call_timestamp();
+        assert_eq!(open(&asks), Err(libc::EINVAL), "licence");
+        assert_eq!(open(&host_clock()), Ok(()));
     });
 }
