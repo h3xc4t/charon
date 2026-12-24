@@ -708,11 +708,12 @@ primitives and packet/header protection uses the selected TLS suite:
   the UDP socket.
 - **macOS:** The adapter requires the existing `SendMsg` route, which on macOS
   requires a deployment target of 11.0 or later.
-- **NetBSD and OpenBSD:** the carriers work. `Endpoint` does not, because the
-  engine cannot register a typed UDP socket there.
+- **NetBSD and OpenBSD:** make the UDP socket nonblocking before registering it for
+  `Endpoint`. The engine cannot change the mode of an internet socket there
+  ([Q8](quirks.md#q8-a-sockets-blocking-mode-is-shared-by-its-duplicates)).
 - **Redox:** `Local` works over nonblocking pipes, Unix streams and IPv4 TCP, always
   with framed packets, and `SharedQueue` between mappings in one process. `Endpoint`
-  does not work, for the reason above. Schemes other than pipes and sockets promise
+  does not work, because the engine has no UDP messages there. Schemes other than pipes and sockets promise
   no packet boundaries: treat one as a byte stream, with `LocalRead::Bytes`, and only
   if it has a reply direction. Completions come from the event scheme.
 
