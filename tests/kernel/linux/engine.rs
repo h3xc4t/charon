@@ -3703,6 +3703,8 @@ fn path_operations_link() {
     });
 }
 
+#[path = "engine/family_options.rs"]
+mod family_options;
 #[path = "engine/pipe_moves.rs"]
 mod pipe_moves;
 #[path = "engine/signals.rs"]

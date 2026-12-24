@@ -10276,7 +10276,7 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::SetOption { target, option } => {
             let target = resolve(files, target)?;
-            crate::options::validate_registered_tcp(target)?;
+            crate::options::validate_option(target, option)?;
             Request::SetOption { target, option }
         }
         SyscallOp::Shutdown { target, how } => {

@@ -557,7 +557,8 @@ impl ConnectSetup {
     }
 }
 
-/// An option for a registered TCP socket, set by one system call.
+/// An option for a registered socket, set by one system call. All are for TCP, except the
+/// Linux options that name another socket family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SocketOption {
@@ -963,6 +964,7 @@ pub mod windows {
 /// Tier 3 Linux socket options, including `SO_REUSEPORT` eBPF steering.
 #[cfg(target_os = "linux")]
 pub mod linux {
+    use core::num::NonZeroU32;
     use core::ptr::{self, NonNull};
     use core::str::FromStr;
     use core::sync::atomic::Ordering;
@@ -1304,6 +1306,98 @@ pub mod linux {
         ThinLinearTimeouts(bool),
         /// Hold back partial segments (`TCP_CORK`); turning it off sends them.
         Cork(bool),
+        /// An option of a VM socket (`AF_VSOCK`).
+        Vsock(VsockOption),
+        /// An option of a netlink socket (`AF_NETLINK`).
+        Netlink(NetlinkOption),
+        /// An option of a TIPC socket (`AF_TIPC`).
+        Tipc(TipcOption),
+    }
+
+    impl LinuxOption {
+        /// The socket family the option belongs to, or `None` for TCP.
+        pub(crate) const fn family(self) -> Option<rustix::net::AddressFamily> {
+            use rustix::net::AddressFamily;
+            match self {
+                Self::Vsock(_) => Some(AddressFamily::VSOCK),
+                Self::Netlink(_) => Some(AddressFamily::NETLINK),
+                Self::Tipc(_) => Some(AddressFamily::TIPC),
+                Self::BusyPoll(_)
+                | Self::PreferBusyPoll(_)
+                | Self::BusyPollBudget(_)
+                | Self::MaxPacingRate(_)
+                | Self::Mark(_)
+                | Self::Priority(_)
+                | Self::QuickAck(_)
+                | Self::UserTimeout(_)
+                | Self::ThinLinearTimeouts(_)
+                | Self::Cork(_) => None,
+            }
+        }
+    }
+
+    /// Options of a VM socket (`AF_VSOCK`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum VsockOption {
+        /// Receive buffer in bytes (`SO_VM_SOCKETS_BUFFER_SIZE`). The kernel keeps it
+        /// between the two limits below without an error.
+        BufferSize(u64),
+        /// Smallest buffer (`SO_VM_SOCKETS_BUFFER_MIN_SIZE`).
+        BufferMin(u64),
+        /// Largest buffer (`SO_VM_SOCKETS_BUFFER_MAX_SIZE`).
+        BufferMax(u64),
+        /// How long a connect waits for the peer (`SO_VM_SOCKETS_CONNECT_TIMEOUT`);
+        /// zero restores the system's default. Rounded up to a microsecond.
+        ConnectTimeout(Duration),
+    }
+
+    /// Options of a netlink socket (`AF_NETLINK`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum NetlinkOption {
+        /// Receive the messages of a multicast group (`NETLINK_ADD_MEMBERSHIP`).
+        Join(NonZeroU32),
+        /// Stop receiving a multicast group (`NETLINK_DROP_MEMBERSHIP`).
+        Leave(NonZeroU32),
+        /// Error reports with a message and the offending attribute (`NETLINK_EXT_ACK`).
+        ExtendedAck(bool),
+        /// Error reports without a copy of the request (`NETLINK_CAP_ACK`).
+        CapAck(bool),
+        /// Refuse dump requests with unknown fields (`NETLINK_GET_STRICT_CHK`).
+        StrictCheck(bool),
+    }
+
+    /// Options of a TIPC socket (`AF_TIPC`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum TipcOption {
+        /// Which messages an overloaded node or link drops last (`TIPC_IMPORTANCE`).
+        Importance(TipcImportance),
+        /// How long a connect waits for the peer (`TIPC_CONN_TIMEOUT`). Rounded up to a
+        /// millisecond.
+        ConnectTimeout(Duration),
+    }
+
+    /// Importance of the messages a TIPC socket sends (`include/uapi/linux/tipc.h`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u32)]
+    pub enum TipcImportance {
+        /// `TIPC_LOW_IMPORTANCE`, the kernel's default.
+        Low = 0,
+        /// `TIPC_MEDIUM_IMPORTANCE`.
+        Medium = 1,
+        /// `TIPC_HIGH_IMPORTANCE`.
+        High = 2,
+        /// `TIPC_CRITICAL_IMPORTANCE`.
+        Critical = 3,
+    }
+
+    impl TipcImportance {
+        #[expect(clippy::as_conversions, reason = "reads the enum's own discriminant")]
+        pub(crate) const fn raw(self) -> u32 {
+            self as u32
+        }
     }
 
     /// Tier 3 Linux options for [`ConnectSetup`](super::ConnectSetup).
@@ -1887,22 +1981,24 @@ fn duration_to_secs_ceil_u16(dur: Duration) -> Result<u16, Error> {
     u16::try_from(secs).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
-/// Converts a `Duration` to whole milliseconds, rounding sub-millisecond
-/// non-zero durations up to 1 ms, checking `u32` range.
+/// Converts a `Duration` to whole milliseconds, rounding any fraction up,
+/// checking `u32` range.
 #[cfg(any(target_os = "linux", windows, test, kani))]
 fn duration_to_millis_ceil_u32(dur: Duration) -> Result<u32, Error> {
-    let millis = dur.as_millis();
-    let adjusted = if !dur.is_zero() && millis == 0 { 1 } else { millis };
-    u32::try_from(adjusted).map_err(|_| Error::new(ErrorKind::InvalidInput))
+    let below = u64::from(dur.subsec_nanos().div_ceil(1_000_000));
+    // Saturation stays outside `u32`.
+    u32::try_from(dur.as_secs().saturating_mul(1_000).saturating_add(below))
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
-/// Converts a `Duration` to whole microseconds, rounding sub-microsecond
-/// non-zero durations up to 1 us, checking `i32` range (`SO_BUSY_POLL`).
+/// Converts a `Duration` to whole microseconds, rounding any fraction up,
+/// checking `i32` range (`SO_BUSY_POLL`).
 #[cfg(any(target_os = "linux", test, kani))]
 fn duration_to_micros_ceil_i32(dur: Duration) -> Result<i32, Error> {
-    let micros = dur.as_micros();
-    let adjusted = if !dur.is_zero() && micros == 0 { 1 } else { micros };
-    i32::try_from(adjusted).map_err(|_| Error::new(ErrorKind::InvalidInput))
+    let below = u64::from(dur.subsec_nanos().div_ceil(1_000));
+    // Saturation stays outside `i32`.
+    i32::try_from(dur.as_secs().saturating_mul(1_000_000).saturating_add(below))
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
 #[cfg(unix)]
@@ -2085,8 +2181,27 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
     }
 }
 
+/// Verify that the registered socket belongs to the option's family.
+pub(crate) fn validate_option(
+    target: crate::sys::Target<'_>,
+    option: SocketOption,
+) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    if let SocketOption::Linux(option) = option
+        && let Some(family) = option.family()
+    {
+        let invalid = Error::new(ErrorKind::InvalidInput);
+        target.registered.is_some().ok_or(invalid)?;
+        let domain = rustix::net::sockopt::socket_domain(target.descriptor)?;
+        return (domain == family).ok_or(invalid);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = option;
+    validate_registered_tcp(target)
+}
+
 /// Applies one admitted option to a socket that passed
-/// [`validate_registered_tcp`].
+/// [`validate_option`].
 ///
 /// # Errors
 ///
@@ -2695,8 +2810,73 @@ mod os {
             O::QuickAck(quick) => opts.quickack = Some(quick),
             O::UserTimeout(timeout) => opts.user_timeout = Some(timeout),
             O::Cork(cork) => opts.cork = Some(cork),
+            O::Vsock(option) => return set_vsock_option(fd, option),
+            O::Netlink(option) => return set_netlink_option(fd, option),
+            O::Tipc(option) => return set_tipc_option(fd, option),
         }
         apply_linux_shared(fd, opts)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_vsock_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::VsockOption,
+    ) -> Result<(), Error> {
+        use super::linux::VsockOption as O;
+        // `include/uapi/linux/vm_sockets.h`; libc has none of them.
+        const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+        const SO_VM_SOCKETS_BUFFER_MIN_SIZE: libc::c_int = 1;
+        const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+        const SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD: libc::c_int = 6;
+        // This family's option level is its address family.
+        let (name, size) = match option {
+            O::BufferSize(size) => (SO_VM_SOCKETS_BUFFER_SIZE, size),
+            O::BufferMin(size) => (SO_VM_SOCKETS_BUFFER_MIN_SIZE, size),
+            O::BufferMax(size) => (SO_VM_SOCKETS_BUFFER_MAX_SIZE, size),
+            O::ConnectTimeout(time) => {
+                let invalid = |_| Error::new(ErrorKind::InvalidInput);
+                let micros = time.as_nanos().div_ceil(1000);
+                // `struct __kernel_old_timeval`.
+                let value = [
+                    libc::c_long::try_from(micros / 1_000_000).map_err(invalid)?,
+                    libc::c_long::try_from(micros % 1_000_000).map_err(invalid)?,
+                ];
+                let name = SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD;
+                return setsockopt_val(fd, libc::AF_VSOCK, name, &value);
+            }
+        };
+        setsockopt_val(fd, libc::AF_VSOCK, name, &size)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_netlink_option(
+        fd: BorrowedFd<'_>,
+        option: super::linux::NetlinkOption,
+    ) -> Result<(), Error> {
+        use super::linux::NetlinkOption as O;
+        let (name, value) = match option {
+            O::Join(group) => (libc::NETLINK_ADD_MEMBERSHIP, group.get()),
+            O::Leave(group) => (libc::NETLINK_DROP_MEMBERSHIP, group.get()),
+            O::ExtendedAck(on) => (libc::NETLINK_EXT_ACK, u32::from(on)),
+            O::CapAck(on) => (libc::NETLINK_CAP_ACK, u32::from(on)),
+            O::StrictCheck(on) => (libc::NETLINK_GET_STRICT_CHK, u32::from(on)),
+        };
+        setsockopt_val(fd, libc::SOL_NETLINK, name, &value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_tipc_option(fd: BorrowedFd<'_>, option: super::linux::TipcOption) -> Result<(), Error> {
+        use super::linux::TipcOption as O;
+        // `include/uapi/linux/tipc.h`; libc has the level alone.
+        const TIPC_IMPORTANCE: libc::c_int = 127;
+        const TIPC_CONN_TIMEOUT: libc::c_int = 130;
+        let (name, value) = match option {
+            O::Importance(importance) => (TIPC_IMPORTANCE, importance.raw()),
+            O::ConnectTimeout(time) => {
+                (TIPC_CONN_TIMEOUT, super::duration_to_millis_ceil_u32(time)?)
+            }
+        };
+        setsockopt_val(fd, libc::SOL_TIPC, name, &value)
     }
 
     #[cfg(target_os = "freebsd")]
