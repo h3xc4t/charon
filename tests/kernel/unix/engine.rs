@@ -1290,20 +1290,23 @@ fn an_accept_in_flight_keeps_its_socket_non_blocking() {
     }
 }
 
+/// An address that refuses connections while the second value lives.
+fn refused_address() -> (core::net::SocketAddr, Option<OwnedFd>) {
+    // Hold the port against parallel tests on kernels that refuse a
+    // connection to a bound, non-listening socket.
+    let held = stream_socket();
+    rustix::net::bind(&held, &core::net::SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+    let address =
+        rustix::net::getsockname(&held).expect("address").try_into().expect("an internet address");
+    // XNU, NetBSD and OpenBSD can time out while the bound socket owns the port.
+    let drops = cfg!(any(target_vendor = "apple", target_os = "netbsd", target_os = "openbsd"));
+    (address, (!drops).then_some(held))
+}
+
 #[test]
 fn a_refused_connect_fails() {
     each(&POLLERS, |engine| {
-        // Hold the port against parallel tests on kernels that refuse a
-        // connection to a bound, non-listening socket.
-        let held = stream_socket();
-        rustix::net::bind(&held, &core::net::SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
-        let address: core::net::SocketAddr = rustix::net::getsockname(&held)
-            .expect("address")
-            .try_into()
-            .expect("an internet address");
-        // XNU, NetBSD and OpenBSD can time out while the bound socket owns the port.
-        #[cfg(any(target_vendor = "apple", target_os = "netbsd", target_os = "openbsd"))]
-        drop(held);
+        let (address, _held) = refused_address();
         let client = new_socket(engine);
         let _connect = engine
             .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
@@ -2668,6 +2671,7 @@ fn graph_socket_connects_sends_and_receives() {
         });
 
         drop(listener);
+        let (address, _held) = refused_address();
         let tickets = engine.submit_graph(build(address)).expect("submit");
         let done = all_of(engine, &tickets);
         core::assert_matches!(
