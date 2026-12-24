@@ -32,7 +32,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] Remaining QUIC message contracts
   ([QUIC datagram transports](quic-datagram-transports.md)).
 - [ ] Packet rings: hardware time stamps.
-- [ ] `XdpSocket`: frame memory shared by several sockets, and time stamps.
+- [ ] `XdpSocket`: time stamps.
 - [ ] `RdmaConnection`: one-sided access, after its memory permissions and remote
   completion are pinned, datagrams, and a QUIC carrier.
 - [ ] `SIO_TIMESTAMPING` on Windows.
