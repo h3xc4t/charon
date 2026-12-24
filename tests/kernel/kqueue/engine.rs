@@ -406,6 +406,12 @@ fn descriptor_count_returns_to_baseline_across_cancellation_and_teardown() {
         return;
     }
 
+    // FreeBSD opens libgcc_s for a moment when the first thread of a process exits, which
+    // a pool worker can still be doing during the last count.
+    thread::scope(|scope| {
+        let first = thread::Builder::new().spawn_scoped(scope, || {}).expect("thread");
+        first.join().expect("join");
+    });
     let baseline = open_fd_count();
     let cfg = config(KQUEUE).with_quirks(Quirks::RECV_HANDLES_LATE_CLOEXEC);
     Engine::<Heap>::scope(&PCB, &cfg, |engine| {
