@@ -17,13 +17,12 @@ const CA: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/ca.der");
 const LEAF: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.der");
 const KEY: &[u8] = include_bytes!("../../unit/portable/quic/fixtures/leaf.key.der");
 
-#[cfg_attr(target_os = "redox", ignore = "the engine has no UDP messages here")]
 #[test]
 fn quic_loopback_through_the_engine() {
     udp_exchange("127.0.0.1");
 }
 
-#[cfg_attr(target_os = "redox", ignore = "the engine has no UDP messages here")]
+#[cfg_attr(target_os = "redox", ignore = "Redox has no IPv6")]
 #[test]
 fn quic_ipv6_loopback_through_the_engine() {
     udp_exchange("::1");

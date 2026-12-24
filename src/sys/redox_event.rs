@@ -1,8 +1,11 @@
 //! Redox event-scheme readiness. The kernel reports an fd, integer flags
 //! and a cookie. Each operation has its own duplicate and unregisters at
 //! completion; queued events from a canceled operation cannot name its
-//! successor. A nonblocking pipe wakes the queue from other threads.
+//! successor. A nonblocking pipe wakes the queue from other threads. UDP
+//! messages pass through one buffer of the driver's (`docs/quirks.md`, "UDP
+//! on Redox").
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use core::time::Duration;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -13,7 +16,8 @@ use syscall::{EVENT_TIMEOUT_ID, EventFlags};
 
 use super::unix::redox;
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBufs, Request, Start, Wait,
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBufs, Ready, RecvMsg, Request,
+    SendMsg, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -100,13 +104,14 @@ struct Pending {
 }
 
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "it lives in a slot allocated at startup")]
 enum Work {
     Transfer(RawBufs),
     /// Accepts one connection, as the descriptor the engine adopts.
     Accept,
     /// Reports what `poll(2)` sees.
     Poll,
+    SendDatagram(SendMsg),
+    ReceiveDatagram(RecvMsg),
 }
 
 impl Pending {
@@ -121,11 +126,19 @@ impl Pending {
         flags
     }
 
-    fn attempt(&self) -> Result<u32, Errno> {
+    /// `datagram` is the driver's [`redox::MAX_RECEIVE`] bytes.
+    fn attempt(&self, datagram: &mut [u8]) -> Result<Ready, Errno> {
+        let fd = self.descriptor.borrow();
         let bufs = match self.work {
             Work::Transfer(ref bufs) => bufs,
-            Work::Accept => return super::unix::accept_nowait(self.descriptor.borrow()),
-            Work::Poll => return super::unix::poll_now(self.descriptor.borrow(), self.interest),
+            Work::Accept => return super::unix::accept_nowait(fd).map(Ready::from),
+            Work::Poll => return super::unix::poll_now(fd, self.interest).map(Ready::from),
+            Work::SendDatagram(ref message) => {
+                return redox::send_datagram(fd, message, datagram).map(Ready::from);
+            }
+            Work::ReceiveDatagram(ref message) => {
+                return redox::receive_datagram(fd, message, datagram);
+            }
         };
         let direction = if self.interest.contains(PollInterest::OUT) {
             Direction::Write
@@ -134,10 +147,10 @@ impl Pending {
         };
         // The raw Redox syscall keeps kernel-only buffers out of Rust references.
         let moved = redox::each_segment(bufs, |buf, _| {
-            let count = redox::transfer_nowait(self.descriptor.borrow(), buf, direction)?;
+            let count = redox::transfer_nowait(fd, buf, direction)?;
             Ok((count, count == crate::num::usize_from(buf.len)))
         })?;
-        u32::try_from(moved).map_err(|_| Errno::IO)
+        u32::try_from(moved).map(Ready::from).map_err(|_| Errno::IO)
     }
 }
 
@@ -148,6 +161,8 @@ pub(crate) struct Driver<'env> {
     pending: BySlot<Pending>,
     ready: VecDeque<Event>,
     timers: Timers,
+    /// One datagram on its way to or from an operation's buffers.
+    datagram: Box<[u8]>,
 }
 
 impl<'env> Driver<'env> {
@@ -161,6 +176,7 @@ impl<'env> Driver<'env> {
             pending: BySlot::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             timers: Timers::new(capacity)?,
+            datagram: crate::fallible::boxed_slice(redox::MAX_RECEIVE, |_| 0)?,
         })
     }
 
@@ -189,7 +205,7 @@ impl<'env> Driver<'env> {
         if fd_id(pending.descriptor.borrow()) != Ok(id) {
             return;
         }
-        let result = match pending.attempt() {
+        let result = match pending.attempt(&mut self.datagram) {
             Err(Errno::AGAIN | Errno::INTR) => {
                 // Registration is persistent, but re-register to check current readiness.
                 match associate(
@@ -205,7 +221,7 @@ impl<'env> Driver<'env> {
             result => result.map_err(Error::from),
         };
         self.finish(cookie);
-        out.push_back(Event::new(cookie, result));
+        out.push_back(completion(cookie, &result));
     }
 
     fn drain_wake(&self) -> Result<(), Error> {
@@ -217,6 +233,13 @@ impl<'env> Driver<'env> {
         // A bounded drain may leave bytes behind: ask the kernel to check again.
         associate(self.queue.as_fd(), self.wake.read.as_fd(), EventFlags::EVENT_READ, WAKE)?;
         Ok(())
+    }
+}
+
+const fn completion(cookie: CompletionCookie, result: &Result<Ready, Error>) -> Event {
+    match *result {
+        Ok(Ready { bytes, message, .. }) => Event { message, ..Event::new(cookie, Ok(bytes)) },
+        Err(error) => Event::new(cookie, Err(error)),
     }
 }
 
@@ -270,6 +293,12 @@ impl DriverTrait for Driver<'_> {
                 }
                 (target, Work::Poll, interest, false)
             }
+            Request::SendMsg { target, message } => {
+                (target, Work::SendDatagram(message), PollInterest::OUT, true)
+            }
+            Request::RecvMsg { target, message } => {
+                (target, Work::ReceiveDatagram(message), PollInterest::IN, true)
+            }
             Request::Read { .. }
             | Request::Write { .. }
             | Request::ReadDirect { .. }
@@ -278,8 +307,6 @@ impl DriverTrait for Driver<'_> {
             | Request::Writev { .. }
             | Request::ReadvDirect { .. }
             | Request::WritevDirect { .. }
-            | Request::SendMsg { .. }
-            | Request::RecvMsg { .. }
             | Request::SendHandles { .. }
             | Request::RecvHandles { .. }
             | Request::SendZeroCopy { .. }
@@ -352,7 +379,16 @@ impl DriverTrait for Driver<'_> {
         // and Unix stream scheme handles by their path. Only ordinary pipe
         // I/O needs the file type probe.
         let polls = matches!(work, Work::Poll);
+        let datagram = match work {
+            Work::SendDatagram(ref message) => Some(redox::check_send(target.descriptor, message)),
+            Work::ReceiveDatagram(_) => Some(redox::check_udp(target.descriptor)),
+            Work::Transfer(_) | Work::Accept | Work::Poll => None,
+        };
+        if let Some(Err(error)) = datagram {
+            return Start::Rejected(error);
+        }
         if !polls
+            && datagram.is_none()
             && rustix::net::sockopt::socket_type(target.descriptor)
                 != Ok(rustix::net::SocketType::STREAM)
         {
@@ -380,10 +416,10 @@ impl DriverTrait for Driver<'_> {
         // F_GETFL on Redox pipes does not identify their access end. An
         // immediate nonblocking attempt reports EBADF even if the wrong end
         // would never generate the requested event. Successful I/O is accepted.
-        match pending.attempt() {
+        match pending.attempt(&mut self.datagram) {
             Err(Errno::AGAIN | Errno::INTR) => {}
             result => {
-                self.ready.push_back(Event::new(cookie, result.map_err(Error::from)));
+                self.ready.push_back(completion(cookie, &result.map_err(Error::from)));
                 return Start::Accepted;
             }
         }

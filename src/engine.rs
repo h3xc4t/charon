@@ -54,7 +54,7 @@ use zeroize::Zeroize as _;
 
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", target_os = "redox"))]
 use crate::buf::CpuView;
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, PinPolicy, Protection};
 use crate::caps::HardwareCaps;
@@ -10178,6 +10178,11 @@ fn describe<'a, S: KernelSource>(
             {
                 return Err(Error::new(ErrorKind::Unsupported));
             }
+            // The driver copies the payload itself (`redox::receive_datagram`).
+            #[cfg(target_os = "redox")]
+            if !bufs.iter().all(|buf| matches!(buf.cpu_view(), CpuView::ReadWrite)) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
             Request::RecvMsg {
                 target: resolve(files, target)?,
                 message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
@@ -10201,6 +10206,11 @@ fn describe<'a, S: KernelSource>(
         } => {
             if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) && any_no_pin(bufs) {
                 return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            // The driver copies the payload itself (`redox::send_datagram`).
+            #[cfg(target_os = "redox")]
+            if bufs.iter().any(|buf| matches!(buf.cpu_view(), CpuView::Kernel)) {
+                return Err(Error::new(ErrorKind::Unsupported));
             }
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;

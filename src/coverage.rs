@@ -360,6 +360,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvMultishot,
             K::ReadMultishot,
             K::Send,
+            K::SendMsg,
+            K::RecvMsg,
             K::Accept,
             K::AcceptMultishot,
             K::Timeout,
@@ -690,7 +692,7 @@ const fn redox_absent(kind: SyscallOpKind, backend: Backend) -> bool {
             | K::MemUnmap
             | K::Spawn
     );
-    let event = matches!(kind, K::Connect | K::SendMsg | K::RecvMsg);
+    let event = matches!(kind, K::Connect);
     (matches!(backend, Backend::Inline) && (everywhere || inline))
         || (matches!(backend, Backend::BlockingPool) && (everywhere || pool))
         || (matches!(backend, Backend::RedoxEvent) && event)

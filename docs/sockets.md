@@ -44,7 +44,8 @@ Virtualization.framework guest, `AF_VSOCK` socket creation fails with
 `SyscallOp::Socket` takes any pair and checks it at run time.
 On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
 on connected nonblocking stream sockets, and `Accept` on listeners. It uses raw
-nonblocking kernel transfers to preserve buffer ownership. IP `connect` in relibc
+nonblocking kernel transfers to preserve buffer ownership. `SendMsg` and `RecvMsg` run
+on nonblocking IPv4 UDP sockets, [within limits](quirks.md#udp-on-redox). IP `connect` in relibc
 replaces the descriptor rather than changing its shared open-file description,
 so `Connect` has no route.
 Linux packet and CAN addresses use the ordinary bind/connect conversion;

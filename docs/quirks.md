@@ -1113,6 +1113,27 @@ another thread in between passes the socket on.
 Redox's `smolnetd` delivers TCP EOF readiness on `shutdown(Shutdown::Write)`
 rather than bare close of the peer handle.
 
+### UDP on Redox
+
+The event primary carries `SendMsg` and `RecvMsg` on nonblocking IPv4 UDP sockets.
+Redox's network server (`netstack`, whose UDP scheme is `src/scheme/udp.rs`) and relibc
+limit them:
+
+| Behaviour | What the engine does |
+|---|---|
+| A receive with less room than the datagram panics the server, which ends all networking on the system | Receives into a buffer of 65,507 bytes that the driver keeps, then copies what fits and reports `payload_truncated` |
+| A datagram above 1458 bytes is accepted and lost, and one larger than the server's buffer panics it | Refuses it at submission with `EMSGSIZE` |
+| `sendmsg` fails with `EOPNOTSUPP`, and `sendto` refuses flags together with an address | Calls `sendto` without flags, so the socket must be nonblocking |
+| There is no IPv6, packet information, segmentation or transmit time | Refuses them at submission. A receive reports complete control data without a record |
+| relibc forms Rust references to the payload | Copies it, so a buffer that the CPU cannot reach is `Unsupported` |
+
+`Recv`, `Read` and their streams are refused on a UDP socket, since they would pass the
+caller's length on. The server does not implement `fstat`, so registration takes a
+descriptor that answers `SO_TYPE` as a socket. A TCP socket cannot be registered, since
+`SO_ACCEPTCONN` fails with `ENOPROTOOPT` and does not tell a listener from a stream. Results come from a guest of image build
+628. Tests: `net_op_udp_graph_preserves_short_and_empty_datagrams`,
+`redox_udp_refuses_what_the_scheme_loses_and_waits_for_the_rest`.
+
 ### Calls Redox does not carry out
 
 The engine refuses these with `Unsupported`; no opt-in enables them. The
@@ -1127,7 +1148,6 @@ paired relibc.
 | `MemAdvise` | `madvise` returns 0 and does nothing; memory kept its bytes after `MADV_DONTNEED` |
 | `SetOption` | `setsockopt` returns 0 without effect: afterwards TCP and UDP buffer sizes are unchanged, and `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, `IP_TTL` and `IP_TOS` cannot be read back |
 | `Connect` on the event scheme | An IP `connect` replaces the descriptor, and a Unix-domain one does not tell a pending connection from a refused one (below) |
-| `SendMsg`, `RecvMsg` on the event scheme | relibc copies the payload through a buffer of its own, which memory only the kernel reaches forbids; its TCP and UDP server has no `sendmsg` |
 | `MemMap`, `MemUnmap` | A mapped view cannot be wired (below) |
 | `Spawn` | `posix_spawn` ignores `POSIX_SPAWN_SETSIGDEF`, so a child would inherit ignored signals |
 | `PipeDisconnect` | A Windows named-pipe call |

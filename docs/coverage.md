@@ -236,9 +236,9 @@ operation's admission and routing as shown in the matrix.
 | `Bind` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
 | `Listen` | N | N | N | – | – | – | – | – | – | – | – | – | N | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
+| `SendMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `Recv` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
-| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | – | – | N | R T1 |
+| `RecvMsg` | – | – | N | N | – | R T1 | N | N | R T1 | R T1 | N | – | – | N | – | N | R T1 |
 | `RecvMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `ReadMultishot` | – | – | N | N | – | – | N | N | – | – | N | – | – | N | – | N | – |
 | `SendZeroCopy` | – | – | N T1 | R T1 | – | R T1 | R T1 | R T1 | R T1 | R T1 | – | – | – | – | – | R T1 | R T1 |
@@ -688,7 +688,8 @@ distorts system-call cost. A measurement on hardware is deferred to
 
 Redox uses `/scheme/event` (`RedoxEvent`) for sequential `Read`/`Write`
 on nonblocking pipes and connected stream sockets, `Send`/`Recv` on those
-sockets, and `Timeout`. The engine builds `RecvMultishot` and
+sockets, `SendMsg`/`RecvMsg` on [nonblocking IPv4 UDP sockets](quirks.md#udp-on-redox),
+and `Timeout`. The engine builds `RecvMultishot` and
 `ReadMultishot` streams from single shots. It routes regular files and namespace work through
 the pool. It uses raw `SYS_READ`, `SYS_WRITE`, `SYS_READ2` and `SYS_WRITE2`
 for scalar transfers. Readiness attempts use `RwFlags::NONBLOCK` without
@@ -702,7 +703,7 @@ userspace, including read destinations. The event primary runs it on pipes and
 streams, where it ends at the first segment that would wait, and the pool on
 regular files. File locks are unavailable because relibc's `flock` reports
 success without locking. The event primary also accepts connections; it
-declines datagram sockets and terminals. `Statx` opens the
+declines terminals and Unix-domain datagram sockets. `Statx` opens the
 path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only mode remains selectable.
 
 ### Socket families and message I/O
