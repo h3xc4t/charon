@@ -27,8 +27,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Sockets and packets
 
-- [ ] Remaining families and sealed type combinations
-  ([typed socket families](typed-socket-families.md)).
 - [ ] Remaining QUIC message contracts
   ([QUIC datagram transports](quic-datagram-transports.md)).
 - [ ] Packet rings: hardware time stamps.

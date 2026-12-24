@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `SyscallOp::socket` takes a socket family and type from `net::family`. A pair that the
+  system does not have does not compile.
 - `Engine::scoped_offload` runs a caller's blocking closures on the engine's own
   workers behind `Quirks::OFFLOAD_MAY_BLOCK`, or on rayon's global threads after
   `ProcessControlBlock::with_rayon_offload`.

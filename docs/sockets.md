@@ -39,8 +39,9 @@ The primary connects to an abstract name, a `VsockAddress`, a
 `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
 kernel looks the path up during `submit`. On a macOS host outside a
 Virtualization.framework guest, `AF_VSOCK` socket creation fails with
-`ENODEV` (`NoEffect`). Pairs are checked at run time; sealed family and
-type combinations remain planned ([typed socket families](roadmap/typed-socket-families.md)).
+`ENODEV` (`NoEffect`). `SyscallOp::socket` takes a family and a type of
+`net::family`, and a pair that the system does not have does not compile.
+`SyscallOp::Socket` takes any pair and checks it at run time.
 On Redox, the event-scheme primary runs `Read`, `Write`, `Send` and `Recv`
 on connected nonblocking stream sockets, and `Accept` on listeners. It uses raw
 nonblocking kernel transfers to preserve buffer ownership. IP `connect` in relibc
@@ -406,9 +407,11 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
   creation, `Bind` and `Connect` select typed protocol and address values.
   `socket_parts` refuses unsupported family/type pairs before the system
   call; Bluetooth requires RFCOMM with `Stream` or L2CAP with `SeqPacket`,
-  and mismatched address families are rejected by the kernel. Sealed
-  compile-time family/type combinations remain planned
-  ([typed socket families](roadmap/typed-socket-families.md)).
+  and mismatched address families are rejected by the kernel. The sealed
+  `net::family::Has` states the same pairs for the compiler. It is stricter for
+  IP, Unix-domain and VM sockets, where the run-time check leaves the type to the
+  kernel: it leaves out raw IP sockets and types that a system lacks
+  (`a_pair_compiles_only_if_a_submission_takes_it`).
 - **Operations and backend boundaries:**
   - `Socket`, `Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `Send`,
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without

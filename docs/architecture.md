@@ -902,12 +902,8 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families beyond IPv4/IPv6, Unix-domain,
-  Linux/Apple `AF_VSOCK`, Windows/FreeBSD `AF_HYPERV`, Linux `AF_NETLINK`,
-  and BSD/Apple/System V `AF_ROUTE` sockets, non-IP IOCP extension support,
-  move-on-success ownership, and kqueue
-  identity keys for non-IP families beyond Unix-domain sockets (see
-  [typed socket families](roadmap/typed-socket-families.md)).
+- Move-on-success ownership, and kqueue identity keys for non-IP socket families beyond
+  Unix-domain sockets.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement graph handoffs from socket
