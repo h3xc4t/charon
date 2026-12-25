@@ -5,7 +5,9 @@
 //! Exercised on macOS by `sys::kqueue`'s tests and on FreeBSD by
 //! `engine::unix_tests::signals`, in native runs.
 
-use super::{Realtime, number, sigset};
+#[cfg(not(any(target_vendor = "apple", target_os = "openbsd")))]
+use super::Realtime;
+use super::{number, sigset};
 use crate::error::Error;
 use crate::op::{AnySignal, Signal, SignalInfo, SignalSet};
 #[cfg(not(any(target_vendor = "apple", target_os = "openbsd")))]
@@ -153,36 +155,97 @@ fn sender(info: &libc::siginfo_t) -> (libc::sigval, libc::pid_t, libc::uid_t) {
 /// The C library's error if it refuses.
 #[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
 pub(crate) fn take(set: SignalSet) -> Result<Option<Taken>, Error> {
+    for signal in set.iter() {
+        let signo = number(signal)?;
+        if pending(signo)? {
+            wait_for(signal)?;
+            return Ok(Some(Taken(Some(SignalInfo { signal, origin: None }))));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `sigpending(2)` reports `signo` to the calling thread.
+#[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
+fn pending(signo: libc::c_int) -> Result<bool, Error> {
     let mut pending = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `pending` is writable storage for one `sigset_t`.
     if unsafe { libc::sigpending(pending.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: `sigpending` succeeded, so it filled `pending`.
-    let pending = unsafe { pending.assume_init() };
-    let mut first = None;
-    for signal in set.iter() {
-        let signo = number(signal)?;
-        // SAFETY: `pending` is an initialised `sigset_t`.
-        if unsafe { libc::sigismember(&raw const pending, signo) } == 1 {
-            first = Some(signal);
-            break;
-        }
-    }
-    let Some(signal) = first else {
-        return Ok(None);
-    };
+    Ok(unsafe { libc::sigismember(pending.as_ptr(), signo) } == 1)
+}
+
+/// Takes `signal`, and blocks until there is one.
+#[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
+fn wait_for(signal: AnySignal) -> Result<(), Error> {
     let only = sigset(SignalSet::EMPTY.with_any(signal))?;
     let mut signo: libc::c_int = 0;
     loop {
         // SAFETY: `only` is an initialised `sigset_t`, and `signo` is
         // writable.
         match unsafe { libc::sigwait(&raw const only, &raw mut signo) } {
-            0 => break,
+            0 => return Ok(()),
             libc::EINTR => {}
             error => return Err(std::io::Error::from_raw_os_error(error).into()),
         }
     }
-    let signal = Realtime::current().signal(signo);
-    Ok(Some(Taken(signal.map(|signal| SignalInfo { signal, origin: None }))))
+}
+
+/// Takes one signal of `set` that is pending for the process, where
+/// [`take`] found none for this thread.
+///
+/// XNU keeps a signal that every thread blocks with one thread, the first
+/// of the process, and `sigpending(2)` reports only what the calling thread
+/// has. `sigwait(3)` searches all threads in the same order. So this sends
+/// the signal to the calling thread and takes one: if the thread's own is
+/// still pending after that, the one taken was with another thread. There
+/// is always one to take, so it does not wait, except where another thread
+/// takes the signal (Q2).
+///
+/// A signal that someone sends to this very thread meanwhile merges with
+/// the one sent here and is lost. The driver therefore calls this only when
+/// a wait starts and when kqueue reports the signal, which it does not for
+/// a signal to a thread.
+///
+/// # Errors
+///
+/// The C library's error if it refuses.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn take_from_process(set: SignalSet) -> Result<Option<Taken>, Error> {
+    // SAFETY: the function takes nothing and only reads the thread.
+    let is_main = unsafe { libc::pthread_main_np() } == 1;
+    // The main thread is the first, so `take` saw what the process has. An
+    // unblocked signal would be delivered instead of staying pending.
+    if is_main || !super::blocked(set)? {
+        return Ok(None);
+    }
+    for signal in set.iter() {
+        let signo = number(signal)?;
+        // SAFETY: it takes nothing and only names the thread.
+        let this = unsafe { libc::pthread_self() };
+        // SAFETY: the calling thread is alive, and blocks the signal.
+        let failed = unsafe { libc::pthread_kill(this, signo) };
+        if failed != 0 {
+            return Err(std::io::Error::from_raw_os_error(failed).into());
+        }
+        // Discarded, if the process ignores it by now.
+        if !pending(signo)? {
+            continue;
+        }
+        wait_for(signal)?;
+        if pending(signo)? {
+            wait_for(signal)?;
+            return Ok(Some(Taken(Some(SignalInfo { signal, origin: None }))));
+        }
+    }
+    Ok(None)
+}
+
+/// Nothing: [`take`] sees what is pending for the process.
+#[cfg(not(target_vendor = "apple"))]
+#[expect(clippy::unnecessary_wraps, reason = "the signature of Apple's, which can fail")]
+pub(crate) const fn take_from_process(_: SignalSet) -> Result<Option<Taken>, Error> {
+    Ok(None)
 }

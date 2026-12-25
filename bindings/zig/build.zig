@@ -29,5 +29,17 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = charon });
     const run = b.addRunArtifact(tests);
-    b.step("test", "Run the tests").dependOn(&run.step);
+    const step = b.step("test", "Run the tests");
+    step.dependOn(&run.step);
+    const signals = b.addExecutable(.{
+        .name = "signals",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/signals.zig"),
+            .target = target,
+            .optimize = optimize,
+            .sanitize_thread = sanitize,
+            .imports = &.{.{ .name = "charon", .module = charon }},
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(signals).step);
 }

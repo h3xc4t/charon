@@ -16,6 +16,7 @@ from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
 from charon._processes import spawn
 from charon._settings import milliseconds, positive
+from charon._signals import wait_signal
 from charon._sockets import create, look_up
 
 if TYPE_CHECKING:
@@ -24,8 +25,9 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from charon._files import AttributeMode, Metadata, Mode, OpenMode, Pipe, Place
-    from charon._processes import Child, Spawning
+    from charon._processes import Child, Signal, Spawning
     from charon._settings import Settings
+    from charon._signals import ReceivedSignal
     from charon._sockets import Address, Family, Socket, SocketKind, SocketOption
 
 
@@ -122,6 +124,19 @@ class Engine:
         stays.
         """
         return spawn(self._inner, self._pending, program, arguments, options)
+
+    def wait_signal(self, signals: Iterable[Signal | int]) -> Operation[ReceivedSignal]:
+        """Wait for one of these signals, and take it.
+
+        `charon.block_signals` must have named them before the engine started. One wait takes one
+        signal. A signal that came earlier is still there, but one that came several times counts
+        once, except for a real-time signal.
+
+        macOS needs the quirk `signal_wait_may_block`. On Windows `"interrupt"` needs
+        `console_interrupt_may_never_come`, and `"hangup"` and `"terminate"` need
+        `console_end_notify_only`.
+        """
+        return wait_signal(self._inner, self._pending, signals)
 
     def resolve(
         self, host: str, port: int = 0, family: Literal["ipv4", "ipv6"] | None = None

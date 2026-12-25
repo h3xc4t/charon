@@ -284,7 +284,8 @@ impl Completion {
             | Output::Metadata(_)
             | Output::Addresses(_)
             | Output::Child(..)
-            | Output::Exit(_) => None,
+            | Output::Exit(_)
+            | Output::Signal(_) => None,
         };
         let metadata =
             if let Output::Metadata(found) = &finished.output { Some(found.into()) } else { None };

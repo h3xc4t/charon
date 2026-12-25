@@ -23,6 +23,9 @@ let package = Package(
                     ["-Xlinker", "-rpath", "-Xlinker", library], .when(platforms: [.macOS, .linux])),
             ]
         ),
+        .executableTarget(
+            name: "SignalCheck", dependencies: ["Charon"], path: "Tests/SignalCheck",
+            swiftSettings: strict),
         .testTarget(name: "CharonTests", dependencies: ["Charon"], swiftSettings: strict),
     ],
     swiftLanguageModes: [.v6]

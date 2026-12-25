@@ -50,7 +50,8 @@ class [[nodiscard]] Task {
 charon::Loop make_loop() {
     const charon::Config config{
         .quirks = charon::Quirk::offload_may_block | charon::Quirk::dns_may_block |
-                  charon::Quirk::copy_zero_copy_send | charon::Quirk::recv_handles_late_cloexec |
+                  charon::Quirk::signal_wait_may_block | charon::Quirk::copy_zero_copy_send |
+                  charon::Quirk::recv_handles_late_cloexec |
                   charon::Quirk::unix_path_connect_may_block |
                   charon::Quirk::open_may_modify_at_fd_limit,
         .stream_buffers = 8,
@@ -285,6 +286,29 @@ Task messages(const charon::Loop &loop) {
 #ifndef _WIN32
 Task start(const charon::Loop &loop, const charon::Command command) {
     static_cast<void>(co_await loop.spawn(command));
+}
+
+constexpr std::array signals_to_take{charon::Signal::terminate, charon::real_time_signal(0)};
+
+/// main() blocked the first of them before any thread started.
+Task signals(charon::Loop &loop) {
+    const auto wait = [&](const std::span<const charon::Signal> set) {
+        return loop.run([=](auto &e, auto tag) { return e.wait_signal(set, tag); });
+    };
+    const auto spawned =
+        co_await loop.spawn(charon::Command{"/bin/sh"}.argument("-c").argument("kill -TERM $PPID"));
+    const auto child = spawned.value().child().value();
+    const auto came = co_await wait(std::span{signals_to_take}.first(1));
+    CHECK(completed(came));
+    const charon_signal signal = came.value().signal().value();
+    CHECK(charon::Signal{signal.signal} == charon::Signal::terminate);
+    CHECK(signal.known == 0 || signal.sender == child.id);
+    CHECK(loop.engine().release(child.child));
+    CHECK(failure(co_await wait({})) == CHARON_ERROR_INVALID_INPUT);
+    const std::array<charon::Signal, 129> many{};
+    CHECK(failure(co_await wait(many)) == CHARON_ERROR_INVALID_INPUT);
+    // Nothing blocked the second one.
+    CHECK(failure(co_await wait(signals_to_take)) == CHARON_ERROR_INVALID_INPUT);
 }
 
 /// The children are shells.
@@ -646,6 +670,10 @@ void blocking() {
 
 int main(const int count, char *const *const arguments) {
     CHECK(count == 2);
+    CHECK(!charon::block_signals({}));
+#ifndef _WIN32
+    CHECK(charon::block_signals(std::span{signals_to_take}.first(1)));
+#endif
     blocking();
     abandoned_opens();
     auto loop = make_loop();
@@ -661,6 +689,8 @@ int main(const int count, char *const *const arguments) {
         const Task several = streams(loop);
         finish(loop, several);
 #ifndef _WIN32
+        const Task taken = signals(loop);
+        finish(loop, taken);
         const Task children = processes(loop);
         finish(loop, children);
 #endif

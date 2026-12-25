@@ -46,7 +46,10 @@ bitflags! {
         /// because thread-directed signals do not wake its signal filter.
         /// If another thread takes the signal
         /// between the two calls, `sigwait` blocks the engine's thread
-        /// until another signal of the set comes (P6). The sender is not
+        /// until another signal of the set comes (P6). An engine that is
+        /// not on the main thread sends itself a signal of the set to find
+        /// one that is pending for the process, and one that is sent to its
+        /// thread as a wait starts can merge with it. The sender is not
         /// reported: [`SignalInfo::origin`](crate::op::SignalInfo::origin)
         /// is `None`. No effect on other systems.
         const SIGNAL_WAIT_MAY_BLOCK = 1 << 1;

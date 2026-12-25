@@ -25,12 +25,14 @@ use crate::host::{
 mod files;
 mod processes;
 mod settings;
+mod signals;
 mod sockets;
 mod transfer;
 
 pub use files::*;
 pub use processes::*;
 pub use settings::*;
+pub use signals::*;
 pub use sockets::*;
 pub use transfer::*;
 
@@ -88,6 +90,8 @@ pub const CHARON_CARRIES_CHILD: u32 = 10;
 /// `value` is the exit code of a child process, as 32 bits. If a signal ended it, `value` is 0 and
 /// `second` is the system's number of the signal.
 pub const CHARON_CARRIES_EXIT: u32 = 11;
+/// A signal, which charon_completion_signal() gives. `value` is its number, one of CHARON_SIGNAL_*.
+pub const CHARON_CARRIES_SIGNAL: u32 = 12;
 
 /// An operation that did not complete changed nothing.
 pub const CHARON_EFFECT_NONE: u32 = 0;
@@ -833,6 +837,7 @@ const fn carries(output: &Output) -> u32 {
         Output::Files { .. } => CHARON_CARRIES_FILES,
         Output::Child(..) => CHARON_CARRIES_CHILD,
         Output::Exit(_) => CHARON_CARRIES_EXIT,
+        Output::Signal(_) => CHARON_CARRIES_SIGNAL,
     }
 }
 
@@ -850,6 +855,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         Output::Files { marker, .. } => marker.map_or(0, u64::from),
         Output::Child(child, _) => child.0,
         Output::Exit(status) => ended(status).0,
+        Output::Signal(info) => signal_number(info.signal).into(),
         Output::None
         | Output::Bytes(_)
         | Output::Item(_)

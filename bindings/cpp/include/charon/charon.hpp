@@ -386,7 +386,7 @@ struct Exit {
     friend bool operator==(const Exit &, const Exit &) = default;
 };
 
-/// A signal for a child process. Windows, illumos and Solaris have only `kill`, which ends a
+/// A signal. For a child process Windows, illumos and Solaris have only `kill`, which ends a
 /// process at once.
 enum class Signal : std::uint32_t {
     kill = CHARON_SIGNAL_KILL,
@@ -410,6 +410,11 @@ enum class Signal : std::uint32_t {
     io = CHARON_SIGNAL_IO,
     cpu_limit = CHARON_SIGNAL_CPU_LIMIT,
 };
+
+/// The real-time signal `offset`, from 0 to 63. Only for block_signals() and Engine::wait_signal().
+[[nodiscard]] constexpr Signal real_time_signal(const std::uint8_t offset) noexcept {
+    return Signal{CHARON_SIGNAL_REAL_TIME + std::uint32_t{offset}};
+}
 
 /// Whether a child can be waited for again.
 enum class ChildWait : std::uint32_t { reap = 0, observe = CHARON_WAIT_OBSERVE };
@@ -526,6 +531,12 @@ class [[nodiscard]] Completion {
                    ? std::optional{Exit{.code = static_cast<std::uint32_t>(raw_.value),
                                         .signal = static_cast<std::uint32_t>(raw_.second)}}
                    : std::nullopt;
+    }
+    /// The signal that Engine::wait_signal took, and who sent it.
+    [[nodiscard]] std::optional<charon_signal> signal() const noexcept {
+        charon_signal signal{};
+        const charon_error error = charon_completion_signal(&raw_, &signal);
+        return error.kind == CHARON_ERROR_NONE ? std::optional{signal} : std::nullopt;
     }
     /// The byte that came with the files of Engine::receive_files, or nothing at the end of the
     /// connection.
@@ -675,6 +686,29 @@ nanoseconds(const std::chrono::duration<Rep, Period> time) noexcept {
 }
 } // namespace detail
 
+namespace detail {
+/// The most signals of one call, which is more than there are.
+inline constexpr std::size_t max_signals = 128;
+/// The library refuses a size above that of the array before it reads the numbers.
+[[nodiscard]] constexpr std::array<std::uint32_t, max_signals>
+numbers(const std::span<const Signal> signals) noexcept {
+    std::array<std::uint32_t, max_signals> numbers{};
+    std::ranges::transform(signals | std::views::take(max_signals), numbers.begin(),
+                           [](const Signal signal) { return std::to_underlying(signal); });
+    return numbers;
+}
+} // namespace detail
+
+/// Keep signals for Engine::wait_signal, so that they no longer do what they usually do.
+///
+/// On Unix this blocks them on this thread and on those that it starts later. A signal still ends
+/// the process if any other thread does not block it. So call this first in main(), before any
+/// thread or engine starts. On Windows only `interrupt` (Ctrl-C), `quit` (Ctrl-Break), `hangup` and
+/// `terminate` exist. The last two are only told: Windows ends the process anyway.
+[[nodiscard]] inline Result<void> block_signals(const std::span<const Signal> signals) noexcept {
+    return detail::check(charon_block_signals(detail::numbers(signals).data(), signals.size()));
+}
+
 /// An engine on a thread of its own. Any thread may use it, but not while it is moved or destroyed.
 ///
 /// Destroying it cancels what runs, waits for that, and closes its files.
@@ -823,6 +857,22 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_wait_child(raw_.get(), std::to_underlying(child), std::to_underlying(how),
                                      std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait for one of `signals`, and take it. Completion::signal() then tells which.
+    /// block_signals() must have named them before the engine started.
+    ///
+    /// One wait takes one signal. A signal that came earlier is still there, but one that came
+    /// several times counts once, except for a real-time signal. macOS needs
+    /// Quirk::signal_wait_may_block. On Windows Signal::interrupt needs
+    /// Quirk::console_interrupt_may_never_come, and Signal::hangup and Signal::terminate need
+    /// Quirk::console_end_notify_only.
+    [[nodiscard]] Result<Operation> wait_signal(const std::span<const Signal> signals,
+                                                const Tag tag) const noexcept {
+        const auto numbers = detail::numbers(signals);
+        return submit([&](std::uint64_t *const operation) {
+            return charon_wait_signal(raw_.get(), numbers.data(), signals.size(),
+                                      std::to_underlying(tag), operation);
         });
     }
     /// Send a signal to a child. It must still be waited for.

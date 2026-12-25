@@ -366,6 +366,36 @@ pub const Engine = struct {
         }
     }
 
+    /// Waits for one of these signals, and takes it. `blockSignals` must have named them before `init`.
+    ///
+    /// One call takes one signal. A signal that came earlier is still there, but one that came several
+    /// times counts once, except for a real-time signal. macOS needs the quirk
+    /// `signal_wait_may_block`. On Windows `interrupt` needs `console_interrupt_may_never_come`, and
+    /// `hangup` and `terminate` need `console_end_notify_only`.
+    pub fn waitSignal(engine: *Engine, io: Io, signals: []const Signal) Io.Cancelable!Outcome(ReceivedSignal) {
+        const numbers = signalNumbers(signals);
+        // The library reads the numbers before it returns.
+        const list: [*]const u32 = &numbers;
+        switch (try engine.run(io, Native.start, .{ engine.native, "wait_signal", .{ list, signals.len } })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                const raw = native_api.signalOf(&completion) orelse return .{ .failed = .{ .kind = .other } };
+                return .{ .completed = .{
+                    .signal = @fromBackingInt(raw.signal),
+                    .origin = if (raw.known == 0) null else .{
+                        .code = raw.code,
+                        .sender = raw.sender,
+                        .sender_user = raw.sender_user,
+                        .value = raw.value,
+                        .pointer = raw.pointer,
+                    },
+                } };
+            },
+        }
+    }
+
     /// Finds addresses of a host, at most 16 and as many as `buffer` has room for. Without a family
     /// they are of IPv4 and IPv6. Each gets the port. Except on Windows this needs the quirk
     /// `dns_may_block`: a lookup that runs cannot be canceled.
@@ -485,7 +515,7 @@ pub const Engine = struct {
 };
 
 /// Whether to use the target of a symbolic link or the link itself.
-/// A signal for a child process. Windows has only `kill`, which ends a process at once.
+/// A signal. For a child process Windows has only `kill`, which ends a process at once.
 pub const Signal = enum(u32) {
     kill = 1,
     hangup,
@@ -507,6 +537,52 @@ pub const Signal = enum(u32) {
     urgent,
     io,
     cpu_limit,
+    /// Those of `realTimeSignal`.
+    _,
+};
+
+/// The real-time signal `offset`, only for `blockSignals` and `Engine.waitSignal`.
+pub fn realTimeSignal(offset: u6) Signal {
+    return @fromBackingInt(@as(u32, native_api.real_time_signal) + offset);
+}
+
+/// The most signals of one call, which is more than there are.
+const max_signals = 128;
+
+fn signalNumbers(signals: []const Signal) [max_signals]u32 {
+    var numbers: [max_signals]u32 = undefined;
+    const len = @min(signals.len, max_signals);
+    for (signals[0..len], numbers[0..len]) |signal, *number| number.* = @backingInt(signal);
+    return numbers;
+}
+
+/// Keeps signals for `Engine.waitSignal`, so that they no longer do what they usually do.
+///
+/// On Unix this blocks them on this thread and on those that it starts later. A signal still ends the
+/// process if any other thread does not block it. So call this first in `main`, before any thread or
+/// `io.concurrent`. On Windows only `interrupt` (Ctrl-C), `quit` (Ctrl-Break), `hangup` and
+/// `terminate` exist. The last two are only told: Windows ends the process anyway.
+pub fn blockSignals(signals: []const Signal) Error!void {
+    const numbers = signalNumbers(signals);
+    if (native_api.blockSignals(&numbers, signals.len)) |failed| return failed.kind.err();
+}
+
+/// A signal that `Engine.waitSignal` took.
+pub const ReceivedSignal = struct {
+    signal: Signal,
+    /// Null where the system does not tell it, as on macOS and Windows.
+    origin: ?Origin,
+
+    pub const Origin = struct {
+        /// The system's own `si_code`.
+        code: i32,
+        /// The process that sent it, or 0 if `code` names none.
+        sender: u32,
+        sender_user: u32,
+        /// The value sent with it, as an integer and as a pointer.
+        value: i32,
+        pointer: u64,
+    };
 };
 
 /// A program to start. The child gets only what is named here, unlike with `std.process`.

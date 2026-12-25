@@ -59,6 +59,8 @@ fn raw(py: Python<'_>, address: &Address<Vec<u8>>) -> RawAddress {
     (address.family, address.port, address.number, bytes)
 }
 
+type RawSignal = (u32, bool, i32, u32, u32, i32, u64);
+
 /// How one operation ended, or what a stream gave so far.
 #[pyclass(frozen, get_all, module = "charon._native")]
 struct Completion {
@@ -88,6 +90,9 @@ struct Completion {
     metadata: Option<Py<Metadata>>,
     /// The number of a child and that of the system, or its exit code and the signal that ended it.
     child: Option<(u64, u64)>,
+    /// A signal, whether the rest is known, its code, its sender and that one's user, and its value
+    /// as an integer and as a pointer.
+    signal: Option<RawSignal>,
     /// The operation is a stream that goes on.
     more: bool,
 }
@@ -141,7 +146,8 @@ impl Completion {
             | Output::Metadata(_)
             | Output::Addresses(_)
             | Output::Child(..)
-            | Output::Exit(_) => None,
+            | Output::Exit(_)
+            | Output::Signal(_) => None,
         };
         let addresses = finished.output.raw_addresses().map_err(|error| failure(py, error))?;
         let metadata = if let Output::Metadata(found) = &finished.output {
@@ -169,6 +175,9 @@ impl Completion {
             addresses: addresses.iter().map(|address| raw(py, address)).collect(),
             metadata,
             child: finished.output.child(),
+            signal: finished.output.signal().map(|it| {
+                (it.signal, it.known != 0, it.code, it.sender, it.sender_user, it.value, it.pointer)
+            }),
             more: finished.more,
         })
     }
@@ -451,10 +460,17 @@ impl Engine {
     }
 }
 
+/// Keep the signals with these numbers of the C API for `wait_signal`.
+#[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
+#[pyfunction]
+fn block_signals(py: Python<'_>, numbers: Vec<u32>) -> PyResult<()> {
+    host::signal_set(&numbers).and_then(host::block_signals).map_err(|error| failure(py, error))
+}
+
 #[pymodule(gil_used = false)]
 mod _native {
     #[pymodule_export]
     use super::files::{Metadata, start};
     #[pymodule_export]
-    use super::{Completion, Engine};
+    use super::{Completion, Engine, block_signals};
 }

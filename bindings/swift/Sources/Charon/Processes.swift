@@ -1,4 +1,4 @@
-/// A signal for a child process. Windows has only `kill`.
+/// A signal. For a child process Windows has only `kill`.
 public enum Signal: UInt32, Sendable, CaseIterable {
     /// Ends a process at once.
     case kill = 1

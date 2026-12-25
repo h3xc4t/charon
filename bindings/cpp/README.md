@@ -32,6 +32,7 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
   nobody took.
 - `Loop::spawn` starts a program with only the environment and files of its `Command`. If the
   coroutine is gone, the loop ends the child.
+- `block_signals` at the start of `main` keeps signals for `Engine::wait_signal`.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
 

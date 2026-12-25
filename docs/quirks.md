@@ -310,13 +310,23 @@ recheck answers an Apple gap (`pthread_kill` does not wake kqueue) and is
 not applied there. OpenBSD's route passes the native signal tests on an
 OpenBSD 8.0 snapshot.
 
+XNU keeps a signal that every thread blocks with the first thread of the
+process, and `sigpending` reports only what the calling thread has. An
+engine on another thread therefore sends itself the signal and takes one
+with `sigwait`, which searches all threads in order: if its own is still
+pending, it took one of the process. It does so when a wait starts and
+when kqueue reports the signal. `sigwait` can also take a signal that was
+sent to another thread. One sent to the engine's thread at that moment
+merges with the engine's own and is lost.
+
 | Choice | Behaviour | Cost |
 |---|---|---|
 | Refuse (default) | `SignalWait` on Apple systems is `Unsupported` (the coverage matrix shows `R T1`) | No signal waits there |
-| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active the driver rechecks pending signals every 10 ms during direct waits and executor readiness waits. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
+| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active the driver rechecks pending signals every 10 ms during direct waits and executor readiness waits. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. A signal to the engine's own thread can be lost as a wait starts. No sender reported. |
 
 Native macOS tests cover rejection, process-directed delivery without sender
-information (`tests/process/unix/sigterm.rs`), and thread-directed wakeups
+information to an engine on the main thread and on another, before and
+during a wait (`tests/process/unix/sigterm.rs`), and thread-directed wakeups
 (`a_thread_directed_signal_completes_a_blocking_wait`,
 `readiness_rechecks_thread_directed_signals`).
 
@@ -823,7 +833,8 @@ Kqueue shares one `EVFILT_SIGNAL` registration across waits for each signal.
 It also checks pending signals at submission. FreeBSD consumes a pending
 signal with zero-timeout `sigtimedwait`. Its real-time range is 65–126.
 A wait takes only signals pending for the engine thread or the process:
-one sent to another thread stays pending there, and the wait goes on.
+one sent to another thread stays pending there, and the wait goes on
+(except on Apple systems, Q2).
 Real-time signals are taken lowest number first, and each number's queue in
 the order sent, with the sender's code, process ID and whole `sigval`.
 Canceling a wait whose signal is already pending ends it as canceled with

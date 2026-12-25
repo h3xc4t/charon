@@ -25,8 +25,8 @@ use charon::error::{Error, ErrorKind};
 use charon::net::SocketName;
 use charon::offload::{OffloadPlaces, OffloadTicket};
 use charon::op::{
-    Done, FailureEffect, Metadata, OwnedDescriptor, Signal, SyscallOp, SyscallOpKind,
-    TerminalOutcome, Ticket,
+    Done, FailureEffect, Metadata, OwnedDescriptor, Signal, SignalInfo, SignalSet, SyscallOp,
+    SyscallOpKind, TerminalOutcome, Ticket,
 };
 use charon::path::AddrBuf;
 use charon::process::{ChildHandle, ExitStatus, PipeSetup, ProcessControlBlock};
@@ -41,7 +41,7 @@ mod sockets;
 mod streams;
 mod transfer;
 
-pub use crate::ffi::{Address, child_signal};
+pub use crate::ffi::{Address, charon_signal as SignalRecord, child_signal, signal_set};
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use processes::{ChildId, ProcessOperation, command};
 pub use request::{FileRequest, file_kind_name};
@@ -53,6 +53,16 @@ pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
+/// Keep `signals` for the engines that this thread starts from now on. Call it before the process
+/// has any other thread.
+///
+/// # Errors
+///
+/// As for [`ProcessControlBlock::block_signals`].
+pub fn block_signals(signals: SignalSet) -> Result<(), HostError> {
+    PCB.block_signals(signals).map_err(HostError::Engine)
+}
 
 /// The most operations and files of one host.
 pub const MAX_CAPACITY: u32 = 1 << 16;
@@ -265,6 +275,8 @@ pub enum Output {
     Child(ChildId, u32),
     /// How a child process ended.
     Exit(ExitStatus),
+    /// A signal that came.
+    Signal(SignalInfo),
 }
 
 impl Output {
@@ -328,7 +340,8 @@ impl Output {
             | Self::Datagram { .. }
             | Self::Addresses(_)
             | Self::Child(..)
-            | Self::Exit(_) => (None, None),
+            | Self::Exit(_)
+            | Self::Signal(_) => (None, None),
         }
     }
 
@@ -354,8 +367,15 @@ impl Output {
             | Self::Files { .. }
             | Self::Metadata(_)
             | Self::Datagram { .. }
-            | Self::Addresses(_) => None,
+            | Self::Addresses(_)
+            | Self::Signal(_) => None,
         }
+    }
+
+    /// The signal that came, as in the C API.
+    #[must_use]
+    pub fn signal(&self) -> Option<SignalRecord> {
+        if let Self::Signal(info) = self { Some(info.into()) } else { None }
     }
 
     /// The number that an offloaded closure returned.
@@ -1082,6 +1102,13 @@ impl<'a, 'env> Owner<'a, 'env> {
             Done::ResolveDns { buf, .. } => Output::Addresses(buf),
             Done::Spawn { child, .. } => self.spawned(place, child),
             Done::WaitChild { child, status } => self.waited(place, child, status, outcome),
+            Done::SignalWait { info, .. } => {
+                if matches!(outcome, TerminalOutcome::Completed(_)) {
+                    // The size of the system's own record says nothing to a caller.
+                    outcome = TerminalOutcome::Completed(0);
+                }
+                info.map_or(Output::None, Output::Signal)
+            }
             Done::Listen => {
                 if let Some(Err(error)) = place.map(|socket| self.listening(socket)) {
                     outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };

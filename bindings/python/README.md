@@ -31,6 +31,7 @@ asyncio.run(main())
   socket. `Socket.of` makes a socket of such a file.
 - `engine.spawn` starts a program with only the environment and files that it is given, unlike
   `subprocess`. `child.wait()` gives its exit code or signal. After a timeout, `child.kill()` ends it.
+- `charon.block_signals` before any other thread starts keeps signals for `engine.wait_signal`.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
 - `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.
