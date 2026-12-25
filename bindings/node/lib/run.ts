@@ -48,8 +48,9 @@ export async function run(
   try {
     const completion = await ended;
     if (completion.refusal !== undefined) {
-      // A canceled operation can still have opened its file.
+      // A canceled operation can still have opened its file, socket or pipe.
       if (completion.file !== undefined) await native.closeFile(completion.file);
+      if (completion.second !== undefined) await native.closeFile(completion.second);
       const { refusal } = completion;
       throw new CharonError(refusal, completion, refusal.kind === "Canceled" ? cause(signal) : {});
     }

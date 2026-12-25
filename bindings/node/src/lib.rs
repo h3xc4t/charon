@@ -155,6 +155,23 @@ pub struct NativeAddress {
     pub bytes: Uint8Array,
 }
 
+impl From<Address<Vec<u8>>> for NativeAddress {
+    fn from(Address { family, port, number, bytes }: Address<Vec<u8>>) -> Self {
+        let text = if let Ok(ip) = <[u8; 4]>::try_from(bytes.as_slice())
+            && family == IPV4
+        {
+            Ipv4Addr::from(ip).to_string()
+        } else if let Ok(ip) = <[u8; 16]>::try_from(bytes.as_slice())
+            && family == IPV6
+        {
+            Ipv6Addr::from(ip).to_string()
+        } else {
+            String::new()
+        };
+        Self { family, port, number, text, bytes: bytes.into() }
+    }
+}
+
 /// How one operation ended.
 #[napi(object, object_from_js = false)]
 pub struct Completion {
@@ -171,9 +188,14 @@ pub struct Completion {
     pub data: Option<Uint8Array>,
     /// The parts that a vectored read returned.
     pub parts: Option<Vec<Uint8Array>>,
-    /// The file that was opened, maybe although the operation was canceled.
+    /// The file that was opened, or the end of a pipe to read, maybe although the operation was
+    /// canceled.
     pub file: Option<BigInt>,
-    /// What a file is ready for.
+    /// The end of a pipe to write.
+    pub second: Option<BigInt>,
+    /// The addresses of a host, or the sender of a datagram.
+    pub addresses: Option<Vec<NativeAddress>>,
+    /// What a file is ready for, or 1 if a datagram was longer.
     pub ready: Option<u32>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
@@ -195,6 +217,8 @@ impl Completion {
             data: None,
             parts: None,
             file: None,
+            second: None,
+            addresses: None,
             ready: None,
             metadata: None,
         }
@@ -227,13 +251,20 @@ impl Completion {
                 (Some(error.into()), effect)
             }
         };
-        let ready =
-            if let Output::Value(value) = finished.output { value.try_into().ok() } else { None };
-        let (file, metadata) = match &finished.output {
-            Output::File(file) => (Some(file.0.into()), None),
-            Output::Metadata(found) => (None, Some(found.into())),
-            Output::None | Output::Bytes(_) | Output::Parts(_) | Output::Value(_) => (None, None),
+        let ready = match finished.output {
+            Output::Value(value) => value.try_into().ok(),
+            Output::Datagram { truncated, .. } => Some(u32::from(truncated)),
+            Output::None
+            | Output::Bytes(_)
+            | Output::Parts(_)
+            | Output::File(_)
+            | Output::Pipe(..)
+            | Output::Metadata(_)
+            | Output::Addresses(_) => None,
         };
+        let metadata =
+            if let Output::Metadata(found) = &finished.output { Some(found.into()) } else { None };
+        let (file, second) = finished.output.files();
         let effect = effect.into();
         let done = Self {
             refusal,
@@ -242,7 +273,9 @@ impl Completion {
             lost,
             data: None,
             parts: None,
-            file,
+            file: file.map(|file| file.0.into()),
+            second: second.map(|file| file.0.into()),
+            addresses: None,
             ready,
             metadata,
         };
@@ -251,8 +284,9 @@ impl Completion {
         let parts = (!parts.is_empty())
             .then(|| parts.iter().map(|part| copied(part.as_slice())).collect())
             .transpose();
-        if let (Ok(data), Ok(parts)) = (data, parts) {
-            return Self { data, parts, ..done };
+        if let (Ok(data), Ok(parts), Ok(found)) = (data, parts, finished.output.raw_addresses()) {
+            let addresses = Some(found.into_iter().map(Into::into).collect());
+            return Self { data, parts, addresses, ..done };
         }
         let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
         Self { refusal, effect: String::from("partialLoss"), lost: transferred, ..done }
@@ -531,6 +565,48 @@ impl NativeEngine {
         self.start(env, Ok(copy))
     }
 
+    /// Start to move bytes to or from a pipe.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn splice<'env>(
+        &self,
+        env: &'env Env,
+        from: BigInt,
+        from_offset: Option<BigInt>,
+        to: BigInt,
+        to_offset: Option<BigInt>,
+        size: u32,
+    ) -> napi::Result<Started<'env>> {
+        let splice = Operation::Splice {
+            from: FileId(number(&from)),
+            from_offset: from_offset.as_ref().map(number),
+            to: FileId(number(&to)),
+            to_offset: to_offset.as_ref().map(number),
+            len: size,
+        };
+        self.start(env, Ok(splice))
+    }
+
+    /// Start to copy from one pipe to another.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn tee<'env>(
+        &self,
+        env: &'env Env,
+        from: BigInt,
+        to: BigInt,
+        size: u32,
+    ) -> napi::Result<Started<'env>> {
+        let (from, to) = (FileId(number(&from)), FileId(number(&to)));
+        self.start(env, Ok(Operation::Tee { from, to, len: size }))
+    }
+
     /// What divides offsets, what divides sizes, and the limit, or zeros.
     #[napi]
     pub fn direct_alignment(&self, file: BigInt) -> Either<Vec<BigInt>, Refusal> {
@@ -545,20 +621,7 @@ impl NativeEngine {
     pub fn address(&self, socket: BigInt, peer: bool) -> Either<NativeAddress, Refusal> {
         let found = self.handle.0.socket_name(FileId(number(&socket)), peer);
         match found.and_then(|name| Address::try_from(&name)) {
-            Ok(Address { family, port, number, bytes }) => {
-                let text = if let Ok(ip) = <[u8; 4]>::try_from(bytes.as_slice())
-                    && family == IPV4
-                {
-                    Ipv4Addr::from(ip).to_string()
-                } else if let Ok(ip) = <[u8; 16]>::try_from(bytes.as_slice())
-                    && family == IPV6
-                {
-                    Ipv6Addr::from(ip).to_string()
-                } else {
-                    String::new()
-                };
-                Either::A(NativeAddress { family, port, number, text, bytes: bytes.into() })
-            }
+            Ok(address) => Either::A(address.into()),
             Err(error) => Either::B(error.into()),
         }
     }
@@ -596,7 +659,9 @@ impl NativeEngine {
         let long = |value: &Option<BigInt>| value.as_ref().map_or(0, number);
         let flags = arguments.flags.unwrap_or(0);
         // The text of an IP address, which JavaScript has no way to parse.
-        let ip = if matches!(name.as_str(), "bind" | "connect") && matches!(flags, IPV4 | IPV6) {
+        let datagram = name == "send_to";
+        let addressed = datagram || matches!(name.as_str(), "bind" | "connect");
+        let ip = if addressed && matches!(flags, IPV4 | IPV6) {
             arguments.path.as_deref().and_then(|text| text.parse::<IpAddr>().ok())
         } else {
             None
@@ -605,15 +670,19 @@ impl NativeEngine {
             IpAddr::V4(ip) => ip.octets().to_vec(),
             IpAddr::V6(ip) => ip.octets().to_vec(),
         });
+        let text = arguments.second.as_deref().unwrap_or_default().as_bytes();
+        let data = arguments.data.as_deref().unwrap_or_default();
+        // The data of a datagram comes second, after its address.
+        let (second, data) = if datagram { (data, &[][..]) } else { (text, data) };
         let request = FileRequest {
             file: long(&arguments.file),
             directory: long(&arguments.directory),
             path: arguments.path.as_deref().unwrap_or_default().as_bytes(),
-            second: arguments.second.as_deref().unwrap_or_default().as_bytes(),
+            second,
             offset: long(&arguments.offset),
             len: long(&arguments.size),
             flags,
-            data: octets.as_deref().or(arguments.data.as_deref()).unwrap_or_default(),
+            data: octets.as_deref().unwrap_or(data),
         };
         self.start(env, request.operation(&name))
     }

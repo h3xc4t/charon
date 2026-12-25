@@ -151,6 +151,60 @@ void suite("files", { timeout: 60_000 }, () => {
     await fails("InvalidInput", client.connect({ family: "ipv4", address: "one", port: 1 }));
   });
 
+  void test("datagrams, names and options", async () => {
+    await using engine = new Engine({ quirks: ["dnsMayBlock"] });
+    const [found] = await engine.resolve("127.0.0.1", { family: "ipv4" });
+    assert.ok(found !== undefined);
+    assert.deepEqual(found, { family: "ipv4", address: "127.0.0.1", port: 0 });
+    await using stream = await engine.socket("ipv4");
+    await stream.setOption("ttl", 9);
+    await stream.setOption("linger", "off");
+    await fails("InvalidInput", stream.setOption("ttl", 256));
+
+    await using socket = await engine.socket("ipv4", { kind: "datagram" });
+    await socket.bind(found);
+    const own = socket.localAddress();
+    assert.ok(own !== undefined);
+    await socket.sendTo(new TextEncoder().encode("hello"), own);
+    const got = await socket.receiveFrom(2);
+    assert.deepEqual(got, { data: new TextEncoder().encode("he"), sender: own, truncated: true });
+    await fails(
+      "InvalidInput",
+      socket.sendTo(new Uint8Array(), { family: "ipv4", address: "one", port: 1 }),
+    );
+    await socket.connect(own);
+    await socket.sendTo(new Uint8Array());
+    assert.equal((await socket.receiveFrom(2)).data.length, 0);
+  });
+
+  void test("pipes", async () => {
+    await using engine = new Engine({ capacity: 4, quirks: ["poolMayWait"] });
+    for (let turn = 0; turn < 200; turn++) {
+      const controller = new AbortController();
+      const making = engine.pipe(controller);
+      if (turn % 2 === 0) await new Promise(setImmediate);
+      controller.abort();
+      try {
+        await (await making).close();
+      } catch (error) {
+        assert.ok(error instanceof CharonError && error.code === "Canceled", String(error));
+      }
+    }
+    await using one = await engine.pipe();
+    await using two = await engine.pipe();
+    await fails("Busy", engine.pipe());
+    const bytes = new TextEncoder().encode("pipe");
+    assert.equal(await one.writer.write(bytes), 4);
+    if (engine.supports("Splice")) {
+      assert.equal(await two.writer.tee(one.reader, 100), 4);
+      assert.equal(await two.writer.splice(one.reader, 100), 4);
+      assert.equal(new TextDecoder().decode(await two.reader.read(100)), "pipepipe");
+    } else {
+      await fails("Unsupported", two.writer.tee(one.reader, 100));
+      assert.deepEqual(await one.reader.read(100), bytes);
+    }
+  });
+
   void test("an aborted open gives its place back", async () => {
     await using engine = new Engine({ capacity: 1 });
     for (let turn = 0; turn < 200; turn++) {

@@ -302,6 +302,32 @@ export class File implements AsyncDisposable {
   }
 
   /**
+   * Moves up to `size` bytes from another file of the same engine inside the system. Returns how
+   * many; 0 is the end of the input. One of the two is a pipe, which has no offset. It waits while
+   * the input is empty or the output is full. Linux only.
+   */
+  async splice(source: File, size: number, options: CopyOptions = {}): Promise<number> {
+    if (source.#native !== this.#native) throw invalid();
+    whole(size, U32);
+    const from = position(options.sourceOffset);
+    const to = position(options.offset);
+    const start = (): Started =>
+      this.#native.splice(source.#number, from, this.#number, to, size);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
+   * Copies up to `size` bytes from one pipe to this one. They stay in the first. Otherwise it is
+   * like `splice`.
+   */
+  async tee(source: File, size: number, options: OperationOptions = {}): Promise<number> {
+    if (source.#native !== this.#native) throw invalid();
+    whole(size, U32);
+    const start = (): Started => this.#native.tee(source.#number, this.#number, size);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
    * Waits until a socket, pipe or device is ready for one of these, and returns what holds. "error"
    * and "hangUp" are only in results.
    */
@@ -419,5 +445,31 @@ export class File implements AsyncDisposable {
       return;
     }
     throw new CharonError(answer);
+  }
+}
+
+/** The ends of a pipe. On Windows reading and writing them needs the quirk "poolMayWait". */
+export class Pipe implements AsyncDisposable {
+  readonly reader: File;
+  readonly writer: File;
+
+  /** @internal Use `Engine.pipe`. */
+  constructor(reader: File, writer: File) {
+    this.reader = reader;
+    this.writer = writer;
+  }
+
+  /** Closes both ends. "Busy" means that an operation still uses one. */
+  async close(): Promise<void> {
+    try {
+      await this.reader.close();
+    } finally {
+      await this.writer.close();
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.reader[Symbol.asyncDispose]();
+    await this.writer[Symbol.asyncDispose]();
   }
 }

@@ -47,6 +47,8 @@ export interface Completion {
   readonly data?: Uint8Array<ArrayBuffer>;
   readonly parts?: Uint8Array<ArrayBuffer>[];
   readonly file?: bigint;
+  readonly second?: bigint;
+  readonly addresses?: NativeAddress[];
   readonly ready?: number;
   readonly metadata?: Metadata;
 }
@@ -77,6 +79,14 @@ export interface NativeEngine {
     toOffset: bigint | undefined,
     size: number,
   ): Started;
+  splice(
+    from: bigint,
+    fromOffset: bigint | undefined,
+    to: bigint,
+    toOffset: bigint | undefined,
+    size: number,
+  ): Started;
+  tee(from: bigint, to: bigint, size: number): Started;
   directAlignment(file: bigint): [bigint, bigint, bigint] | Refusal;
   address(socket: bigint, peer: boolean): NativeAddress | Refusal;
   sleep(milliseconds: number): Started;
