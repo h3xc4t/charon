@@ -63,8 +63,8 @@ jobs:
       - run: cargo clippy --locked --all-targets --features rdma -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
       - run: >-
-          cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
-          clippy --locked --all-targets -- -D warnings
+          cargo clippy --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+          --locked --all-targets -- -D warnings
 
   # Clippy for every target with a driver: kqueue and IOCP are type-checked
   # here, not executed.
@@ -83,8 +83,8 @@ jobs:
       - run: cargo check-targets --locked --features compression,checksum,crypto,rayon,tokio,async-io -- -D warnings
       - run: cargo check-targets --locked --features crypto,rayon,tokio,async-io -- -D warnings
       - run: >-
-          cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
-          check-targets --locked -- -D warnings
+          cargo check-targets --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+          --locked -- -D warnings
 
       - run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
         env:
