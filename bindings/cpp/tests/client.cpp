@@ -1,6 +1,7 @@
 // Uses the C++ interface. Returns 0 on success. Its argument is a path it may create a file at.
 #include "charon/charon.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +72,130 @@ Task files(const charon::Loop &loop, const std::string path) {
     CHECK(!missing && missing.error().kind == CHARON_ERROR_NOT_FOUND);
 }
 
+bool completed(const charon::Result<charon::Completion> &result) {
+    return result && std::holds_alternative<charon::Completed>(result->outcome());
+}
+/// The kind of a refusal or a failure, or CHARON_ERROR_NONE.
+std::uint32_t failure(const charon::Result<charon::Completion> &result) {
+    if (!result) {
+        return result.error().kind;
+    }
+    const auto outcome = result->outcome();
+    const auto *const failed = std::get_if<charon::Failed>(&outcome);
+    return failed == nullptr ? std::uint32_t{CHARON_ERROR_NONE} : failed->error.kind;
+}
+/// Not every system and file system has each operation.
+bool optional(const charon::Result<charon::Completion> &result) {
+    CHECK(completed(result) || failure(result) == CHARON_ERROR_UNSUPPORTED);
+    return completed(result);
+}
+
+Task paths(const charon::Loop &loop, const std::string base) {
+    using charon::At, charon::Links, charon::Open;
+    const auto make = [&](const At at) {
+        return loop.run([=](auto &engine, auto tag) { return engine.create_directory(at, tag); });
+    };
+    const auto remove = [&](const At at) {
+        return loop.run([=](auto &engine, auto tag) { return engine.remove_file(at, tag); });
+    };
+    const auto remove_directory = [&](const At at) {
+        return loop.run([=](auto &engine, auto tag) { return engine.remove_directory(at, tag); });
+    };
+    const auto stat = [&](const At at, const Links links) {
+        return loop.run([=](auto &engine, auto tag) { return engine.stat(at, links, tag); });
+    };
+    const auto create = Open::read | Open::write | Open::create | Open::exclusive;
+
+    CHECK(completed(co_await make(base)));
+    const auto top = (co_await loop.open(base, Open::read)).value().file().value();
+    CHECK(completed(co_await make(At{top, "d"})));
+    const At a{top, "a"};
+    const At b{top, "b"};
+    const At c{top, "c"};
+    const auto file = (co_await loop.open(a, create)).value().file().value();
+    CHECK(failure(co_await loop.open(a, create)) == CHARON_ERROR_ALREADY_EXISTS);
+    CHECK(failure(co_await make(At{file, "b"})) == CHARON_ERROR_NOT_A_DIRECTORY);
+
+    CHECK(
+        completed(co_await loop.run([=](auto &e, auto tag) { return e.truncate(file, 12, tag); })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.sync_data(file, tag); })));
+    const auto synced = co_await loop.run([=](auto &e, auto tag) { return e.sync(file, tag); });
+    CHECK(completed(synced) && !synced->metadata() && !synced->file());
+    const auto found = (co_await stat(a, Links::follow)).value().metadata().value();
+    CHECK(found.size == 12U && found.kind == charon::FileKind::file && found.modified);
+
+    const auto second = (co_await loop.open(a, Open::read | Open::write)).value().file().value();
+    const auto lock = [&](const charon::File which, const charon::Lock how) {
+        return loop.run([=](auto &e, auto tag) { return e.lock(which, {}, how, tag); });
+    };
+    using charon::Lock;
+    CHECK(completed(co_await lock(file, Lock::exclusive | Lock::no_wait)));
+    CHECK(failure(co_await lock(second, Lock::shared | Lock::no_wait)) == CHARON_ERROR_WOULD_BLOCK);
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.unlock(file, {}, tag); })));
+    CHECK(completed(co_await lock(second, Lock::shared | Lock::no_wait)));
+    CHECK(loop.engine().close(second));
+
+    static_cast<void>(optional(co_await loop.run(
+        [=](auto &e, auto tag) { return e.sync_range(file, {}, charon::SyncStep::write, tag); })));
+    static_cast<void>(optional(co_await loop.run(
+        [=](auto &e, auto tag) { return e.advise(file, {}, charon::Advice::random, tag); })));
+    static_cast<void>(optional(co_await loop.run([=](auto &e, auto tag) {
+        return e.allocate(file, {.length = 4096}, charon::Allocation::keep_size, tag);
+    })));
+    const std::string_view name = "user.charon";
+    const std::string path = base + "/a";
+    const std::string_view text = "abc";
+    const auto value = std::as_bytes(std::span{text});
+    if (optional(co_await loop.run([=](auto &e, auto tag) {
+            return e.set_attribute(file, name, value, charon::AttributeMode::set, tag);
+        }))) {
+        const auto again = co_await loop.run([&](auto &e, auto tag) {
+            return e.set_attribute(path, name, value, charon::AttributeMode::create, tag);
+        });
+        CHECK(failure(again) == CHARON_ERROR_ALREADY_EXISTS);
+        const auto by_file = co_await loop.run(
+            [=](auto &e, auto tag) { return e.get_attribute(file, name, 16, tag); });
+        CHECK(std::ranges::equal(by_file.value().bytes(), value));
+        const auto by_path = co_await loop.run(
+            [&](auto &e, auto tag) { return e.get_attribute(path, name, 16, tag); });
+        CHECK(std::ranges::equal(by_path.value().bytes(), value));
+    }
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.close(file, tag); })));
+
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.rename(a, b, tag); })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.link(b, c, Links::follow, tag); })));
+#ifndef _WIN32
+    const At s{top, "s"};
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.symlink("b", s, tag); })));
+    CHECK((co_await stat(s, Links::no_follow)).value().metadata().value().kind ==
+          charon::FileKind::symlink);
+    CHECK(completed(co_await remove(s)));
+#endif
+    CHECK(completed(co_await remove(b)));
+    CHECK(completed(co_await remove(c)));
+    CHECK(failure(co_await stat(b, Links::follow)) == CHARON_ERROR_NOT_FOUND);
+    CHECK(completed(co_await remove_directory(At{top, "d"})));
+    CHECK(loop.engine().close(top));
+    CHECK(completed(co_await remove_directory(base)));
+}
+
+Task open_only(const charon::Loop &loop) {
+    static_cast<void>(co_await loop.open(".", charon::Open::read));
+}
+/// An open whose coroutine is gone gives its place back.
+void abandoned_opens() {
+    charon::Loop loop{charon::Engine::start({.capacity = 1}).value()};
+    for (int turn = 0; turn < 50; ++turn) {
+        {
+            const Task task = open_only(loop);
+            CHECK(!task.done());
+        }
+        CHECK(loop.run_once(20s).value());
+    }
+    CHECK(loop.engine().open(".", charon::Open::read));
+}
+
 Task offloads(const charon::Loop &loop) {
     const auto text = co_await loop.offload([] { return std::string(100, 'x'); });
     CHECK(text.value().size() == 100);
@@ -110,10 +235,13 @@ void blocking() {
 int main(const int count, char *const *const arguments) {
     CHECK(count == 2);
     blocking();
+    abandoned_opens();
     auto loop = make_loop();
     {
         const Task task = files(loop, arguments[1]);
         finish(loop, task);
+        const Task names = paths(loop, std::string{arguments[1]} + "-directory");
+        finish(loop, names);
         const Task work = offloads(loop);
         finish(loop, work);
     }
