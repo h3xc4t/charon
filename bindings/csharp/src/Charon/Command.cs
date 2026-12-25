@@ -62,7 +62,7 @@ public sealed class Command(string program, params IEnumerable<string> arguments
         foreach ((string name, string value) in Environment)
         {
             // Windows has names that start with it.
-            if (name.LastIndexOf('=') > 0)
+            if (name.AsSpan().LastIndexOf('=') > 0)
             {
                 throw new ArgumentException($"The name of a variable has '=': {name}");
             }
