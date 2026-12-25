@@ -267,7 +267,7 @@ module Charon
     NAMES: Array[Symbol]
 
     def self.start: (Hash[Symbol, untyped] settings) -> [ Native?, String?, Integer ]
-    def self.check: (Array[Symbol] unknown) -> void
+    def self.check: (Hash[Symbol, untyped] settings) -> void
     def self.names: (untyped given) -> Array[String]
     def self.positive: (Integer? number) -> Integer
     def self.milliseconds: (untyped seconds) -> Integer

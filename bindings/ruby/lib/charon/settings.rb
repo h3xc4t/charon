@@ -22,14 +22,15 @@ module Charon
 
     # Starts an engine of the native module, where 0 is the default.
     def self.start(settings)
-      check(settings.keys - NAMES)
+      check(settings)
       counts = %i[capacity workers ring_entries stream_buffer_size].map { |name| positive(settings[name]) }
       times = %i[elastic_idle release_grace].map { |name| milliseconds(settings[name]) }
       extra = %i[elastic_workers stream_buffers].map { |name| settings.fetch(name, 0) }
       Native.start(counts, extra, times, names(settings[:quirks]), names(settings[:backends]))
     end
 
-    def self.check(unknown)
+    def self.check(settings)
+      unknown = settings.keys - NAMES
       raise ArgumentError, "unknown settings: #{unknown.join(', ')}" unless unknown.empty?
     end
 
