@@ -1,0 +1,58 @@
+[build-system]
+requires = ["maturin==1.17.0"]
+build-backend = "maturin"
+
+[project]
+name = "charon-io"
+version = "0.1.0"
+description = "Completion-based system calls"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT OR Apache-2.0"
+classifiers = ["Private :: Do Not Upload", "Typing :: Typed"]
+
+[dependency-groups]
+dev = ["basedpyright", "maturin==1.17.0", "mypy", "pytest", "ruff"]
+
+[tool.maturin]
+module-name = "charon._native"
+
+[tool.pytest.ini_options]
+addopts = ["-W", "error"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = ["COM812", "ISC001", "CPY", "D", "EM", "TRY003"]
+
+[tool.ruff.lint.per-file-ignores]
+"check.py" = ["S603", "T201"] # runs programs and prints for a terminal
+"tests/*" = ["INP001", "PLR2004", "S101"]
+"charon/errors.py" = ["A001"] # the names of ErrorKind
+
+[tool.ruff.lint.flake8-type-checking]
+strict = true
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.path".msg = "Use pathlib."
+"typing.Any".msg = "Use object and narrow it."
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_explicit = true
+enable_error_code = [
+    "exhaustive-match", "explicit-override", "ignore-without-code", "mutable-override",
+    "possibly-undefined", "redundant-expr", "truthy-bool", "unused-awaitable", "deprecated",
+]
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "all"
+failOnWarnings = true
+include = ["charon", "tests"]

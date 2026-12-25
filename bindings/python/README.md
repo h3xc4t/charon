@@ -1,0 +1,35 @@
+# Python binding
+
+A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
+It covers files, timers, offloaded functions and cancellation, like the [C API](../c/README.md).
+
+```python
+import asyncio
+from datetime import timedelta
+
+import charon
+
+
+async def main() -> None:
+    async with charon.Engine() as engine:
+        with engine.open("notes.txt", "read") as file:
+            print(await file.read(4096, offset=0))
+        await engine.sleep(timedelta(seconds=1))
+
+
+asyncio.run(main())
+```
+
+- Each call starts an operation at once. `await` it, or call `result()` to wait without `asyncio`.
+- Cancelling the task that awaits an operation also cancels the operation. The engine keeps the
+  buffers until it has ended.
+- Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
+  code and what the operation did before it failed.
+- `Engine(offload_may_block=True)` allows `offload`. Closing the engine waits for its functions.
+- Any thread may use an engine, also on free-threaded Python.
+
+The native module links to the engine host of `../c` in Rust and has no unsafe code of its own.
+
+```sh
+python3 check.py          # with uv: tests on 3.12, 3.15 and free-threaded 3.15, then the checkers
+```
