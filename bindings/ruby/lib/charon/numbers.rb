@@ -14,6 +14,14 @@ module Charon
       normal: 0, random: 1, sequential: 2, will_need: 3, dont_need: 4, no_reuse: 5
     }.freeze #: Hash[Symbol, Integer]
     ATTRIBUTE = { set: 0, create: 1, replace: 2 }.freeze #: Hash[Symbol, Integer]
+    READY = { read: 1, priority: 2, write: 4, error: 8, hang_up: 16 }.freeze #: Hash[Symbol, Integer]
+    FAMILY = { ipv4: 1, ipv6: 2, unix: 3, unix_abstract: 4, vsock: 5 }.freeze #: Hash[Symbol, Integer]
+    SOCKET = { stream: 1, datagram: 2, sequenced: 3 }.freeze #: Hash[Symbol, Integer]
+    SOCKET_OPTION = {
+      no_delay: 1, keep_alive: 2, broadcast: 4, reuse_address: 8, share_port: 16, ipv6_only: 32,
+      dual_stack: 64
+    }.freeze #: Hash[Symbol, Integer]
+    SHUTDOWN = { receive: 1, send: 2, both: 3 }.freeze #: Hash[Symbol, Integer]
 
     def self.of(numbers, name)
       numbers.fetch(name) { raise Error, :invalid_input }

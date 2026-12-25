@@ -1,8 +1,8 @@
 # Swift binding
 
 A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It is not
-published, and it may change. It calls the [C API](../c/README.md) and covers files, paths, timers
-and cancellation.
+published, and it may change. It calls the [C API](../c/README.md) and covers files, paths,
+sockets, timers and cancellation.
 
 ```swift
 let engine = try Engine()

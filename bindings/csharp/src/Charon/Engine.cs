@@ -133,6 +133,13 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         return alignment;
     }
 
+    internal Address SocketAddress(ulong socket, bool peer)
+    {
+        CharonException.ThrowIfRefused(
+            Native.SocketAddress(_handle, socket, peer ? 1u : 0u, out RawAddress address));
+        return Address.From(address);
+    }
+
     internal async Task<Ended> RunAsync(Start start, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -162,7 +169,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
         if (ended.Failure is not null && ended.Value != 0)
         {
-            // A canceled operation can still have opened its file.
+            // A canceled operation can still have opened its file or socket.
             new CharonFile(this, ended.Value).Dispose();
         }
 

@@ -19,6 +19,7 @@ import {
 import { NativeEngine, type Started } from "./native.ts";
 import { accepted, act, type OperationOptions, run } from "./run.ts";
 import { type EngineOptions, numbers } from "./settings.ts";
+import { createSocket, type Family, type Socket, type SocketOptions } from "./sockets.ts";
 
 export { CharonError, type Effect } from "./errors.ts";
 export {
@@ -37,12 +38,14 @@ export {
   type Metadata,
   type OpenOptions,
   type RangeOptions,
+  type Readiness,
   type SyncOptions,
   type SyncStep,
   type TransferOptions,
 } from "./files.ts";
 export type { OperationOptions } from "./run.ts";
 export type { Backend, EngineOptions, Quirk } from "./settings.ts";
+export type { Address, Direction, Family, Socket, SocketKind, SocketOptions } from "./sockets.ts";
 
 /**
  * An engine on a thread of its own.
@@ -82,6 +85,11 @@ export class Engine implements AsyncDisposable {
     const { file } = await run(this.#native, options.signal, start);
     if (file === undefined) throw new CharonError({ kind: "Other", osCode: 0 });
     return new File(this.#native, file);
+  }
+
+  /** Creates a socket. An aborted call leaves no socket open. */
+  async socket(family: Family, options: SocketOptions = {}): Promise<Socket> {
+    return createSocket(this.#native, family, options);
   }
 
   /** Reads the metadata of a file, or of a symbolic link itself. */

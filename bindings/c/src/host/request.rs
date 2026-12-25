@@ -1,4 +1,4 @@
-//! File operations given as plain numbers and bytes. The numbers are those of the C API.
+//! Operations on files and sockets given as plain numbers and bytes. The numbers are those of the C API.
 
 use alloc::ffi::CString;
 use core::num::NonZeroU64;
@@ -13,17 +13,19 @@ use charon::options::{AccessPattern, CacheMode, OpenResolve, OpenSetup};
 use charon::path::KernelPath;
 use charon::state::Unsubmitted;
 
-use super::{AttributeOwner, FileId, FileOperation, HostError, PathAt};
+use super::copy;
+use super::{AttributeOwner, FileId, FileOperation, HostError, Operation, PathAt, SocketOperation};
 use crate::fallible;
 use crate::ffi::{
-    CHARON_ADVICE_DONT_NEED, CHARON_ADVICE_NO_REUSE, CHARON_ADVICE_NORMAL, CHARON_ADVICE_RANDOM,
-    CHARON_ADVICE_SEQUENTIAL, CHARON_ADVICE_WILL_NEED, CHARON_ALLOCATE_KEEP_SIZE,
-    CHARON_ALLOCATE_PUNCH_HOLE, CHARON_ALLOCATE_RESERVE, CHARON_ALLOCATE_ZERO,
-    CHARON_ATTRIBUTE_CREATE, CHARON_ATTRIBUTE_REPLACE, CHARON_ATTRIBUTE_SET, CHARON_LOCK_NO_WAIT,
-    CHARON_LOCK_SHARED, CHARON_NO_FOLLOW, CHARON_OPEN_BENEATH, CHARON_OPEN_CREATE,
-    CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT, CHARON_OPEN_NO_MAGIC_LINKS,
-    CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ, CHARON_OPEN_SAME_FILE_SYSTEM,
-    CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
+    Address, CHARON_ADVICE_DONT_NEED, CHARON_ADVICE_NO_REUSE, CHARON_ADVICE_NORMAL,
+    CHARON_ADVICE_RANDOM, CHARON_ADVICE_SEQUENTIAL, CHARON_ADVICE_WILL_NEED,
+    CHARON_ALLOCATE_KEEP_SIZE, CHARON_ALLOCATE_PUNCH_HOLE, CHARON_ALLOCATE_RESERVE,
+    CHARON_ALLOCATE_ZERO, CHARON_ATTRIBUTE_CREATE, CHARON_ATTRIBUTE_REPLACE, CHARON_ATTRIBUTE_SET,
+    CHARON_LOCK_NO_WAIT, CHARON_LOCK_SHARED, CHARON_NO_FOLLOW, CHARON_OPEN_BENEATH,
+    CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
+    CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
+    CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
+    direction, interest, new_socket,
 };
 
 fn invalid() -> HostError {
@@ -165,11 +167,11 @@ pub const fn file_kind_name(kind: FileKind) -> &'static str {
     }
 }
 
-/// The arguments of any [`FileOperation`], for a binding that has one native function for all.
+/// The arguments of any [`FileOperation`] or [`SocketOperation`], for a binding that has one native function for all.
 /// What an operation does not use is ignored.
 #[derive(Debug, Default)]
 pub struct FileRequest<'a> {
-    /// The file, or the open directory where `path` starts, or 0.
+    /// The file or socket, or the open directory where `path` starts, or 0.
     pub file: u64,
     /// The open directory where the second path starts, or 0.
     pub directory: u64,
@@ -177,13 +179,13 @@ pub struct FileRequest<'a> {
     pub path: &'a [u8],
     /// The new path, what a symbolic link says, or the name of an attribute.
     pub second: &'a [u8],
-    /// The start of a range.
+    /// The start of a range, the port of an address, or the family of a new socket.
     pub offset: u64,
-    /// A length.
+    /// A length, the number of an address, the kind of a new socket, or a backlog.
     pub len: u64,
-    /// The flags or the mode, as the C function takes them.
+    /// The flags or the mode, as the C function takes them, or the family of an address.
     pub flags: u32,
-    /// The value of an attribute.
+    /// The value of an attribute, what to send, or the bytes of an address.
     pub data: &'a [u8],
 }
 
@@ -211,10 +213,10 @@ impl FileRequest<'_> {
     ///
     /// `InvalidInput` for a name, path, number or length that the operation does not have, and
     /// `OutOfMemory`.
-    pub fn operation(&self, name: &str) -> Result<FileOperation, HostError> {
+    pub fn operation(&self, name: &str) -> Result<Operation, HostError> {
         let &Self { offset, len, flags, .. } = self;
         let file = FileId(self.file);
-        Ok(match name {
+        Ok(Operation::File(match name {
             "open" => {
                 let (access, disposition, setup) = opening(flags)?;
                 FileOperation::Open { at: self.at()?, access, disposition, setup }
@@ -257,6 +259,29 @@ impl FileRequest<'_> {
                 FileOperation::Lock { file, mode, range: range(offset, len)?, wait }
             }
             "unlock" => FileOperation::Unlock { file, range: range(offset, len)? },
+            _ => return self.socket(name).map(Operation::Socket),
+        }))
+    }
+
+    fn socket(&self, name: &str) -> Result<SocketOperation, HostError> {
+        let &Self { offset, len, flags, data, .. } = self;
+        let socket = FileId(self.file);
+        let small = |number: u64| u32::try_from(number).map_err(|_| invalid());
+        let address = || {
+            Address { family: flags, port: small(offset)?, number: small(len)?, bytes: data }.name()
+        };
+        Ok(match name {
+            "socket" => new_socket(small(offset)?, small(len)?, flags)?,
+            "bind" => SocketOperation::Bind(socket, address()?),
+            "listen" => SocketOperation::Listen(socket, small(len)?),
+            "accept" => SocketOperation::Accept(socket),
+            "connect" => SocketOperation::Connect(socket, address()?),
+            "receive" => {
+                SocketOperation::Receive(socket, usize::try_from(len).map_err(|_| invalid())?)
+            }
+            "send" => SocketOperation::Send(socket, copy(data)?),
+            "shutdown" => SocketOperation::Shutdown(socket, direction(flags)?),
+            "poll" => SocketOperation::Poll(socket, interest(flags)?),
             _ => return Err(invalid()),
         })
     }

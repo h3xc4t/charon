@@ -675,6 +675,126 @@
 #define CHARON_BACKEND_BLOCKING_POOL (1 << 17)
 
 /**
+ * A Unix-domain socket without a name.
+ */
+#define CHARON_ADDRESS_UNNAMED 0
+
+/**
+ * An IPv4 address and port.
+ */
+#define CHARON_ADDRESS_IPV4 1
+
+/**
+ * An IPv6 address and port.
+ */
+#define CHARON_ADDRESS_IPV6 2
+
+/**
+ * The path of a Unix-domain socket.
+ */
+#define CHARON_ADDRESS_UNIX 3
+
+/**
+ * An abstract name of a Unix-domain socket, on Linux.
+ */
+#define CHARON_ADDRESS_UNIX_ABSTRACT 4
+
+/**
+ * A VM socket, on Linux and macOS.
+ */
+#define CHARON_ADDRESS_VSOCK 5
+
+/**
+ * A byte stream: TCP for IP addresses.
+ */
+#define CHARON_SOCKET_STREAM 1
+
+/**
+ * Datagrams: UDP for IP addresses.
+ */
+#define CHARON_SOCKET_DATAGRAM 2
+
+/**
+ * Packets in sequence.
+ */
+#define CHARON_SOCKET_SEQUENCED 3
+
+/**
+ * Send small amounts at once (TCP_NODELAY).
+ */
+#define CHARON_SOCKET_NO_DELAY 1
+
+/**
+ * Probe idle connections.
+ */
+#define CHARON_SOCKET_KEEP_ALIVE 2
+
+/**
+ * Allow broadcasts.
+ */
+#define CHARON_SOCKET_BROADCAST 4
+
+/**
+ * Allow binding to an address that old connections still use.
+ */
+#define CHARON_SOCKET_REUSE_ADDRESS 8
+
+/**
+ * Let several sockets listen on one port. Not with CHARON_SOCKET_REUSE_ADDRESS.
+ */
+#define CHARON_SOCKET_SHARE_PORT 16
+
+/**
+ * Take IPv6 only.
+ */
+#define CHARON_SOCKET_IPV6_ONLY 32
+
+/**
+ * Take IPv4 on an IPv6 socket too. Not with CHARON_SOCKET_IPV6_ONLY.
+ */
+#define CHARON_SOCKET_DUAL_STACK 64
+
+/**
+ * End receiving.
+ */
+#define CHARON_SHUTDOWN_RECEIVE 1
+
+/**
+ * End sending.
+ */
+#define CHARON_SHUTDOWN_SEND 2
+
+/**
+ * End both.
+ */
+#define CHARON_SHUTDOWN_BOTH 3
+
+/**
+ * Reading would not wait.
+ */
+#define CHARON_READY_READ 1
+
+/**
+ * There is priority data.
+ */
+#define CHARON_READY_PRIORITY 2
+
+/**
+ * Writing would not wait.
+ */
+#define CHARON_READY_WRITE 4
+
+/**
+ * There is an error. Only in results.
+ */
+#define CHARON_READY_ERROR 8
+
+/**
+ * The other end hung up. Only in results.
+ */
+#define CHARON_READY_HANG_UP 16
+
+/**
  * The most parts of one charon_read_vectored() or charon_write_vectored().
  */
 #define CHARON_MAX_PARTS 16
@@ -766,8 +886,8 @@ typedef struct {
      */
     uint64_t tag;
     /**
-     * The result of an offloaded function, or the number of a file that was opened. 0 if
-     * there is none.
+     * The result of an offloaded function, the number of a file or socket that was opened, or
+     * what charon_poll() found. 0 if there is none.
      */
     uint64_t value;
     /**
@@ -850,6 +970,36 @@ typedef struct {
      */
     uint32_t reserved;
 } charon_metadata;
+
+/**
+ * The address of a socket. Set what the family does not use to 0.
+ */
+typedef struct {
+    /**
+     * One of CHARON_ADDRESS_*.
+     */
+    uint32_t family;
+    /**
+     * The port, in the byte order of the machine.
+     */
+    uint32_t port;
+    /**
+     * The scope of an IPv6 address, or the context identifier (CID) of a VM socket.
+     */
+    uint32_t number;
+    /**
+     * The flow information of an IPv6 address.
+     */
+    uint32_t flow;
+    /**
+     * Number of bytes of a path or a name.
+     */
+    uint32_t len;
+    /**
+     * 4 bytes of IPv4 or 16 of IPv6 as they are on the network, or a path or a name.
+     */
+    uint8_t bytes[108];
+} charon_address;
 
 /**
  * Memory of yours to write.
@@ -1407,6 +1557,158 @@ charon_error charon_unlock(const charon_engine *engine,
 CHARON_NODISCARD
 charon_error charon_completion_metadata(const charon_completion *completion,
                                         charon_metadata *metadata);
+
+/**
+ * Start to create a socket for addresses of `family`, one of CHARON_ADDRESS_*. `kind` is one of
+ * CHARON_SOCKET_STREAM, CHARON_SOCKET_DATAGRAM and CHARON_SOCKET_SEQUENCED, and `flags` are the
+ * constants after them. The completion's `value` is the socket. It has a number like a file, and
+ * charon_close() and charon_file_close() close it.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_socket(const charon_engine *engine,
+                           uint32_t family,
+                           uint32_t kind,
+                           uint32_t flags,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to give a socket its own address. Port 0 takes a free one, which charon_socket_address()
+ * tells.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `address` is null or readable.
+ */
+CHARON_NODISCARD
+charon_error charon_bind(const charon_engine *engine,
+                         uint64_t socket,
+                         const charon_address *address,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to let a socket take connections, of which at most `backlog` wait. The socket must have no
+ * other operation, and takes none until this one is complete: CHARON_ERROR_BUSY.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_listen(const charon_engine *engine,
+                           uint64_t socket,
+                           uint32_t backlog,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to take a connection. The completion's `value` is its socket, maybe also if the
+ * operation was canceled: close it.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_accept(const charon_engine *engine,
+                           uint64_t socket,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to connect a socket. After a failure or a cancellation, close the socket: its state is
+ * unknown. The path of a Unix-domain socket needs CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `address` is null or readable.
+ */
+CHARON_NODISCARD
+charon_error charon_connect(const charon_engine *engine,
+                            uint64_t socket,
+                            const charon_address *address,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to receive up to `len` bytes. The completion has them. 0 bytes mean that the peer of a
+ * stream ended sending.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_receive(const charon_engine *engine,
+                            uint64_t socket,
+                            size_t len,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to send `len` bytes. They are copied first. The completion tells how many were sent,
+ * which may be fewer. No signal is raised if the peer is gone.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `data` is readable for `len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_send(const charon_engine *engine,
+                         uint64_t socket,
+                         const uint8_t *data,
+                         size_t len,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to end one or both directions of a connection. `how` is one of CHARON_SHUTDOWN_*.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_shutdown(const charon_engine *engine,
+                             uint64_t socket,
+                             uint32_t how,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
+ * Start to wait until a socket, pipe or device is ready. `interest` has CHARON_READY_READ,
+ * CHARON_READY_PRIORITY and CHARON_READY_WRITE. The completion's `value` has the
+ * CHARON_READY_* that hold.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_poll(const charon_engine *engine,
+                         uint64_t file,
+                         uint32_t interest,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Write the address of a socket to `*address`, or that of its peer if `peer` is not 0.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call. `address` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_socket_address(const charon_engine *engine,
+                                   uint64_t socket,
+                                   uint32_t peer,
+                                   charon_address *address);
 
 /**
  * Start to read into `count` parts, filled from first to last. `lens` has the most bytes of

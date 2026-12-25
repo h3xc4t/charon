@@ -226,6 +226,22 @@ public sealed class CharonFile : IDisposable
                 found.MaxLength == 0 ? null : (long)found.MaxLength);
     }
 
+    /// <summary>Waits until a socket, pipe or device is ready.</summary>
+    /// <param name="interest">What to wait for: one or more of read, priority and write.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>What holds.</returns>
+    public async Task<ReadyStates> PollAsync(
+        ReadyStates interest, CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Poll(engine, Number, (uint)interest, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (ReadyStates)ended.Value;
+    }
+
     /// <summary>Writes the file through to storage.</summary>
     /// <param name="dataOnly">Whether metadata that reading the data does not need may stay behind.</param>
     /// <param name="cancellationToken">

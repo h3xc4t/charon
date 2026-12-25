@@ -40,6 +40,7 @@ public final class Native {
     private static final long FOREVER = -1;
     private static final int ABI_VERSION = 2;
     private static final int KIND_UNSUPPORTED = 10;
+    private static final int KIND_INVALID_INPUT = 8;
 
     private static final StructLayout STATUS =
             MemoryLayout.structLayout(JAVA_INT.withName("kind"), JAVA_INT.withName("os_code"));
@@ -106,6 +107,25 @@ public final class Native {
             handle(
                     "charon_completion_part",
                     FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
+    private static final int MAX_NAME = 108;
+    private static final long ADDRESS_BYTES = 20;
+    private static final StructLayout ADDRESS_RECORD =
+            MemoryLayout.structLayout(
+                    MemoryLayout.sequenceLayout(5, JAVA_INT),
+                    MemoryLayout.sequenceLayout(MAX_NAME, JAVA_BYTE));
+    private static final MethodHandle SOCKET =
+            start("charon_socket", JAVA_INT, JAVA_INT, JAVA_INT);
+    private static final MethodHandle BIND = start("charon_bind", JAVA_LONG, ADDRESS);
+    private static final MethodHandle LISTEN = start("charon_listen", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle ACCEPT = start("charon_accept", JAVA_LONG);
+    private static final MethodHandle CONNECT = start("charon_connect", JAVA_LONG, ADDRESS);
+    private static final MethodHandle RECEIVE = start("charon_receive", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SEND = start("charon_send", JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle SHUTDOWN_SOCKET =
+            start("charon_shutdown", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle POLL = start("charon_poll", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SOCKET_ADDRESS =
+            call("charon_socket_address", ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS);
     private static final MethodHandle SLEEP = start("charon_sleep", JAVA_LONG);
     private static final MethodHandle OPEN_AT =
             start("charon_open", JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_INT);
@@ -599,6 +619,136 @@ public final class Native {
                             DIRECT_ALIGNMENT.invokeExact(
                                     (SegmentAllocator) arena, engine, file, found));
             return found.toArray(JAVA_LONG);
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /** Starts to create a socket. */
+    public long socket(int family, int kind, int options, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SOCKET.invokeExact(
+                                (SegmentAllocator) arena, engine, family, kind, options, tag, operation));
+    }
+
+    /** Starts to give a socket its address. */
+    public long bind(long socket, Address to, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment address = place(arena, to);
+            return (MemorySegment)
+                        BIND.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, address, tag, operation);
+        });
+    }
+
+    /** Starts to let a socket take connections. */
+    public long listen(long socket, int backlog, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        LISTEN.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, backlog, tag, operation));
+    }
+
+    /** Starts to take a connection. */
+    public long accept(long socket, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        ACCEPT.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, tag, operation));
+    }
+
+    /** Starts to connect a socket. */
+    public long connect(long socket, Address to, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment address = place(arena, to);
+            return (MemorySegment)
+                        CONNECT.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, address, tag, operation);
+        });
+    }
+
+    /** Starts to receive. */
+    public long receive(long socket, long size, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        RECEIVE.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, size, tag, operation));
+    }
+
+    /** Starts to send a copy of the data. */
+    public long send(long socket, byte[] data, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
+            return (MemorySegment)
+                        SEND.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, tag, operation);
+        });
+    }
+
+    /** Starts to end one or both directions of a connection. */
+    public long shutdown(long socket, int how, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SHUTDOWN_SOCKET.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, how, tag, operation));
+    }
+
+    /** Starts to wait until a file is ready. */
+    public long poll(long file, int interest, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        POLL.invokeExact(
+                                (SegmentAllocator) arena, engine, file, interest, tag, operation));
+    }
+
+    /**
+     * The address of a socket.
+     *
+     * @param family what kind of address it is
+     * @param port the port
+     * @param number the scope of an IPv6 address, or the context identifier of a virtual machine
+     * @param bytes an IP address, a path or a name
+     */
+    @SuppressWarnings("ArrayRecordComponent") // It only carries the bytes to the public class.
+    public record Address(int family, int port, int number, byte[] bytes) {}
+
+    private static MemorySegment place(Arena arena, Address address) throws Refused {
+        byte[] bytes = address.bytes();
+        if (bytes.length > MAX_NAME) {
+            throw new Refused(KIND_INVALID_INPUT, 0);
+        }
+        MemorySegment raw = arena.allocate(ADDRESS_RECORD);
+        raw.setAtIndex(JAVA_INT, 0, address.family());
+        raw.setAtIndex(JAVA_INT, 1, address.port());
+        raw.setAtIndex(JAVA_INT, 2, address.number());
+        raw.setAtIndex(JAVA_INT, 4, bytes.length);
+        MemorySegment.copy(bytes, 0, raw, JAVA_BYTE, ADDRESS_BYTES, bytes.length);
+        return raw;
+    }
+
+    /** The address of a socket or of its peer. */
+    public Address address(long socket, boolean peer) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment raw = arena.allocate(ADDRESS_RECORD);
+            check(
+                    (MemorySegment)
+                            SOCKET_ADDRESS.invokeExact(
+                                    (SegmentAllocator) arena, engine, socket, peer ? 1 : 0, raw));
+            int family = raw.getAtIndex(JAVA_INT, 0);
+            int length =
+                    switch (family) {
+                        case 1 -> 4;
+                        case 2 -> 16;
+                        default -> raw.getAtIndex(JAVA_INT, 4);
+                    };
+            return new Address(
+                    family,
+                    raw.getAtIndex(JAVA_INT, 1),
+                    raw.getAtIndex(JAVA_INT, 2),
+                    raw.asSlice(ADDRESS_BYTES, length).toArray(JAVA_BYTE));
         } catch (Refused refused) {
             throw refused;
         } catch (Throwable error) {

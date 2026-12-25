@@ -89,7 +89,7 @@ public enum AttributeMode: UInt32, Sendable {
 
 /// An open file or directory. It keeps its engine alive, and the end of the last reference closes it.
 public final class File: Sendable {
-    private let engine: Engine
+    let engine: Engine
     let number: UInt64
 
     init(_ engine: Engine, _ number: UInt64) {
@@ -116,7 +116,7 @@ public final class File: Sendable {
     }
 
     @discardableResult
-    private func run(
+    func run(
         _ submit: @Sendable (Native, UInt64, UInt64) throws(CharonError) -> UInt64
     ) async throws(CharonError) -> Completion {
         try await engine.run { [engine, number] tag throws(CharonError) in

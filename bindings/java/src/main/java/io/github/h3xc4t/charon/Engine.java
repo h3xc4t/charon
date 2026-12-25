@@ -259,6 +259,19 @@ public final class Engine implements AutoCloseable {
                 completion -> new OpenFile(this, completion.value()));
     }
 
+    /** Creates a socket. If the operation is canceled, no socket stays open. */
+    public Operation<Socket> socket(
+            Address.Family family, SocketKind kind, SocketOption... options) {
+        int flags = 0;
+        for (SocketOption option : options) {
+            flags |= option.flag;
+        }
+        int all = flags;
+        return run(
+                (api, tag) -> api.socket(family.number, kind.number, all, tag),
+                completion -> new Socket(this, completion.value()));
+    }
+
     private static int flags(LinkOption... options) {
         return options.length == 0 ? 0 : 1;
     }

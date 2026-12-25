@@ -6,6 +6,7 @@ const failure = @import("failure.zig");
 const Failure = failure.Failure;
 const Outcome = failure.Outcome;
 
+pub const Address = c.charon_address;
 pub const Completion = c.charon_completion;
 pub const current_position: u64 = std.math.maxInt(u64);
 
@@ -94,6 +95,12 @@ pub const Native = struct {
         var alignment: c.charon_alignment = undefined;
         const status = c.charon_direct_alignment(native.raw, file, &alignment);
         return outcome(status, alignment);
+    }
+
+    pub fn socketAddress(native: Native, socket: u64, peer: u32) Outcome(Address) {
+        var address: Address = undefined;
+        const status = c.charon_socket_address(native.raw, socket, peer, &address);
+        return outcome(status, address);
     }
 
     pub fn sleep(native: Native, nanoseconds: u64, tag: u64) Outcome(u64) {
@@ -212,6 +219,12 @@ test "the constants match the header" {
     try expectEnum(File.Advice, "CHARON_ADVICE_");
     try expectEnum(File.AttributeMode, "CHARON_ATTRIBUTE_");
     try expectEnum(File.Metadata.Kind, "CHARON_KIND_");
+    const Socket = @import("charon.zig").Socket;
+    try expectEnum(@import("charon.zig").Address.Family, "CHARON_ADDRESS_");
+    try expectEnum(Socket.Mode, "CHARON_SOCKET_");
+    try expectFlags(Socket.Options, "CHARON_SOCKET_");
+    try expectEnum(Socket.Direction, "CHARON_SHUTDOWN_");
+    try expectFlags(@import("charon.zig").Ready, "CHARON_READY_");
     try std.testing.expectEqual(current_position, c.CHARON_CURRENT_POSITION);
     try std.testing.expectEqual(@backingInt(failure.Effect.uncertain), c.CHARON_EFFECT_UNCERTAIN);
     @setEvalBranchQuota(100_000);

@@ -43,20 +43,29 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
         return false;
     }
 
+    /** Closes a result that nobody takes. */
+    private static void close(@Nullable Object result) {
+        switch (result) {
+            case OpenFile file -> file.close();
+            case Socket socket -> socket.close();
+            case null, default -> {}
+        }
+    }
+
     /** Takes the result out of the completion. The returned action hands it over. */
     Runnable finish(Native.Completion completion) {
         try {
             if (completion.outcome() == Native.COMPLETED) {
                 T value = result.apply(completion);
                 return () -> {
-                    if (!complete(value) && value instanceof OpenFile file) {
+                    if (!complete(value)) {
                         // Someone completed this future first, such as a timeout.
-                        file.close();
+                        close(value);
                     }
                 };
             }
             if (completion.value() != 0) {
-                // A canceled operation can still have opened its file.
+                // A canceled operation can still have opened its file or socket.
                 new OpenFile(engine, completion.value()).close();
             }
             ErrorKind kind =

@@ -1,0 +1,284 @@
+"""Sockets and their addresses."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Self, final
+
+import charon._native as native
+from charon._files import File, flags_of, number_of
+from charon._operation import Operation
+from charon.errors import InvalidInputError, UnsupportedError
+
+if TYPE_CHECKING:
+    from collections.abc import Buffer, Callable
+    from types import TracebackType
+
+    from charon._operation import Pending
+
+type Family = Literal["ipv4", "ipv6", "unix", "unix abstract", "vsock"]
+type SocketKind = Literal["stream", "datagram", "sequenced"]
+type SocketOption = Literal[
+    "no delay",
+    "keep alive",
+    "broadcast",
+    "reuse address",
+    "share port",
+    "ipv6 only",
+    "dual stack",
+]
+type Direction = Literal["receive", "send", "both"]
+
+_FAMILIES = {"ipv4": 1, "ipv6": 2, "unix": 3, "unix abstract": 4, "vsock": 5}
+_KINDS = {"stream": 1, "datagram": 2, "sequenced": 3}
+_OPTIONS = {
+    "no delay": 1,
+    "keep alive": 2,
+    "broadcast": 4,
+    "reuse address": 8,
+    "share port": 16,
+    "ipv6 only": 32,
+    "dual stack": 64,
+}
+_DIRECTIONS = {"receive": 1, "send": 2, "both": 3}
+_U32 = 0xFFFF_FFFF
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class IPAddress:
+    """An IPv4 or IPv6 address and port. A scope must be the number of the interface."""
+
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address
+    port: int
+
+    @classmethod
+    def of(cls, ip: str, port: int) -> Self:
+        """Take the address from its text."""
+        return cls(ipaddress.ip_address(ip), port)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnixAddress:
+    """The path of a Unix-domain socket."""
+
+    path: Path | str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnixAbstractAddress:
+    """A name without a file, on Linux, and without the zero byte before it."""
+
+    name: bytes
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class VsockAddress:
+    """A virtual machine, on Linux and macOS, by its context identifier."""
+
+    cid: int
+    port: int
+
+
+type Address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
+
+
+def _raw_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int
+) -> tuple[int, int, int, bytes]:
+    if isinstance(ip, ipaddress.IPv4Address):
+        return 1, port, 0, ip.packed
+    scope = ip.scope_id or "0"
+    if not scope.isdecimal():
+        raise InvalidInputError
+    return 2, port, int(scope), ip.packed
+
+
+def _numbers(address: Address) -> tuple[int, int, int, bytes]:
+    match address:
+        case IPAddress(ip, port):
+            return _raw_ip(ip, port)
+        case UnixAddress(path):
+            return (3, 0, 0, os.fsencode(path))
+        case UnixAbstractAddress(name):
+            return (4, 0, 0, name)
+        case VsockAddress(cid, port):
+            return (5, port, cid, b"")
+
+
+def _raw(address: Address) -> tuple[int, int, int, bytes]:
+    raw = _numbers(address)
+    if not (0 <= raw[1] <= _U32 and 0 <= raw[2] <= _U32):
+        raise InvalidInputError
+    return raw
+
+
+def _address(raw: tuple[int, int, int, bytes]) -> Address | None:
+    family, port, number, data = raw
+    match family:
+        case 0:
+            return None
+        case 1:
+            return IPAddress(ipaddress.IPv4Address(data), port)
+        case 2:
+            ip = ipaddress.IPv6Address(data)
+            return IPAddress(ipaddress.IPv6Address(f"{ip}%{number}") if number else ip, port)
+        case 3:
+            return UnixAddress(Path(os.fsdecode(data)))
+        case 4:
+            return UnixAbstractAddress(data)
+        case 5:
+            return VsockAddress(number, port)
+        case _:
+            raise UnsupportedError
+
+
+def create(
+    inner: native.Engine,
+    pending: Pending,
+    family: Family,
+    kind: SocketKind,
+    options: tuple[SocketOption, ...],
+) -> Operation[Socket]:
+    domain, number = number_of(_FAMILIES, family), number_of(_KINDS, kind)
+    flags = flags_of(_OPTIONS, options)
+    return opened(
+        inner,
+        pending,
+        lambda tag: native.start(inner, "socket", tag, offset=domain, size=number, flags=flags),
+    )
+
+
+def opened(
+    inner: native.Engine, pending: Pending, submit: Callable[[int], int]
+) -> Operation[Socket]:
+    """Start an operation that gives a socket."""
+
+    def finish(completion: native.Completion) -> Socket:
+        if completion.file is None:
+            message = "no socket"
+            raise AssertionError(message)
+        return Socket(inner, pending, completion.file)
+
+    return Operation(inner, pending, submit, finish, Socket.close)
+
+
+@final
+class Socket:
+    """A socket of an engine, which closes it at the latest.
+
+    `file` is the socket as a file, which reads, writes, polls and closes it too.
+    """
+
+    __slots__ = ("_inner", "_pending", "file")
+
+    def __init__(self, inner: native.Engine, pending: Pending, number: int) -> None:
+        self._inner = inner
+        self._pending = pending
+        self.file = File(inner, pending, number)
+
+    def _do(
+        self, name: str, *, offset: int = 0, size: int = 0, flags: int = 0, data: bytes = b""
+    ) -> Operation[None]:
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                name,
+                tag,
+                file=self.file.number,
+                offset=offset,
+                size=size,
+                flags=flags,
+                data=data,
+            ),
+            lambda _: None,
+        )
+
+    def bind(self, address: Address) -> Operation[None]:
+        """Give the socket its own address. Port 0 takes a free one: see `local_address`."""
+        family, port, number, data = _raw(address)
+        return self._do("bind", offset=port, size=number, flags=family, data=data)
+
+    def listen(self, backlog: int = 128) -> Operation[None]:
+        """Let the socket take connections, of which at most `backlog` wait.
+
+        The socket must have no other operation, and takes none until this one has ended: BusyError.
+        """
+        if not 0 <= backlog <= _U32:
+            raise InvalidInputError
+        return self._do("listen", size=backlog)
+
+    def accept(self) -> Operation[Socket]:
+        """Take a connection. If the operation is canceled, no connection stays open."""
+        return opened(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(self._inner, "accept", tag, file=self.file.number),
+        )
+
+    def connect(self, address: Address) -> Operation[None]:
+        """Connect the socket. Close the socket after a failure: its state is unknown.
+
+        A `UnixAddress` needs the quirk `"unix_path_connect_may_block"`.
+        """
+        family, port, number, data = _raw(address)
+        return self._do("connect", offset=port, size=number, flags=family, data=data)
+
+    def receive(self, size: int) -> Operation[bytes]:
+        """Receive up to `size` bytes. None mean that the peer of a stream ended sending."""
+        if size < 0:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(self._inner, "receive", tag, file=self.file.number, size=size),
+            lambda completion: completion.data or b"",
+        )
+
+    def send(self, data: Buffer) -> Operation[int]:
+        """Send a copy of `data`. The result is the number of bytes, maybe fewer.
+
+        macOS refuses it: use `file.write` there.
+        """
+        copy = memoryview(data).tobytes()
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(self._inner, "send", tag, file=self.file.number, data=copy),
+            lambda completion: completion.transferred,
+        )
+
+    def shutdown(self, direction: Direction) -> Operation[None]:
+        """End one or both directions of the connection."""
+        return self._do("shutdown", flags=number_of(_DIRECTIONS, direction))
+
+    def local_address(self) -> Address | None:
+        """Tell the address of the socket, or `None` for a Unix-domain socket without a name."""
+        return _address(self._inner.address(self.file.number, peer=False))
+
+    def peer_address(self) -> Address | None:
+        """Tell the address of the peer. NotConnectedError means that there is none."""
+        return _address(self._inner.address(self.file.number, peer=True))
+
+    def close(self) -> None:
+        """Close the socket. BusyError means that an operation still uses it."""
+        self.file.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
+        self.file.__exit__(kind, error, trace)

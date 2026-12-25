@@ -126,13 +126,6 @@ enum class Backend : std::uint32_t {
     cpu_bound = CHARON_BACKEND_CPU_BOUND,
     blocking_pool = CHARON_BACKEND_BLOCKING_POOL,
 };
-template <class T>
-concept Flags = std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
-                std::same_as<T, Quirk> || std::same_as<T, Backend>;
-template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noexcept {
-    return static_cast<T>(std::to_underlying(a) | std::to_underlying(b));
-}
-
 /// Whether to use the target of a symbolic link or the link itself.
 enum class Links : std::uint32_t { follow = 0, no_follow = CHARON_NO_FOLLOW };
 enum class Allocation : std::uint32_t {
@@ -163,6 +156,120 @@ enum class FileKind : std::uint32_t {
     socket = CHARON_KIND_SOCKET,
     character_device = CHARON_KIND_CHARACTER_DEVICE,
     block_device = CHARON_KIND_BLOCK_DEVICE,
+};
+
+/// The family of a socket address.
+enum class Family : std::uint32_t {
+    /// A Unix-domain socket without a name.
+    unnamed = CHARON_ADDRESS_UNNAMED,
+    ipv4 = CHARON_ADDRESS_IPV4,
+    ipv6 = CHARON_ADDRESS_IPV6,
+    unix_path = CHARON_ADDRESS_UNIX,
+    /// Linux only.
+    unix_abstract = CHARON_ADDRESS_UNIX_ABSTRACT,
+    /// A virtual machine, on Linux and macOS.
+    vsock = CHARON_ADDRESS_VSOCK,
+};
+enum class SocketKind : std::uint32_t {
+    stream = CHARON_SOCKET_STREAM,
+    datagram = CHARON_SOCKET_DATAGRAM,
+    sequenced = CHARON_SOCKET_SEQUENCED,
+};
+/// Options of a new socket. Combine them with `|`.
+enum class SocketOption : std::uint32_t {
+    none = 0,
+    no_delay = CHARON_SOCKET_NO_DELAY,
+    keep_alive = CHARON_SOCKET_KEEP_ALIVE,
+    broadcast = CHARON_SOCKET_BROADCAST,
+    /// Allow binding to an address that old connections still use.
+    reuse_address = CHARON_SOCKET_REUSE_ADDRESS,
+    /// Let several sockets listen on one port. Not with `reuse_address`.
+    share_port = CHARON_SOCKET_SHARE_PORT,
+    ipv6_only = CHARON_SOCKET_IPV6_ONLY,
+    /// Take IPv4 on an IPv6 socket too. Not with `ipv6_only`.
+    dual_stack = CHARON_SOCKET_DUAL_STACK,
+};
+enum class Shutdown : std::uint32_t {
+    receive = CHARON_SHUTDOWN_RECEIVE,
+    send = CHARON_SHUTDOWN_SEND,
+    both = CHARON_SHUTDOWN_BOTH,
+};
+/// What a socket, pipe or device is ready for. Combine them with `|`.
+enum class Ready : std::uint32_t {
+    read = CHARON_READY_READ,
+    priority = CHARON_READY_PRIORITY,
+    write = CHARON_READY_WRITE,
+    /// Only in results.
+    error = CHARON_READY_ERROR,
+    /// The other end hung up. Only in results.
+    hang_up = CHARON_READY_HANG_UP,
+};
+
+template <class T>
+concept Flags = std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
+                std::same_as<T, Quirk> || std::same_as<T, Backend> ||
+                std::same_as<T, SocketOption> || std::same_as<T, Ready>;
+template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noexcept {
+    return static_cast<T>(std::to_underlying(a) | std::to_underlying(b));
+}
+
+/// The address of a socket. The operation that takes it refuses a path or a name that is too long.
+class Address {
+  public:
+    explicit constexpr Address(const charon_address &raw) noexcept : raw_{raw} {}
+    [[nodiscard]] static constexpr Address ipv4(const std::array<std::uint8_t, 4> &ip,
+                                                const std::uint16_t port) noexcept {
+        return make(Family::ipv4, ip, 0, port);
+    }
+    /// `scope` is the number of the interface of a link-local address.
+    [[nodiscard]] static constexpr Address ipv6(const std::array<std::uint8_t, 16> &ip,
+                                                const std::uint16_t port,
+                                                const std::uint32_t scope = 0) noexcept {
+        return make(Family::ipv6, ip, 0, port, scope);
+    }
+    [[nodiscard]] static constexpr Address unix_path(const std::string_view path) noexcept {
+        return make(Family::unix_path, path, path.size());
+    }
+    [[nodiscard]] static constexpr Address unix_abstract(const std::string_view name) noexcept {
+        return make(Family::unix_abstract, name, name.size());
+    }
+    [[nodiscard]] static constexpr Address vsock(const std::uint32_t cid,
+                                                 const std::uint32_t port) noexcept {
+        return make(Family::vsock, std::string_view{}, 0, port, cid);
+    }
+
+    [[nodiscard]] constexpr Family family() const noexcept { return Family{raw_.family}; }
+    [[nodiscard]] constexpr std::uint32_t port() const noexcept { return raw_.port; }
+    /// The scope of an IPv6 address, or the context identifier of a virtual machine.
+    [[nodiscard]] constexpr std::uint32_t number() const noexcept { return raw_.number; }
+    /// The bytes of an IP address, a path or a name, valid as long as this object.
+    [[nodiscard]] constexpr std::span<const std::uint8_t> bytes() const & noexcept {
+        const std::size_t size = family() == Family::ipv4   ? 4
+                                 : family() == Family::ipv6 ? 16
+                                                            : raw_.len;
+        return std::span{raw_.bytes}.first(std::min(size, std::size(raw_.bytes)));
+    }
+    void bytes() const && = delete;
+    [[nodiscard]] constexpr const charon_address &raw() const noexcept { return raw_; }
+
+  private:
+    template <std::ranges::input_range T>
+    [[nodiscard]] static constexpr Address
+    make(const Family family, const T &bytes, const std::size_t length,
+         const std::uint32_t port = 0, const std::uint32_t number = 0) noexcept {
+        charon_address raw{};
+        raw.family = std::to_underlying(family);
+        raw.port = port;
+        raw.number = number;
+        // Longer than `bytes` is refused later.
+        raw.len = static_cast<std::uint32_t>(std::min(length, std::size(raw.bytes) + 1));
+        std::ranges::transform(bytes | std::views::take(std::size(raw.bytes)),
+                               std::ranges::begin(raw.bytes),
+                               [](const auto byte) { return static_cast<std::uint8_t>(byte); });
+        return Address{raw};
+    }
+
+    charon_address raw_;
 };
 
 /// A path, which may start at an open directory. It is UTF-8 on Windows and any bytes elsewhere,
@@ -256,7 +363,12 @@ class [[nodiscard]] Completion {
     [[nodiscard]] Tag tag() const noexcept { return Tag{raw_.tag}; }
     /// The result of an offloaded function.
     [[nodiscard]] std::uint64_t value() const noexcept { return raw_.value; }
-    /// The file that an open gave. A canceled open can have one too: close it.
+    /// What Engine::poll found.
+    [[nodiscard]] Ready ready() const noexcept {
+        return Ready{static_cast<std::uint32_t>(raw_.value)};
+    }
+    /// The file or socket that an open, socket or accept gave. A canceled one can have one too:
+    /// close it.
     [[nodiscard]] std::optional<File> file() const noexcept {
         return raw_.value == 0 ? std::nullopt : std::optional{File{raw_.value}};
     }
@@ -481,6 +593,91 @@ class [[nodiscard]] Engine {
                 return raw.offset == 0 ? std::nullopt
                                        : std::optional{Alignment{raw.offset, raw.len, raw.max_len}};
             });
+    }
+    /// Start to create a socket. Completion::file() then has it, maybe also if it was canceled. It
+    /// is closed like a file.
+    [[nodiscard]] Result<Operation> socket(const Family family, const SocketKind kind,
+                                           const SocketOption options,
+                                           const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_socket(raw_.get(), std::to_underlying(family), std::to_underlying(kind),
+                                 std::to_underlying(options), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to give a socket its own address. Port 0 takes a free one, which address() tells.
+    [[nodiscard]] Result<Operation> bind(const File socket, const Address &address,
+                                         const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_bind(raw_.get(), std::to_underlying(socket), &address.raw(),
+                               std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to let a socket take connections, of which at most `backlog` wait. The socket must
+    /// have no other operation, and takes none until this one is complete.
+    [[nodiscard]] Result<Operation> listen(const File socket, const std::uint32_t backlog,
+                                           const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_listen(raw_.get(), std::to_underlying(socket), backlog,
+                                 std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to take a connection. Completion::file() then has its socket, maybe also if the
+    /// operation was canceled.
+    [[nodiscard]] Result<Operation> accept(const File socket, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_accept(raw_.get(), std::to_underlying(socket), std::to_underlying(tag),
+                                 operation);
+        });
+    }
+    /// Start to connect a socket. Close the socket after a failure or a cancellation: its state is
+    /// unknown. The path of a Unix-domain socket needs Quirk::unix_path_connect_may_block.
+    [[nodiscard]] Result<Operation> connect(const File socket, const Address &address,
+                                            const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_connect(raw_.get(), std::to_underlying(socket), &address.raw(),
+                                  std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to receive up to `length` bytes. None mean that the peer of a stream ended sending.
+    [[nodiscard]] Result<Operation> receive(const File socket, const std::size_t length,
+                                            const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_receive(raw_.get(), std::to_underlying(socket), length,
+                                  std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to send a copy of `data`. Fewer bytes may be sent. macOS refuses it: use write().
+    [[nodiscard]] Result<Operation> send(const File socket, const std::span<const std::byte> data,
+                                         const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_send(raw_.get(), std::to_underlying(socket), detail::octets(data),
+                               data.size(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to end one or both directions of a connection.
+    [[nodiscard]] Result<Operation> shutdown(const File socket, const Shutdown how,
+                                             const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_shutdown(raw_.get(), std::to_underlying(socket), std::to_underlying(how),
+                                   std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait until a socket, pipe or device is ready. Completion::ready() then tells for
+    /// what.
+    [[nodiscard]] Result<Operation> poll(const File file, const Ready interest,
+                                         const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_poll(raw_.get(), std::to_underlying(file), std::to_underlying(interest),
+                               std::to_underlying(tag), operation);
+        });
+    }
+    /// The address of a socket.
+    [[nodiscard]] Result<Address> address(const File socket) const noexcept {
+        return address(socket, 0);
+    }
+    /// The address of the peer of a socket.
+    [[nodiscard]] Result<Address> peer_address(const File socket) const noexcept {
+        return address(socket, 1);
     }
     /// Start to open a file. Completion::file() then has it, maybe also if it was canceled.
     [[nodiscard]] Result<Operation> open(const At at, const Open how,
@@ -711,6 +908,13 @@ class [[nodiscard]] Engine {
         std::uint64_t operation = 0;
         return detail::check(start(&operation)).transform([&] { return Operation{operation}; });
     }
+    [[nodiscard]] Result<Address> address(const File socket,
+                                          const std::uint32_t peer) const noexcept {
+        charon_address raw{};
+        return detail::check(
+                   charon_socket_address(raw_.get(), std::to_underlying(socket), peer, &raw))
+            .transform([&raw] { return Address{raw}; });
+    }
     [[nodiscard]] Result<Completion> take(const std::uint64_t limit) const noexcept {
         charon_completion raw{};
         return detail::check(charon_wait(raw_.get(), limit, &raw)).transform([&] {
@@ -865,7 +1069,8 @@ class [[nodiscard]] Loop {
         return true;
     }
 
-    /// `co_await` any operation of Engine, except `open` and `offload`, which have their own:
+    /// `co_await` any operation of Engine, except `open`, `socket`, `accept` and `offload`, which
+    /// have their own:
     /// `loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); })`.
     template <std::invocable<const Engine &, Tag> F> [[nodiscard]] auto run(F submit) const {
         return awaitable(
@@ -878,6 +1083,21 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.open(at, how, tag);
+        });
+    }
+    /// As for open().
+    [[nodiscard]] auto socket(const Family family, const SocketKind kind,
+                              const SocketOption options = SocketOption::none) const {
+        return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
+            state.opens = true;
+            return engine.socket(family, kind, options, tag);
+        });
+    }
+    /// As for open().
+    [[nodiscard]] auto accept(const File socket) const {
+        return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
+            state.opens = true;
+            return engine.accept(socket, tag);
         });
     }
     [[nodiscard]] auto read(const File file, const std::optional<std::uint64_t> offset,

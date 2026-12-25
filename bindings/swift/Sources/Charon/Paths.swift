@@ -52,9 +52,16 @@ extension Engine {
         _ path: some Location, _ options: OpenOptions = .read
     ) async throws(CharonError) -> File {
         let at = path.at
-        let ended = try await end { [native] tag throws(CharonError) in
+        return try await opened { [native] tag throws(CharonError) in
             try native.open(at, options.rawValue, tag: tag)
         }
+    }
+
+    /// Runs an operation that gives a file.
+    func opened(
+        _ submit: @Sendable (UInt64) throws(CharonError) -> UInt64
+    ) async throws(CharonError) -> File {
+        let ended = try await end(submit)
         // From here on the file closes with its last reference.
         let file = ended.value == 0 ? nil : File(self, ended.value)
         guard ended.outcome == Outcome.completed, let file else { throw CharonError(ended) }

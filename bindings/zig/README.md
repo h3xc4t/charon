@@ -1,8 +1,8 @@
 # Zig binding
 
 A provisional binding of charon for Zig 0.17.1. It is not published, and it may change. It calls
-the [C API](../c/README.md) and covers files, paths, timers and
-cancellation.
+the [C API](../c/README.md) and covers files, paths, sockets,
+timers and cancellation.
 
 ```zig
 var engine: charon.Engine = undefined;

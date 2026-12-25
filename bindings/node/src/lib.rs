@@ -7,15 +7,17 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, TryReserveError};
 use alloc::sync::Arc;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
+use charon_c::ffi::{CHARON_ADDRESS_IPV4 as IPV4, CHARON_ADDRESS_IPV6 as IPV6};
 use charon_c::host::{
-    self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
-    file_kind_name,
+    self, Address, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output,
+    Settings, file_kind_name,
 };
 use napi::bindgen_prelude::{AsyncTask, BigInt, Either, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
@@ -138,6 +140,21 @@ pub struct FileArguments {
     pub data: Option<Uint8Array>,
 }
 
+/// The address of a socket in the numbers of the C API.
+#[napi(object, object_from_js = false)]
+pub struct NativeAddress {
+    /// What kind of address it is.
+    pub family: u32,
+    /// The port.
+    pub port: u32,
+    /// The scope of an IPv6 address, or the identifier of a virtual machine.
+    pub number: u32,
+    /// The text of an IP address, or nothing.
+    pub text: String,
+    /// The bytes of a path or a name.
+    pub bytes: Uint8Array,
+}
+
 /// How one operation ended.
 #[napi(object, object_from_js = false)]
 pub struct Completion {
@@ -156,6 +173,8 @@ pub struct Completion {
     pub parts: Option<Vec<Uint8Array>>,
     /// The file that was opened, maybe although the operation was canceled.
     pub file: Option<BigInt>,
+    /// What a file is ready for.
+    pub ready: Option<u32>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
 }
@@ -176,6 +195,7 @@ impl Completion {
             data: None,
             parts: None,
             file: None,
+            ready: None,
             metadata: None,
         }
     }
@@ -207,14 +227,25 @@ impl Completion {
                 (Some(error.into()), effect)
             }
         };
+        let ready =
+            if let Output::Value(value) = finished.output { value.try_into().ok() } else { None };
         let (file, metadata) = match &finished.output {
             Output::File(file) => (Some(file.0.into()), None),
             Output::Metadata(found) => (None, Some(found.into())),
             Output::None | Output::Bytes(_) | Output::Parts(_) | Output::Value(_) => (None, None),
         };
         let effect = effect.into();
-        let done =
-            Self { refusal, effect, transferred, lost, data: None, parts: None, file, metadata };
+        let done = Self {
+            refusal,
+            effect,
+            transferred,
+            lost,
+            data: None,
+            parts: None,
+            file,
+            ready,
+            metadata,
+        };
         let data = finished.output.bytes().map(copied).transpose();
         let parts = finished.output.parts();
         let parts = (!parts.is_empty())
@@ -509,6 +540,29 @@ impl NativeEngine {
         }
     }
 
+    /// The address of a socket or of its peer.
+    #[napi]
+    pub fn address(&self, socket: BigInt, peer: bool) -> Either<NativeAddress, Refusal> {
+        let found = self.handle.0.socket_name(FileId(number(&socket)), peer);
+        match found.and_then(|name| Address::try_from(&name)) {
+            Ok(Address { family, port, number, bytes }) => {
+                let text = if let Ok(ip) = <[u8; 4]>::try_from(bytes.as_slice())
+                    && family == IPV4
+                {
+                    Ipv4Addr::from(ip).to_string()
+                } else if let Ok(ip) = <[u8; 16]>::try_from(bytes.as_slice())
+                    && family == IPV6
+                {
+                    Ipv6Addr::from(ip).to_string()
+                } else {
+                    String::new()
+                };
+                Either::A(NativeAddress { family, port, number, text, bytes: bytes.into() })
+            }
+            Err(error) => Either::B(error.into()),
+        }
+    }
+
     /// Start a timer.
     ///
     /// # Errors
@@ -540,6 +594,17 @@ impl NativeEngine {
         arguments: FileArguments,
     ) -> napi::Result<Started<'env>> {
         let long = |value: &Option<BigInt>| value.as_ref().map_or(0, number);
+        let flags = arguments.flags.unwrap_or(0);
+        // The text of an IP address, which JavaScript has no way to parse.
+        let ip = if matches!(name.as_str(), "bind" | "connect") && matches!(flags, IPV4 | IPV6) {
+            arguments.path.as_deref().and_then(|text| text.parse::<IpAddr>().ok())
+        } else {
+            None
+        };
+        let octets: Option<Vec<u8>> = ip.map(|ip| match ip {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        });
         let request = FileRequest {
             file: long(&arguments.file),
             directory: long(&arguments.directory),
@@ -547,10 +612,10 @@ impl NativeEngine {
             second: arguments.second.as_deref().unwrap_or_default().as_bytes(),
             offset: long(&arguments.offset),
             len: long(&arguments.size),
-            flags: arguments.flags.unwrap_or(0),
-            data: arguments.data.as_deref().unwrap_or_default(),
+            flags,
+            data: octets.as_deref().or(arguments.data.as_deref()).unwrap_or_default(),
         };
-        self.start(env, request.operation(&name).map(Operation::File))
+        self.start(env, request.operation(&name))
     }
 
     /// Close a file on a thread of Node's pool.

@@ -20,8 +20,8 @@ use std::thread::{Builder, JoinHandle};
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
-    self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
-    file_kind_name,
+    self, Address, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output,
+    Settings, file_kind_name,
 };
 use magnus::{
     Class as _, Module as _, Object as _, RArray, RString, Ruby, TryConvert as _, function, method,
@@ -44,6 +44,9 @@ impl From<HostError> for Failure {
         }
     }
 }
+
+/// Family, port, number and bytes.
+type RawAddress = (u32, u32, u32, RString);
 
 /// The number of a file or an operation, and the kind of error and its code if there is none.
 type Answer = (Option<u64>, Option<String>, i32);
@@ -234,7 +237,7 @@ impl Native {
             data: &data.to_bytes(),
         };
         match request.operation(&name) {
-            Ok(operation) => self.submit(Operation::File(operation), tag),
+            Ok(operation) => self.submit(operation, tag),
             Err(error) => answer(Err(error)),
         }
     }
@@ -299,6 +302,25 @@ impl Native {
     }
 
     /// What divides offsets, what divides sizes, and the limit, or the kind of error.
+    /// The family, port, number and bytes of the address of a socket or of its peer.
+    fn address(
+        ruby: &Ruby,
+        native: &Self,
+        socket: u64,
+        peer: bool,
+    ) -> (Option<RawAddress>, Option<String>, i32) {
+        let found = native.0.host.socket_name(FileId(socket), peer);
+        match found.and_then(|name| Address::try_from(&name)) {
+            Ok(Address { family, port, number, bytes }) => {
+                (Some((family, port, number, ruby.str_from_slice(&bytes))), None, 0)
+            }
+            Err(error) => {
+                let Failure(kind, os_code) = error.into();
+                (None, Some(kind), os_code)
+            }
+        }
+    }
+
     fn direct_alignment(&self, file: u64) -> (Option<(u64, u64, u64)>, Option<String>, i32) {
         match self.0.host.alignment(FileId(file)) {
             Ok(found) => (Some(found.into()), None, 0),
@@ -381,6 +403,8 @@ impl Native {
         array.push(lost)?;
         if let Output::Metadata(found) = &finished.output {
             array.push(described(ruby, found)?)?;
+        } else if let Output::Value(value) = finished.output {
+            array.push(value)?;
         } else if !finished.output.parts().is_empty() {
             let parts = finished.output.parts().iter();
             array
@@ -419,6 +443,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;
     class.define_method("write_vectored", method!(Native::write_vectored, 4))?;
     class.define_method("copy_range", method!(Native::copy_range, 4))?;
+    class.define_method("address", method!(Native::address, 2))?;
     class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;
     class.define_method("sleep", method!(Native::sleep, 2))?;
     class.define_method("cancel", method!(Native::cancel, 1))?;

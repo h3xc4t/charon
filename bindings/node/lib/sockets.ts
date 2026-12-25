@@ -1,0 +1,230 @@
+/** Sockets and their addresses. */
+
+import { CharonError, invalid } from "./errors.ts";
+import { File, numbered } from "./files.ts";
+import type { FileArguments, NativeAddress, NativeEngine, Started } from "./native.ts";
+import { act, type OperationOptions, run, U32, whole } from "./run.ts";
+
+// The numbers of the C API.
+const FAMILIES = { ipv4: 1, ipv6: 2, unix: 3, unixAbstract: 4, vsock: 5 } as const;
+const KINDS = { stream: 1, datagram: 2, sequenced: 3 } as const;
+const OPTIONS = {
+  noDelay: 1,
+  keepAlive: 2,
+  broadcast: 4,
+  reuseAddress: 8,
+  sharePort: 16,
+  ipv6Only: 32,
+  dualStack: 64,
+} as const;
+const DIRECTIONS = { receive: 1, send: 2, both: 3 } as const;
+
+export type Family = keyof typeof FAMILIES;
+export type SocketKind = keyof typeof KINDS;
+export type Direction = keyof typeof DIRECTIONS;
+
+/** The address of a socket. */
+export type Address =
+  | {
+      readonly family: "ipv4" | "ipv6";
+      /** The address as text, without a scope. */
+      readonly address: string;
+      readonly port: number;
+      /** The number of the interface of a link-local IPv6 address. */
+      readonly scope?: number;
+    }
+  | { readonly family: "unix"; readonly path: string }
+  /** A name without a file, on Linux. */
+  | { readonly family: "unixAbstract"; readonly name: Uint8Array }
+  /** A virtual machine, on Linux and macOS. */
+  | { readonly family: "vsock"; readonly cid: number; readonly port: number };
+
+export interface SocketOptions extends OperationOptions {
+  /** How it carries data: "stream" by default. */
+  readonly kind?: SocketKind;
+  /** Send small amounts at once. */
+  readonly noDelay?: boolean;
+  readonly keepAlive?: boolean;
+  readonly broadcast?: boolean;
+  /** Allow binding to an address that old connections still use. */
+  readonly reuseAddress?: boolean;
+  /** Let several sockets listen on one port. Not with `reuseAddress`. */
+  readonly sharePort?: boolean;
+  readonly ipv6Only?: boolean;
+  /** Take IPv4 on an IPv6 socket too. Not with `ipv6Only`. */
+  readonly dualStack?: boolean;
+}
+
+const PORTS = 0xffff;
+
+function raw(address: Address): FileArguments {
+  const flags = numbered(FAMILIES, address.family);
+  switch (address.family) {
+    case "ipv4":
+    case "ipv6":
+      return {
+        flags,
+        path: address.address,
+        offset: BigInt(whole(address.port, PORTS)),
+        size: BigInt(whole(address.scope ?? 0, U32)),
+      };
+    case "unix":
+      return { flags, data: new TextEncoder().encode(address.path) };
+    case "unixAbstract":
+      return { flags, data: address.name };
+    case "vsock":
+      return {
+        flags,
+        offset: BigInt(whole(address.port, U32)),
+        size: BigInt(whole(address.cid, U32)),
+      };
+  }
+}
+
+function pathOf(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch (error) {
+    throw new CharonError({ kind: "Unsupported", osCode: 0 }, undefined, { cause: error });
+  }
+}
+
+function described(found: NativeAddress): Address | undefined {
+  const { family, port, number, text, bytes } = found;
+  switch (family) {
+    case 0:
+      return undefined;
+    case FAMILIES.ipv4:
+      return { family: "ipv4", address: text, port };
+    case FAMILIES.ipv6:
+      return { family: "ipv6", address: text, port, ...(number === 0 ? {} : { scope: number }) };
+    case FAMILIES.unix:
+      return { family: "unix", path: pathOf(bytes) };
+    case FAMILIES.unixAbstract:
+      return { family: "unixAbstract", name: bytes };
+    case FAMILIES.vsock:
+      return { family: "vsock", cid: number, port };
+    default:
+      throw new CharonError({ kind: "Unsupported", osCode: 0 });
+  }
+}
+
+/** Runs an operation that gives a socket. */
+async function opened(
+  native: NativeEngine,
+  signal: AbortSignal | undefined,
+  name: string,
+  request: FileArguments,
+): Promise<Socket> {
+  const { file } = await run(native, signal, () => native.file(name, request));
+  if (file === undefined) throw new CharonError({ kind: "Other", osCode: 0 });
+  return new Socket(native, file);
+}
+
+export async function createSocket(
+  native: NativeEngine,
+  family: Family,
+  options: SocketOptions,
+): Promise<Socket> {
+  const given: Readonly<Record<string, unknown>> = { ...options };
+  let flags = 0;
+  for (const [name, flag] of Object.entries(OPTIONS)) {
+    if (given[name] === true) flags |= flag;
+  }
+  const request = {
+    offset: BigInt(numbered(FAMILIES, family)),
+    size: BigInt(numbered(KINDS, options.kind ?? "stream")),
+    flags,
+  };
+  return opened(native, options.signal, "socket", request);
+}
+
+/** A socket. Close it. The engine closes it at the latest. */
+export class Socket implements AsyncDisposable {
+  readonly #native: NativeEngine;
+  readonly #number: bigint;
+  /** The socket as a file, which reads, writes, polls and closes it too. */
+  readonly file: File;
+
+  /** @internal Use `Engine.socket`. */
+  constructor(native: NativeEngine, number: bigint) {
+    this.#native = native;
+    this.#number = number;
+    this.file = new File(native, number);
+  }
+
+  /** Gives the socket its own address. Port 0 takes a free one, which `localAddress` tells. */
+  async bind(address: Address, options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "bind", { ...raw(address), file: this.#number });
+  }
+
+  /**
+   * Lets the socket take connections, of which at most `backlog` wait. The socket must have no
+   * other operation, and takes none until this has ended: "Busy".
+   */
+  async listen(backlog = 128, options: OperationOptions = {}): Promise<void> {
+    const size = BigInt(whole(backlog, U32));
+    await act(this.#native, options.signal, "listen", { file: this.#number, size });
+  }
+
+  /** Takes a connection. An aborted call leaves no connection open. */
+  async accept(options: OperationOptions = {}): Promise<Socket> {
+    return opened(this.#native, options.signal, "accept", { file: this.#number });
+  }
+
+  /**
+   * Connects the socket. Close the socket after a failure: its state is unknown. The family "unix"
+   * needs the quirk "unixPathConnectMayBlock".
+   */
+  async connect(address: Address, options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "connect", { ...raw(address), file: this.#number });
+  }
+
+  /** Receives up to `size` bytes. No bytes mean that the peer of a stream ended sending. */
+  async receive(size: number, options: OperationOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
+    const request = { file: this.#number, size: BigInt(whole(size, U32)) };
+    const start = (): Started => this.#native.file("receive", request);
+    return (await run(this.#native, options.signal, start)).data ?? new Uint8Array();
+  }
+
+  /**
+   * Sends a copy of `data`. Returns the number of bytes sent, maybe fewer. macOS refuses it: use
+   * `file.write` there.
+   */
+  async send(data: Uint8Array, options: OperationOptions = {}): Promise<number> {
+    if (!(data instanceof Uint8Array)) throw invalid();
+    const start = (): Started => this.#native.file("send", { file: this.#number, data });
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /** Ends one or both directions of the connection. */
+  async shutdown(direction: Direction, options: OperationOptions = {}): Promise<void> {
+    const flags = numbered(DIRECTIONS, direction);
+    await act(this.#native, options.signal, "shutdown", { file: this.#number, flags });
+  }
+
+  /** The address of the socket. Undefined for a Unix-domain socket without a name. */
+  localAddress(): Address | undefined {
+    return this.#address(false);
+  }
+
+  /** The address of the peer. "NotConnected" means that there is none. */
+  peerAddress(): Address | undefined {
+    return this.#address(true);
+  }
+
+  #address(peer: boolean): Address | undefined {
+    const found = this.#native.address(this.#number, peer);
+    if ("kind" in found) throw new CharonError(found);
+    return described(found);
+  }
+
+  /** Closes the socket. "Busy" means that an operation still uses it. */
+  async close(): Promise<void> {
+    await this.file.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.file[Symbol.asyncDispose]();
+  }
+}

@@ -23,10 +23,12 @@ use crate::host::{
 
 mod files;
 mod settings;
+mod sockets;
 mod transfer;
 
 pub use files::*;
 pub use settings::*;
+pub use sockets::*;
 pub use transfer::*;
 
 /// Version of this interface. A library with another number is not compatible.
@@ -124,8 +126,8 @@ pub struct charon_completion {
     pub operation: u64,
     /// The tag that the caller gave it.
     pub tag: u64,
-    /// The result of an offloaded function, or the number of a file that was opened. 0 if
-    /// there is none.
+    /// The result of an offloaded function, the number of a file or socket that was opened, or
+    /// what charon_poll() found. 0 if there is none.
     pub value: u64,
     /// The number of parts of a vectored read, for charon_completion_part(), or 0.
     pub second: u64,

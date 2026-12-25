@@ -17,7 +17,7 @@ use charon::state::Unsubmitted;
 
 #[cfg(windows)]
 use super::HostError;
-use super::{FileId, OperationId, Owner, Pending, PlaceState};
+use super::{FileId, OperationId, Owner, Pending};
 
 /// A path, and the open directory where it starts if it is relative.
 ///
@@ -390,7 +390,7 @@ impl<'env> Owner<'_, 'env> {
 
     /// Start an operation whose completion brings a descriptor. Its place is taken first, so
     /// a full host refuses before the system does anything.
-    fn submit_opening(
+    pub(super) fn submit_opening(
         &mut self,
         op: SyscallOp<'env, '_, Heap>,
         tag: u64,
@@ -417,12 +417,7 @@ impl<'env> Owner<'_, 'env> {
             Err(rejected) => rejected,
         };
         let SyscallOp::Close { descriptor } = rejected.op else { return Err(rejected.error) };
-        let again = self.engine.register(descriptor);
-        let place = self.place(file)?;
-        match again {
-            Ok(resource) => place.state = PlaceState::Open(resource),
-            Err(_) => place.free(),
-        }
+        self.restore(file, descriptor)?;
         Err(rejected.error)
     }
 }

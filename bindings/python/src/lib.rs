@@ -12,7 +12,7 @@ use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
 use charon::state::Unsubmitted;
 use charon_c::host::{
-    self, FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings,
+    self, Address, FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
@@ -68,6 +68,8 @@ struct Completion {
     parts: Option<Vec<Py<PyBytes>>>,
     /// The number of a file that was opened.
     file: Option<u64>,
+    /// What a file is ready for.
+    value: Option<u64>,
     metadata: Option<Py<Metadata>>,
 }
 
@@ -107,6 +109,7 @@ impl Completion {
         };
         let data = finished.output.bytes().map(|data| PyBytes::new(py, data).unbind());
         let file = if let Output::File(FileId(file)) = finished.output { Some(file) } else { None };
+        let value = if let Output::Value(value) = finished.output { Some(value) } else { None };
         let metadata = match &finished.output {
             Output::Metadata(found) => Some(Py::new(py, Metadata::from(found))?),
             Output::None
@@ -119,7 +122,19 @@ impl Completion {
         let parts = (!parts.is_empty())
             .then(|| parts.iter().map(|part| PyBytes::new(py, part.as_slice()).unbind()).collect());
         let tag = finished.tag;
-        Ok(Self { tag, outcome, effect, transferred, lost, error, data, parts, file, metadata })
+        Ok(Self {
+            tag,
+            outcome,
+            effect,
+            transferred,
+            lost,
+            error,
+            data,
+            parts,
+            file,
+            value,
+            metadata,
+        })
     }
 }
 
@@ -299,6 +314,19 @@ impl Engine {
     /// What divides offsets, what divides sizes, and the limit, or zeros.
     fn direct_alignment(&self, py: Python<'_>, file: u64) -> PyResult<[u64; 3]> {
         self.ask(py, |host| host.alignment(FileId(file)))
+    }
+
+    /// The family, port, number and bytes of the address of a socket or of its peer.
+    fn address(
+        &self,
+        py: Python<'_>,
+        socket: u64,
+        peer: bool,
+    ) -> PyResult<(u32, u32, u32, Py<PyBytes>)> {
+        let found =
+            self.ask(py, |host| Address::try_from(&host.socket_name(FileId(socket), peer)?))?;
+        let bytes = PyBytes::new(py, &found.bytes).unbind();
+        Ok((found.family, found.port, found.number, bytes))
     }
 
     fn sleep(&self, py: Python<'_>, time: Duration, tag: u64) -> PyResult<u64> {

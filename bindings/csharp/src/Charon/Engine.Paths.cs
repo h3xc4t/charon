@@ -26,6 +26,26 @@ public sealed partial class Engine
         return new CharonFile(this, ended.Value);
     }
 
+    /// <summary>Creates a socket. If this is canceled, no socket stays open.</summary>
+    /// <param name="address">The kind of its addresses.</param>
+    /// <param name="kind">How it carries data.</param>
+    /// <param name="options">Its options.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<CharonSocket> CreateSocketAsync(
+        AddressKind address,
+        SocketKind kind = SocketKind.Stream,
+        SocketOptions options = SocketOptions.None,
+        CancellationToken cancellationToken = default)
+    {
+        Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Socket(engine, (uint)address, (uint)kind, (uint)options, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return new CharonSocket(this, ended.Value);
+    }
+
     /// <summary>Reads the metadata of a file.</summary>
     /// <param name="path">The file.</param>
     /// <param name="followLinks">Whether to use the target of a symbolic link or the link itself.</param>

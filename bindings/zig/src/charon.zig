@@ -287,7 +287,12 @@ pub const Engine = struct {
     /// Opens a file. A canceled call closes the file if it was open by then.
     pub fn open(engine: *Engine, io: Io, path: Path, mode: File.Mode) Io.Cancelable!Outcome(File) {
         const args = .{ path.number(), path.name.ptr, path.name.len, @as(u13, @bitCast(mode)) };
-        switch (try engine.run(io, Native.start, .{ engine.native, "open", args })) {
+        return engine.openWith(io, "open", args);
+    }
+
+    /// Runs an operation that gives a file.
+    fn openWith(engine: *Engine, io: Io, comptime name: []const u8, args: anytype) Io.Cancelable!Outcome(File) {
+        switch (try engine.run(io, Native.start, .{ engine.native, name, args })) {
             .failed => |failed| return .{ .failed = failed },
             .completed => |ended| {
                 var completion = ended;
@@ -649,6 +654,19 @@ pub const File = struct {
         }
     }
 
+    /// Waits until a socket, pipe or device is ready for one of `interest`, and returns what holds.
+    pub fn poll(file: File, io: Io, interest: Ready) Io.Cancelable!Outcome(Ready) {
+        const args = .{ file.number, @as(u5, @bitCast(interest)) };
+        switch (try file.engine.run(io, Native.start, .{ file.engine.native, "poll", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = @bitCast(@as(u5, @truncate(completion.value))) };
+            },
+        }
+    }
+
     fn transferred(result: Outcome(Completion)) Outcome(usize) {
         switch (result) {
             .failed => |failed| return .{ .failed = failed },
@@ -670,3 +688,196 @@ test {
     _ = native_api;
     _ = @import("tests.zig");
 }
+
+/// The address of a socket.
+pub const Address = union(Family) {
+    /// A Unix-domain socket without a name.
+    unnamed,
+    ipv4: struct { bytes: [4]u8, port: u16 },
+    ipv6: struct { bytes: [16]u8, port: u16, scope: u32 = 0, flow: u32 = 0 },
+    /// The path of a Unix-domain socket. See `unixPath`.
+    unix: Name,
+    /// A name without a file, on Linux. See `unixAbstract`.
+    unix_abstract: Name,
+    /// A virtual machine, on Linux and macOS.
+    vsock: struct { cid: u32, port: u32 },
+
+    pub const Family = enum(u32) { unnamed = 0, ipv4 = 1, ipv6 = 2, unix = 3, unix_abstract = 4, vsock = 5 };
+
+    /// A path or a name.
+    pub const Name = struct {
+        buffer: [108]u8 = @splat(0),
+        len: u8 = 0,
+
+        fn of(name: []const u8) Error!Name {
+            var result: Name = .{};
+            if (name.len > result.buffer.len) return error.InvalidInput;
+            @memcpy(result.buffer[0..name.len], name);
+            result.len = @intCast(name.len);
+            return result;
+        }
+
+        pub fn slice(name: *const Name) []const u8 {
+            return name.buffer[0..name.len];
+        }
+    };
+
+    pub fn unixPath(path: []const u8) Error!Address {
+        return .{ .unix = try .of(path) };
+    }
+
+    pub fn unixAbstract(name: []const u8) Error!Address {
+        return .{ .unix_abstract = try .of(name) };
+    }
+
+    fn toNative(address: Address) native_api.Address {
+        var raw = std.mem.zeroes(native_api.Address);
+        raw.family = @backingInt(std.meta.activeTag(address));
+        switch (address) {
+            .unnamed => {},
+            .ipv4 => |ip| {
+                raw.bytes[0..4].* = ip.bytes;
+                raw.port = ip.port;
+            },
+            .ipv6 => |ip| {
+                raw.bytes[0..16].* = ip.bytes;
+                raw.port = ip.port;
+                raw.number = ip.scope;
+                raw.flow = ip.flow;
+            },
+            .unix, .unix_abstract => |name| {
+                raw.bytes = name.buffer;
+                raw.len = name.len;
+            },
+            .vsock => |machine| {
+                raw.number = machine.cid;
+                raw.port = machine.port;
+            },
+        }
+        return raw;
+    }
+
+    fn fromNative(raw: native_api.Address) Error!Address {
+        const family = std.enums.fromInt(Family, raw.family) orelse return error.Unsupported;
+        const name = raw.bytes[0..@min(raw.len, raw.bytes.len)];
+        return switch (family) {
+            .unnamed => .unnamed,
+            .ipv4 => .{ .ipv4 = .{ .bytes = raw.bytes[0..4].*, .port = @truncate(raw.port) } },
+            .ipv6 => .{ .ipv6 = .{
+                .bytes = raw.bytes[0..16].*,
+                .port = @truncate(raw.port),
+                .scope = raw.number,
+                .flow = raw.flow,
+            } },
+            .unix => unixPath(name),
+            .unix_abstract => unixAbstract(name),
+            .vsock => .{ .vsock = .{ .cid = raw.number, .port = raw.port } },
+        };
+    }
+};
+
+/// A socket. `file` reads, writes and closes it too.
+pub const Socket = struct {
+    file: File,
+
+    pub const Mode = enum(u32) { stream = 1, datagram = 2, sequenced = 3 };
+
+    pub const Options = packed struct(u7) {
+        /// Send small amounts at once.
+        no_delay: bool = false,
+        keep_alive: bool = false,
+        broadcast: bool = false,
+        /// Allow binding to an address that old connections still use.
+        reuse_address: bool = false,
+        /// Let several sockets listen on one port. Not with `reuse_address`.
+        share_port: bool = false,
+        ipv6_only: bool = false,
+        /// Take IPv4 on an IPv6 socket too. Not with `ipv6_only`.
+        dual_stack: bool = false,
+    };
+
+    pub const Direction = enum(u32) { receive = 1, send = 2, both = 3 };
+
+    /// Creates a socket. A canceled call closes it if it existed by then.
+    pub fn open(engine: *Engine, io: Io, family: Address.Family, mode: Mode, options: Options) Io.Cancelable!Outcome(Socket) {
+        const args = .{ @backingInt(family), @backingInt(mode), @as(u7, @bitCast(options)) };
+        return opened(try engine.openWith(io, "socket", args));
+    }
+
+    fn opened(result: Outcome(File)) Outcome(Socket) {
+        return switch (result) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |file| .{ .completed = .{ .file = file } },
+        };
+    }
+
+    /// Closes the socket. `error.Busy` means that an operation still uses it.
+    pub fn close(socket: Socket) Error!void {
+        return socket.file.close();
+    }
+
+    /// Gives the socket its own address. Port 0 takes a free one, which `localAddress` tells.
+    pub fn bind(socket: Socket, io: Io, address: Address) Io.Cancelable!Outcome(void) {
+        const raw = address.toNative();
+        return socket.file.engine.do(io, "bind", .{ socket.file.number, &raw });
+    }
+
+    /// Lets the socket take connections, of which at most `backlog` wait. The socket must have no
+    /// other operation, and takes none until this returns: `error.Busy`.
+    pub fn listen(socket: Socket, io: Io, backlog: u32) Io.Cancelable!Outcome(void) {
+        return socket.file.engine.do(io, "listen", .{ socket.file.number, backlog });
+    }
+
+    /// Takes a connection. A canceled call closes it if it was there by then.
+    pub fn accept(socket: Socket, io: Io) Io.Cancelable!Outcome(Socket) {
+        return opened(try socket.file.engine.openWith(io, "accept", .{socket.file.number}));
+    }
+
+    /// Connects the socket. Close the socket after a failure or a cancelation: its state is unknown.
+    /// The path of a Unix-domain socket needs the quirk `unix_path_connect_may_block`.
+    pub fn connect(socket: Socket, io: Io, address: Address) Io.Cancelable!Outcome(void) {
+        const raw = address.toNative();
+        return socket.file.engine.do(io, "connect", .{ socket.file.number, &raw });
+    }
+
+    /// Receives into `buffer`, and returns how many bytes. 0 means that the peer of a stream ended
+    /// sending.
+    pub fn receive(socket: Socket, io: Io, buffer: []u8) Io.Cancelable!Outcome(usize) {
+        const engine = socket.file.engine;
+        const args = .{ socket.file.number, buffer.len };
+        return Engine.fill(try engine.run(io, Native.start, .{ engine.native, "receive", args }), buffer);
+    }
+
+    /// Sends `data`, and returns how many bytes went out. macOS refuses it: use `file.write`.
+    pub fn send(socket: Socket, io: Io, data: []const u8) Io.Cancelable!Outcome(usize) {
+        const engine = socket.file.engine;
+        const args = .{ socket.file.number, data.ptr, data.len };
+        return File.transferred(try engine.run(io, Native.start, .{ engine.native, "send", args }));
+    }
+
+    /// Ends one or both directions of the connection.
+    pub fn shutdown(socket: Socket, io: Io, direction: Direction) Io.Cancelable!Outcome(void) {
+        return socket.file.engine.do(io, "shutdown", .{ socket.file.number, @backingInt(direction) });
+    }
+
+    /// The address of the socket.
+    pub fn localAddress(socket: Socket) Error!Address {
+        return .fromNative(try socket.file.engine.native.socketAddress(socket.file.number, 0).get());
+    }
+
+    /// The address of the peer. `error.NotConnected` means that there is none.
+    pub fn peerAddress(socket: Socket) Error!Address {
+        return .fromNative(try socket.file.engine.native.socketAddress(socket.file.number, 1).get());
+    }
+};
+
+/// What a file is ready for.
+pub const Ready = packed struct(u5) {
+    read: bool = false,
+    priority: bool = false,
+    write: bool = false,
+    /// Only in results.
+    @"error": bool = false,
+    /// The other end hung up. Only in results.
+    hang_up: bool = false,
+};

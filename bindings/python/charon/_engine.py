@@ -15,6 +15,7 @@ from charon._files import modes as mode_flags
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
 from charon._settings import milliseconds, positive
+from charon._sockets import create
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
     from charon._files import AttributeMode, Metadata, Mode, OpenMode, Place
     from charon._settings import Settings
+    from charon._sockets import Family, Socket, SocketKind, SocketOption
 
 
 @final
@@ -85,6 +87,16 @@ class Engine:
             lambda completion: opened(self._inner, self._pending, completion),
             File.close,
         )
+
+    def socket(
+        self, family: Family, kind: SocketKind = "stream", *options: SocketOption
+    ) -> Operation[Socket]:
+        """Create a socket. If the operation is canceled, no socket stays open.
+
+        `"reuse address"` and `"share port"` exclude each other, and so do `"ipv6 only"` and
+        `"dual stack"`.
+        """
+        return create(self._inner, self._pending, family, kind, options)
 
     def _do(
         self, operation: str, path: Place, to: Place = "", flags: int = 0, data: bytes = b""

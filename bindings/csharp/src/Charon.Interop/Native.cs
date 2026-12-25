@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 // The library lies next to this assembly, where only its installer can write.
@@ -37,6 +38,26 @@ internal readonly record struct Part(nint Data, nuint Length);
 /// <summary>The structure <c>charon_alignment</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct RawAlignment(ulong Offset, ulong Length, ulong MaxLength);
+
+/// <summary>The bytes of an address.</summary>
+[InlineArray(Size)]
+internal struct AddressBytes
+{
+    public const int Size = 108;
+    private byte _first;
+}
+
+/// <summary>The structure <c>charon_address</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RawAddress
+{
+    public uint Family;
+    public uint Port;
+    public uint Number;
+    public uint Flow;
+    public uint Length;
+    public AddressBytes Bytes;
+}
 
 /// <summary>The structure <c>charon_completion</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -269,6 +290,47 @@ internal static partial class Native
 
     [LibraryImport(Library, EntryPoint = "charon_completion_metadata")]
     internal static partial Status CompletionMetadata(in Completion completion, out Found found);
+
+    [LibraryImport(Library, EntryPoint = "charon_socket")]
+    internal static partial Status Socket(
+        EngineHandle engine, uint family, uint kind, uint options, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_bind")]
+    internal static partial Status Bind(
+        EngineHandle engine, ulong socket, in RawAddress address, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_listen")]
+    internal static partial Status Listen(
+        EngineHandle engine, ulong socket, uint backlog, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_accept")]
+    internal static partial Status Accept(
+        EngineHandle engine, ulong socket, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_connect")]
+    internal static partial Status Connect(
+        EngineHandle engine, ulong socket, in RawAddress address, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_receive")]
+    internal static partial Status Receive(
+        EngineHandle engine, ulong socket, nuint length, ulong tag, out ulong operation);
+
+    /// <summary>The library copies the data before this returns.</summary>
+    [LibraryImport(Library, EntryPoint = "charon_send")]
+    internal static partial Status Send(
+        EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_shutdown")]
+    internal static partial Status Shutdown(
+        EngineHandle engine, ulong socket, uint how, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_poll")]
+    internal static partial Status Poll(
+        EngineHandle engine, ulong file, uint interest, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_socket_address")]
+    internal static partial Status SocketAddress(
+        EngineHandle engine, ulong socket, uint peer, out RawAddress address);
 
     [LibraryImport(Library, EntryPoint = "charon_cancel")]
     internal static partial Status Cancel(EngineHandle engine, ulong operation);

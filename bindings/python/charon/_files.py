@@ -13,7 +13,7 @@ from charon._operation import Operation
 from charon.errors import ClosedError, InvalidInputError
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Iterable
+    from collections.abc import Buffer, Iterable, Mapping
     from types import TracebackType
 
     from charon._operation import Pending
@@ -34,10 +34,18 @@ type SyncStep = Literal["wait before", "write", "wait after"]
 type Allocation = Literal["reserve", "reserve keep size", "punch hole", "zero"]
 type Advice = Literal["normal", "random", "sequential", "will need", "dont need", "no reuse"]
 type AttributeMode = Literal["set", "create", "replace"]
+type Readiness = Literal["read", "priority", "write", "error", "hang up"]
 type FileKind = Literal[
     "file", "directory", "symlink", "fifo", "socket", "character device", "block device", "other"
 ]
 
+_READY: dict[Readiness, int] = {
+    "read": 1,
+    "priority": 2,
+    "write": 4,
+    "error": 8,
+    "hang up": 16,
+}
 _MODES: dict[str, int] = {
     "read": 1 << 0,
     "write": 1 << 1,
@@ -66,26 +74,26 @@ _ADVICE: dict[str, int] = {
 _ATTRIBUTE_MODES: dict[str, int] = {"set": 0, "create": 1, "replace": 2}
 
 
-def _number(numbers: dict[str, int], name: str) -> int:
+def number_of[Name: str](numbers: Mapping[Name, int], name: Name) -> int:
     number = numbers.get(name)
     if number is None:
         raise InvalidInputError
     return number
 
 
-def _flags(numbers: dict[str, int], names: Iterable[str]) -> int:
+def flags_of[Name: str](numbers: Mapping[Name, int], names: Iterable[Name]) -> int:
     flags = 0
     for name in names:
-        flags |= _number(numbers, name)
+        flags |= number_of(numbers, name)
     return flags
 
 
 def modes(names: Iterable[str]) -> int:
-    return _flags(_MODES, names)
+    return flags_of(_MODES, names)
 
 
 def attribute_mode(name: str) -> int:
-    return _number(_ATTRIBUTE_MODES, name)
+    return number_of(_ATTRIBUTE_MODES, name)
 
 
 @final
@@ -267,6 +275,21 @@ class File:
         offset, size, limit = self._inner.direct_alignment(self.number)
         return Alignment(offset, size, limit or None) if offset else None
 
+    def poll(self, *interest: Readiness) -> Operation[frozenset[Readiness]]:
+        """Wait until a socket, pipe or device is ready for one of these, and tell what holds.
+
+        `"error"` and `"hang up"` are only in results.
+        """
+        flags = flags_of(_READY, interest)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(self._inner, "poll", tag, file=self.number, flags=flags),
+            lambda completion: frozenset(
+                name for name, flag in _READY.items() if (completion.value or 0) & flag
+            ),
+        )
+
     def sync(self, *, data_only: bool = False) -> Operation[None]:
         """Write the file through to storage.
 
@@ -279,11 +302,11 @@ class File:
 
         It covers no metadata, so the data may not survive a power failure.
         """
-        return self._do("sync_range", offset=offset, size=size, flags=_flags(_STEPS, steps))
+        return self._do("sync_range", offset=offset, size=size, flags=flags_of(_STEPS, steps))
 
     def allocate(self, offset: int, size: int, how: Allocation = "reserve") -> Operation[None]:
         """Reserve, release or zero the space of a range."""
-        return self._do("allocate", offset=offset, size=size, flags=_number(_ALLOCATIONS, how))
+        return self._do("allocate", offset=offset, size=size, flags=number_of(_ALLOCATIONS, how))
 
     def truncate(self, size: int) -> Operation[None]:
         """Set the length. What is added reads as zeros."""
@@ -291,7 +314,7 @@ class File:
 
     def advise(self, advice: Advice, *, offset: int = 0, size: int = 0) -> Operation[None]:
         """Tell the system how a range will be used, up to the end if `size` is 0."""
-        return self._do("advise", offset=offset, size=size, flags=_number(_ADVICE, advice))
+        return self._do("advise", offset=offset, size=size, flags=number_of(_ADVICE, advice))
 
     def lock(
         self, *, offset: int = 0, size: int = 0, shared: bool = False, wait: bool = True

@@ -1,7 +1,7 @@
 # Node binding
 
 A provisional binding of charon for Node 24 and later, with types for TypeScript 5.9 and later. It
-is not published, and it may change. It covers files, paths, timers and cancellation, like
+is not published, and it may change. It covers files, paths, sockets, timers and cancellation, like
 the [C API](../c/README.md).
 
 ```ts

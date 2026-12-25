@@ -29,6 +29,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         &[
             include_str!("../../go/internal/ffi/ffi.go"),
             include_str!("../../go/internal/ffi/files.go"),
+            include_str!("../../go/internal/ffi/sockets.go"),
         ],
     ),
     (
@@ -41,6 +42,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
             include_str!("../../node/src/lib.rs"),
             include_str!("../../node/lib/files.ts"),
             include_str!("../../node/lib/index.ts"),
+            include_str!("../../node/lib/sockets.ts"),
         ],
     ),
     (
@@ -49,6 +51,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
             include_str!("../../python/src/lib.rs"),
             include_str!("../../python/charon/_engine.py"),
             include_str!("../../python/charon/_files.py"),
+            include_str!("../../python/charon/_sockets.py"),
         ],
     ),
     (
@@ -57,6 +60,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
             include_str!("../../ruby/src/lib.rs"),
             include_str!("../../ruby/lib/charon/file.rb"),
             include_str!("../../ruby/lib/charon/paths.rb"),
+            include_str!("../../ruby/lib/charon/socket.rb"),
         ],
     ),
     ("swift", &[include_str!("../../swift/Sources/Charon/Native.swift")]),
