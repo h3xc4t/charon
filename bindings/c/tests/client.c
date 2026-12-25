@@ -712,6 +712,106 @@ static void datagrams(const charon_engine *const engine) {
     ok(charon_file_close(engine, ends[1]));
 }
 
+#if defined(__linux__)
+#define SYSTEM ON_LINUX
+#elif defined(__APPLE__)
+#define SYSTEM ON_APPLE
+#elif defined(__FreeBSD__)
+#define SYSTEM ON_FREEBSD
+#elif defined(_WIN32)
+#define SYSTEM ON_WINDOWS
+#else
+#define SYSTEM 0
+#endif
+
+enum { ON_LINUX = 1, ON_APPLE = 2, ON_FREEBSD = 4, ON_WINDOWS = 8, MAY_FAIL = 16 };
+
+/* An option runs where it exists, is refused elsewhere, and has its value checked everywhere. */
+static void options_of_systems(const charon_engine *const engine, const uint64_t stream) {
+    static const struct {
+        uint32_t option;
+        uint32_t systems;
+        uint64_t good;
+        uint64_t bad;
+    } options[] = {
+        {CHARON_OPTION_NOT_SENT_LOW, ON_LINUX | ON_APPLE, 4096, UINT64_MAX},
+        {CHARON_OPTION_RECEIVE_LOW, ON_LINUX | ON_APPLE | ON_FREEBSD, 2, 0},
+        /* Apple systems want a connected socket. */
+        {CHARON_OPTION_MAX_SEGMENT, ON_LINUX | ON_APPLE | ON_FREEBSD | MAY_FAIL, 1000, 0},
+        {CHARON_OPTION_ACK_FREQUENCY, ON_WINDOWS, 2, 0},
+        {CHARON_OPTION_KEEP_ALIVE_TIMES, ON_WINDOWS, UINT64_C(60000) << 32 | 1000, 0},
+        {CHARON_OPTION_BUSY_POLL, ON_LINUX | MAY_FAIL, 50000, 0},
+        {CHARON_OPTION_PREFER_BUSY_POLL, ON_LINUX | MAY_FAIL, 1, 2},
+        {CHARON_OPTION_BUSY_POLL_BUDGET, ON_LINUX | MAY_FAIL, 8, UINT64_MAX},
+        {CHARON_OPTION_MAX_PACING_RATE, ON_LINUX, 1000000, UINT64_MAX},
+        {CHARON_OPTION_MARK, ON_LINUX | MAY_FAIL, 9, UINT64_MAX},
+        {CHARON_OPTION_PRIORITY, ON_LINUX, 5, UINT64_MAX},
+        {CHARON_OPTION_QUICK_ACK, ON_LINUX, 1, 2},
+        {CHARON_OPTION_USER_TIMEOUT, ON_LINUX, UINT64_C(5000000000), 0},
+        {CHARON_OPTION_THIN_LINEAR_TIMEOUTS, ON_LINUX, 1, 2},
+        {CHARON_OPTION_CORK, ON_LINUX, 0, 2},
+        {CHARON_OPTION_NO_PUSH, ON_APPLE, 0, 2},
+        {CHARON_OPTION_CONNECT_TIMEOUT, ON_APPLE, UINT64_C(5000000000), UINT64_MAX},
+        {CHARON_OPTION_SERVICE_TYPE, ON_APPLE, CHARON_SERVICE_RESPONSIVE_DATA, 9},
+        {CHARON_OPTION_USER_COOKIE, ON_FREEBSD, 7, UINT64_MAX},
+        /* The stream is not a VM socket. */
+        {CHARON_OPTION_VSOCK_BUFFER, ON_LINUX | MAY_FAIL, 65536, 0},
+        {CHARON_OPTION_VSOCK_BUFFER_MIN, ON_LINUX | MAY_FAIL, 65536, 0},
+        {CHARON_OPTION_VSOCK_BUFFER_MAX, ON_LINUX | MAY_FAIL, 65536, 0},
+        {CHARON_OPTION_VSOCK_CONNECT_TIMEOUT, ON_LINUX | MAY_FAIL, 1000000, 0}};
+    uint64_t operation = 0;
+    for (size_t index = 0; index < sizeof options / sizeof options[0]; index++) {
+        const uint32_t option = options[index].option;
+        /* 0 stands for an option that takes every value. */
+        const int checked = options[index].bad != 0 || option == CHARON_OPTION_RECEIVE_LOW ||
+            option == CHARON_OPTION_MAX_SEGMENT || option == CHARON_OPTION_ACK_FREQUENCY;
+        if (checked != 0) {
+            CHECK(
+                charon_set_option(engine, stream, option, options[index].bad, TAG, &operation)
+                    .kind == CHARON_ERROR_INVALID_INPUT);
+        }
+        const charon_error started =
+            charon_set_option(engine, stream, option, options[index].good, TAG, &operation);
+        if ((options[index].systems & SYSTEM) == 0) {
+            CHECK(started.kind == CHARON_ERROR_UNSUPPORTED);
+        } else if ((options[index].systems & MAY_FAIL) == 0) {
+            ok(started);
+            (void)value(engine, operation);
+        } else {
+            charon_completion done;
+            ok(started);
+            ok(charon_wait(engine, LIMIT, &done));
+            CHECK(done.tag == TAG);
+            charon_completion_free(&done);
+        }
+    }
+    static const struct {
+        uint32_t option;
+        uint32_t systems;
+        const char *name;
+    } names[] = {
+        {CHARON_NAME_CONGESTION, ON_LINUX | ON_FREEBSD, "cubic"},
+        {CHARON_NAME_TCP_STACK, ON_FREEBSD, "freebsd"}};
+    for (size_t index = 0; index < sizeof names / sizeof names[0]; index++) {
+        const uint8_t *const name = (const uint8_t *)names[index].name;
+        const charon_error started = charon_set_option_name(
+            engine, stream, names[index].option, name, strlen(names[index].name), TAG, &operation);
+        if ((names[index].systems & SYSTEM) != 0) {
+            ok(started);
+            (void)value(engine, operation);
+        } else {
+            CHECK(started.kind == CHARON_ERROR_UNSUPPORTED);
+        }
+    }
+    const uint8_t name[] = {'r', 'e', 'n', 'o'};
+    CHECK(
+        charon_set_option_name(engine, stream, CHARON_NAME_CONGESTION, name, 0, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_set_option_name(engine, stream, 3, name, sizeof name, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+}
+
 static void names_and_options(const charon_engine *const engine) {
     uint64_t operation = 0;
     const uint32_t invalid = CHARON_ERROR_INVALID_INPUT;
@@ -743,6 +843,7 @@ static void names_and_options(const charon_engine *const engine) {
     CHECK(charon_set_option(engine, stream, 0, 1, TAG, &operation).kind == invalid);
     CHECK(
         charon_set_option(engine, stream, CHARON_OPTION_TTL, 256, TAG, &operation).kind == invalid);
+    options_of_systems(engine, stream);
     /* Closing would hold the engine up for a second. */
     CHECK(
         charon_set_option(engine, stream, CHARON_OPTION_LINGER, 1, TAG, &operation).kind ==

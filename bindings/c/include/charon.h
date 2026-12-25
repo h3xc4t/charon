@@ -1581,6 +1581,183 @@
 #define CHARON_OPTION_TRAFFIC_CLASS 9
 
 /**
+ * The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+ */
+#define CHARON_OPTION_NOT_SENT_LOW 10
+
+/**
+ * The bytes that make the socket ready to read, at least 1. Not on Windows.
+ */
+#define CHARON_OPTION_RECEIVE_LOW 11
+
+/**
+ * The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected socket.
+ */
+#define CHARON_OPTION_MAX_SEGMENT 12
+
+/**
+ * The segments received before an acknowledgement, at least 1. Windows.
+ */
+#define CHARON_OPTION_ACK_FREQUENCY 13
+
+/**
+ * Probe an idle connection, with these times in milliseconds: the time before the first probe,
+ * shifted left by 32 bits, plus the time between probes. CHARON_OPTION_KEEP_ALIVE turns it off.
+ * Windows.
+ */
+#define CHARON_OPTION_KEEP_ALIVE_TIMES 14
+
+/**
+ * The nanoseconds for which a receive polls the queue of the device, rounded up to a microsecond.
+ * Linux, as are the options up to CHARON_OPTION_CORK.
+ */
+#define CHARON_OPTION_BUSY_POLL 15
+
+/**
+ * Prefer polling to interrupts: 0 or 1.
+ */
+#define CHARON_OPTION_PREFER_BUSY_POLL 16
+
+/**
+ * The packets of one poll.
+ */
+#define CHARON_OPTION_BUSY_POLL_BUDGET 17
+
+/**
+ * The highest rate for sending in bytes per second. UINT32_MAX removes the limit.
+ */
+#define CHARON_OPTION_MAX_PACING_RATE 18
+
+/**
+ * The mark for routing.
+ */
+#define CHARON_OPTION_MARK 19
+
+/**
+ * The priority in queues.
+ */
+#define CHARON_OPTION_PRIORITY 20
+
+/**
+ * Acknowledge at once: 0 or 1. The system may turn it off again.
+ */
+#define CHARON_OPTION_QUICK_ACK 21
+
+/**
+ * The nanoseconds for which sent data may stay unacknowledged, rounded up to a millisecond. 0
+ * restores the default.
+ */
+#define CHARON_OPTION_USER_TIMEOUT 22
+
+/**
+ * Retransmit thin streams at a constant interval: 0 or 1.
+ */
+#define CHARON_OPTION_THIN_LINEAR_TIMEOUTS 23
+
+/**
+ * Hold back partial segments: 0 or 1. 0 sends them.
+ */
+#define CHARON_OPTION_CORK 24
+
+/**
+ * Hold back partial segments: 0 or 1. Apple systems.
+ */
+#define CHARON_OPTION_NO_PUSH 25
+
+/**
+ * The nanoseconds after which connecting fails, rounded up to a second. 0 restores the default.
+ * Set it before connecting. Apple systems.
+ */
+#define CHARON_OPTION_CONNECT_TIMEOUT 26
+
+/**
+ * What the traffic is for, one of CHARON_SERVICE_*. Apple systems.
+ */
+#define CHARON_OPTION_SERVICE_TYPE 27
+
+/**
+ * A number that the firewall can match. FreeBSD.
+ */
+#define CHARON_OPTION_USER_COOKIE 28
+
+/**
+ * The size of the buffer of a VM socket, which the system keeps between the next two. Linux, as
+ * are the options up to CHARON_OPTION_VSOCK_CONNECT_TIMEOUT.
+ */
+#define CHARON_OPTION_VSOCK_BUFFER 29
+
+/**
+ * The smallest buffer of a VM socket.
+ */
+#define CHARON_OPTION_VSOCK_BUFFER_MIN 30
+
+/**
+ * The largest buffer of a VM socket.
+ */
+#define CHARON_OPTION_VSOCK_BUFFER_MAX 31
+
+/**
+ * The nanoseconds for which connecting a VM socket waits, rounded up to a microsecond. 0 restores
+ * the default.
+ */
+#define CHARON_OPTION_VSOCK_CONNECT_TIMEOUT 32
+
+/**
+ * The algorithm for congestion control, for charon_set_option_name(). Linux and FreeBSD.
+ */
+#define CHARON_NAME_CONGESTION 1
+
+/**
+ * The TCP stack, for charon_set_option_name(). FreeBSD.
+ */
+#define CHARON_NAME_TCP_STACK 2
+
+/**
+ * Ordinary traffic, the default.
+ */
+#define CHARON_SERVICE_BEST_EFFORT 0
+
+/**
+ * Transfers that nobody waits for.
+ */
+#define CHARON_SERVICE_BACKGROUND 1
+
+/**
+ * Call signalling.
+ */
+#define CHARON_SERVICE_SIGNALING 2
+
+/**
+ * Video of a call.
+ */
+#define CHARON_SERVICE_INTERACTIVE_VIDEO 3
+
+/**
+ * Voice of a call.
+ */
+#define CHARON_SERVICE_INTERACTIVE_VOICE 4
+
+/**
+ * Audio and video that reacts to the user.
+ */
+#define CHARON_SERVICE_RESPONSIVE_MEDIA 5
+
+/**
+ * Audio and video that is streamed ahead.
+ */
+#define CHARON_SERVICE_STREAMING_MEDIA 6
+
+/**
+ * Operation and management of networks.
+ */
+#define CHARON_SERVICE_MANAGEMENT 7
+
+/**
+ * Data that a user waits for.
+ */
+#define CHARON_SERVICE_RESPONSIVE_DATA 8
+
+/**
  * Closing does not wait, and the system sends what is left.
  */
 #define CHARON_LINGER_OFF UINT64_MAX
@@ -3726,7 +3903,9 @@ charon_error charon_completion_file(const charon_completion *completion,
                                     uint64_t *file);
 
 /**
- * Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.
+ * Start to set `option`, one of CHARON_OPTION_*, of a stream socket to `value`. Those of VM sockets
+ * say so, and the others are for IPv4 and IPv6. One that this system does not have is
+ * CHARON_ERROR_UNSUPPORTED.
  *
  * # Safety
  *
@@ -3739,6 +3918,23 @@ charon_error charon_set_option(const charon_engine *engine,
                                uint64_t value,
                                uint64_t tag,
                                uint64_t *operation);
+
+/**
+ * Start to set `option`, one of CHARON_NAME_*, of an IPv4 or IPv6 stream socket to the name of
+ * `len` bytes at `name`. An option that this system does not have is CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `name` is readable for `len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_set_option_name(const charon_engine *engine,
+                                    uint64_t socket,
+                                    uint32_t option,
+                                    const uint8_t *name,
+                                    size_t len,
+                                    uint64_t tag,
+                                    uint64_t *operation);
 
 /**
  * Start to find the addresses of a host, whose name is `len` bytes at `host`. `family` is
