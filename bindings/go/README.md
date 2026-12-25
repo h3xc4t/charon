@@ -1,0 +1,41 @@
+# Go binding
+
+A provisional binding of charon for Go 1.27 and later. It is not published, and it may change.
+It calls the [C API](../c/README.md) through cgo and covers files, timers and cancellation.
+
+```go
+engine, err := charon.New(charon.Config{})
+if err != nil {
+	return err
+}
+defer engine.Close()
+
+ctx, cancel := context.WithTimeout(ctx, time.Second)
+defer cancel()
+file, err := engine.Open("notes.txt", charon.ForReading)
+if err != nil {
+	return err
+}
+n, err := file.ReadAt(ctx, buffer, 0)
+```
+
+- A call blocks its goroutine, not a thread. Use more goroutines for more operations at once.
+- When the context ends, the operation is canceled and the call returns once it has ended. The
+  error then matches both the context's error and `charon.Canceled`.
+- `errors.Is` finds a kind such as `charon.NotFound`, and the system's error such as
+  `fs.ErrNotExist`. `*charon.Error` also tells what the operation did before it failed.
+- Reads and writes copy: the library never keeps a pointer to Go memory.
+- There is no `offload`, because a `go` statement does the same.
+
+It links to the shared library in `../c/target/release`:
+
+```sh
+(cd ../c && cargo build --release)
+go vet ./... && golangci-lint run ./...
+go test -race ./...
+GOEXPERIMENT=cgocheck2 go test ./...
+```
+
+- FreeBSD on ARM64: Go asks for the `bfd` linker, which the base system lacks. Set
+  `GOFLAGS=-ldflags=-extldflags=-fuse-ld=lld`. There is no race detector.
+- Windows: cgo needs LLVM-MinGW as `CC=clang`, and `charon_c.dll` must be on `PATH`.

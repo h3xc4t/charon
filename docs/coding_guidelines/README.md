@@ -2,7 +2,7 @@
 
 These guides carry the [Rust guidelines](../rust-guidelines.md) and their enforcement ladder over to the languages of the [bindings roadmap](../roadmap/language-bindings.md). The Rust guide owns the general rules and their reasons. This page owns what the bindings share. Each language guide says how to apply a rule there, which tool enforces it, and which rules nothing enforces.
 
-The first steps for C, C++ and Python exist; the [roadmap](../roadmap/language-bindings.md) lists them. The guides state the rules that each binding follows.
+The first steps for C, C++, Python and Go exist; the [roadmap](../roadmap/language-bindings.md) lists them. The guides state the rules that each binding follows.
 
 Sections 1–18 of every guide have the same numbers and topics as the Rust guide.
 
