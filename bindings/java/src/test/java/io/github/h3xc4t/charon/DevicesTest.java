@@ -44,6 +44,54 @@ final class DevicesTest {
         }
     }
 
+    /** The library is built without {@code charon_hazmat}. */
+    @Test
+    void commandsRunByNumber(@TempDir Path directory) {
+        int getFlags = 3;
+        byte[] bytes = {1, 2};
+        try (Engine engine = new Engine();
+                OpenFile file = open(engine, directory)) {
+            if (System.getProperty("os.name").startsWith("Windows")) {
+                assertEquals(ErrorKind.UNSUPPORTED, failure(() -> file.fcntl(getFlags)));
+            } else {
+                int flags = file.fcntl(getFlags).join();
+                assertEquals(2, flags & 3);
+                RawResult again = file.unsafeFcntl(getFlags, RawArgument.NONE).join();
+                assertEquals(flags, again.value());
+                assertEquals(0, again.memory().length);
+                assertEquals(ErrorKind.INVALID_INPUT, failure(() -> file.fcntl(getFlags, 1)));
+            }
+            // F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+            boolean linux = System.getProperty("os.name").equals("Linux");
+            if (linux || System.getProperty("os.name").equals("Mac OS X")) {
+                int kind = linux ? 0 : 20;
+                byte[] lock = new byte[32];
+                lock[kind] = (byte) (linux ? 0 : 1);
+                byte[] unlocked =
+                        file.unsafeFcntl(linux ? 5 : 7, RawArgument.readWrite(lock))
+                                .join()
+                                .memory();
+                assertEquals(lock.length, unlocked.length);
+                assertEquals(2, unlocked[kind]);
+            }
+            for (RawArgument argument :
+                    List.of(
+                            RawArgument.NONE,
+                            RawArgument.integer(1),
+                            RawArgument.read(bytes),
+                            RawArgument.write(4),
+                            RawArgument.readWrite(bytes))) {
+                assertEquals(ErrorKind.UNSUPPORTED, failure(() -> file.unsafeIoctl(0, argument)));
+            }
+            assertEquals(
+                    ErrorKind.UNSUPPORTED,
+                    failure(() -> file.unsafeUringCommand(0, new byte[16], bytes)));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> file.unsafeUringCommand(0, bytes, bytes)));
+        }
+    }
+
     @Test
     void aFileIsNoDevice(@TempDir Path directory) {
         try (Engine engine = new Engine();
