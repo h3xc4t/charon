@@ -149,7 +149,7 @@ pub struct NativeAddress {
     pub port: u32,
     /// The scope of an IPv6 address, or the identifier of a virtual machine.
     pub number: u32,
-    /// The text of an IP address, or a path.
+    /// The text of an IP address, or nothing.
     pub text: String,
     /// The bytes of a path or a name.
     pub bytes: Uint8Array,
@@ -555,7 +555,7 @@ impl NativeEngine {
                 {
                     Ipv6Addr::from(ip).to_string()
                 } else {
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    String::new()
                 };
                 Either::A(NativeAddress { family, port, number, text, bytes: bytes.into() })
             }

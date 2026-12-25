@@ -81,6 +81,14 @@ function raw(address: Address): FileArguments {
   }
 }
 
+function pathOf(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch (error) {
+    throw new CharonError({ kind: "Unsupported", osCode: 0 }, undefined, { cause: error });
+  }
+}
+
 function described(found: NativeAddress): Address | undefined {
   const { family, port, number, text, bytes } = found;
   switch (family) {
@@ -91,7 +99,7 @@ function described(found: NativeAddress): Address | undefined {
     case FAMILIES.ipv6:
       return { family: "ipv6", address: text, port, ...(number === 0 ? {} : { scope: number }) };
     case FAMILIES.unix:
-      return { family: "unix", path: text };
+      return { family: "unix", path: pathOf(bytes) };
     case FAMILIES.unixAbstract:
       return { family: "unixAbstract", name: bytes };
     case FAMILIES.vsock:

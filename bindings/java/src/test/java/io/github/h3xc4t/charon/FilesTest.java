@@ -196,6 +196,15 @@ final class FilesTest {
                     failure(() -> client.connect(new Address.Unix("a".repeat(109)))));
             assertEquals(
                     ErrorKind.INVALID_INPUT, failure(() -> client.connect(new Address.Unnamed())));
+            if (System.getProperty("os.name").equals("Linux")) {
+                byte pid = (byte) ProcessHandle.current().pid();
+                Address name = new Address.UnixAbstract(new byte[] {-1, 1, pid});
+                try (Socket named =
+                        engine.socket(Address.Family.UNIX_ABSTRACT, SocketKind.STREAM).join()) {
+                    done(() -> named.bind(name));
+                    assertEquals(name, named.localAddress());
+                }
+            }
         }
     }
 

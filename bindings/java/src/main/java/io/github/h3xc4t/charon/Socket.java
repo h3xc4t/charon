@@ -11,6 +11,8 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 
 /** A socket of an engine, which closes it at the latest. */
 public final class Socket implements AutoCloseable {
@@ -123,8 +125,8 @@ public final class Socket implements AutoCloseable {
                     };
             case Address.Unix(String path) ->
                     new Native.Address(Address.Family.UNIX.number, 0, 0, path.getBytes(UTF_8));
-            case Address.UnixAbstract(String name) ->
-                    new Native.Address(Address.Family.UNIX_ABSTRACT.number, 0, 0, name.getBytes(UTF_8));
+            case Address.UnixAbstract abstracted ->
+                    new Native.Address(Address.Family.UNIX_ABSTRACT.number, 0, 0, abstracted.name());
             case Address.Vsock(int cid, int port) ->
                     new Native.Address(Address.Family.VSOCK.number, port, cid, new byte[0]);
             case Address.Unnamed() -> throw new CharonException(ErrorKind.INVALID_INPUT, 0);
@@ -135,11 +137,19 @@ public final class Socket implements AutoCloseable {
         return switch (raw.family()) {
             case 0 -> new Address.Unnamed();
             case 1, 2 -> new Address.Ip(new InetSocketAddress(ip(raw), raw.port()));
-            case 3 -> new Address.Unix(new String(raw.bytes(), UTF_8));
-            case 4 -> new Address.UnixAbstract(new String(raw.bytes(), UTF_8));
+            case 3 -> new Address.Unix(path(raw.bytes()));
+            case 4 -> new Address.UnixAbstract(raw.bytes());
             case 5 -> new Address.Vsock(raw.number(), raw.port());
             default -> throw new CharonException(ErrorKind.UNSUPPORTED, 0);
         };
+    }
+
+    private static String path(byte[] bytes) {
+        try {
+            return UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException notText) {
+            throw new CharonException(ErrorKind.UNSUPPORTED, 0);
+        }
     }
 
     private static InetAddress ip(Native.Address raw) {

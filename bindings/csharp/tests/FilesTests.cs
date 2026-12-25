@@ -119,6 +119,14 @@ public sealed class FilesTests
             () => client.ConnectAsync(new UnixAddress(new string('a', 109)), token));
         await FailsAsync(
             ErrorKind.InvalidInput, () => client.ConnectAsync(new UnnamedAddress(), token));
+        if (OperatingSystem.IsLinux())
+        {
+            Address name = new UnixAbstractAddress(new byte[] { 0xff, 1, (byte)(Environment.ProcessId & 0xff) });
+            using CharonSocket named = await engine.CreateSocketAsync(
+                AddressKind.UnixAbstract, SocketKind.Stream, cancellationToken: token);
+            await named.BindAsync(name, token);
+            Assert.AreEqual(name, named.LocalAddress());
+        }
     }
 
     [TestMethod]

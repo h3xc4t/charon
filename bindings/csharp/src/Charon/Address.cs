@@ -70,11 +70,23 @@ public abstract record Address
             AddressKind.Unnamed => new UnnamedAddress(),
             AddressKind.IPv4 => new IPEndPoint(new IPAddress(all[..4]), (int)raw.Port),
             AddressKind.IPv6 => new IPEndPoint(new IPAddress(all[..16], raw.Number), (int)raw.Port),
-            AddressKind.Unix => new UnixAddress(Encoding.UTF8.GetString(name)),
-            AddressKind.UnixAbstract => new UnixAbstractAddress(Encoding.UTF8.GetString(name)),
+            AddressKind.Unix => new UnixAddress(PathOf(name)),
+            AddressKind.UnixAbstract => new UnixAbstractAddress(name.ToArray()),
             AddressKind.VirtualMachine => new VirtualMachineAddress(raw.Number, raw.Port),
             _ => throw new CharonException(ErrorKind.Unsupported),
         };
+    }
+
+    private static string PathOf(ReadOnlySpan<byte> path)
+    {
+        try
+        {
+            return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(path);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new CharonException(ErrorKind.Unsupported);
+        }
     }
 }
 
@@ -103,10 +115,21 @@ public sealed record UnixAddress(string Path) : Address
 
 /// <summary>A name without a file, on Linux.</summary>
 /// <param name="Name">The name, without the zero byte before it.</param>
-public sealed record UnixAbstractAddress(string Name) : Address
+public sealed record UnixAbstractAddress(ReadOnlyMemory<byte> Name) : Address
 {
-    internal override RawAddress ToRaw() =>
-        Raw(AddressKind.UnixAbstract, Encoding.UTF8.GetBytes(Name));
+    /// <inheritdoc/>
+    public bool Equals(UnixAbstractAddress? other) =>
+        other is not null && Name.Span.SequenceEqual(other.Name.Span);
+
+    /// <inheritdoc/>
+    public override int GetHashCode()
+    {
+        HashCode hash = default;
+        hash.AddBytes(Name.Span);
+        return hash.ToHashCode();
+    }
+
+    internal override RawAddress ToRaw() => Raw(AddressKind.UnixAbstract, Name.Span);
 }
 
 /// <summary>A virtual machine, on Linux and macOS.</summary>

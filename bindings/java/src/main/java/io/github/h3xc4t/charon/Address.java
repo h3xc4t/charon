@@ -1,7 +1,11 @@
 package io.github.h3xc4t.charon;
 
+import org.jspecify.annotations.Nullable;
+
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Arrays;
+import java.util.HexFormat;
 
 /** The address of a socket. */
 public sealed interface Address {
@@ -39,12 +43,39 @@ public sealed interface Address {
      */
     record Unix(String path) implements Address {}
 
-    /**
-     * A name without a file, on Linux.
-     *
-     * @param name the name in UTF-8, without the zero byte before it
-     */
-    record UnixAbstract(String name) implements Address {}
+    /** A name without a file, on Linux. */
+    final class UnixAbstract implements Address {
+        private final byte[] name;
+
+        /**
+         * Copies the name.
+         *
+         * @param name the name, without the zero byte before it
+         */
+        public UnixAbstract(byte[] name) {
+            this.name = name.clone();
+        }
+
+        /** A copy of the name. */
+        public byte[] name() {
+            return name.clone();
+        }
+
+        @Override
+        public boolean equals(@Nullable Object other) {
+            return other instanceof UnixAbstract that && Arrays.equals(name, that.name);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(name);
+        }
+
+        @Override
+        public String toString() {
+            return "UnixAbstract[name=" + HexFormat.of().formatHex(name) + "]";
+        }
+    }
 
     /**
      * A virtual machine, on Linux and macOS.

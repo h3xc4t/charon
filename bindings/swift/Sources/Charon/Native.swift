@@ -392,7 +392,12 @@ private func socketAddress(of record: charon_address) throws(CharonError) -> Soc
     case CHARON_ADDRESS_IPV6:
         return .ipv6(Array(all.prefix(16)), port: port, scope: record.number)
     case CHARON_ADDRESS_UNIX:
-        return .unix(String(decoding: all.prefix(Int(record.len)), as: UTF8.self))
+        let path = String(decoding: all.prefix(Int(record.len)), as: UTF8.self)
+        // A path that is not UTF-8 would have changed.
+        guard path.utf8.elementsEqual(all.prefix(Int(record.len))) else {
+            throw CharonError(.unsupported)
+        }
+        return .unix(path)
     case CHARON_ADDRESS_UNIX_ABSTRACT: return .unixAbstract(Array(all.prefix(Int(record.len))))
     case CHARON_ADDRESS_VSOCK: return .vsock(cid: record.number, port: record.port)
     default: throw CharonError(.unsupported)
