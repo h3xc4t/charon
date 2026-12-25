@@ -16,7 +16,9 @@ name = "charon_c"
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
-charon = { package = "charon-io", version = "0.1.0", path = "../.." }
+charon = { package = "charon-io", version = "0.1.0", path = "../..", features = ["checksum", "compression", "crypto"] }
+# Wipes the copies of keys and plain text. The feature `crypto` of charon brings it anyway.
+zeroize = { version = "1.9.2", default-features = false }
 
 # The tables of the repository root.
 [lints.rust]

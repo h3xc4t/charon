@@ -33,6 +33,8 @@ use charon::process::{ChildHandle, ExitStatus, PipeSetup, ProcessControlBlock};
 use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
+mod algorithms;
+mod compute;
 mod files;
 mod memory;
 mod processes;
@@ -43,6 +45,7 @@ mod streams;
 mod transfer;
 
 pub use crate::ffi::{Address, backing, charon_signal as SignalRecord, child_signal, signal_set};
+pub use compute::{Compute, ComputeOperation, Input, Secret};
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use memory::{Backing, Granule, Granules, MAX_RESERVATIONS, MemoryOperation, ReservationId};
 use memory::{Buffers, Regions, Registered};
@@ -201,6 +204,8 @@ pub enum Operation {
     Process(ProcessOperation),
     /// Work with reserved address space.
     Memory(MemoryOperation),
+    /// Compute.
+    Compute(Box<ComputeOperation>),
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -234,6 +239,7 @@ impl core::fmt::Debug for Operation {
             Self::Socket(operation) => return operation.fmt(f),
             Self::Process(operation) => return operation.fmt(f),
             Self::Memory(operation) => return operation.fmt(f),
+            Self::Compute(_) => "Compute",
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -262,6 +268,10 @@ pub enum Output {
     None,
     /// The bytes that were read.
     Bytes(IoBuf<Heap, Completed>),
+    /// Bytes that are wiped when they are dropped.
+    Secret(Secret),
+    /// A digest.
+    Digest(charon::crypto::Digest),
     /// Bytes or a datagram that a stream received.
     Item(IoBuf<Heap, Unsubmitted>),
     /// The parts of a vectored read. Those that it did not reach are empty.
@@ -308,6 +318,10 @@ impl Output {
             Some(bytes.as_slice())
         } else if let Self::Item(bytes) = self {
             Some(bytes.as_slice())
+        } else if let Self::Secret(secret) = self {
+            Some(secret.bytes())
+        } else if let Self::Digest(digest) = self {
+            Some(digest.as_bytes())
         } else {
             None
         }
@@ -362,6 +376,8 @@ impl Output {
             | Self::Addresses(_)
             | Self::Child(..)
             | Self::Exit(_)
+            | Self::Secret(_)
+            | Self::Digest(_)
             | Self::Signal(_) => (None, None),
         }
     }
@@ -389,6 +405,8 @@ impl Output {
             | Self::Metadata(_)
             | Self::Datagram { .. }
             | Self::Addresses(_)
+            | Self::Secret(_)
+            | Self::Digest(_)
             | Self::Signal(_) => None,
         }
     }
@@ -1030,6 +1048,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Process(operation) => return self.submit_process(operation, tag),
             Operation::Memory(operation) => return self.submit_memory(operation, tag),
+            Operation::Compute(operation) => return self.submit_compute(*operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
@@ -1186,7 +1205,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Done::Offload => {
                 offloaded.and_then(|output| output.take().ok()).map_or(Output::None, Output::Value)
             }
-            _ => Output::None,
+            other => compute::computed(other),
         };
         self.end(Finished { id: id(completion.cookie), tag, outcome, output, more: false });
         for request in core::mem::take(&mut self.held) {
