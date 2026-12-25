@@ -418,6 +418,32 @@ pub const Engine = struct {
         }
     }
 
+    /// Waits until `wakeWord` wakes the operation. Load the word again afterwards. It fails with
+    /// `WouldBlock` if the word is not `expected`, so a change just before is not missed.
+    ///
+    /// Without io_uring this needs the quirk `pool_may_wait`. Then each wait occupies a worker, a
+    /// cancellation cannot end it once it runs, and `deinit` waits until it is woken.
+    pub fn waitWord(engine: *Engine, io: Io, word: Word, expected: u32) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "word_wait", .{ word.native.raw, expected });
+    }
+
+    /// Wakes up to `most` waits for the word, the oldest first, and returns how many it woke.
+    pub fn wakeWord(engine: *Engine, io: Io, word: Word, most: u32) Io.Cancelable!Outcome(u32) {
+        return switch (try engine.ask(io, "word_wake", .{ word.native.raw, most })) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |woken| .{ .completed = @truncate(woken) },
+        };
+    }
+
+    /// Creates a server end of a named pipe, whose name starts with `\\.\pipe\`. The mode has `read`,
+    /// `write` or both, and `exclusive` to fail if the pipe exists. Each server end serves one client
+    /// at a time: `File.connectPipe` waits for one, and `File.disconnectPipe` ends it. Clients of other
+    /// computers are refused, but every user of this one can read. Windows only.
+    pub fn pipeServer(engine: *Engine, name: []const u8, mode: File.Mode) Error!File {
+        const number = try engine.native.pipeServer(name, @as(u13, @bitCast(mode))).get();
+        return .{ .engine = engine, .number = number };
+    }
+
     /// Reserves address space for `count` granules of `granule` bytes. It takes no memory yet.
     /// `granule` is a power of two and at least a page of the system; on Windows at least 65536 for
     /// files. An engine has at most 16 reservations.
@@ -1366,6 +1392,16 @@ pub const File = struct {
         return file.engine.do(io, "fence_wait", .{file.number});
     }
 
+    /// Waits until a client opens the pipe of this server end. Windows only.
+    pub fn connectPipe(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "pipe_connect", .{file.number});
+    }
+
+    /// Disconnects the client of this server end. What it did not read is lost. Windows only.
+    pub fn disconnectPipe(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "pipe_disconnect", .{file.number});
+    }
+
     /// Puts a serial line in raw mode with these settings. If the system does not take all of them,
     /// it gets the old ones back.
     pub fn configureSerial(file: File, io: Io, settings: SerialSettings) Io.Cancelable!Outcome(void) {
@@ -2006,6 +2042,37 @@ pub const SerialSettings = struct {
     /// How the ends stop each other: not at all, by the RTS and CTS lines, or by the characters XON and
     /// XOFF.
     pub const Flow = enum(u32) { none, hardware, software };
+};
+
+/// A number that operations wait on. It belongs to no engine: any thread may use it, and the operations
+/// of several engines may wait on it.
+pub const Word = struct {
+    native: native_api.Word,
+
+    /// Release it with `deinit`.
+    pub fn init(value: u32) Error!Word {
+        return .{ .native = try native_api.Word.init(value).get() };
+    }
+
+    /// No other thread may use the word any more. Waits for it go on, but nobody can wake them.
+    pub fn deinit(word: Word) void {
+        word.native.deinit();
+    }
+
+    /// The caller sees all that another thread did before it stored the value.
+    pub fn load(word: Word) u32 {
+        return word.native.load();
+    }
+
+    /// Changes the value. This wakes nobody: call `Engine.wakeWord` after it.
+    pub fn store(word: Word, value: u32) void {
+        word.native.store(value);
+    }
+
+    /// Adds in one step, and returns what the value was before. After the largest number comes 0.
+    pub fn add(word: Word, number: u32) u32 {
+        return word.native.add(number);
+    }
 };
 
 /// What a file is ready for.

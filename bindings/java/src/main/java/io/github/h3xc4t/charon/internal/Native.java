@@ -18,6 +18,8 @@ import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -210,6 +212,17 @@ public final class Native {
     private static final MethodHandle SEND = start("charon_send", JAVA_LONG, ADDRESS, JAVA_LONG);
     private static final MethodHandle SHUTDOWN_SOCKET =
             start("charon_shutdown", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle PIPE_SERVER =
+            call("charon_pipe_server", ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS);
+    private static final MethodHandle WORD_NEW = call("charon_word_new", JAVA_INT, ADDRESS);
+    private static final MethodHandle WORD_FREE =
+            handle("charon_word_free", FunctionDescriptor.ofVoid(ADDRESS));
+    private static final MethodHandle WORD_LOAD = call("charon_word_load", ADDRESS, ADDRESS);
+    private static final MethodHandle WORD_STORE = call("charon_word_store", ADDRESS, JAVA_INT);
+    private static final MethodHandle WORD_ADD =
+            call("charon_word_add", ADDRESS, JAVA_INT, ADDRESS);
+    private static final MethodHandle WORD_WAIT = start("charon_word_wait", ADDRESS, JAVA_INT);
+    private static final MethodHandle WORD_WAKE = start("charon_word_wake", ADDRESS, JAVA_INT);
     private static final MethodHandle SERIAL_CONFIGURE =
             start("charon_serial_configure", JAVA_LONG, ADDRESS);
     private static final MethodHandle I2C_SELECT = start("charon_i2c_select", JAVA_LONG, JAVA_BYTE);
@@ -616,12 +629,16 @@ public final class Native {
 
     /** Opens a file and returns its number. */
     public long open(String path, int flags) throws Refused {
+        return open(OPEN, path, flags);
+    }
+
+    private long open(MethodHandle function, String path, int flags) throws Refused {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment text = text(arena, path);
             MemorySegment file = arena.allocate(JAVA_LONG);
             check(
                     (MemorySegment)
-                            OPEN.invokeExact(
+                            function.invokeExact(
                                     (SegmentAllocator) arena,
                                     engine,
                                     text,
@@ -851,6 +868,123 @@ public final class Native {
                                 operation));
     }
 
+    /** A word of the library, which is freed once nothing refers to it. */
+    public static final class Word {
+        private static final Cleaner CLEANER = Cleaner.create();
+
+        private final MemorySegment word;
+
+        /** Creates a word. */
+        public Word(int value) throws Refused {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment place = arena.allocate(ADDRESS);
+                check((MemorySegment) WORD_NEW.invokeExact((SegmentAllocator) arena, value, place));
+                word = place.get(ADDRESS, 0);
+            } catch (Refused refused) {
+                throw refused;
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
+            MemorySegment made = word;
+            Cleaner.Cleanable _ = CLEANER.register(this, () -> free(made));
+        }
+
+        private static void free(MemorySegment word) {
+            try (Arena arena = Arena.ofConfined()) {
+                WORD_FREE.invokeExact(arena.allocateFrom(ADDRESS, word));
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
+        }
+
+        /** The value. */
+        public int load() throws Refused {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment value = arena.allocate(JAVA_INT);
+                check((MemorySegment) WORD_LOAD.invokeExact((SegmentAllocator) arena, word, value));
+                return value.get(JAVA_INT, 0);
+            } catch (Refused refused) {
+                throw refused;
+            } catch (Throwable error) {
+                throw unexpected(error);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
+        }
+
+        /** Changes the value. */
+        public void store(int value) throws Refused {
+            try (Arena arena = Arena.ofConfined()) {
+                check(
+                        (MemorySegment)
+                                WORD_STORE.invokeExact((SegmentAllocator) arena, word, value));
+            } catch (Refused refused) {
+                throw refused;
+            } catch (Throwable error) {
+                throw unexpected(error);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
+        }
+
+        /** Adds, and gives what the value was before. */
+        public int add(int number) throws Refused {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment before = arena.allocate(JAVA_INT);
+                check(
+                        (MemorySegment)
+                                WORD_ADD.invokeExact(
+                                        (SegmentAllocator) arena, word, number, before));
+                return before.get(JAVA_INT, 0);
+            } catch (Refused refused) {
+                throw refused;
+            } catch (Throwable error) {
+                throw unexpected(error);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
+        }
+    }
+
+    /** Starts to wait for a wake of a word. */
+    public long waitWord(Word word, int expected, long tag) throws Refused {
+        try {
+            return start((arena, operation) ->
+                    (MemorySegment)
+                            WORD_WAIT.invokeExact(
+                                    (SegmentAllocator) arena,
+                                    engine,
+                                    word.word,
+                                    expected,
+                                    tag,
+                                    operation));
+        } finally {
+            Reference.reachabilityFence(word);
+        }
+    }
+
+    /** Starts to wake waits for a word. */
+    public long wakeWord(Word word, int most, long tag) throws Refused {
+        try {
+            return start((arena, operation) ->
+                    (MemorySegment)
+                            WORD_WAKE.invokeExact(
+                                    (SegmentAllocator) arena,
+                                    engine,
+                                    word.word,
+                                    most,
+                                    tag,
+                                    operation));
+        } finally {
+            Reference.reachabilityFence(word);
+        }
+    }
+
+    /** Creates a server end of a named pipe and returns its number. */
+    public long pipeServer(String name, int flags) throws Refused {
+        return open(PIPE_SERVER, name, flags);
+    }
+
     /** A function for a device that takes at most one number. */
     public enum Device {
         WATCH("charon_watch", JAVA_LONG, JAVA_INT),
@@ -859,7 +993,9 @@ public final class Native {
         SERIAL_EXCLUSIVE("charon_serial_exclusive", JAVA_LONG, JAVA_INT),
         SERIAL_DRAIN("charon_serial_drain", JAVA_LONG),
         SERIAL_WAIT("charon_serial_wait", JAVA_LONG, JAVA_INT),
-        I2C_FUNCTIONS("charon_i2c_functions", JAVA_LONG);
+        I2C_FUNCTIONS("charon_i2c_functions", JAVA_LONG),
+        PIPE_CONNECT("charon_pipe_connect", JAVA_LONG),
+        PIPE_DISCONNECT("charon_pipe_disconnect", JAVA_LONG);
 
         private final MethodHandle handle;
 

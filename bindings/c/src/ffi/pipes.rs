@@ -9,10 +9,10 @@ use super::{
 use crate::host::{DeviceOperation, FileId, Operation, PipeServer};
 
 /// Create a server end of a named pipe and write its number to `*file`. It is read, written and
-/// closed like a file, at CHARON_CURRENT_POSITION. `name` is UTF-8 and starts with `\\.\pipe\`.
-/// `flags` are CHARON_OPEN_READ, CHARON_OPEN_WRITE or both, seen from the server, and
-/// CHARON_OPEN_EXCLUSIVE to fail if the pipe exists. Each server end serves one client at a time;
-/// create more of them to serve several. A client opens the name with charon_file_open().
+/// closed like a file, at CHARON_CURRENT_POSITION. `name` is UTF-8 and starts with "\\\\.\\pipe\\",
+/// as C writes it. `flags` are CHARON_OPEN_READ, CHARON_OPEN_WRITE or both, seen from the server,
+/// and CHARON_OPEN_EXCLUSIVE to fail if the pipe exists. Each server end serves one client at a
+/// time; create more of them to serve several. A client opens the name with charon_file_open().
 ///
 /// The pipe carries bytes and refuses clients of other computers. It has the default security of
 /// Windows: programs of the same user can use it, and every user of the computer can read from it.

@@ -733,6 +733,46 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
     resumed = true;
 }
 
+/// Waits for a word, and named pipes, which only Windows has.
+void words_and_pipes() {
+    using charon::Open;
+    const auto engine = charon::Engine::start({.quirks = charon::Quirk::pool_may_wait}).value();
+    const auto word = charon::Word::create(7).value();
+    CHECK(word.add(1) == 7 && word.load() == 8);
+    const charon::Tag tag{1};
+    CHECK(engine.wait_word(word, 7, tag));
+    CHECK(failure(engine.wait(10s)) == CHARON_ERROR_WOULD_BLOCK);
+    CHECK(engine.wait_word(word, 8, charon::Tag{2}));
+    // The wait begins at some time.
+    for (bool ended = false, woke = false; !ended || !woke;) {
+        if (!woke) {
+            CHECK(engine.wake_word(word, 1, tag));
+        }
+        const auto done = engine.wait(10s);
+        CHECK(completed(done));
+        ended = ended || done->tag() != tag;
+        woke = woke || (done->tag() == tag && done->value() == 1);
+    }
+    word.store(9);
+    CHECK(word.load() == 9);
+
+    static constexpr std::string_view name = R"(\\.\pipe\charon-cpp-client)";
+    const auto server = engine.pipe_server(name, Open::read | Open::write | Open::exclusive);
+#ifdef _WIN32
+    CHECK(engine.connect_pipe(server.value(), tag));
+    const auto client = engine.open(name, Open::read | Open::write).value();
+    CHECK(completed(engine.wait(10s)));
+    CHECK(engine.disconnect_pipe(server.value(), tag));
+    CHECK(completed(engine.wait(10s)));
+    CHECK(engine.close(client));
+    CHECK(engine.close(server.value()));
+#else
+    CHECK(server.error().kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(!engine.connect_pipe(charon::File{1}, tag));
+    CHECK(!engine.disconnect_pipe(charon::File{1}, tag));
+#endif
+}
+
 /// A change of a file, and what a file refuses because it is no device.
 void devices(const std::string &path) {
     using charon::Change, charon::LineEvent, charon::Open, charon::SerialQueue,
@@ -801,6 +841,7 @@ int main(const int count, char *const *const arguments) {
 #endif
     blocking();
     devices(std::string{arguments[1]} + ".devices");
+    words_and_pipes();
     abandoned_opens();
     auto loop = make_loop();
     {

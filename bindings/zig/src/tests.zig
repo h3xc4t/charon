@@ -781,3 +781,35 @@ test "a terminal is configured" {
     try (try file.drainSerial(io)).get();
     try file.close();
 }
+
+test "a wake ends a wait" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .pool_may_wait = true } });
+    defer engine.deinit(io);
+    const word: charon.Word = try .init(7);
+    defer word.deinit();
+    try testing.expectEqual(7, word.add(1));
+    try testing.expectEqual(8, word.load());
+    try testing.expectError(error.WouldBlock, (try engine.waitWord(io, word, 7)).get());
+    var wait = try io.concurrent(Engine.waitWord, .{ &engine, io, word, 8 });
+    // The wait begins at some time.
+    while (try (try engine.wakeWord(io, word, 5)).get() == 0) {}
+    try (try wait.await(io)).get();
+    word.store(9);
+    try testing.expectEqual(9, word.load());
+}
+
+test "other systems have no named pipes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    try testing.expectError(error.Unsupported, engine.pipeServer("\\\\.\\pipe\\charon-zig", .{ .read = true }));
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var buffer: [200]u8 = undefined;
+    const file = try openNew(&engine, &buffer, &scratch);
+    try testing.expectError(error.Unsupported, (try file.connectPipe(io)).get());
+    try testing.expectError(error.Unsupported, (try file.disconnectPipe(io)).get());
+    try file.close();
+}

@@ -286,7 +286,9 @@ impl FileRequest<'_> {
             }
             "serial_configure" | "serial_discard" | "serial_exclusive" | "serial_drain"
             | "serial_wait" | "watch" | "fence_wait" | "i2c_functions" | "i2c_select"
-            | "i2c_transfer" | "pipe_connect" | "pipe_disconnect" => return self.device(name).map(Operation::Device),
+            | "i2c_transfer" | "pipe_connect" | "pipe_disconnect" => {
+                return self.device(name).map(Operation::Device);
+            }
             "commit" | "decommit" | "map" | "unmap" | "advise_memory" | "write_memory"
             | "read_memory" | "read_to_memory" | "write_from_memory" => {
                 return self.memory(name).map(Operation::Memory);

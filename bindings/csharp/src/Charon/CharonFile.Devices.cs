@@ -189,4 +189,34 @@ public sealed partial class CharonFile
             cancellationToken).ConfigureAwait(false);
         return (ushort)ended.Value;
     }
+
+    /// <summary>Waits until a client opens the pipe of this server end. Windows only.</summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>A task that ends with the operation.</returns>
+    public Task ConnectPipeAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.PipeConnect(engine, Number, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Disconnects the client of this server end. What it did not read is lost. Windows only.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>A task that ends with the operation.</returns>
+    public Task DisconnectPipeAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.PipeDisconnect(engine, Number, tag, out operation),
+            cancellationToken);
+    }
 }
