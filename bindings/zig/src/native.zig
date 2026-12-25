@@ -23,6 +23,36 @@ fn outcome(status: c.charon_error, value: anytype) Outcome(@TypeOf(value)) {
 /// The most parts of one vectored operation.
 pub const max_parts: usize = c.CHARON_MAX_PARTS;
 
+fn block(data: []const u8) c.charon_part {
+    return .{ .data = data.ptr, .len = data.len };
+}
+
+/// What to compute with, for `Native.start`.
+pub const Input = struct {
+    der: bool = false,
+    number: u64 = 0,
+    data: []const u8 = "",
+    key: []const u8 = "",
+    nonce: []const u8 = "",
+    associated: []const u8 = "",
+    info: []const u8 = "",
+    signature: []const u8 = "",
+
+    pub fn raw(input: Input, algorithm: u32) c.charon_input {
+        return .{
+            .algorithm = algorithm,
+            .key_format = if (input.der) c.CHARON_KEY_DER else 0,
+            .number = input.number,
+            .data = block(input.data),
+            .key = block(input.key),
+            .nonce = block(input.nonce),
+            .associated = block(input.associated),
+            .info = block(input.info),
+            .signature = block(input.signature),
+        };
+    }
+};
+
 /// Any thread may call these functions, except `free`.
 pub const Native = struct {
     raw: *c.charon_engine,
@@ -273,6 +303,10 @@ test "the constants match the header" {
     try expectEnum(File.Advice, "CHARON_ADVICE_");
     try expectEnum(File.AttributeMode, "CHARON_ATTRIBUTE_");
     try expectEnum(File.Metadata.Kind, "CHARON_KIND_");
+    inline for (.{ "Cipher", "Hash", "Mac", "KeyDerivation", "SignatureScheme", "KeyExchange", "Compression", "Checksum" }) |name| {
+        try expectEnum(@field(@import("charon.zig"), name), "CHARON_");
+    }
+    try expectEnum(@import("charon.zig").SealSuite, "CHARON_HPKE_");
     const Socket = @import("charon.zig").Socket;
     try expectEnum(@import("charon.zig").Address.Family, "CHARON_ADDRESS_");
     try expectEnum(Socket.Mode, "CHARON_SOCKET_");

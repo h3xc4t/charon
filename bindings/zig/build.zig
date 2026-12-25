@@ -27,6 +27,8 @@ pub fn build(b: *std.Build) void {
         charon.linkSystemLibrary("charon_c", .{});
     }
 
+    charon.addAnonymousImport("vectors", .{ .root_source_file = b.path("../c/tests/vectors.txt") });
+
     const tests = b.addTest(.{ .root_module = charon });
     const run = b.addRunArtifact(tests);
     const step = b.step("test", "Run the tests");

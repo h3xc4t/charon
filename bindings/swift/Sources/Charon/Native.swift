@@ -295,6 +295,30 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_advise_memory($0, memory, granule, advice, tag, $1) }
     }
 
+    /// The library copies the input before this returns.
+    func compute(
+        _ function: ComputeFunction, _ input: ComputeInput, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let parts = [
+            input.data, input.key, input.nonce, input.associated, input.info, input.signature,
+        ]
+        return try unsafe start { engine, operation in
+            unsafe withParts(parts[...], []) { parts in
+                var raw = unsafe charon_input()
+                unsafe raw.algorithm = input.algorithm
+                unsafe raw.key_format = input.der ? UInt32(CHARON_KEY_DER) : 0
+                unsafe raw.number = input.number
+                unsafe raw.data = parts[0]
+                unsafe raw.key = parts[1]
+                unsafe raw.nonce = parts[2]
+                unsafe raw.associated = parts[3]
+                unsafe raw.info = parts[4]
+                unsafe raw.signature = parts[5]
+                return unsafe function(engine, &raw, tag, operation)
+            }
+        }
+    }
+
     func writeMemory(
         _ memory: UInt64, _ granule: UInt32, _ data: [UInt8], tag: UInt64
     ) throws(CharonError) -> UInt64 {
@@ -630,6 +654,23 @@ let currentPosition = UInt64.max
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))
+}
+
+/// A function of the library that computes.
+typealias ComputeFunction =
+    @Sendable (
+        OpaquePointer?, UnsafePointer<charon_input>?, UInt64, UnsafeMutablePointer<UInt64>?
+    ) -> charon_error
+
+/// The addresses and lengths of arrays, for one call. It makes no copies, which could hold keys.
+private func withParts(
+    _ rest: ArraySlice<[UInt8]>, _ found: [charon_part], call: ([charon_part]) -> charon_error
+) -> charon_error {
+    guard let next = rest.first else { return unsafe call(found) }
+    return next.withUnsafeBufferPointer {
+        let part = unsafe charon_part(data: $0.baseAddress, len: $0.count)
+        return unsafe withParts(rest.dropFirst(), found + [part], call: call)
+    }
 }
 
 /// The addresses and lengths of texts, for one call.

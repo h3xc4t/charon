@@ -29,6 +29,9 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - `engine.spawn` starts a program with only the environment and files of its `Command`. `child.wait`
   returns its exit code or signal.
+- `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
+  workers of the engine, and write the result to a buffer of yours. The library wipes its copies of
+  keys and plain text.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in the program.
 - `charon.blockSignals` at the start of `main` keeps signals for `engine.waitSignal`.
