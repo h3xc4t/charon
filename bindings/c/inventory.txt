@@ -1,4 +1,5 @@
 # Each operation of charon and the C function that runs it. `-` has none yet.
+# RecvZeroCopy stays without one until an engine runs it.
 Read charon_read
 Write charon_write
 Readv charon_read_vectored
