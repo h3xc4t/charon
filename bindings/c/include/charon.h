@@ -1053,7 +1053,8 @@ charon_error charon_link(const charon_engine *engine,
 
 /**
  * Start to read an extended attribute of the open file `file`, or of the file at `path` if
- * `file` is 0. The completion has up to `len` bytes of its value.
+ * `file` is 0. A `file` with a path that is not empty is CHARON_ERROR_INVALID_INPUT.
+ * The completion has up to `len` bytes of its value.
  *
  * # Safety
  *
@@ -1072,7 +1073,8 @@ charon_error charon_get_attribute(const charon_engine *engine,
 
 /**
  * Start to write an extended attribute of the open file `file`, or of the file at `path` if
- * `file` is 0. The value is copied first. `mode` is one of CHARON_ATTRIBUTE_*.
+ * `file` is 0. A `file` with a path that is not empty is CHARON_ERROR_INVALID_INPUT.
+ * The value is copied first. `mode` is one of CHARON_ATTRIBUTE_*.
  *
  * # Safety
  *

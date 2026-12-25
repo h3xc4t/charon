@@ -11,7 +11,10 @@ struct Completion: Sendable {
     let lost: UInt32
     let kind: UInt32
     let osCode: Int32
+    /// The number of an opened file, or 0.
+    let value: UInt64
     let data: [UInt8]
+    let metadata: Metadata?
 }
 
 /// Owns an engine of the library, and frees it with the last reference.
@@ -51,13 +54,6 @@ struct Completion: Sendable {
         return yes != 0
     }
 
-    func open(_ path: String, _ flags: UInt32) throws(CharonError) -> UInt64 {
-        var file: UInt64 = 0
-        let opened = unsafe withText(path) { unsafe charon_file_open(raw, $0, $1, flags, &file) }
-        try check(opened)
-        return file
-    }
-
     func close(_ file: UInt64) throws(CharonError) {
         try check(unsafe charon_file_close(raw, file))
     }
@@ -84,6 +80,157 @@ struct Completion: Sendable {
         return operation
     }
 
+    /// Starts an operation and returns its number.
+    private func start(
+        _ call: (OpaquePointer, UnsafeMutablePointer<UInt64>) -> charon_error
+    ) throws(CharonError) -> UInt64 {
+        var operation: UInt64 = 0
+        try check(unsafe call(raw, &operation))
+        return operation
+    }
+
+    func open(_ at: At, _ flags: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(at.path) {
+                unsafe charon_open(raw, at.number, $0, $1, flags, tag, operation)
+            }
+        }
+    }
+
+    func startClose(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_close($0, file, tag, $1) }
+    }
+
+    func stat(_ at: At, _ flags: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(at.path) {
+                unsafe charon_stat(raw, at.number, $0, $1, flags, tag, operation)
+            }
+        }
+    }
+
+    func sync(_ file: UInt64, dataOnly: Bool, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_sync($0, file, dataOnly ? 1 : 0, tag, $1) }
+    }
+
+    func syncRange(
+        _ file: UInt64, _ range: ByteRange, _ steps: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start {
+            unsafe charon_sync_range($0, file, range.offset, range.count, steps, tag, $1)
+        }
+    }
+
+    func allocate(
+        _ file: UInt64, _ range: ByteRange, _ mode: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_allocate($0, file, range.offset, range.count, mode, tag, $1) }
+    }
+
+    func truncate(_ file: UInt64, _ count: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_truncate($0, file, count, tag, $1) }
+    }
+
+    func advise(
+        _ file: UInt64, _ range: ByteRange, _ advice: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_advise($0, file, range.offset, range.count, advice, tag, $1) }
+    }
+
+    func createDirectory(_ at: At, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(at.path) {
+                unsafe charon_create_directory(raw, at.number, $0, $1, tag, operation)
+            }
+        }
+    }
+
+    func remove(_ at: At, directory: Bool, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(at.path) {
+                directory
+                    ? unsafe charon_remove_directory(raw, at.number, $0, $1, tag, operation)
+                    : unsafe charon_remove_file(raw, at.number, $0, $1, tag, operation)
+            }
+        }
+    }
+
+    func rename(_ old: At, _ new: At, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(old.path) { from, fromCount in
+                unsafe withText(new.path) { to, toCount in
+                    unsafe charon_rename(
+                        raw, old.number, from, fromCount, new.number, to, toCount, tag, operation)
+                }
+            }
+        }
+    }
+
+    func symlink(_ target: String, _ link: At, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(target) { target, targetCount in
+                unsafe withText(link.path) {
+                    unsafe charon_symlink(
+                        raw, target, targetCount, link.number, $0, $1, tag, operation)
+                }
+            }
+        }
+    }
+
+    func link(_ old: At, _ new: At, _ flags: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(old.path) { from, fromCount in
+                unsafe withText(new.path) { to, toCount in
+                    unsafe charon_link(
+                        raw, old.number, from, fromCount, new.number, to, toCount, flags, tag,
+                        operation)
+                }
+            }
+        }
+    }
+
+    /// The attribute is of `file`, or of the file at `path` if `file` is 0.
+    func attribute(
+        _ file: UInt64, _ path: String, _ name: String, _ count: Int, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(path) { path, pathCount in
+                unsafe withText(name) {
+                    unsafe charon_get_attribute(
+                        raw, file, path, pathCount, $0, $1, count, tag, operation)
+                }
+            }
+        }
+    }
+
+    /// The library copies `value` before this returns.
+    func setAttribute(
+        _ file: UInt64, _ path: String, _ name: String, _ value: [UInt8], _ mode: UInt32,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            unsafe withText(path) { path, pathCount in
+                unsafe withText(name) { name, nameCount in
+                    value.withUnsafeBufferPointer {
+                        unsafe charon_set_attribute(
+                            raw, file, path, pathCount, name, nameCount, $0.baseAddress, $0.count,
+                            mode, tag, operation)
+                    }
+                }
+            }
+        }
+    }
+
+    func lock(
+        _ file: UInt64, _ range: ByteRange, _ flags: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_lock($0, file, range.offset, range.count, flags, tag, $1) }
+    }
+
+    func unlock(_ file: UInt64, _ range: ByteRange, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_unlock($0, file, range.offset, range.count, tag, $1) }
+    }
+
     func cancel(_ operation: UInt64) throws(CharonError) {
         try check(unsafe charon_cancel(raw, operation))
     }
@@ -96,8 +243,9 @@ struct Completion: Sendable {
         return unsafe Completion(
             tag: taken.tag, outcome: taken.outcome, effect: taken.effect,
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
-            osCode: taken.error.os_code,
-            data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)))
+            osCode: taken.error.os_code, value: taken.value,
+            data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
+            metadata: metadata(of: &taken))
     }
 }
 
@@ -106,6 +254,24 @@ let currentPosition = UInt64.max
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))
+}
+
+private func metadata(of completion: inout charon_completion) -> Metadata? {
+    var found = charon_metadata()
+    guard unsafe charon_completion_metadata(&completion, &found).kind == 0 else { return nil }
+    func known<T>(_ field: Int32, _ value: T) -> T? {
+        found.known & UInt32(field) != 0 ? value : nil
+    }
+    return Metadata(
+        kind: known(CHARON_METADATA_KIND, Metadata.Kind(rawValue: found.kind) ?? .other),
+        permissions: known(CHARON_METADATA_PERMISSIONS, found.permissions),
+        size: known(CHARON_METADATA_SIZE, found.size),
+        links: known(CHARON_METADATA_LINKS, found.links),
+        inode: known(CHARON_METADATA_INODE, found.inode),
+        modified: known(
+            CHARON_METADATA_MODIFIED,
+            Metadata.Time(
+                seconds: found.modified_seconds, nanoseconds: found.modified_nanoseconds)))
 }
 
 private func withText(

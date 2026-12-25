@@ -179,7 +179,7 @@ static void paths(const charon_engine *const engine, const char *const base)
     ok(charon_unlock(engine, file, 0, 0, TAG, &operation));
     (void)finish(engine, operation);
     static const uint8_t value[] = {1, 2, 3};
-    optional(engine, charon_set_attribute(engine, file, NULL, 0, "user.charon", 11, value, sizeof value,
+    optional(engine, charon_set_attribute(engine, file, "", 0, "user.charon", 11, value, sizeof value,
                                           CHARON_ATTRIBUTE_SET, TAG, &operation), &operation);
     const charon_error got =
         charon_get_attribute(engine, 0, one, one_len, "user.charon", 11, 16, TAG, &operation);
@@ -230,6 +230,7 @@ static void paths(const charon_engine *const engine, const char *const base)
     CHECK(charon_open(engine, 0, one, one_len, 1U << 31, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_stat(engine, 77, one, one_len, 0, TAG, &operation).kind == CHARON_ERROR_BAD_DESCRIPTOR);
     CHECK(charon_allocate(engine, 77, 0, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_get_attribute(engine, 77, one, one_len, "user.charon", 11, 16, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_lock(engine, 77, 1, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
 }
 

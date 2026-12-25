@@ -208,10 +208,10 @@ unsafe fn owner(
     path: *const c_char,
     path_len: usize,
 ) -> Result<AttributeOwner, HostError> {
-    match (file, path.is_null()) {
+    match (file, path_len) {
         // SAFETY: as the caller promises.
         (0, _) => Ok(AttributeOwner::Path(unsafe { text(path, path_len) }?)),
-        (_, true) if path_len == 0 => Ok(AttributeOwner::File(FileId(file))),
+        (_, 0) => Ok(AttributeOwner::File(FileId(file))),
         _ => Err(invalid()),
     }
 }
@@ -648,7 +648,8 @@ pub unsafe extern "C" fn charon_link(
 }
 
 /// Start to read an extended attribute of the open file `file`, or of the file at `path` if
-/// `file` is 0. The completion has up to `len` bytes of its value.
+/// `file` is 0. A `file` with a path that is not empty is CHARON_ERROR_INVALID_INPUT.
+/// The completion has up to `len` bytes of its value.
 ///
 /// # Safety
 ///
@@ -678,7 +679,8 @@ pub unsafe extern "C" fn charon_get_attribute(
 }
 
 /// Start to write an extended attribute of the open file `file`, or of the file at `path` if
-/// `file` is 0. The value is copied first. `mode` is one of CHARON_ATTRIBUTE_*.
+/// `file` is 0. A `file` with a path that is not empty is CHARON_ERROR_INVALID_INPUT.
+/// The value is copied first. `mode` is one of CHARON_ATTRIBUTE_*.
 ///
 /// # Safety
 ///
