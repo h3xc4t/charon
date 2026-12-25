@@ -370,6 +370,105 @@ static void vectored(const charon_engine *const engine, const char *const path)
     ok(charon_file_close(engine, file));
 }
 
+static uint64_t opened(const charon_engine *const engine, const uint64_t operation)
+{
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.value != 0);
+    const uint64_t file = done.value;
+    charon_completion_free(&done);
+    return file;
+}
+
+static uint64_t value(const charon_engine *const engine, const uint64_t operation)
+{
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED);
+    const uint64_t result = done.value;
+    charon_completion_free(&done);
+    return result;
+}
+
+static void sockets(const charon_engine *const engine)
+{
+    uint64_t operation = 0;
+    charon_address address = {.family = CHARON_ADDRESS_IPV4, .bytes = {127, 0, 0, 1}};
+    ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, CHARON_SOCKET_REUSE_ADDRESS,
+                     TAG, &operation));
+    const uint64_t listener = opened(engine, operation);
+    ok(charon_bind(engine, listener, &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_listen(engine, listener, 8, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_socket_address(engine, listener, 0, &address));
+    CHECK(address.family == CHARON_ADDRESS_IPV4 && address.port != 0 && address.bytes[0] == 127);
+
+    ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, CHARON_SOCKET_NO_DELAY, TAG,
+                     &operation));
+    const uint64_t client = opened(engine, operation);
+    ok(charon_connect(engine, client, &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_accept(engine, listener, TAG, &operation));
+    const uint64_t server = opened(engine, operation);
+    charon_address peer;
+    charon_address own;
+    ok(charon_socket_address(engine, server, 1, &peer));
+    ok(charon_socket_address(engine, client, 0, &own));
+    CHECK(peer.port == own.port && peer.port != 0);
+
+    const charon_error sent =
+        charon_send(engine, client, (const uint8_t *)"hello", 5, TAG, &operation);
+    if (sent.kind == CHARON_ERROR_UNSUPPORTED) {
+        ok(charon_write(engine, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5, TAG,
+                        &operation));
+    } else {
+        ok(sent);
+    }
+    (void)value(engine, operation);
+    const charon_error polled = charon_poll(engine, server, CHARON_READY_READ, TAG, &operation);
+    if (polled.kind != CHARON_ERROR_UNSUPPORTED) {
+        ok(polled);
+        CHECK((value(engine, operation) & CHARON_READY_READ) != 0);
+    }
+    ok(charon_receive(engine, server, 100, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 5 &&
+          memcmp(done.data, "hello", 5) == 0);
+    charon_completion_free(&done);
+    ok(charon_shutdown(engine, client, CHARON_SHUTDOWN_SEND, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_receive(engine, server, 100, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 0);
+    charon_completion_free(&done);
+
+    /* A canceled accept gives its place back. */
+    ok(charon_accept(engine, listener, TAG, &operation));
+    ok(charon_cancel(engine, operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_CANCELED && done.value == 0);
+    charon_completion_free(&done);
+
+    const uint32_t invalid = CHARON_ERROR_INVALID_INPUT;
+    CHECK(charon_socket(engine, 99, CHARON_SOCKET_STREAM, 0, TAG, &operation).kind == invalid);
+    CHECK(charon_socket(engine, CHARON_ADDRESS_IPV4, 0, 0, TAG, &operation).kind == invalid);
+    CHECK(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 1U << 7, TAG, &operation)
+              .kind == invalid);
+    CHECK(charon_connect(engine, client, NULL, TAG, &operation).kind == invalid);
+    address.port = 65536;
+    CHECK(charon_bind(engine, client, &address, TAG, &operation).kind == invalid);
+    address = (charon_address){.family = CHARON_ADDRESS_UNIX, .len = 109};
+    CHECK(charon_bind(engine, client, &address, TAG, &operation).kind == invalid);
+    address.family = CHARON_ADDRESS_UNNAMED;
+    CHECK(charon_bind(engine, client, &address, TAG, &operation).kind == invalid);
+    CHECK(charon_shutdown(engine, client, 0, TAG, &operation).kind == invalid);
+    CHECK(charon_poll(engine, client, CHARON_READY_ERROR, TAG, &operation).kind == invalid);
+    CHECK(charon_socket_address(engine, 77, 0, &address).kind == CHARON_ERROR_BAD_DESCRIPTOR);
+
+    ok(charon_file_close(engine, client));
+    ok(charon_file_close(engine, server));
+    ok(charon_file_close(engine, listener));
+}
+
 int main(const int count, char *const *const arguments)
 {
     CHECK(count == 2);
@@ -386,6 +485,7 @@ int main(const int count, char *const *const arguments)
     files(engine, arguments[1]);
     paths(engine, arguments[1]);
     vectored(engine, arguments[1]);
+    sockets(engine);
 
     uint64_t operation = 0;
     ok(charon_sleep(engine, UINT64_C(3600000000000), TAG, &operation));

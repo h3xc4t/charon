@@ -21,6 +21,7 @@ use charon::cookie::CompletionCookie;
 use charon::direct::DirectAlign;
 use charon::engine::{Config, Engine, Remote, Wakeup};
 use charon::error::{Error, ErrorKind};
+use charon::net::SocketName;
 use charon::offload::{OffloadPlaces, OffloadTicket};
 use charon::op::{
     Done, FailureEffect, Metadata, OwnedDescriptor, SyscallOp, SyscallOpKind, TerminalOutcome,
@@ -33,11 +34,13 @@ use charon::state::{Canceling, Completed, Running, Unsubmitted};
 mod files;
 pub(crate) mod request;
 mod settings;
+mod sockets;
 mod transfer;
 
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
+pub use sockets::SocketOperation;
 pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 
 /// What the engines of this process share. Two copies of this library have two of them,
@@ -134,6 +137,8 @@ pub enum Operation {
     },
     /// Work with files and paths.
     File(FileOperation),
+    /// Work with sockets.
+    Socket(SocketOperation),
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -160,6 +165,7 @@ impl core::fmt::Debug for Operation {
             Self::WriteVectored { .. } => "WriteVectored",
             Self::CopyRange { .. } => "CopyRange",
             Self::File(operation) => return operation.fmt(f),
+            Self::Socket(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -224,6 +230,7 @@ enum Request {
     /// Fill the place, or give it back.
     Attach(FileId, Option<File>, SyncSender<Result<(), Error>>),
     Detach(FileId, SyncSender<Result<(), Error>>),
+    Name(FileId, bool, SyncSender<Result<SocketName, Error>>),
     Align(FileId, SyncSender<Result<Option<DirectAlign>, Error>>),
     Shutdown,
 }
@@ -406,6 +413,16 @@ impl Host {
         self.ask(|reply| Request::Detach(file, reply))
     }
 
+    /// The address of a socket, or that of its peer.
+    ///
+    /// # Errors
+    ///
+    /// `BadDescriptor` for a socket that is not open, `NotConnected` for one without a peer, and
+    /// what the system refuses.
+    pub fn socket_name(&self, socket: FileId, peer: bool) -> Result<SocketName, HostError> {
+        self.ask(|reply| Request::Name(socket, peer, reply))
+    }
+
     /// The multiple for offsets, that for lengths, and the most bytes of one operation of direct
     /// I/O on a file. A limit of 0 is none. All are 0 if the file was not opened for direct I/O.
     ///
@@ -553,6 +570,8 @@ enum PlaceState<'env> {
     Free,
     /// The file is being opened.
     Reserved,
+    /// The engine lets only a socket that is not registered start to listen.
+    Listening(OwnedDescriptor),
     Open(Resource<'env>),
 }
 
@@ -639,6 +658,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             Request::Reserve(reply) => drop(reply.send(self.reserve())),
             Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
+            Request::Name(socket, peer, reply) => drop(reply.send(self.name(socket, peer))),
             Request::Align(file, reply) => drop(reply.send(self.direct_align(file))),
             Request::Shutdown => self.stop(),
         }
@@ -680,6 +700,7 @@ impl<'a, 'env> Owner<'a, 'env> {
                 SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len }
             }
             Operation::File(operation) => return self.submit_file(operation, tag),
+            Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
@@ -758,6 +779,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         let output = match completion.done {
             Done::Read(bytes)
             | Done::ReadDirect(bytes)
+            | Done::Recv(bytes)
             | Done::GetXattr { buf: bytes, .. }
             | Done::FGetXattr { buf: bytes, .. } => Output::Bytes(bytes),
             Done::Readv(read) | Done::ReadvDirect(read) => {
@@ -766,7 +788,16 @@ impl<'a, 'env> Owner<'a, 'env> {
                 Output::Parts(parts)
             }
             Done::Statx { metadata: Some(metadata), .. } => Output::Metadata(metadata),
-            Done::OpenAt { file, .. } => self.opened(place, file, &mut outcome),
+            Done::PollReady(Some(events)) => Output::Value(events.bits().into()),
+            Done::Socket(file) | Done::Accept(file) | Done::OpenAt { file, .. } => {
+                self.opened(place, file, &mut outcome)
+            }
+            Done::Listen => {
+                if let Some(Err(error)) = place.map(|socket| self.listening(socket)) {
+                    outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+                }
+                Output::None
+            }
             Done::Offload => {
                 offloaded.and_then(|output| output.take().ok()).map_or(Output::None, Output::Value)
             }
@@ -800,6 +831,22 @@ impl<'a, 'env> Owner<'a, 'env> {
         }
         place.free();
         Output::None
+    }
+
+    /// Register a file again under its number. If that fails, the file is closed.
+    fn restore(&mut self, file: FileId, descriptor: OwnedDescriptor) -> Result<(), Error> {
+        let registered = self.engine.register(descriptor).map_err(|(error, _)| error);
+        let place = self.place(file)?;
+        match registered {
+            Ok(resource) => {
+                place.state = PlaceState::Open(resource);
+                Ok(())
+            }
+            Err(error) => {
+                place.free();
+                Err(error)
+            }
+        }
     }
 
     fn reserve(&mut self) -> Result<FileId, Error> {
@@ -850,6 +897,7 @@ impl<'a, 'env> Owner<'a, 'env> {
     fn file(&mut self, file: FileId) -> Result<Resource<'env>, Error> {
         match self.place(file)?.state {
             PlaceState::Open(id) => Ok(id),
+            PlaceState::Listening(_) => Err(Error::new(ErrorKind::Busy)),
             PlaceState::Free | PlaceState::Reserved => Err(Error::new(ErrorKind::BadDescriptor)),
         }
     }
