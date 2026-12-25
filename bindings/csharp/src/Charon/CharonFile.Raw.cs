@@ -3,7 +3,7 @@ using Charon.Interop;
 namespace Charon;
 
 /// <summary>The argument of a command. The default is none.</summary>
-public readonly struct RawArgument
+public readonly record struct RawArgument
 {
     private readonly byte[]? _memory;
 

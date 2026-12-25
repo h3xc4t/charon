@@ -1822,9 +1822,11 @@ class [[nodiscard]] Engine {
     /// Start an `fcntl(2)` command that charon knows, with a number or nothing. Completed has what
     /// it returned, as the bits of an `std::int32_t`. A command that may wait needs
     /// Quirk::raw_control_may_block. Windows has none.
-    [[nodiscard]] Result<Operation>
-    fcntl(const File file, const int command, const std::optional<std::int32_t> value, const Tag tag)
-        const noexcept {
+    [[nodiscard]] Result<Operation> fcntl(
+        const File file,
+        const int command,
+        const std::optional<std::int32_t> value,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_fcntl(
                 raw_.get(),
@@ -1835,11 +1837,11 @@ class [[nodiscard]] Engine {
                 operation);
         });
     }
-    /// Start any `fcntl(2)` command, for which the caller vouches: it uses only its memory, keeps no
-    /// pointer, and changes nothing that the engine relies on, as charon_unsafe_fcntl() tells. One
-    /// that charon does not know needs a library built with `charon_hazmat`.
-    [[nodiscard]] Result<Operation> unsafe_fcntl(
-        const File file, const int command, const RawArgument &argument, const Tag tag)
+    /// Start any `fcntl(2)` command, for which the caller vouches: it uses only its memory, keeps
+    /// no pointer, and changes nothing that the engine relies on, as charon_unsafe_fcntl() tells.
+    /// One that charon does not know needs a library built with `charon_hazmat`.
+    [[nodiscard]] Result<Operation>
+    unsafe_fcntl(const File file, const int command, const RawArgument &argument, const Tag tag)
         const noexcept {
         return submit([&](std::uint64_t *const operation) {
             const detail::Argument raw{argument};
@@ -1858,8 +1860,10 @@ class [[nodiscard]] Engine {
     /// Start an `ioctl(2)` request, for which the caller vouches as for unsafe_fcntl(). It needs a
     /// library built with `charon_hazmat`, and Quirk::raw_control_may_block.
     [[nodiscard]] Result<Operation> unsafe_ioctl(
-        const File file, const std::uint64_t request, const RawArgument &argument, const Tag tag)
-        const noexcept {
+        const File file,
+        const std::uint64_t request,
+        const RawArgument &argument,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             const detail::Argument raw{argument};
             return charon_unsafe_ioctl(
@@ -1875,8 +1879,8 @@ class [[nodiscard]] Engine {
         });
     }
     /// Start a command of io_uring to the driver of a file, for which the caller vouches as for
-    /// unsafe_fcntl(). `payload` has 16 or 80 bytes, and the driver gets a copy of `data`. It needs a
-    /// library built with `charon_hazmat`.
+    /// unsafe_fcntl(). `payload` has 16 or 80 bytes, and the driver gets a copy of `data`. It needs
+    /// a library built with `charon_hazmat`.
     [[nodiscard]] Result<Operation> unsafe_uring_command(
         const File file,
         const std::uint32_t command,

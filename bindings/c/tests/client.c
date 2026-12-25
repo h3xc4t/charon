@@ -1100,24 +1100,29 @@ static void raw(const charon_engine *const engine, const char *const base) {
     charon_completion done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED && (done.transferred & 3) == 1);
     charon_completion_free(&done);
-    ok(charon_unsafe_fcntl(engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, NULL, 0, TAG,
-                           &operation));
+    ok(charon_unsafe_fcntl(
+        engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, NULL, 0, TAG, &operation));
     done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 0);
     charon_completion_free(&done);
 #endif
-    CHECK(charon_unsafe_fcntl(engine, file, GET_FLAGS, CHARON_ARGUMENT_READ_WRITE + 1, 0, NULL, 0,
-                              TAG, &operation)
-              .kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_unsafe_fcntl(engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, bytes, 4, TAG,
-                              &operation)
-              .kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_unsafe_ioctl(engine, file, 0, CHARON_ARGUMENT_WRITE, 0, bytes, 4, TAG, &operation)
-              .kind == CHARON_ERROR_UNSUPPORTED);
-    CHECK(charon_unsafe_uring_command(engine, file, 0, payload, 16, bytes, 4, TAG, &operation)
-              .kind == CHARON_ERROR_UNSUPPORTED);
-    CHECK(charon_unsafe_uring_command(engine, file, 0, payload, 15, NULL, 0, TAG, &operation)
-              .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_unsafe_fcntl(
+            engine, file, GET_FLAGS, CHARON_ARGUMENT_READ_WRITE + 1, 0, NULL, 0, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_unsafe_fcntl(
+            engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, bytes, 4, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_unsafe_ioctl(engine, file, 0, CHARON_ARGUMENT_WRITE, 0, bytes, 4, TAG, &operation)
+            .kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_unsafe_uring_command(engine, file, 0, payload, 16, bytes, 4, TAG, &operation).kind ==
+        CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_unsafe_uring_command(engine, file, 0, payload, 15, NULL, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     ok(charon_file_close(engine, file));
 }
 

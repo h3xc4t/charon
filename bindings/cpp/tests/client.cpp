@@ -890,8 +890,7 @@ void raw(const std::string &path) {
 #endif
     std::array<std::byte, 32> lock{};
     lock.at(kind) = shared;
-    CHECK(engine.unsafe_fcntl(
-        file, get_lock, charon::RawMemory{lock, MemoryUse::read_write}, tag));
+    CHECK(engine.unsafe_fcntl(file, get_lock, charon::RawMemory{lock, MemoryUse::read_write}, tag));
     const auto unlocked = engine.wait(10s);
     CHECK(completed(unlocked) && unlocked->bytes().size() == lock.size());
     CHECK(unlocked->bytes()[kind] == std::byte{2});
