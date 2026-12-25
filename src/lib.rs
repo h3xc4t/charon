@@ -120,4 +120,6 @@ mod sync;
 mod sys;
 pub mod task;
 mod timers;
+#[cfg(target_os = "linux")]
+pub mod usb;
 pub mod vm;

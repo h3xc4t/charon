@@ -1314,6 +1314,31 @@ declined. `serial_waits_report_line_events` covers the inbox driver.
 [`COMMTIMEOUTS`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-commtimeouts) ·
 [`SetCommState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcommstate).
 
+### USB bulk transfers
+
+`usb::UsbBulk` (Linux) opens a device node under `/dev/bus/usb`, claims one interface and runs
+bulk transfers through usbfs. It works outside the engine: usbfs puts every finished transfer
+of an open device in one queue, so a single value owns the device, the buffers and that queue.
+Its descriptor becomes *writable* when a transfer has finished, which the engine can wait for.
+
+- **Claiming:** an interface with a kernel driver is refused with `EBUSY`. `UsbBulk` does not
+  detach drivers, since that would cut off a mounted disk. Opening needs write access to the
+  node, which udev rules usually give.
+- **Partial transfers:** each result has the number of bytes moved, also after an error or a
+  cancellation. `USBDEVFS_BULK`, the blocking request, drops that number on a timeout, so
+  charon does not use it.
+- **No timeout:** usbfs has none for these transfers. Cancel one to end it.
+- **Reads** ask for whole packets, so that a device cannot send more than was asked for. A
+  short packet ends a read.
+- **Stalls** finish with `EPIPE`; `clear_halt` lets the endpoint go on.
+- **Unplugging:** waiting transfers finish with an error (`ESHUTDOWN` on Linux 6.12). After
+  them `next_completed` returns `ENODEV`.
+- **Memory:** usbfs copies all data, and limits what all devices have in flight together
+  (`usbfs_memory_mb`, 16 MB by default).
+
+The `usb` kernel tests need QEMU's `usb-storage` and `usb-serial` devices without their kernel
+drivers. Never run them on a disk in use.
+
 ### Socket families and privileges
 
 The [remaining family contracts](sockets.md#remaining-system-socket-families)

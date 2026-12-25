@@ -737,6 +737,9 @@ above:
 - **Linux packet rings:** `AF_XDP` is [`XdpSocket`](sockets.md#af_xdp-sockets-linux). AF_PACKET
   `PACKET_MMAP`/`TPACKET_V3` is [`PacketReceiveRing` and
   `PacketTransmitRing`](sockets.md#packet-rings-linux), outside the engine.
+- **Linux USB:** [`UsbBulk`](quirks.md#usb-bulk-transfers) runs bulk transfers outside the
+  engine. Control, interrupt and isochronous transfers, bulk streams and other systems are
+  not covered.
 - **Linux RDMA:** reliable messages and one-sided reads and writes are
   [`RdmaConnection`](sockets.md#rdma-connections-linux), outside the engine, with the
   `rdma` feature. [`RdmaDatagramSocket`](sockets.md#rdma-datagrams-linux) sends unreliable

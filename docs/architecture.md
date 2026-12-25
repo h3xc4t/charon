@@ -115,7 +115,8 @@ raw `CanAddress` share the socket bind/connect and name-decoding paths;
 `socket_parts` checks packet raw/cooked, CAN and Bluetooth protocol/type
 pairs before creation. Windows IOCP probes RFCOMM `ConnectEx` and
 `AcceptEx` independently; Windows L2CAP is absent. `XdpSocket` runs
-`AF_XDP` rings and `RdmaConnection` verbs queues outside the engine. The primary connects to a path only
+`AF_XDP` rings, `RdmaConnection` verbs queues and [`UsbBulk`](quirks.md#usb-bulk-transfers)
+transfers outside the engine. The primary connects to a path only
 with Q12, since the lookup runs on the engine thread (Windows IOCP runs a blocking `connect`, since
 `ConnectEx` needs a bound socket). Bluetooth connects use the primary;
 Windows RFCOMM uses IOCP extension probes (see [sockets](sockets.md)). One primary owns the wait
