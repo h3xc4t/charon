@@ -35,6 +35,15 @@ module Charon
       end
     end
 
+    # Reads a pipe or a device with one operation until its end, and yields each piece. It needs the
+    # setting `stream_buffers`. Leaving the block early loses what has arrived. Without a block it
+    # returns an Enumerator.
+    def read_stream
+      return enum_for(:read_stream) unless block_given?
+
+      @engine.stream('read_stream', @number) { |_, data| yield data || ''.b }
+    end
+
     # Writes a copy of `data`. The value is the number of bytes written, maybe fewer.
     def write(data, offset: nil)
       @engine.start(->(_, transferred, _) { transferred }) do |native, tag|

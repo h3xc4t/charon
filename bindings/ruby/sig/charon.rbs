@@ -31,7 +31,7 @@ module Charon
 
   # Tag, number of the file, kind of error, system's code, effect, transferred, lost, and
   # data or metadata
-  type completion = [ Integer, Integer?, String?, Integer, String, Integer, Integer, untyped ]
+  type completion = [ Integer, Integer?, String?, Integer, String, Integer, Integer, untyped, bool ]
   type answer = [ Integer?, String?, Integer ]
 
   class Error < StandardError
@@ -105,6 +105,8 @@ module Charon
     def initialize: (Engine engine, Integer number) -> void
     def at: (_ToS path) -> At
     def read: (Integer size, ?offset: Integer?) -> Operation[String]
+    def read_stream: () { (String data) -> void } -> void
+                   | () -> Enumerator[String, void]
     def write: (String data, ?offset: Integer?) -> Operation[Integer]
     def read_vectored: (*Integer sizes, ?offset: Integer?) -> Operation[Array[String]]
     def write_vectored: (*String parts, ?offset: Integer?) -> Operation[Integer]
@@ -203,6 +205,10 @@ module Charon
     def bind: (address address) -> Operation[nil]
     def listen: (?Integer backlog) -> Operation[nil]
     def accept: () -> Operation[Socket]
+    def accept_stream: () { (Socket socket) -> void } -> void
+                     | () -> Enumerator[Socket, void]
+    def receive_stream: () { (String data) -> void } -> void
+                      | () -> Enumerator[String, void]
     def connect: (address address) -> Operation[nil]
     def receive: (Integer size) -> Operation[String]
     def send_data: (String data) -> Operation[Integer]
@@ -262,6 +268,7 @@ module Charon
 
     def self.start: (Hash[Symbol, untyped] settings) -> [ Native?, String?, Integer ]
     def self.check: (Array[Symbol] unknown) -> void
+    def self.names: (untyped given) -> Array[String]
     def self.positive: (Integer? number) -> Integer
     def self.milliseconds: (untyped seconds) -> Integer
   end
@@ -291,31 +298,55 @@ module Charon
     @pending: Pending
     @delivery: Thread
 
-    def self.open: [T] (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric) { (Engine engine) -> T } -> T
-    def initialize: (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric) -> void
+    def self.open: [T] (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric, ?stream_buffers: Integer, ?stream_buffer_size: Integer) { (Engine engine) -> T } -> T
+    def initialize: (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric, ?stream_buffers: Integer, ?stream_buffer_size: Integer) -> void
     def supports?: (String operation) -> bool
     def sleep: (Integer | Float | Rational seconds) -> Operation[nil]
     def close: () -> void
     def direct_alignment: (Integer file) -> [ Integer, Integer, Integer ]
     def address: (Integer socket, bool peer) -> raw_address
     def start: [T] (^(Integer?, Integer, untyped) -> T result) { (Native native, Integer tag) -> answer } -> Operation[T]
+    def stream: (String name, Integer file) { (Integer? file, String? data) -> void } -> void
+  end
+
+  # Private.
+  class Stream
+    WINDOW: Integer
+
+    @native: Native
+    @items: Thread::Queue
+    @ended: Thread::Queue
+    @number: Integer?
+    @abandoned: bool
+
+    def initialize: (Native native, Pending pending) { (Integer tag) -> answer } -> void
+    def each: () { (Integer? file, String? data) -> void } -> void
+    def finish: (completion completion) -> void
+
+    private
+
+    def take: () -> completion?
+    def failure: (completion item) -> Error
+    def abandon: () -> void
+    def discard: () -> void
   end
 
   # Private.
   class Pending
     @lock: Thread::Mutex
     @next: Integer
-    @operations: Hash[Integer, Operation[untyped]]
+    @operations: Hash[Integer, Operation[untyped] | Stream]
 
     def initialize: () -> void
-    def add: (Operation[untyped] operation) -> Integer
-    def remove: (Integer tag) -> Operation[untyped]?
+    def add: (Operation[untyped] | Stream operation) -> Integer
+    def remove: (Integer tag) -> (Operation[untyped] | Stream)?
+    def owner: (completion completion) -> (Operation[untyped] | Stream)?
     def deliver: (Native native, IO pipe) -> void
   end
 
   # Private. The methods of src/lib.rs.
   class Native
-    def self.start: (Array[Integer] counts, Array[Integer] times, Array[String] quirks, Array[String] backends) -> [ Native?, String?, Integer ]
+    def self.start: (Array[Integer] counts, Array[Integer] extra, Array[Integer] times, Array[String] quirks, Array[String] backends) -> [ Native?, String?, Integer ]
     def take_pipe: () -> Integer
     def supports: (String name) -> bool?
     def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer
@@ -331,6 +362,7 @@ module Charon
     def direct_alignment: (Integer file) -> [ [ Integer, Integer, Integer ]?, String?, Integer ]
     def sleep: (Float seconds, Integer tag) -> answer
     def cancel: (Integer? operation) -> void
+    def credit: (Integer? operation, Integer items) -> void
     def shutdown: () -> void
     def take: () -> completion?
   end

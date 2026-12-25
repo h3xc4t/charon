@@ -13,22 +13,28 @@ module Charon
   # - `elastic_workers`: the number of threads that the engine may add under load
   # - `elastic_idle`: how long such a thread waits for work before it ends
   # - `release_grace`: the longest wait of `close` under :leak_unreleased_zero_copy
+  # - `stream_buffers`: the buffers for `Socket#receive_stream` and `File#read_stream`, a power of
+  #   two up to 32768. By default the engine has no such streams
+  # - `stream_buffer_size`: the size of each, 4096 bytes by default
   module Settings
     NAMES = %i[capacity workers quirks backends ring_entries elastic_workers elastic_idle
-               release_grace].freeze #: Array[Symbol]
+               release_grace stream_buffers stream_buffer_size].freeze #: Array[Symbol]
 
     # Starts an engine of the native module, where 0 is the default.
     def self.start(settings)
       check(settings.keys - NAMES)
-      counts = %i[capacity workers ring_entries].map { |name| positive(settings[name]) }
+      counts = %i[capacity workers ring_entries stream_buffer_size].map { |name| positive(settings[name]) }
       times = %i[elastic_idle release_grace].map { |name| milliseconds(settings[name]) }
-      quirks = settings.fetch(:quirks, []).map(&:to_s)
-      backends = settings.fetch(:backends, []).map(&:to_s)
-      Native.start([*counts, settings.fetch(:elastic_workers, 0)], times, quirks, backends)
+      extra = %i[elastic_workers stream_buffers].map { |name| settings.fetch(name, 0) }
+      Native.start(counts, extra, times, names(settings[:quirks]), names(settings[:backends]))
     end
 
     def self.check(unknown)
       raise ArgumentError, "unknown settings: #{unknown.join(', ')}" unless unknown.empty?
+    end
+
+    def self.names(given)
+      (given || []).map(&:to_s)
     end
 
     # The native module takes the default for 0, so an explicit 0 must not get there.

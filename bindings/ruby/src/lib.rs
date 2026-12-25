@@ -173,7 +173,8 @@ type Place = (u64, RString);
 
 impl Native {
     fn start(
-        (capacity, workers, ring_entries, elastic_workers): (u32, u32, u32, u32),
+        (capacity, workers, ring_entries, stream_buffer_size): (u32, u32, u32, u32),
+        (elastic_workers, stream_buffers): (u32, u32),
         (elastic_idle_ms, release_grace_ms): (u32, u32),
         quirks: Vec<String>,
         backends: Vec<String>,
@@ -188,6 +189,8 @@ impl Native {
                 elastic_workers,
                 elastic_idle_ms,
                 release_grace_ms,
+                stream_buffers,
+                stream_buffer_size,
             })
         };
         match start() {
@@ -362,6 +365,11 @@ impl Native {
         self.0.host.cancel(OperationId(operation)).ok();
     }
 
+    /// Let a stream give more items. It may have ended already.
+    fn credit(&self, operation: u64, items: u32) {
+        self.0.host.credit(OperationId(operation), items).ok();
+    }
+
     fn shutdown(&self) {
         self.0.shutdown();
     }
@@ -369,10 +377,10 @@ impl Native {
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
     /// transferred, lost and data. In place of data are metadata, a list of parts, the number of
     /// the end of a pipe to write, a list of addresses, or a datagram: its data, whether it was
-    /// longer, and its sender.
+    /// longer, and its sender. At last whether the operation is a stream that goes on.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
-        let array = ruby.ary_new_capa(8);
+        let array = ruby.ary_new_capa(9);
         let finished = match done {
             Done::Operation(finished) => finished,
             Done::Closed(tag, result) => {
@@ -385,6 +393,7 @@ impl Native {
                 array.push(0)?;
                 array.push(0)?;
                 array.push(ruby.qnil())?;
+                array.push(false)?;
                 return Ok(Some(array));
             }
         };
@@ -441,6 +450,7 @@ impl Native {
         } else {
             array.push(finished.output.bytes().map(|data| ruby.str_from_slice(data)))?;
         }
+        array.push(finished.more)?;
         Ok(Some(array))
     }
 }
@@ -473,7 +483,7 @@ fn described(ruby: &Ruby, found: &Metadata) -> Result<RArray, magnus::Error> {
 fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     let class = ruby.define_module("Charon")?.define_class("Native", ruby.class_object())?;
     class.undef_default_alloc_func();
-    class.define_singleton_method("start", function!(Native::start, 4))?;
+    class.define_singleton_method("start", function!(Native::start, 5))?;
     class.define_method("take_pipe", method!(Native::take_pipe, 0))?;
     class.define_method("supports", method!(Native::supports, 1))?;
     class.define_method("file", method!(Native::file, 6))?;
@@ -489,6 +499,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;
     class.define_method("sleep", method!(Native::sleep, 2))?;
     class.define_method("cancel", method!(Native::cancel, 1))?;
+    class.define_method("credit", method!(Native::credit, 2))?;
     class.define_method("shutdown", method!(Native::shutdown, 0))?;
     class.define_method("take", method!(Native::take, 0))?;
     Ok(())

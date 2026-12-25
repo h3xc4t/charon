@@ -9,6 +9,7 @@ require_relative 'charon/paths'
 require_relative 'charon/pending'
 require_relative 'charon/settings'
 require_relative 'charon/socket'
+require_relative 'charon/stream'
 
 # Completion-based system calls. This binding is provisional.
 module Charon
@@ -25,7 +26,8 @@ module Charon
     end
 
     # The settings are `capacity`, `workers`, `quirks`, `backends`, `ring_entries`,
-    # `elastic_workers`, `elastic_idle` and `release_grace`. lib/charon/settings.rb tells about each.
+    # `elastic_workers`, `elastic_idle`, `release_grace`, `stream_buffers` and `stream_buffer_size`.
+    # lib/charon/settings.rb tells about each.
     def initialize(**settings) # steep:ignore DifferentMethodParameterKind
       native, kind, os_code = Settings.start(settings)
       raise Error.new(Error.kind(kind || 'Other'), os_code: os_code) unless native
@@ -78,6 +80,15 @@ module Charon
     # @api private
     def start(result, &call)
       Operation.new(@native, @pending, result) { |tag| call.call(@native, tag) }
+    end
+
+    # Runs an operation with several completions on a file, and yields the file and data of each.
+    # @api private
+    def stream(name, file, &)
+      stream = Stream.new(@native, @pending) do |tag|
+        @native.file(name, [file, ''], [0, ''], [0, Stream::WINDOW, 0], '', tag)
+      end
+      stream.each(&)
     end
   end
 end

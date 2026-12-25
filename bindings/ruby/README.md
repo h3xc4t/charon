@@ -1,8 +1,8 @@
 # Ruby binding
 
 A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is not published, and
-it may change. It covers files, paths, sockets, pipes, timers and cancellation, like the
-[C API](../c/README.md).
+it may change. It covers files, paths, sockets, pipes, streams, timers and cancellation,
+like the [C API](../c/README.md).
 
 ```ruby
 Charon::Engine.open do |engine|
@@ -17,6 +17,9 @@ end
   If something else ends the wait, such as `Thread#kill`, that cancels the operation.
 - Failures are `Charon::Error`, with a `kind` such as `:not_found`, the system's code, and what the
   operation did before it failed.
+- `listener.accept_stream { |socket| ... }` takes connections with one operation. `receive_stream` and
+  `read_stream` give data the same way. A slow block stops the stream for a while. Leaving the block
+  ends the operation and closes the sockets that it did not get.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
 - Close each engine. One that is not closed stays until the program ends.
 - There is no `offload`, because Ruby code cannot run on the engine's workers.
@@ -30,6 +33,7 @@ ruby build.rb
 bundle exec ruby -w test/engine_test.rb
 bundle exec ruby -w test/files_test.rb
 bundle exec ruby -w test/sockets_test.rb
+bundle exec ruby -w test/streams_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```
