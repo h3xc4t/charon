@@ -329,7 +329,7 @@ impl UsbBulk {
         }
         // Only this value's own records were submitted, but the address came from outside.
         let broken = Error::new(ErrorKind::Other);
-        let (index, slot) = (0..)
+        let (index, slot) = (0..=u16::MAX)
             .zip(&mut self.slots)
             .find(|(_, slot)| core::ptr::eq(slot.urb.as_ptr().cast(), done))
             .ok_or(broken)?;
@@ -370,7 +370,7 @@ fn free_slot<'slots>(
     if endpoint.direction() != direction || !endpoints.contains(&endpoint) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
-    let free = (0..).zip(slots).find(|(_, slot)| slot.busy.is_none());
+    let free = (0..=u16::MAX).zip(slots).find(|(_, slot)| slot.busy.is_none());
     free.ok_or(Error::new(ErrorKind::Busy))
 }
 

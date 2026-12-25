@@ -53,3 +53,21 @@ fn cut_or_damaged_descriptors_never_panic() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "allocates 65535 slots")]
+fn the_largest_number_of_transfers_is_busy_when_all_are_in_flight() {
+    let endpoint = UsbEndpoint { address: 0x81, packet: 64 };
+    let mut slots: Vec<_> = (0..u16::MAX)
+        .map(|_| {
+            let mut slot = Slot::new(1).expect("slot");
+            slot.busy = Some(endpoint);
+            slot
+        })
+        .collect();
+    let error = free_slot(&mut slots, &[endpoint], endpoint, UsbDirection::In).expect_err("full");
+    assert_eq!(error.kind(), ErrorKind::Busy);
+    slots.last_mut().expect("last").busy = None;
+    let (index, _) = free_slot(&mut slots, &[endpoint], endpoint, UsbDirection::In).expect("free");
+    assert_eq!(index, u16::MAX - 1);
+}
