@@ -94,6 +94,7 @@ export type {
   Datagram,
   Direction,
   Family,
+  NameOption,
   ReceivedFiles,
   ResolveOptions,
   Socket,
@@ -101,6 +102,7 @@ export type {
   SocketOptions,
   StreamOption,
 } from "./sockets.ts";
+export { ServiceType } from "./sockets.ts";
 
 function create(options: EngineOptions): NativeEngine {
   const settings = numbers(options);

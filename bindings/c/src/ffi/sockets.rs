@@ -12,6 +12,18 @@ use charon::error::ErrorKind;
 use charon::net::VsockAddress;
 use charon::net::{SocketName, UnixAddress};
 use charon::op::{IpFamily, PollInterest, SocketDomain, SocketType};
+#[cfg(target_vendor = "apple")]
+use charon::options::apple::{AppleOption, NetworkServiceType};
+#[cfg(target_os = "freebsd")]
+use charon::options::freebsd::{FreeBsdOption, TcpFunctionBlock};
+#[cfg(target_os = "linux")]
+use charon::options::linux::{LinuxOption, VsockOption};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use charon::options::unix::CongestionAlgorithm;
+#[cfg(unix)]
+use charon::options::unix::UnixOption;
+#[cfg(windows)]
+use charon::options::windows::{KeepAliveVals, WindowsOption};
 use charon::options::{Linger, ReuseMode, SocketFlags, SocketOption, SocketSetup};
 use charon::stream::StreamKind;
 
@@ -94,6 +106,81 @@ pub const CHARON_OPTION_HOP_LIMIT: u32 = 7;
 pub const CHARON_OPTION_TYPE_OF_SERVICE: u32 = 8;
 /// The traffic class of IPv6 packets, up to 255.
 pub const CHARON_OPTION_TRAFFIC_CLASS: u32 = 9;
+/// The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+pub const CHARON_OPTION_NOT_SENT_LOW: u32 = 10;
+/// The bytes that make the socket ready to read, at least 1. Not on Windows.
+pub const CHARON_OPTION_RECEIVE_LOW: u32 = 11;
+/// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected socket.
+pub const CHARON_OPTION_MAX_SEGMENT: u32 = 12;
+/// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
+pub const CHARON_OPTION_ACK_FREQUENCY: u32 = 13;
+/// Probe an idle connection, with these times in milliseconds: the time before the first probe,
+/// shifted left by 32 bits, plus the time between probes. CHARON_OPTION_KEEP_ALIVE turns it off.
+/// Windows.
+pub const CHARON_OPTION_KEEP_ALIVE_TIMES: u32 = 14;
+/// The nanoseconds for which a receive polls the queue of the device, rounded up to a microsecond.
+/// Linux, as are the options up to CHARON_OPTION_CORK.
+pub const CHARON_OPTION_BUSY_POLL: u32 = 15;
+/// Prefer polling to interrupts: 0 or 1.
+pub const CHARON_OPTION_PREFER_BUSY_POLL: u32 = 16;
+/// The packets of one poll.
+pub const CHARON_OPTION_BUSY_POLL_BUDGET: u32 = 17;
+/// The highest rate for sending in bytes per second. UINT32_MAX removes the limit.
+pub const CHARON_OPTION_MAX_PACING_RATE: u32 = 18;
+/// The mark for routing.
+pub const CHARON_OPTION_MARK: u32 = 19;
+/// The priority in queues.
+pub const CHARON_OPTION_PRIORITY: u32 = 20;
+/// Acknowledge at once: 0 or 1. The system may turn it off again.
+pub const CHARON_OPTION_QUICK_ACK: u32 = 21;
+/// The nanoseconds for which sent data may stay unacknowledged, rounded up to a millisecond. 0
+/// restores the default.
+pub const CHARON_OPTION_USER_TIMEOUT: u32 = 22;
+/// Retransmit thin streams at a constant interval: 0 or 1.
+pub const CHARON_OPTION_THIN_LINEAR_TIMEOUTS: u32 = 23;
+/// Hold back partial segments: 0 or 1. 0 sends them.
+pub const CHARON_OPTION_CORK: u32 = 24;
+/// Hold back partial segments: 0 or 1. Apple systems.
+pub const CHARON_OPTION_NO_PUSH: u32 = 25;
+/// The nanoseconds after which connecting fails, rounded up to a second. 0 restores the default.
+/// Set it before connecting. Apple systems.
+pub const CHARON_OPTION_CONNECT_TIMEOUT: u32 = 26;
+/// What the traffic is for, one of CHARON_SERVICE_*. Apple systems.
+pub const CHARON_OPTION_SERVICE_TYPE: u32 = 27;
+/// A number that the firewall can match. FreeBSD.
+pub const CHARON_OPTION_USER_COOKIE: u32 = 28;
+/// The size of the buffer of a VM socket, which the system keeps between the next two. Linux, as
+/// are the options up to CHARON_OPTION_VSOCK_CONNECT_TIMEOUT.
+pub const CHARON_OPTION_VSOCK_BUFFER: u32 = 29;
+/// The smallest buffer of a VM socket.
+pub const CHARON_OPTION_VSOCK_BUFFER_MIN: u32 = 30;
+/// The largest buffer of a VM socket.
+pub const CHARON_OPTION_VSOCK_BUFFER_MAX: u32 = 31;
+/// The nanoseconds for which connecting a VM socket waits, rounded up to a microsecond. 0 restores
+/// the default.
+pub const CHARON_OPTION_VSOCK_CONNECT_TIMEOUT: u32 = 32;
+/// The algorithm for congestion control, for charon_set_option_name(). Linux and FreeBSD.
+pub const CHARON_NAME_CONGESTION: u32 = 1;
+/// The TCP stack, for charon_set_option_name(). FreeBSD.
+pub const CHARON_NAME_TCP_STACK: u32 = 2;
+/// Ordinary traffic, the default.
+pub const CHARON_SERVICE_BEST_EFFORT: u32 = 0;
+/// Transfers that nobody waits for.
+pub const CHARON_SERVICE_BACKGROUND: u32 = 1;
+/// Call signalling.
+pub const CHARON_SERVICE_SIGNALING: u32 = 2;
+/// Video of a call.
+pub const CHARON_SERVICE_INTERACTIVE_VIDEO: u32 = 3;
+/// Voice of a call.
+pub const CHARON_SERVICE_INTERACTIVE_VOICE: u32 = 4;
+/// Audio and video that reacts to the user.
+pub const CHARON_SERVICE_RESPONSIVE_MEDIA: u32 = 5;
+/// Audio and video that is streamed ahead.
+pub const CHARON_SERVICE_STREAMING_MEDIA: u32 = 6;
+/// Operation and management of networks.
+pub const CHARON_SERVICE_MANAGEMENT: u32 = 7;
+/// Data that a user waits for.
+pub const CHARON_SERVICE_RESPONSIVE_DATA: u32 = 8;
 /// Closing does not wait, and the system sends what is left.
 pub const CHARON_LINGER_OFF: u64 = u64::MAX;
 
@@ -273,18 +360,70 @@ pub(crate) fn ip(name: &SocketName) -> Result<SocketAddr, HostError> {
     if let SocketName::Ip(address) = name { Ok(*address) } else { Err(invalid()) }
 }
 
+/// An option of some systems, whose value is checked on all of them.
+macro_rules! only {
+    ($system:meta, $value:expr, $build:expr) => {{
+        let value = $value;
+        #[cfg($system)]
+        let built: Result<_, HostError> = {
+            let build = $build;
+            Ok(build(value))
+        };
+        #[cfg(not($system))]
+        let built = {
+            let _: &_ = &value;
+            Err(HostError::from(ErrorKind::Unsupported))
+        };
+        built
+    }};
+}
+
+/// `CHARON_NAME_*` and its value.
+pub(crate) fn name_option(option: u32, name: &[u8]) -> Result<SocketOption, HostError> {
+    let name = core::str::from_utf8(name).map_err(|_| invalid())?;
+    let most = match option {
+        CHARON_NAME_CONGESTION => 15,
+        CHARON_NAME_TCP_STACK => 31,
+        _ => return Err(invalid()),
+    };
+    if name.is_empty() || name.len() > most || name.contains('\0') {
+        return Err(invalid());
+    }
+    let built: Result<SocketOption, charon::error::Error> = if option == CHARON_NAME_CONGESTION {
+        only!(any(target_os = "linux", target_os = "freebsd"), name, |name: &str| {
+            CongestionAlgorithm::new(name)
+                .map(|name| SocketOption::Unix(UnixOption::Congestion(name)))
+        })?
+    } else {
+        only!(target_os = "freebsd", name, |name: &str| {
+            TcpFunctionBlock::new(name)
+                .map(|name| SocketOption::FreeBsd(FreeBsdOption::FunctionBlock(name)))
+        })?
+    };
+    built.map_err(HostError::from)
+}
+
+/// `CHARON_SERVICE_*`, which is at most `CHARON_SERVICE_RESPONSIVE_DATA`.
+#[cfg(target_vendor = "apple")]
+const fn service_type(service: u32) -> NetworkServiceType {
+    match service {
+        CHARON_SERVICE_BACKGROUND => NetworkServiceType::Background,
+        CHARON_SERVICE_SIGNALING => NetworkServiceType::Signaling,
+        CHARON_SERVICE_INTERACTIVE_VIDEO => NetworkServiceType::InteractiveVideo,
+        CHARON_SERVICE_INTERACTIVE_VOICE => NetworkServiceType::InteractiveVoice,
+        CHARON_SERVICE_RESPONSIVE_MEDIA => NetworkServiceType::ResponsiveMedia,
+        CHARON_SERVICE_STREAMING_MEDIA => NetworkServiceType::StreamingMedia,
+        CHARON_SERVICE_MANAGEMENT => NetworkServiceType::Management,
+        CHARON_SERVICE_RESPONSIVE_DATA => NetworkServiceType::ResponsiveData,
+        _ => NetworkServiceType::BestEffort,
+    }
+}
+
 /// `CHARON_OPTION_*` and its value.
 pub(crate) fn option(option: u32, value: u64) -> Result<SocketOption, HostError> {
-    let on = || match value {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(invalid()),
-    };
+    let on = || switch(value);
     let byte = || u8::try_from(value).map_err(|_| invalid());
-    let size = || {
-        let size = u32::try_from(value).ok().and_then(NonZeroU32::new);
-        size.ok_or_else(invalid)
-    };
+    let size = || nonzero(value);
     Ok(match option {
         CHARON_OPTION_NO_DELAY => SocketOption::TcpNoDelay(on()?),
         CHARON_OPTION_KEEP_ALIVE => SocketOption::KeepAlive(on()?),
@@ -300,6 +439,149 @@ pub(crate) fn option(option: u32, value: u64) -> Result<SocketOption, HostError>
         CHARON_OPTION_HOP_LIMIT => SocketOption::HopLimit(byte()?),
         CHARON_OPTION_TYPE_OF_SERVICE => SocketOption::Tos(byte()?),
         CHARON_OPTION_TRAFFIC_CLASS => SocketOption::TrafficClass(byte()?),
+        _ => return system_option(option, value),
+    })
+}
+
+fn switch(value: u64) -> Result<bool, HostError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+fn nonzero(value: u64) -> Result<NonZeroU32, HostError> {
+    u32::try_from(value).ok().and_then(NonZeroU32::new).ok_or_else(invalid)
+}
+
+/// The options that only some systems have.
+fn system_option(option: u32, value: u64) -> Result<SocketOption, HostError> {
+    let on = || switch(value);
+    let size = || nonzero(value);
+    let number = || u32::try_from(value).map_err(|_| invalid());
+    let seconds = || u32::try_from(value.div_ceil(1_000_000_000)).map_err(|_| invalid());
+    let service = || {
+        number().and_then(|it| {
+            if it <= CHARON_SERVICE_RESPONSIVE_DATA { Ok(it) } else { Err(invalid()) }
+        })
+    };
+    Ok(match option {
+        CHARON_OPTION_NOT_SENT_LOW => {
+            only!(any(target_os = "linux", target_vendor = "apple"), number()?, |value| {
+                SocketOption::Unix(UnixOption::NotSentLowat(value))
+            })?
+        }
+        CHARON_OPTION_RECEIVE_LOW => {
+            only!(unix, size()?, |value| SocketOption::Unix(UnixOption::RecvLowat(value)))?
+        }
+        CHARON_OPTION_MAX_SEGMENT => {
+            only!(unix, size()?, |value| SocketOption::Unix(UnixOption::MaxSegment(value)))?
+        }
+        CHARON_OPTION_ACK_FREQUENCY => only!(windows, size()?, |value| SocketOption::Windows(
+            WindowsOption::AckFrequency(value)
+        ))?,
+        CHARON_OPTION_KEEP_ALIVE_TIMES => only!(windows, value, |value: u64| {
+            let interval = Duration::from_millis(value & u64::from(u32::MAX));
+            let time = Duration::from_millis(value >> 32);
+            SocketOption::Windows(WindowsOption::KeepAliveVals(KeepAliveVals {
+                enabled: true,
+                time,
+                interval,
+            }))
+        })?,
+        CHARON_OPTION_NO_PUSH => {
+            only!(target_vendor = "apple", on()?, |value| SocketOption::Apple(
+                AppleOption::NoPush(value)
+            ))?
+        }
+        CHARON_OPTION_CONNECT_TIMEOUT => {
+            only!(target_vendor = "apple", seconds()?, |value| SocketOption::Apple(
+                AppleOption::ConnectTimeout(value)
+            ))?
+        }
+        CHARON_OPTION_SERVICE_TYPE => {
+            only!(target_vendor = "apple", service()?, |value| SocketOption::Apple(
+                AppleOption::ServiceType(service_type(value))
+            ))?
+        }
+        CHARON_OPTION_USER_COOKIE => {
+            only!(target_os = "freebsd", number()?, |value| SocketOption::FreeBsd(
+                FreeBsdOption::UserCookie(value)
+            ))?
+        }
+        _ => return linux_option(option, value),
+    })
+}
+
+/// The options of Linux.
+fn linux_option(option: u32, value: u64) -> Result<SocketOption, HostError> {
+    let on = || switch(value);
+    let number = || u32::try_from(value).map_err(|_| invalid());
+    let time = Duration::from_nanos(value);
+    Ok(match option {
+        CHARON_OPTION_BUSY_POLL => only!(target_os = "linux", time, |value| SocketOption::Linux(
+            LinuxOption::BusyPoll(value)
+        ))?,
+        CHARON_OPTION_PREFER_BUSY_POLL => {
+            only!(target_os = "linux", on()?, |value| SocketOption::Linux(
+                LinuxOption::PreferBusyPoll(value)
+            ))?
+        }
+        CHARON_OPTION_BUSY_POLL_BUDGET => {
+            only!(target_os = "linux", number()?, |value| SocketOption::Linux(
+                LinuxOption::BusyPollBudget(value)
+            ))?
+        }
+        CHARON_OPTION_MAX_PACING_RATE => {
+            only!(target_os = "linux", number()?, |value| SocketOption::Linux(
+                LinuxOption::MaxPacingRate(value)
+            ))?
+        }
+        CHARON_OPTION_MARK => only!(target_os = "linux", number()?, |value| SocketOption::Linux(
+            LinuxOption::Mark(value)
+        ))?,
+        CHARON_OPTION_PRIORITY => {
+            only!(target_os = "linux", number()?, |value| SocketOption::Linux(
+                LinuxOption::Priority(value)
+            ))?
+        }
+        CHARON_OPTION_QUICK_ACK => only!(target_os = "linux", on()?, |value| SocketOption::Linux(
+            LinuxOption::QuickAck(value)
+        ))?,
+        CHARON_OPTION_USER_TIMEOUT => {
+            only!(target_os = "linux", time, |value| SocketOption::Linux(
+                LinuxOption::UserTimeout(value)
+            ))?
+        }
+        CHARON_OPTION_THIN_LINEAR_TIMEOUTS => {
+            only!(target_os = "linux", on()?, |value| SocketOption::Linux(
+                LinuxOption::ThinLinearTimeouts(value)
+            ))?
+        }
+        CHARON_OPTION_CORK => only!(target_os = "linux", on()?, |value| SocketOption::Linux(
+            LinuxOption::Cork(value)
+        ))?,
+        CHARON_OPTION_VSOCK_BUFFER => {
+            only!(target_os = "linux", value, |value| SocketOption::Linux(LinuxOption::Vsock(
+                VsockOption::BufferSize(value)
+            )))?
+        }
+        CHARON_OPTION_VSOCK_BUFFER_MIN => {
+            only!(target_os = "linux", value, |value| SocketOption::Linux(LinuxOption::Vsock(
+                VsockOption::BufferMin(value)
+            )))?
+        }
+        CHARON_OPTION_VSOCK_BUFFER_MAX => {
+            only!(target_os = "linux", value, |value| SocketOption::Linux(LinuxOption::Vsock(
+                VsockOption::BufferMax(value)
+            )))?
+        }
+        CHARON_OPTION_VSOCK_CONNECT_TIMEOUT => {
+            only!(target_os = "linux", time, |value| SocketOption::Linux(LinuxOption::Vsock(
+                VsockOption::ConnectTimeout(value)
+            )))?
+        }
         _ => return Err(invalid()),
     })
 }
@@ -907,7 +1189,9 @@ pub unsafe extern "C" fn charon_completion_file(
     })
 }
 
-/// Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.
+/// Start to set `option`, one of CHARON_OPTION_*, of a stream socket to `value`. Those of VM sockets
+/// say so, and the others are for IPv4 and IPv6. One that this system does not have is
+/// CHARON_ERROR_UNSUPPORTED.
 ///
 /// # Safety
 ///
@@ -924,6 +1208,32 @@ pub unsafe extern "C" fn charon_set_option(
 ) -> charon_error {
     let start = || {
         let option = self::option(option, value)?;
+        Ok(Operation::Socket(SocketOperation::SetOption(FileId(socket), option)))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to set `option`, one of CHARON_NAME_*, of an IPv4 or IPv6 stream socket to the name of
+/// `len` bytes at `name`. An option that this system does not have is CHARON_ERROR_UNSUPPORTED.
+///
+/// # Safety
+///
+/// As for charon_read(), and `name` is readable for `len` bytes.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_set_option_name(
+    engine: *const charon_engine,
+    socket: u64,
+    option: u32,
+    name: *const u8,
+    len: usize,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let option = name_option(option, unsafe { bytes(name, len) }?)?;
         Ok(Operation::Socket(SocketOperation::SetOption(FileId(socket), option)))
     };
     // SAFETY: as the caller promises.

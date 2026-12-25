@@ -227,6 +227,14 @@ func received(raw *C.charon_completion) []uint64 {
 	return files
 }
 
+// SetOptionName starts to change an option of a socket whose value is a name.
+func (e Engine) SetOptionName(socket uint64, option uint32, name string, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_set_option_name(e.raw, C.uint64_t(socket), C.uint32_t(option),
+		(*C.uint8_t)(unsafe.StringData(name)), C.size_t(len(name)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
 // SetOption starts to change an option of a socket.
 func (e Engine) SetOption(socket uint64, option uint32, value, tag uint64) (uint64, Status) {
 	var operation C.uint64_t

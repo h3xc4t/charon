@@ -29,10 +29,93 @@ const STREAM_OPTIONS = {
   hopLimit: 7,
   typeOfService: 8,
   trafficClass: 9,
+  notSentLow: 10,
+  receiveLow: 11,
+  maxSegment: 12,
+  ackFrequency: 13,
+  keepAliveTimes: 14,
+  busyPoll: 15,
+  preferBusyPoll: 16,
+  busyPollBudget: 17,
+  maxPacingRate: 18,
+  mark: 19,
+  priority: 20,
+  quickAck: 21,
+  userTimeout: 22,
+  thinLinearTimeouts: 23,
+  cork: 24,
+  noPush: 25,
+  connectTimeout: 26,
+  serviceType: 27,
+  userCookie: 28,
+  vsockBuffer: 29,
+  vsockBufferMin: 30,
+  vsockBufferMax: 31,
+  vsockConnectTimeout: 32,
 } as const;
+const NAME_OPTIONS = { congestion: 1, tcpStack: 2 } as const;
+
+/** The values of the option "serviceType". */
+export const ServiceType = {
+  /** Ordinary traffic, the default. */
+  bestEffort: 0,
+  /** Transfers that nobody waits for. */
+  background: 1,
+  /** Call signalling. */
+  signaling: 2,
+  /** Video of a call. */
+  interactiveVideo: 3,
+  /** Voice of a call. */
+  interactiveVoice: 4,
+  /** Audio and video that reacts to the user. */
+  responsiveMedia: 5,
+  /** Audio and video that is streamed ahead. */
+  streamingMedia: 6,
+  /** Operation and management of networks. */
+  management: 7,
+  /** Data that a user waits for. */
+  responsiveData: 8,
+} as const;
+
+const U64 = 0xffff_ffff_ffff_ffffn;
 const LINGER_OFF = 0xffff_ffff_ffff_ffffn;
 
+/**
+ * An option of a stream socket. A system refuses one that it does not have.
+ *
+ * "notSentLow": The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+ * "receiveLow": The bytes that make the socket ready to read, at least 1. Not on Windows.
+ * "maxSegment": The largest segment in bytes, at least 1. Not on Windows. Apple systems want a
+ * connected socket.
+ * "ackFrequency": The segments received before an acknowledgement. Windows, where version 11 takes only 1.
+ * "keepAliveTimes": Probe an idle connection: the milliseconds before the first probe, shifted left
+ * by 32 bits, plus those between probes. Windows.
+ * "busyPoll": The nanoseconds for which a receive polls the queue of the device. Linux.
+ * "preferBusyPoll": Prefer polling to interrupts: 0 or 1. Linux.
+ * "busyPollBudget": The packets of one poll. Linux.
+ * "maxPacingRate": The highest rate for sending in bytes per second, where 0xffffffff is no limit.
+ * Linux.
+ * "mark": The mark for routing. Linux.
+ * "priority": The priority in queues. Linux.
+ * "quickAck": Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+ * "userTimeout": The nanoseconds for which sent data may stay unacknowledged. 0 restores the
+ * default. Linux.
+ * "thinLinearTimeouts": Retransmit thin streams at a constant interval: 0 or 1. Linux.
+ * "cork": Hold back partial segments: 0 or 1. 0 sends them. Linux.
+ * "noPush": Hold back partial segments: 0 or 1. Apple systems.
+ * "connectTimeout": The nanoseconds after which connecting fails, in whole seconds. 0 restores the
+ * default. Apple systems.
+ * "serviceType": What the traffic is for, a number of {@link ServiceType}. Apple systems.
+ * "userCookie": A number that the firewall can match. FreeBSD.
+ * "vsockBuffer": The size of the buffer of a VM socket. Linux.
+ * "vsockBufferMin": The smallest buffer of a VM socket. Linux.
+ * "vsockBufferMax": The largest buffer of a VM socket. Linux.
+ * "vsockConnectTimeout": The nanoseconds for which connecting a VM socket waits. 0 restores the
+ * default. Linux.
+ */
 export type StreamOption = keyof typeof STREAM_OPTIONS;
+/** "congestion" is of Linux and FreeBSD, and "tcpStack" of FreeBSD. */
+export type NameOption = keyof typeof NAME_OPTIONS;
 export type Family = keyof typeof FAMILIES;
 export type SocketKind = keyof typeof KINDS;
 export type Direction = keyof typeof DIRECTIONS;
@@ -361,17 +444,34 @@ export class Socket implements AsyncDisposable {
   }
 
   /**
-   * Sets an option of an IPv4 or IPv6 stream socket. "noDelay" and "keepAlive" are 0 or 1. "linger"
+   * Sets an option of a stream socket. "noDelay" and "keepAlive" are 0 or 1. "linger"
    * with 0 makes closing reset the connection, and "off" undoes that.
    */
   async setOption(
     option: StreamOption,
-    value: number | "off",
+    value: number | bigint | "off",
     options: OperationOptions = {},
   ): Promise<void> {
     const flags = numbered(STREAM_OPTIONS, option);
-    const size = value === "off" ? LINGER_OFF : BigInt(whole(value, U32));
+    const size =
+      value === "off"
+        ? LINGER_OFF
+        : typeof value === "bigint"
+          ? value
+          : BigInt(whole(value, Number.MAX_SAFE_INTEGER));
+    if (size < 0n || size > U64) throw invalid();
     await act(this.#native, options.signal, "set_option", { file: this.#number, flags, size });
+  }
+
+  /** Sets an option of an IPv4 or IPv6 stream socket to a name. */
+  async setOptionName(
+    option: NameOption,
+    name: string,
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const flags = numbered(NAME_OPTIONS, option);
+    const request = { file: this.#number, flags, path: name };
+    await act(this.#native, options.signal, "set_option_name", request);
   }
 
   /** Ends one or both directions of the connection. */

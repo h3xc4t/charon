@@ -11,7 +11,15 @@ use charon_c::host::{
     FileId, Finished, Host, HostError, Operation, RawArgument, RawOperation, copy,
 };
 
-#[cfg_attr(all(windows, not(charon_hazmat)), expect(dead_code, reason = "nothing runs"))]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        all(windows, charon_hazmat)
+    )),
+    expect(dead_code, reason = "nothing runs")
+)]
 const LIMIT: Option<Duration> = Some(Duration::from_secs(20));
 
 fn host(quirks: Quirks) -> Host {
@@ -22,7 +30,15 @@ fn memory(bytes: &[u8]) -> RawArgument {
     RawArgument::Memory(copy(bytes).unwrap(), FcntlAccess::ReadWrite)
 }
 
-#[cfg_attr(all(windows, not(charon_hazmat)), expect(dead_code, reason = "nothing runs"))]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        all(windows, charon_hazmat)
+    )),
+    expect(dead_code, reason = "nothing runs")
+)]
 fn run(host: &Host, operation: RawOperation) -> Finished {
     host.submit(Operation::Raw(operation), 1).unwrap();
     host.wait(LIMIT).unwrap()

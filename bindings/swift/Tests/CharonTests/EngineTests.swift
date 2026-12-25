@@ -154,6 +154,17 @@ private func expect<T>(
 
         let stream = try await engine.socket(.ipv4)
         try await stream.set(.ttl, to: 9)
+        try await stream.set(.receiveLow, to: 2)
+        await expect(.invalidInput) { () async throws(CharonError) in
+            try await stream.set(.congestion, to: "")
+        }
+        #if os(Linux)
+            try await stream.set(.congestion, to: "cubic")
+        #else
+            await expect(.unsupported) { () async throws(CharonError) in
+                try await stream.set(.tcpStack, to: "freebsd")
+            }
+        #endif
         try await stream.set(.linger, to: Socket.lingerOff)
         await expect(.invalidInput) { () async throws(CharonError) in
             try await stream.set(.ttl, to: 256)

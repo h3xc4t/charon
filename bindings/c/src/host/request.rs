@@ -30,8 +30,8 @@ use crate::ffi::{
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
     advice as memory_advice, changes, charon_serial, direction, granules, i2c_address, inherits,
-    interest, ip, line_events, new_socket, option, position, resolve, send_files, serial_access,
-    serial_queue, signal_set, smbus, standard_files, wait_mode,
+    interest, ip, line_events, name_option, new_socket, option, position, resolve, send_files,
+    serial_access, serial_queue, signal_set, smbus, standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -429,6 +429,7 @@ impl FileRequest<'_> {
                 SocketOperation::ReceiveFiles(socket, usize::try_from(len).map_err(|_| invalid())?)
             }
             "set_option" => SocketOperation::SetOption(socket, option(flags, len)?),
+            "set_option_name" => SocketOperation::SetOption(socket, name_option(flags, self.path)?),
             "resolve" => resolve(self.path, small(offset)?, flags)?,
             _ => return Err(invalid()),
         })

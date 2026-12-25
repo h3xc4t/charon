@@ -209,6 +209,99 @@ fn every_quirk_and_backend_is_in_every_binding() {
     }
 }
 
+/// Why the options of some socket families are missing.
+const FAMILY: &str = "the C API has no such sockets, and takes none from the program";
+
+/// The socket options of charon that the C API leaves out, with the reason.
+const NO_OPTION: &[(&str, &str)] = &[
+    ("Netlink", FAMILY),
+    ("Tipc", FAMILY),
+    ("Packet", FAMILY),
+    ("CanRaw", FAMILY),
+    ("IsoTp", FAMILY),
+    ("J1939", FAMILY),
+    ("Wpan", FAMILY),
+    ("Bluetooth", FAMILY),
+];
+
+#[test]
+fn every_socket_option_is_in_the_c_api_or_has_a_reason() {
+    let options = include_str!("../../../src/options.rs");
+    let source = include_str!("../src/ffi/sockets.rs");
+    let kinds = ["Socket", "Unix", "Windows", "Linux", "Vsock", "FreeBsd", "Apple"];
+    for kind in kinds {
+        let start = format!("pub enum {kind}Option {{\n");
+        let (before, body) = options.split_once(&start).expect("the enum");
+        let indent = before.rsplit('\n').next().expect("a line");
+        let (body, _) = body.split_once(&format!("\n{indent}}}")).expect("its end");
+        let mut count = 0_usize;
+        for line in body.lines().map(str::trim) {
+            let Some((name, _)) = line.split_once('(') else { continue };
+            if !name.chars().all(char::is_alphanumeric) {
+                continue;
+            }
+            count = count.saturating_add(1);
+            let left_out = NO_OPTION.iter().any(|&(option, _)| option == name);
+            let found = source.contains(&format!("{kind}Option::{name}("));
+            assert!(found != left_out, "{kind}Option::{name}: found {found}, left out {left_out}");
+        }
+        assert!(count > 1, "{kind}");
+    }
+}
+
+/// Where each binding numbers the socket options, how it writes `NO_DELAY`, and what is between the
+/// name and the number.
+const OPTIONS: &[(Names, &str)] = &[
+    (("csharp", include_str!("../../csharp/src/Charon/CharonSocket.cs"), pascal), " = "),
+    (("go", include_str!("../../go/messages.go"), pascal), " StreamOption = "),
+    (
+        (
+            "java",
+            include_str!("../../java/src/main/java/io/github/h3xc4t/charon/StreamOption.java"),
+            str::to_owned,
+        ),
+        "(",
+    ),
+    (("node", include_str!("../../node/lib/sockets.ts"), camel), ": "),
+    (("python", include_str!("../../python/charon/_sockets.py"), spaced), "\": "),
+    (("ruby", include_str!("../../ruby/lib/charon/numbers.rb"), str::to_lowercase), ": "),
+    (("swift", include_str!("../../swift/Sources/Charon/Sockets.swift"), camel), " = "),
+    (("zig", include_str!("../../zig/src/charon.zig"), str::to_lowercase), " = "),
+];
+
+fn spaced(name: &str) -> String {
+    name.to_lowercase().replace('_', " ")
+}
+
+/// C++ uses the constants of the header.
+#[test]
+fn every_socket_option_has_its_number_in_every_binding() {
+    let header = include_str!("../include/charon.h");
+    let options: Vec<_> = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("#define CHARON_OPTION_")?.split_once(' '))
+        .collect();
+    assert!(options.len() > 30);
+    for (name, number) in options {
+        let constant = format!("= CHARON_OPTION_{name},");
+        assert!(include_str!("../../cpp/include/charon/charon.hpp").contains(&constant), "{name}");
+        for ((binding, source, spell), between) in OPTIONS {
+            let name = match (*binding, name) {
+                ("csharp", "TTL") => "TimeToLive".to_owned(),
+                ("go", "TTL") => "TTL".to_owned(),
+                _ => spell(name),
+            };
+            let entry = format!("{name}{between}{number}");
+            let ends = |at: usize| {
+                let rest = source.get(at.saturating_add(entry.len())..).unwrap_or_default();
+                !rest.starts_with(|next: char| next.is_ascii_digit())
+            };
+            let found = source.match_indices(&entry).any(|(at, _)| ends(at));
+            assert!(found, "{binding}: {entry}");
+        }
+    }
+}
+
 /// `ErrorKind` is not exhaustive, so the compiler does not report a kind without a number.
 #[expect(unsafe_code, reason = "reads the C strings that the library returns")]
 #[test]

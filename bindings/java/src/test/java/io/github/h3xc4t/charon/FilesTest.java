@@ -290,6 +290,17 @@ final class FilesTest {
                     failure(() -> engine.resolve("a", 0, Address.Family.UNIX)));
 
             done(() -> stream.setOption(StreamOption.TTL, 9));
+            done(() -> stream.setOption(StreamOption.RECEIVE_LOW, 2));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> stream.setOption(NameOption.CONGESTION, "")));
+            if (System.getProperty("os.name").equals("Linux")) {
+                done(() -> stream.setOption(NameOption.CONGESTION, "cubic"));
+            } else {
+                assertEquals(
+                        ErrorKind.UNSUPPORTED,
+                        failure(() -> stream.setOption(NameOption.TCP_STACK, "freebsd")));
+            }
             done(() -> stream.setOption(StreamOption.LINGER, StreamOption.LINGER_OFF));
             assertEquals(
                     ErrorKind.INVALID_INPUT,

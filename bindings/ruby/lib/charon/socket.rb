@@ -3,6 +3,19 @@
 require 'ipaddr'
 
 module Charon
+  # The values of the option :service_type.
+  module ServiceType
+    BEST_EFFORT = 0
+    BACKGROUND = 1
+    SIGNALING = 2
+    INTERACTIVE_VIDEO = 3
+    INTERACTIVE_VOICE = 4
+    RESPONSIVE_MEDIA = 5
+    STREAMING_MEDIA = 6
+    MANAGEMENT = 7
+    RESPONSIVE_DATA = 8
+  end
+
   # An IPv4 or IPv6 address as text, and a port. The scope is the number of the interface of a
   # link-local IPv6 address, or 0.
   IPAddress = Data.define(:ip, :port, :scope)
@@ -183,9 +196,48 @@ module Charon
       end
     end
 
-    # Sets an option of an IPv4 or IPv6 stream socket: :no_delay or :keep_alive to 0 or 1, or
+    # Sets an option of an IPv4 or IPv6 stream socket to a name: :congestion on Linux and FreeBSD, or
+    # :tcp_stack on FreeBSD.
+    def set_option_name(option, name)
+      flags = Numbers.of(Numbers::NAME_OPTION, option)
+      @engine.run('set_option_name', [@file.number, name], numbers: [0, 0, flags])
+    end
+
+    # Sets an option of a stream socket: :no_delay or :keep_alive to 0 or 1, or
     # :receive_buffer, :send_buffer, :ttl, :hop_limit, :type_of_service or :traffic_class. :linger with
-    # 0 makes closing reset the connection, and nil undoes that.
+    # 0 makes closing reset the connection, and nil undoes that. A system refuses an option that it
+    # does not have:
+    #
+    # - :not_sent_low is the unsent bytes below which the socket is ready to write. Linux and
+    #   Apple systems.
+    # - :receive_low is the bytes that make the socket ready to read, at least 1. Not on Windows.
+    # - :max_segment is the largest segment in bytes, at least 1. Not on Windows. Apple systems
+    #   want a connected socket.
+    # - :ack_frequency is the segments received before an acknowledgement. Windows, where version 11 takes only 1.
+    # - :keep_alive_times is probe an idle connection: the milliseconds before the first probe,
+    #   shifted left by 32 bits, plus those between probes. Windows.
+    # - :busy_poll is the nanoseconds for which a receive polls the queue of the device. Linux.
+    # - :prefer_busy_poll is prefer polling to interrupts: 0 or 1. Linux.
+    # - :busy_poll_budget is the packets of one poll. Linux.
+    # - :max_pacing_rate is the highest rate for sending in bytes per second, where 0xffffffff is
+    #   no limit. Linux.
+    # - :mark is the mark for routing. Linux.
+    # - :priority is the priority in queues. Linux.
+    # - :quick_ack is acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+    # - :user_timeout is the nanoseconds for which sent data may stay unacknowledged. 0 restores
+    #   the default. Linux.
+    # - :thin_linear_timeouts is retransmit thin streams at a constant interval: 0 or 1. Linux.
+    # - :cork is hold back partial segments: 0 or 1. 0 sends them. Linux.
+    # - :no_push is hold back partial segments: 0 or 1. Apple systems.
+    # - :connect_timeout is the nanoseconds after which connecting fails, in whole seconds. 0
+    #   restores the default. Apple systems.
+    # - :service_type is what the traffic is for, a number of ServiceType. Apple systems.
+    # - :user_cookie is a number that the firewall can match. FreeBSD.
+    # - :vsock_buffer is the size of the buffer of a VM socket. Linux.
+    # - :vsock_buffer_min is the smallest buffer of a VM socket. Linux.
+    # - :vsock_buffer_max is the largest buffer of a VM socket. Linux.
+    # - :vsock_connect_timeout is the nanoseconds for which connecting a VM socket waits. 0
+    #   restores the default. Linux.
     def set_option(option, value)
       size = value || Numbers::LINGER_OFF
       raise Error, :invalid_input unless (0..Numbers::LINGER_OFF).cover?(size)

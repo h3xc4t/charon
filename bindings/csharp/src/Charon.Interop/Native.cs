@@ -556,6 +556,10 @@ internal static partial class Native
     internal static partial Status SetOption(
         EngineHandle engine, ulong socket, uint option, ulong value, ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_set_option_name")]
+    internal static partial Status SetOptionName(
+        EngineHandle engine, ulong socket, uint option, ReadOnlySpan<byte> name, nuint length, ulong tag, out ulong operation);
+
     [LibraryImport(Library, EntryPoint = "charon_completion_address")]
     private static partial Status CompletionAddress(
         in Completion completion, nuint index, out RawAddress address);

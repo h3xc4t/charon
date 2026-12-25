@@ -315,6 +315,12 @@ Task messages(const charon::Loop &loop) {
     CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
         return e.set_option(stream, charon::StreamOption::ttl, 9, tag);
     })));
+    CHECK(!engine.set_option_name(stream, charon::NameOption::congestion, "", charon::Tag{0}));
+#ifdef __linux__
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.set_option_name(stream, charon::NameOption::congestion, "cubic", tag);
+    })));
+#endif
     CHECK(engine.close(stream));
 
     const auto made = co_await loop.socket(Family::ipv4, charon::SocketKind::datagram);

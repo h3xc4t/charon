@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text;
 using Charon.Interop;
 
 namespace Charon;
@@ -88,7 +89,7 @@ public enum ReadyStates
     HangUp = 16,
 }
 
-/// <summary>An option of an IPv4 or IPv6 stream socket.</summary>
+/// <summary>An option of a stream socket. A system refuses one that it does not have.</summary>
 public enum StreamOption
 {
     /// <summary>None. The engine refuses it.</summary>
@@ -123,6 +124,168 @@ public enum StreamOption
 
     /// <summary>The traffic class of IPv6 packets.</summary>
     TrafficClass = 9,
+
+    /// <summary>
+    /// The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+    /// </summary>
+    NotSentLow = 10,
+
+    /// <summary>
+    /// The bytes that make the socket ready to read, at least 1. Not on Windows.
+    /// </summary>
+    ReceiveLow = 11,
+
+    /// <summary>
+    /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
+    /// socket.
+    /// </summary>
+    MaxSegment = 12,
+
+    /// <summary>
+    /// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
+    /// </summary>
+    AckFrequency = 13,
+
+    /// <summary>
+    /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32 bits,
+    /// plus those between probes. Windows.
+    /// </summary>
+    KeepAliveTimes = 14,
+
+    /// <summary>
+    /// The nanoseconds for which a receive polls the queue of the device. Linux.
+    /// </summary>
+    BusyPoll = 15,
+
+    /// <summary>
+    /// Prefer polling to interrupts: 0 or 1. Linux.
+    /// </summary>
+    PreferBusyPoll = 16,
+
+    /// <summary>
+    /// The packets of one poll. Linux.
+    /// </summary>
+    BusyPollBudget = 17,
+
+    /// <summary>
+    /// The highest rate for sending in bytes per second, where 0xffffffff is no limit. Linux.
+    /// </summary>
+    MaxPacingRate = 18,
+
+    /// <summary>
+    /// The mark for routing. Linux.
+    /// </summary>
+    Mark = 19,
+
+    /// <summary>
+    /// The priority in queues. Linux.
+    /// </summary>
+    Priority = 20,
+
+    /// <summary>
+    /// Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+    /// </summary>
+    QuickAck = 21,
+
+    /// <summary>
+    /// The nanoseconds for which sent data may stay unacknowledged. 0 restores the default. Linux.
+    /// </summary>
+    UserTimeout = 22,
+
+    /// <summary>
+    /// Retransmit thin streams at a constant interval: 0 or 1. Linux.
+    /// </summary>
+    ThinLinearTimeouts = 23,
+
+    /// <summary>
+    /// Hold back partial segments: 0 or 1. 0 sends them. Linux.
+    /// </summary>
+    Cork = 24,
+
+    /// <summary>
+    /// Hold back partial segments: 0 or 1. Apple systems.
+    /// </summary>
+    NoPush = 25,
+
+    /// <summary>
+    /// The nanoseconds after which connecting fails, in whole seconds. 0 restores the default.
+    /// Apple systems.
+    /// </summary>
+    ConnectTimeout = 26,
+
+    /// <summary>
+    /// What the traffic is for, a number of <see cref="ServiceType"/>. Apple systems.
+    /// </summary>
+    ServiceType = 27,
+
+    /// <summary>
+    /// A number that the firewall can match. FreeBSD.
+    /// </summary>
+    UserCookie = 28,
+
+    /// <summary>
+    /// The size of the buffer of a VM socket. Linux.
+    /// </summary>
+    VsockBuffer = 29,
+
+    /// <summary>
+    /// The smallest buffer of a VM socket. Linux.
+    /// </summary>
+    VsockBufferMin = 30,
+
+    /// <summary>
+    /// The largest buffer of a VM socket. Linux.
+    /// </summary>
+    VsockBufferMax = 31,
+
+    /// <summary>
+    /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
+    /// </summary>
+    VsockConnectTimeout = 32,
+}
+
+/// <summary>The values of <see cref="StreamOption.ServiceType"/>.</summary>
+public enum ServiceType
+{
+    /// <summary>Ordinary traffic, the default.</summary>
+    BestEffort = 0,
+
+    /// <summary>Transfers that nobody waits for.</summary>
+    Background = 1,
+
+    /// <summary>Call signalling.</summary>
+    Signaling = 2,
+
+    /// <summary>Video of a call.</summary>
+    InteractiveVideo = 3,
+
+    /// <summary>Voice of a call.</summary>
+    InteractiveVoice = 4,
+
+    /// <summary>Audio and video that reacts to the user.</summary>
+    ResponsiveMedia = 5,
+
+    /// <summary>Audio and video that is streamed ahead.</summary>
+    StreamingMedia = 6,
+
+    /// <summary>Operation and management of networks.</summary>
+    Management = 7,
+
+    /// <summary>Data that a user waits for.</summary>
+    ResponsiveData = 8,
+}
+
+/// <summary>An option of an IPv4 or IPv6 stream socket whose value is a name.</summary>
+public enum NameOption
+{
+    /// <summary>None. The engine refuses it.</summary>
+    None = 0,
+
+    /// <summary>The algorithm for congestion control. Linux and FreeBSD.</summary>
+    Congestion = 1,
+
+    /// <summary>The TCP stack. FreeBSD.</summary>
+    TcpStack = 2,
 }
 
 /// <summary>What <see cref="CharonSocket.ReceiveFromAsync"/> received.</summary>
@@ -417,7 +580,23 @@ public sealed class CharonSocket : IDisposable
     /// </summary>
     public const ulong LingerOff = ulong.MaxValue;
 
-    /// <summary>Sets an option of an IPv4 or IPv6 stream socket.</summary>
+    /// <summary>Sets an option of an IPv4 or IPv6 stream socket to a name.</summary>
+    /// <param name="option">Which.</param>
+    /// <param name="name">The name.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SetOptionAsync(
+        NameOption option, string name, CancellationToken cancellationToken = default)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(name);
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SetOptionName(
+                engine, File.Number, (uint)option, bytes, (nuint)bytes.Length, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Sets an option of a stream socket.</summary>
     /// <param name="option">Which.</param>
     /// <param name="value">Its value.</param>
     /// <param name="cancellationToken">
