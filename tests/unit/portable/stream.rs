@@ -95,7 +95,7 @@ fn pbuf_book_ring_tail_wraps_u16_max_to_zero() {
 
 #[test]
 fn stream_ticket_and_event_semantics() {
-    let ticket = StreamTicket::<'_, StreamRunning>::new(7, 42, StreamKind::Recv);
+    let ticket = StreamTicket::<'_, StreamRunning>::new(u24::new(7), 42, StreamKind::Recv);
     assert_eq!(ticket.kind(), StreamKind::Recv);
     assert_eq!(ticket.slot(), 7);
     assert_eq!(ticket.generation(), 42);

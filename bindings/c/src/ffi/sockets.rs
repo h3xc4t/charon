@@ -13,13 +13,14 @@ use charon::net::VsockAddress;
 use charon::net::{SocketName, UnixAddress};
 use charon::op::{IpFamily, PollInterest, SocketDomain, SocketType};
 use charon::options::{Linger, ReuseMode, SocketFlags, SocketOption, SocketSetup};
+use charon::stream::StreamKind;
 
 use super::{
     bytes, charon_completion, charon_engine, charon_error, copy, guarded, host, invalid, submit,
 };
 use crate::fallible;
 use crate::host::request::text;
-use crate::host::{FileId, HostError, Operation, SocketOperation};
+use crate::host::{FileId, HostError, Operation, OperationId, SocketOperation};
 
 /// A Unix-domain socket without a name.
 pub const CHARON_ADDRESS_UNNAMED: u32 = 0;
@@ -457,6 +458,111 @@ pub unsafe extern "C" fn charon_accept(
     let start = || Ok(Operation::Socket(SocketOperation::Accept(FileId(socket))));
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
+}
+
+/// `credit` as charon_accept_stream() describes it.
+///
+/// # Safety
+///
+/// As for charon_read().
+unsafe fn stream(
+    engine: *const charon_engine,
+    kind: StreamKind,
+    file: u64,
+    credit: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        let credit = NonZeroU32::new(credit).ok_or_else(invalid)?;
+        Ok(Operation::Socket(SocketOperation::Stream { kind, file: FileId(file), credit }))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to take connections until the operation is canceled. Each completion with `more` has a
+/// socket, also after a call of charon_cancel(): close it. The last has none. It fails with
+/// CHARON_ERROR_BUSY once no further file fits into the engine. If its effect is then
+/// CHARON_EFFECT_UNCERTAIN, connections that had arrived were closed.
+///
+/// The stream waits once it gave `credit` such completions, which is at least 1, until
+/// charon_stream_credit() adds to that. What had arrived by then still comes, so there can be a few
+/// more of them.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_accept_stream(
+    engine: *const charon_engine,
+    socket: u64,
+    credit: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    // SAFETY: as the caller promises.
+    unsafe { stream(engine, StreamKind::Accept, socket, credit, tag, operation) }
+}
+
+/// Start to receive until the peer ends or the operation is canceled. It needs `stream_buffers`
+/// in charon_config, or gives CHARON_ERROR_INVALID_INPUT. Each completion with `more` has bytes,
+/// or one datagram, which may be empty. The last has none, and is CHARON_COMPLETED if the peer
+/// ended. `credit` is that of charon_accept_stream(). Data that is not taken stays in the system.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_receive_stream(
+    engine: *const charon_engine,
+    socket: u64,
+    credit: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    // SAFETY: as the caller promises.
+    unsafe { stream(engine, StreamKind::Recv, socket, credit, tag, operation) }
+}
+
+/// Start to read a pipe or a device until its end or until the operation is canceled, as
+/// charon_receive_stream() does for a socket.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_read_stream(
+    engine: *const charon_engine,
+    file: u64,
+    credit: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    // SAFETY: as the caller promises.
+    unsafe { stream(engine, StreamKind::Read, file, credit, tag, operation) }
+}
+
+/// Let a stream give `items` more completions. The error is CHARON_ERROR_NOT_FOUND if it has ended.
+///
+/// # Safety
+///
+/// `engine` is null or an engine that no thread releases during the call.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_stream_credit(
+    engine: *const charon_engine,
+    operation: u64,
+    items: u32,
+) -> charon_error {
+    guarded(|| {
+        // SAFETY: as the caller promises.
+        let host = unsafe { host(engine) }?;
+        host.credit(OperationId(operation), items)
+    })
 }
 
 /// Start to connect a socket. After a failure or a cancellation, close the socket: its state is

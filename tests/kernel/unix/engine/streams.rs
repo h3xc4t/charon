@@ -113,6 +113,7 @@ fn one_wait_serves_streams_operations_and_wakeups() {
             let (listener, address) = listener();
             let ticket =
                 engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept stream");
+            assert_eq!(ticket.id().cookie().kind(), Some(SyscallOpKind::AcceptMultishot));
 
             let remote = engine.remote();
             thread::scope(|scope| {

@@ -7832,7 +7832,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             held,
             reg_id,
             per_kind,
-            (index, generation),
+            (slot, generation),
         )
     }
 
@@ -7951,7 +7951,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Unsupported));
         };
         let per_kind = (None, zero_read);
-        self.insert_stream_slot(kind, mode, held, reg_id, per_kind, (index, generation))
+        self.insert_stream_slot(kind, mode, held, reg_id, per_kind, (slot, generation))
     }
 
     /// Requests cancellation of an active multishot stream.
@@ -7996,12 +7996,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         held: HeldDescriptor,
         reg_id: Option<ResourceId<'static>>,
         (setup, zero_read): (Option<AcceptSetup>, ZeroRead),
-        key: (u32, u16),
+        key: (u24, u16),
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
         let Some(vacant) = self.slots.vacant() else {
             return Err(Error::new(ErrorKind::Busy));
         };
-        debug_assert_eq!(vacant.key(), key);
+        debug_assert_eq!(vacant.key(), (key.0.value(), key.1));
         if let Some(id) = reg_id
             && let Some(registered) = self.files.get_mut(id.index, id.generation)
         {
@@ -8342,7 +8342,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             };
             (state.kind, state.mode)
         };
-        let id = StreamId::new(index, generation, kind);
+        let id = StreamId::new(event.cookie.slot(), generation, kind);
         match mode {
             StreamMode::NativeAccept => self.step_native_accept(index, generation, id, event),
             StreamMode::NativeRecv => self.step_native_recv(index, generation, id, event),

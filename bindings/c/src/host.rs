@@ -16,11 +16,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::fallible;
+use crate::fallible::{self, NO_MEMORY};
 use charon::buf::{Heap, IoBuf};
 use charon::cookie::CompletionCookie;
 use charon::direct::DirectAlign;
-use charon::engine::{Config, Engine, Remote, Wakeup};
+use charon::engine::{Activity, Config, Engine, Remote};
 use charon::error::{Error, ErrorKind};
 use charon::net::SocketName;
 use charon::offload::{OffloadPlaces, OffloadTicket};
@@ -37,6 +37,7 @@ mod files;
 pub(crate) mod request;
 mod settings;
 mod sockets;
+mod streams;
 mod transfer;
 
 pub use crate::ffi::Address;
@@ -44,6 +45,7 @@ pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
 pub use sockets::SocketOperation;
+use streams::Streams;
 pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 
 /// What the engines of this process share. Two copies of this library have two of them,
@@ -202,7 +204,7 @@ impl core::fmt::Debug for Operation {
     }
 }
 
-/// How one operation ended.
+/// How one operation ended, or what a stream gave so far.
 #[derive(Debug)]
 pub struct Finished {
     /// The operation.
@@ -213,6 +215,8 @@ pub struct Finished {
     pub outcome: TerminalOutcome,
     /// What it gave.
     pub output: Output,
+    /// The operation is a stream that goes on. Its last completion has no output.
+    pub more: bool,
 }
 
 /// What an operation gives besides its outcome.
@@ -222,6 +226,8 @@ pub enum Output {
     None,
     /// The bytes that were read.
     Bytes(IoBuf<Heap, Completed>),
+    /// Bytes or a datagram that a stream received.
+    Item(IoBuf<Heap, Unsubmitted>),
     /// The parts of a vectored read. Those that it did not reach are empty.
     Parts(Vec<IoBuf<Heap, Completed>>),
     /// The result of an offloaded closure that returned.
@@ -250,6 +256,8 @@ impl Output {
     #[must_use]
     pub fn bytes(&self) -> Option<&[u8]> {
         if let Self::Bytes(bytes) | Self::Datagram { bytes, .. } = self {
+            Some(bytes.as_slice())
+        } else if let Self::Item(bytes) = self {
             Some(bytes.as_slice())
         } else {
             None
@@ -290,6 +298,7 @@ impl Output {
             Self::Pipe(reader, writer) => (Some(*reader), Some(*writer)),
             Self::None
             | Self::Bytes(_)
+            | Self::Item(_)
             | Self::Parts(_)
             | Self::Value(_)
             | Self::Metadata(_)
@@ -321,6 +330,8 @@ enum Request {
     Detach(FileId, SyncSender<Result<(), Error>>),
     Name(FileId, bool, SyncSender<Result<SocketName, Error>>),
     Align(FileId, SyncSender<Result<Option<DirectAlign>, Error>>),
+    /// Let a stream give more items.
+    Credit(OperationId, u32, SyncSender<Result<(), Error>>),
     Shutdown,
 }
 
@@ -329,9 +340,28 @@ struct Queue {
     finished: VecDeque<Finished>,
     /// Accepted operations whose completion nobody has taken.
     untaken: usize,
+    /// Items of streams in `finished`, which has room for them besides the completions of what is
+    /// accepted.
+    items: usize,
     /// The engine is gone, with the error that stopped it, if one did.
     closed: bool,
     failure: Option<Error>,
+}
+
+impl Queue {
+    /// Room for one more item or accepted operation, so that no completion needs memory.
+    fn make_room(&mut self) -> Result<(), Error> {
+        let needed = self.items.saturating_add(self.untaken).saturating_add(1);
+        let more = needed.saturating_sub(self.finished.len());
+        self.finished.try_reserve(more).map_err(|_| NO_MEMORY)
+    }
+
+    fn pop(&mut self) -> Option<Finished> {
+        let finished = self.finished.pop_front()?;
+        let taken = if finished.more { &mut self.items } else { &mut self.untaken };
+        *taken = taken.saturating_sub(1);
+        Some(finished)
+    }
 }
 
 #[derive(Debug)]
@@ -407,6 +437,7 @@ impl Host {
             queue: Mutex::new(Queue {
                 finished: fallible::deque(capacity)?,
                 untaken: 0,
+                items: 0,
                 closed: false,
                 failure: None,
             }),
@@ -572,6 +603,15 @@ impl Host {
         self.ask(|reply| Request::Cancel(operation, reply))
     }
 
+    /// Let a stream give `items` more items.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a stream that has ended.
+    pub fn credit(&self, stream: OperationId, items: u32) -> Result<(), HostError> {
+        self.ask(|reply| Request::Credit(stream, items, reply))
+    }
+
     /// Take the next completion, waiting up to `limit`, or without end for `None`.
     /// Several threads may wait; each completion goes to one of them.
     ///
@@ -583,8 +623,7 @@ impl Host {
         let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
         let mut queue = self.shared.queue();
         loop {
-            if let Some(finished) = queue.finished.pop_front() {
-                queue.untaken = queue.untaken.saturating_sub(1);
+            if let Some(finished) = queue.pop() {
                 return Ok(finished);
             }
             if queue.closed {
@@ -681,6 +720,7 @@ struct Owner<'a, 'env> {
     /// By the slot of the operation's cookie.
     pending: Vec<Option<Entry<'env>>>,
     files: Vec<Place<'env>>,
+    streams: Streams<'env>,
     stopping: bool,
 }
 
@@ -693,7 +733,8 @@ impl<'a, 'env> Owner<'a, 'env> {
         let pending = fallible::vec(engine.capacity(), || None)?;
         let files =
             fallible::vec(shared.capacity, || Place { generation: 1, state: PlaceState::Free })?;
-        Ok(Self { engine, shared, inbox, pending, files, stopping: false })
+        let streams = Streams::new(shared.capacity, engine.capacity())?;
+        Ok(Self { engine, shared, inbox, pending, files, streams, stopping: false })
     }
 
     fn run(mut self) {
@@ -708,12 +749,15 @@ impl<'a, 'env> Owner<'a, 'env> {
             if more {
                 continue;
             }
-            match self.engine.wait_or_wake() {
-                Ok(Wakeup::Completion(completion)) => self.finish(completion),
-                Ok(Wakeup::Remote) => {}
-                Ok(Wakeup::Idle) if self.stopping => return,
+            // Operations that end all the time would otherwise keep the streams waiting.
+            self.take_streams();
+            match self.engine.wait_event() {
+                Ok(Activity::Completion(completion)) => self.finish(completion),
+                Ok(Activity::Remote) => {}
+                Ok(Activity::Stream) => self.take_streams(),
+                Ok(Activity::Idle) if self.stopping => return,
                 // Nothing can finish, so only a request can bring work.
-                Ok(Wakeup::Idle) => match self.inbox.recv() {
+                Ok(Activity::Idle) => match self.inbox.recv() {
                     Ok(request) => self.handle(request),
                     Err(_) => return,
                 },
@@ -729,6 +773,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         while let Some(completion) = self.engine.reap() {
             self.finish(completion);
         }
+        self.take_streams();
     }
 
     /// Handle what waits, up to a limit, and tell whether more may wait. Without the limit,
@@ -751,6 +796,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
             Request::Name(socket, peer, reply) => drop(reply.send(self.name(socket, peer))),
             Request::Align(file, reply) => drop(reply.send(self.direct_align(file))),
+            Request::Credit(id, items, reply) => drop(reply.send(self.credit(id, items))),
             Request::Shutdown => self.stop(),
         }
     }
@@ -762,15 +808,19 @@ impl<'a, 'env> Owner<'a, 'env> {
         for slot in 0..self.pending.len() {
             self.cancel_slot(slot);
         }
+        self.cancel_streams();
     }
 
     fn submit(&mut self, operation: Operation, tag: u64) -> Result<OperationId, Error> {
         if self.stopping {
             return Err(Error::new(ErrorKind::Canceled));
         }
-        if self.shared.queue().untaken >= self.shared.capacity {
+        let mut queue = self.shared.queue();
+        if queue.untaken >= self.shared.capacity {
             return Err(Error::new(ErrorKind::Busy));
         }
+        queue.make_room()?;
+        drop(queue);
         let op = match operation {
             Operation::Read { file, offset, len } => self.read(file, offset, len)?,
             Operation::Write { file, offset, data } => self.write(file, offset, data)?,
@@ -840,10 +890,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         opened: Option<FileId>,
     ) -> OperationId {
         let cookie = pending.cookie();
-        // `submit` checked it against the capacity.
-        let mut queue = self.shared.queue();
-        queue.untaken = queue.untaken.saturating_add(1);
-        drop(queue);
+        self.accepted();
         // The engine gives out no slot at or above its capacity.
         if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
             *place = Some(Entry { tag, pending, place: opened, writer: None, parts: Vec::new() });
@@ -851,7 +898,16 @@ impl<'a, 'env> Owner<'a, 'env> {
         id(cookie)
     }
 
+    /// Count an accepted operation, for which `submit` made room.
+    fn accepted(&self) {
+        let mut queue = self.shared.queue();
+        queue.untaken = queue.untaken.saturating_add(1);
+    }
+
     fn cancel(&mut self, operation: OperationId) -> Result<(), Error> {
+        if streams::is_stream(operation) {
+            return self.cancel_stream(operation);
+        }
         let slot = slot(operation);
         let pending = self.pending.get(slot).and_then(Option::as_ref);
         if pending.is_none_or(|entry| id(entry.pending.cookie()) != operation) {
@@ -935,7 +991,11 @@ impl<'a, 'env> Owner<'a, 'env> {
             }
             _ => Output::None,
         };
-        let finished = Finished { id: id(completion.cookie), tag, outcome, output };
+        self.end(Finished { id: id(completion.cookie), tag, outcome, output, more: false });
+    }
+
+    /// Queue the last completion of an operation, which `submit` left room for.
+    fn end(&self, finished: Finished) {
         self.shared.queue().finished.push_back(finished);
         self.shared.ready.notify_one();
     }
@@ -1049,6 +1109,9 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     fn detach(&mut self, file: FileId) -> Result<(), Error> {
         let id = self.file(file)?;
+        if self.streams.holds(file) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
         let descriptor = self.engine.unregister(id)?;
         self.place(file)?.free();
         drop(descriptor);

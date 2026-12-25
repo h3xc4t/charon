@@ -394,8 +394,9 @@ fn resolve_outcomes_rejects_mismatched_lengths() {
 fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
     use crate::stream::{StreamKind, StreamRunning, StreamTicket};
 
-    let recv = StreamTicket::<StreamRunning>::new(3, 1, StreamKind::Recv);
-    let accept = StreamTicket::<StreamRunning>::new(4, 1, StreamKind::Accept);
+    let recv = StreamTicket::<StreamRunning>::new(arbitrary_int::u24::new(3), 1, StreamKind::Recv);
+    let accept =
+        StreamTicket::<StreamRunning>::new(arbitrary_int::u24::new(4), 1, StreamKind::Accept);
     let a = Registered::<Sequential>::new(ResourceId::new(0, 1));
     let b = Registered::<Sequential>::new(ResourceId::new(1, 1));
     let two = NonZero::new(2).expect("nonzero");

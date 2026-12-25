@@ -1,6 +1,7 @@
 //! Operations on sockets.
 
 use core::net::SocketAddr;
+use core::num::NonZeroU32;
 use std::net::Shutdown;
 
 use charon::buf::{Heap, IoBuf};
@@ -13,6 +14,7 @@ use charon::op::{
 use charon::options::{SocketOption, SocketSetup};
 use charon::path::{AddrBuf, KernelPath};
 use charon::state::Unsubmitted;
+use charon::stream::StreamKind;
 
 use super::{FileId, OperationId, Owner, Pending, PlaceState};
 
@@ -34,6 +36,16 @@ pub enum SocketOperation {
     Listen(FileId, u32),
     /// Take a connection. The completion has its socket.
     Accept(FileId),
+    /// Take connections, receive or read until the end or until it is canceled. Each completion but
+    /// the last has a socket, bytes or one datagram.
+    Stream {
+        /// What it does.
+        kind: StreamKind,
+        /// A listener, a socket, or a pipe or device to read.
+        file: FileId,
+        /// The items that it gives before it waits for [`Host::credit`](super::Host::credit).
+        credit: NonZeroU32,
+    },
     /// Connect to an address.
     Connect(FileId, SocketName),
     /// Receive up to this many bytes.
@@ -92,6 +104,9 @@ impl Owner<'_, '_> {
             SocketOperation::Accept(socket) => {
                 let target = self.target(socket)?;
                 self.submit_opening(SyscallOp::Accept { target, setup: None }, tag)
+            }
+            SocketOperation::Stream { kind, file, credit } => {
+                self.submit_stream(kind, file, credit, tag)
             }
             SocketOperation::Bind(socket, name) => {
                 let (target, address) = (self.target(socket)?, address(&name)?);

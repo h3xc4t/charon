@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 
 use charon::error::{Error, ErrorKind};
 
-const NO_MEMORY: Error = Error::new(ErrorKind::OutOfMemory);
+pub(crate) const NO_MEMORY: Error = Error::new(ErrorKind::OutOfMemory);
 
 /// A list of `len` values.
 pub(crate) fn vec<T>(len: usize, make: impl FnMut() -> T) -> Result<Vec<T>, Error> {
