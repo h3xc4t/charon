@@ -253,3 +253,46 @@ test "vectored" {
     try file.close();
     try testing.expectError(error.BadDescriptor, file.directAlignment().get());
 }
+
+test "sockets" {
+    const Address = charon.Address;
+    const Socket = charon.Socket;
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const listener = try (try Socket.open(&engine, io, .ipv4, .stream, .{ .reuse_address = true })).get();
+    try (try listener.bind(io, .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } })).get();
+    try (try listener.listen(io, 8)).get();
+    const address = try listener.localAddress();
+    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, address.ipv4.bytes);
+
+    const client = try (try Socket.open(&engine, io, .ipv4, .stream, .{ .no_delay = true })).get();
+    try testing.expectError(error.NotConnected, client.peerAddress());
+    try (try client.connect(io, address)).get();
+    const server = try (try listener.accept(io)).get();
+    try testing.expectEqual(try client.localAddress(), try server.peerAddress());
+
+    const sent = if (try engine.supports("Send"))
+        try client.send(io, "hello")
+    else
+        try client.file.write(io, "hello", null);
+    try testing.expectEqual(5, try sent.get());
+    if (try engine.supports("PollReady")) {
+        try testing.expect((try (try server.file.poll(io, .{ .read = true })).get()).read);
+    }
+    var buffer: [100]u8 = undefined;
+    const len = try (try server.receive(io, &buffer)).get();
+    try testing.expectEqualStrings("hello", buffer[0..len]);
+    try (try client.shutdown(io, .send)).get();
+    try testing.expectEqual(0, try (try server.receive(io, &buffer)).get());
+
+    var task = try io.concurrent(Socket.accept, .{ listener, io });
+    try io.sleep(.fromMilliseconds(5), .awake);
+    try testing.expectError(error.Canceled, task.cancel(io));
+
+    try testing.expectError(error.InvalidInput, Address.unixPath(&@as([109]u8, @splat('a'))));
+    try testing.expectError(error.InvalidInput, (try client.connect(io, .unnamed)).get());
+    try client.close();
+    try server.close();
+    try listener.close();
+}
