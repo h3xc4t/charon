@@ -217,6 +217,68 @@ Task open_only(const charon::Loop &loop) {
     static_cast<void>(co_await loop.open(".", charon::Open::read));
 }
 /// An open whose coroutine is gone gives its place back.
+Task sockets(const charon::Loop &loop) {
+    using charon::Address;
+    using charon::Family;
+    using charon::Ready;
+    using charon::SocketKind;
+    using charon::SocketOption;
+    const auto &engine = loop.engine();
+    std::array<std::uint8_t, 16> loopback{};
+    loopback.back() = 1;
+    const auto listener =
+        (co_await loop.socket(Family::ipv6, SocketKind::stream, SocketOption::ipv6_only))
+            .value()
+            .file()
+            .value();
+    CHECK(completed(co_await loop.run(
+        [=](auto &e, auto tag) { return e.bind(listener, Address::ipv6(loopback, 0), tag); })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.listen(listener, 8, tag); })));
+    const Address address = engine.address(listener).value();
+    CHECK(address.family() == Family::ipv6 && address.port() != 0);
+    CHECK(std::ranges::equal(address.bytes(), loopback));
+
+    const auto client = (co_await loop.socket(Family::ipv6, SocketKind::stream,
+                                              SocketOption::no_delay | SocketOption::keep_alive))
+                            .value()
+                            .file()
+                            .value();
+    CHECK(engine.peer_address(client).error().kind == CHARON_ERROR_NOT_CONNECTED);
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.connect(client, address, tag); })));
+    const auto server = (co_await loop.accept(listener)).value().file().value();
+    CHECK(engine.peer_address(server).value().port() == engine.address(client).value().port());
+
+    const std::string text = "hello";
+    const auto data = std::as_bytes(std::span{text});
+    const auto sent =
+        co_await loop.run([=](auto &e, auto tag) { return e.send(client, data, tag); });
+    if (!sent && sent.error().kind == CHARON_ERROR_UNSUPPORTED) {
+        CHECK(completed(co_await loop.write(client, std::nullopt, data)));
+    } else {
+        CHECK(completed(sent));
+    }
+    const auto polled =
+        co_await loop.run([=](auto &e, auto tag) { return e.poll(server, Ready::read, tag); });
+    if (polled || polled.error().kind != CHARON_ERROR_UNSUPPORTED) {
+        CHECK((std::to_underlying(polled.value().ready()) & std::to_underlying(Ready::read)) != 0);
+    }
+    const auto received =
+        co_await loop.run([=](auto &e, auto tag) { return e.receive(server, 100, tag); });
+    CHECK(std::ranges::equal(received.value().bytes(), data));
+    CHECK(completed(co_await loop.run(
+        [=](auto &e, auto tag) { return e.shutdown(client, charon::Shutdown::send, tag); })));
+    const auto end =
+        co_await loop.run([=](auto &e, auto tag) { return e.receive(server, 100, tag); });
+    CHECK(completed(end) && end.value().bytes().empty());
+
+    CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
+              return e.bind(client, Address::unix_path(std::string(109, 'a')), tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(engine.close(client) && engine.close(server) && engine.close(listener));
+}
+
 void abandoned_opens() {
     charon::Loop loop{charon::Engine::start({.capacity = 1}).value()};
     for (int turn = 0; turn < 50; ++turn) {
@@ -279,6 +341,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, names);
         const Task parts = vectored(loop, arguments[1]);
         finish(loop, parts);
+        const Task connections = sockets(loop);
+        finish(loop, connections);
         const Task work = offloads(loop);
         finish(loop, work);
     }
