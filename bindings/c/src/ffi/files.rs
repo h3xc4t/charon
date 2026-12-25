@@ -3,21 +3,14 @@
 use core::ffi::c_char;
 use core::num::NonZeroU64;
 
-use alloc::ffi::CString;
 use charon::error::ErrorKind;
-use charon::op::{
-    Allocation, Disposition, FileAccess, FileAdvice, FileKind, LockMode, LockRange, LockWait,
-    Metadata, Symlinks, SyncRangeFlags, UnlinkKind, XattrFlags,
-};
-use charon::options::{AccessPattern, CacheMode, OpenResolve, OpenSetup};
+use charon::op::{FileKind, Metadata, UnlinkKind};
 use charon::path::KernelPath;
 
 use super::{
-    CHARON_OPEN_CREATE, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_READ, CHARON_OPEN_TRUNCATE,
-    CHARON_OPEN_WRITE, bytes, charon_completion, charon_engine, charon_error, copy, guarded,
-    invalid, path, submit,
+    bytes, charon_completion, charon_engine, charon_error, copy, guarded, invalid, submit,
 };
-use crate::fallible;
+use crate::host::request;
 use crate::host::{AttributeOwner, FileId, FileOperation, HostError, Operation, Output, PathAt};
 
 /// Bypass the page cache. Reads and writes then need aligned memory. For charon_open() only,
@@ -179,12 +172,7 @@ impl From<&Metadata> for charon_metadata {
 /// `text` is null, or `len` bytes there are readable.
 unsafe fn text(text: *const c_char, len: usize) -> Result<KernelPath, HostError> {
     // SAFETY: as the caller promises.
-    let text = unsafe { bytes(text.cast(), len) }?;
-    path(text)?;
-    // One more for the zero byte that `CString` adds.
-    let mut copy = fallible::list(len.checked_add(1).ok_or_else(invalid)?)?;
-    copy.extend_from_slice(text);
-    Ok(CString::new(copy).map_err(|_| invalid())?.into())
+    request::text(unsafe { bytes(text.cast(), len) }?)
 }
 
 /// # Safety
@@ -216,65 +204,6 @@ unsafe fn owner(
     }
 }
 
-/// Refuse flags that this library does not know.
-fn known(flags: u32, all: u32) -> Result<impl Fn(u32) -> bool, HostError> {
-    if flags & !all != 0 {
-        return Err(invalid());
-    }
-    Ok(move |flag| flags & flag != 0)
-}
-
-fn symlinks(flags: u32) -> Result<Symlinks, HostError> {
-    let has = known(flags, CHARON_NO_FOLLOW)?;
-    Ok(if has(CHARON_NO_FOLLOW) { Symlinks::DoNotFollow } else { Symlinks::Follow })
-}
-
-/// Length 0 at offset 0 is the whole file.
-fn range(offset: u64, len: u64) -> Result<LockRange, HostError> {
-    match (offset, NonZeroU64::new(len)) {
-        (0, None) => Ok(LockRange::WholeFile),
-        (_, None) => Err(invalid()),
-        (offset, Some(len)) => Ok(LockRange::Bytes { offset, len }),
-    }
-}
-
-fn opening(flags: u32) -> Result<(FileAccess, Disposition, OpenSetup), HostError> {
-    let has = known(flags, (CHARON_OPEN_IN_ROOT << 1) - 1)?;
-    let access = match (has(CHARON_OPEN_READ), has(CHARON_OPEN_WRITE)) {
-        (true, false) => FileAccess::Read,
-        (false, true) => FileAccess::Write,
-        (true, true) => FileAccess::ReadWrite,
-        (false, false) => return Err(invalid()),
-    };
-    let modifies = has(CHARON_OPEN_CREATE) || has(CHARON_OPEN_TRUNCATE);
-    if modifies && !has(CHARON_OPEN_WRITE) {
-        return Err(invalid());
-    }
-    let choice = (has(CHARON_OPEN_EXCLUSIVE), has(CHARON_OPEN_CREATE), has(CHARON_OPEN_TRUNCATE));
-    let disposition = match choice {
-        (true, false, _) => return Err(invalid()),
-        (true, true, _) => Disposition::CreateNew,
-        (false, true, true) => Disposition::CreateOrTruncate,
-        (false, true, false) => Disposition::OpenOrCreate,
-        (false, false, true) => Disposition::TruncateExisting,
-        (false, false, false) => Disposition::OpenExisting,
-    };
-    let pattern = match (has(CHARON_OPEN_SEQUENTIAL), has(CHARON_OPEN_RANDOM)) {
-        (false, false) => AccessPattern::Unspecified,
-        (true, false) => AccessPattern::Sequential,
-        (false, true) => AccessPattern::Random,
-        (true, true) => return Err(invalid()),
-    };
-    let mut resolve = OpenResolve::empty();
-    resolve.set(OpenResolve::NO_XDEV, has(CHARON_OPEN_SAME_FILE_SYSTEM));
-    resolve.set(OpenResolve::NO_MAGICLINKS, has(CHARON_OPEN_NO_MAGIC_LINKS));
-    resolve.set(OpenResolve::NO_SYMLINKS, has(CHARON_OPEN_NO_SYMLINKS));
-    resolve.set(OpenResolve::BENEATH, has(CHARON_OPEN_BENEATH));
-    resolve.set(OpenResolve::IN_ROOT, has(CHARON_OPEN_IN_ROOT));
-    let cache = if has(CHARON_OPEN_DIRECT) { CacheMode::Direct } else { CacheMode::Cached };
-    Ok((access, disposition, OpenSetup { cache, resolve, pattern }))
-}
-
 /// Start to open a file. The completion has its number in `value`. A relative path starts at
 /// `directory`, an open directory, or at the current directory if that is 0. The path is UTF-8 on
 /// Windows and any bytes elsewhere, without a zero byte. `flags` are CHARON_OPEN_*. The file takes
@@ -299,7 +228,7 @@ pub unsafe extern "C" fn charon_open(
     let start = || {
         // SAFETY: as the caller promises.
         let at = unsafe { path_at(directory, path, path_len) }?;
-        let (access, disposition, setup) = opening(flags)?;
+        let (access, disposition, setup) = request::opening(flags)?;
         Ok(Operation::File(FileOperation::Open { at, access, disposition, setup }))
     };
     // SAFETY: as the caller promises.
@@ -345,7 +274,7 @@ pub unsafe extern "C" fn charon_stat(
     let start = || {
         // SAFETY: as the caller promises.
         let at = unsafe { path_at(directory, path, path_len) }?;
-        Ok(Operation::File(FileOperation::Metadata { at, symlinks: symlinks(flags)? }))
+        Ok(Operation::File(FileOperation::Metadata { at, symlinks: request::symlinks(flags)? }))
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
@@ -392,7 +321,7 @@ pub unsafe extern "C" fn charon_sync_range(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let flags = SyncRangeFlags::from_bits(flags).ok_or_else(invalid)?;
+        let flags = request::sync_steps(flags)?;
         Ok(Operation::File(FileOperation::SyncRange { file: FileId(file), offset, len, flags }))
     };
     // SAFETY: as the caller promises.
@@ -417,13 +346,7 @@ pub unsafe extern "C" fn charon_allocate(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let mode = match mode {
-            CHARON_ALLOCATE_RESERVE => Allocation::Reserve,
-            CHARON_ALLOCATE_KEEP_SIZE => Allocation::ReserveKeepSize,
-            CHARON_ALLOCATE_PUNCH_HOLE => Allocation::PunchHole,
-            CHARON_ALLOCATE_ZERO => Allocation::ZeroRange,
-            _ => return Err(invalid()),
-        };
+        let mode = request::allocation(mode)?;
         let len = NonZeroU64::new(len).ok_or_else(invalid)?;
         Ok(Operation::File(FileOperation::Allocate { file: FileId(file), offset, len, mode }))
     };
@@ -468,15 +391,7 @@ pub unsafe extern "C" fn charon_advise(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let advice = match advice {
-            CHARON_ADVICE_NORMAL => FileAdvice::Normal,
-            CHARON_ADVICE_RANDOM => FileAdvice::Random,
-            CHARON_ADVICE_SEQUENTIAL => FileAdvice::Sequential,
-            CHARON_ADVICE_WILL_NEED => FileAdvice::WillNeed,
-            CHARON_ADVICE_DONT_NEED => FileAdvice::DontNeed,
-            CHARON_ADVICE_NO_REUSE => FileAdvice::NoReuse,
-            _ => return Err(invalid()),
-        };
+        let advice = request::advice(advice)?;
         Ok(Operation::File(FileOperation::Advise { file: FileId(file), offset, len, advice }))
     };
     // SAFETY: as the caller promises.
@@ -641,7 +556,7 @@ pub unsafe extern "C" fn charon_link(
         let from = unsafe { path_at(from_directory, from, from_len) }?;
         // SAFETY: as the caller promises.
         let to = unsafe { path_at(to_directory, to, to_len) }?;
-        Ok(Operation::File(FileOperation::Link { from, to, symlinks: symlinks(flags)? }))
+        Ok(Operation::File(FileOperation::Link { from, to, symlinks: request::symlinks(flags)? }))
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
@@ -707,12 +622,7 @@ pub unsafe extern "C" fn charon_set_attribute(
         let name = unsafe { text(name, name_len) }?;
         // SAFETY: as the caller promises.
         let value = copy(unsafe { bytes(value, value_len) }?)?;
-        let flags = match mode {
-            CHARON_ATTRIBUTE_SET => XattrFlags::ReplaceOrCreate,
-            CHARON_ATTRIBUTE_CREATE => XattrFlags::Create,
-            CHARON_ATTRIBUTE_REPLACE => XattrFlags::Replace,
-            _ => return Err(invalid()),
-        };
+        let flags = request::attribute_mode(mode)?;
         Ok(Operation::File(FileOperation::SetAttribute { owner, name, value, flags }))
     };
     // SAFETY: as the caller promises.
@@ -737,10 +647,8 @@ pub unsafe extern "C" fn charon_lock(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let has = known(flags, CHARON_LOCK_SHARED | CHARON_LOCK_NO_WAIT)?;
-        let mode = if has(CHARON_LOCK_SHARED) { LockMode::Shared } else { LockMode::Exclusive };
-        let wait = if has(CHARON_LOCK_NO_WAIT) { LockWait::Fail } else { LockWait::Wait };
-        let range = range(offset, len)?;
+        let (mode, wait) = request::lock(flags)?;
+        let range = request::range(offset, len)?;
         Ok(Operation::File(FileOperation::Lock { file: FileId(file), mode, range, wait }))
     };
     // SAFETY: as the caller promises.
@@ -765,7 +673,7 @@ pub unsafe extern "C" fn charon_unlock(
     let start = || {
         Ok(Operation::File(FileOperation::Unlock {
             file: FileId(file),
-            range: range(offset, len)?,
+            range: request::range(offset, len)?,
         }))
     };
     // SAFETY: as the caller promises.

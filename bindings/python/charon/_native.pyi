@@ -1,32 +1,9 @@
-from collections.abc import Buffer, Callable, Sequence
+from collections.abc import Buffer, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal, final
 
-__all__ = [
-    "Completion",
-    "Engine",
-    "Metadata",
-    "advise",
-    "allocate",
-    "create_directory",
-    "get_attribute",
-    "link",
-    "lock",
-    "metadata",
-    "remove",
-    "rename",
-    "set_attribute",
-    "start_close",
-    "start_open",
-    "symlink",
-    "sync",
-    "sync_range",
-    "truncate",
-    "unlock",
-]
-
-type _At = tuple[int | None, Path]
+__all__ = ["Completion", "Engine", "Metadata", "start"]
 
 @final
 class Metadata:
@@ -100,32 +77,17 @@ class Engine:
     def wait(self, limit: timedelta | None) -> Completion | None: ...
     def shutdown(self) -> None: ...
 
-def start_open(engine: Engine, path: _At, modes: Sequence[str], tag: int) -> int: ...
-def start_close(engine: Engine, file: int, tag: int) -> int: ...
-def metadata(engine: Engine, path: _At, follow: bool, tag: int) -> int: ...
-def sync(engine: Engine, file: int, data_only: bool, tag: int) -> int: ...
-def sync_range(engine: Engine, file: int, offset: int, size: int, steps: int, tag: int) -> int: ...
-def allocate(engine: Engine, file: int, offset: int, size: int, how: str, tag: int) -> int: ...
-def truncate(engine: Engine, file: int, size: int, tag: int) -> int: ...
-def advise(engine: Engine, file: int, offset: int, size: int, advice: str, tag: int) -> int: ...
-def create_directory(engine: Engine, path: _At, tag: int) -> int: ...
-def remove(engine: Engine, path: _At, directory: bool, tag: int) -> int: ...
-def rename(engine: Engine, old: _At, new: _At, tag: int) -> int: ...
-def symlink(engine: Engine, target: Path, link: _At, tag: int) -> int: ...
-def link(engine: Engine, old: _At, new: _At, follow: bool, tag: int) -> int: ...
-def get_attribute(
-    engine: Engine, file: int | None, path: Path | None, name: Path, size: int, tag: int
-) -> int: ...
-def set_attribute(
+def start(
     engine: Engine,
-    file: int | None,
-    path: Path | None,
-    name: Path,
-    value: Buffer,
-    mode: str,
+    name: str,
     tag: int,
+    *,
+    file: int = 0,
+    directory: int = 0,
+    path: bytes = ...,
+    second: bytes = ...,
+    offset: int = 0,
+    size: int = 0,
+    flags: int = 0,
+    data: bytes = ...,
 ) -> int: ...
-def lock(
-    engine: Engine, file: int, offset: int, size: int | None, shared: bool, wait: bool, tag: int
-) -> int: ...
-def unlock(engine: Engine, file: int, offset: int, size: int | None, tag: int) -> int: ...

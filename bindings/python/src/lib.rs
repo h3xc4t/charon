@@ -271,11 +271,7 @@ impl Engine {
 #[pymodule(gil_used = false)]
 mod _native {
     #[pymodule_export]
-    use super::files::{
-        Metadata, advise, allocate, create_directory, get_attribute, link, lock, metadata, remove,
-        rename, set_attribute, start_close, start_open, symlink, sync, sync_range, truncate,
-        unlock,
-    };
+    use super::files::{Metadata, start};
     #[pymodule_export]
     use super::{Completion, Engine};
 }

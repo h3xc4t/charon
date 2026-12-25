@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Self, final
 
 import charon._native as native
-from charon._files import File, metadata, opened, place
+from charon._files import File, attribute_mode, metadata, opened, place
+from charon._files import modes as mode_flags
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
 
@@ -64,57 +65,86 @@ class Engine:
 
         A canceled operation closes the file if it was open by then.
         """
-        wanted = list(modes or ("read",))
+        directory, name = place(path)
+        flags = mode_flags(modes or ("read",))
         return Operation(
             self._inner,
             self._pending,
-            lambda tag: native.start_open(self._inner, place(path), wanted, tag),
+            lambda tag: native.start(
+                self._inner, "open", tag, file=directory, path=name, flags=flags
+            ),
             lambda completion: opened(self._inner, self._pending, completion),
             File.close,
         )
 
-    def _do(self, submit: Callable[[int], int]) -> Operation[None]:
-        return Operation(self._inner, self._pending, submit, lambda _: None)
-
-    def metadata(self, path: Place, *, follow: bool = True) -> Operation[Metadata]:
-        """Read the metadata of a file, or with `follow=False` of a symbolic link itself."""
+    def _do(
+        self, operation: str, path: Place, to: Place = "", flags: int = 0, data: bytes = b""
+    ) -> Operation[None]:
+        file, first = place(path)
+        directory, second = place(to)
         return Operation(
             self._inner,
             self._pending,
-            lambda tag: native.metadata(self._inner, place(path), follow, tag),
+            lambda tag: native.start(
+                self._inner,
+                operation,
+                tag,
+                file=file,
+                path=first,
+                directory=directory,
+                second=second,
+                flags=flags,
+                data=data,
+            ),
+            lambda _: None,
+        )
+
+    def metadata(self, path: Place, *, follow: bool = True) -> Operation[Metadata]:
+        """Read the metadata of a file, or with `follow=False` of a symbolic link itself."""
+        directory, name = place(path)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "stat", tag, file=directory, path=name, flags=int(not follow)
+            ),
             metadata,
         )
 
     def create_directory(self, path: Place) -> Operation[None]:
         """Create a directory."""
-        return self._do(lambda tag: native.create_directory(self._inner, place(path), tag))
+        return self._do("create_directory", path)
 
     def remove_file(self, path: Place) -> Operation[None]:
         """Remove a file, or a symbolic link itself."""
-        return self._do(lambda tag: native.remove(self._inner, place(path), False, tag))
+        return self._do("remove_file", path)
 
     def remove_directory(self, path: Place) -> Operation[None]:
         """Remove an empty directory."""
-        return self._do(lambda tag: native.remove(self._inner, place(path), True, tag))
+        return self._do("remove_directory", path)
 
     def rename(self, old: Place, new: Place) -> Operation[None]:
         """Rename a file or directory. It replaces a file that has the new name."""
-        return self._do(lambda tag: native.rename(self._inner, place(old), place(new), tag))
+        return self._do("rename", old, new)
 
     def symlink(self, target: Path | str, link: Place) -> Operation[None]:
         """Create a symbolic link that says `target`."""
-        return self._do(lambda tag: native.symlink(self._inner, Path(target), place(link), tag))
+        return self._do("symlink", link, target)
 
     def link(self, old: Place, new: Place, *, follow: bool = True) -> Operation[None]:
         """Give a file another name."""
-        return self._do(lambda tag: native.link(self._inner, place(old), place(new), follow, tag))
+        return self._do("link", old, new, int(not follow))
 
     def get_attribute(self, path: Path | str, name: str, size: int) -> Operation[bytes]:
         """Read an extended attribute of up to `size` bytes."""
+        _, owner = place(path)
+        _, key = place(name)
         return Operation(
             self._inner,
             self._pending,
-            lambda tag: native.get_attribute(self._inner, None, Path(path), Path(name), size, tag),
+            lambda tag: native.start(
+                self._inner, "get_attribute", tag, path=owner, second=key, size=size
+            ),
             lambda completion: completion.data or b"",
         )
 
@@ -122,11 +152,8 @@ class Engine:
         self, path: Path | str, name: str, value: Buffer, *, mode: AttributeMode = "set"
     ) -> Operation[None]:
         """Write an extended attribute."""
-        return self._do(
-            lambda tag: native.set_attribute(
-                self._inner, None, Path(path), Path(name), value, mode, tag
-            )
-        )
+        data = memoryview(value).tobytes()
+        return self._do("set_attribute", path, name, attribute_mode(mode), data)
 
     def sleep(self, time: timedelta) -> Operation[None]:
         """Finish after `time`."""

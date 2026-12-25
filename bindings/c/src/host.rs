@@ -29,8 +29,10 @@ use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod files;
+pub(crate) mod request;
 
 pub use files::{AttributeOwner, FileOperation, PathAt};
+pub use request::{FileRequest, file_kind_name};
 
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.

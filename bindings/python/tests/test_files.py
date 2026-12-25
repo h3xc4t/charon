@@ -24,6 +24,8 @@ def test_paths_start_at_an_open_directory(tmp_path: Path) -> None:
             _ = create()
         with pytest.raises(errors.NotADirectoryError):
             _ = engine.create_directory(file.at("b"))
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.open_at(top.at("a"), "rea")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
         file.truncate(12).result(LIMIT)
         file.sync(data_only=True).result(LIMIT)
         file.sync().result(LIMIT)
