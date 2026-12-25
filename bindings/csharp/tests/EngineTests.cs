@@ -27,6 +27,30 @@ public sealed partial class EngineTests
     }
 
     [TestMethod]
+    public async Task Settings()
+    {
+        EngineOptions options = new()
+        {
+            Quirks = Quirks.DnsMayBlock | Quirks.PoolMayWait,
+            Backends =
+                Backends.LinuxEpoll
+                | Backends.DarwinKqueue
+                | Backends.BsdKqueue
+                | Backends.WinIocp,
+            RingEntries = 8,
+            ElasticWorkers = 2,
+            ElasticIdle = TimeSpan.FromTicks(1),
+        };
+        await using Engine engine = new(options);
+        // Only the workers and io_uring can open a file.
+        _ = await FailsAsync(
+            ErrorKind.Unsupported,
+            () => engine.OpenAsync(".", cancellationToken: TestContext.CancellationToken));
+        _ = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new Engine(options with { ElasticIdle = -Hour }).Dispose());
+    }
+
+    [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Files()
     {

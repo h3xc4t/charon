@@ -17,6 +17,17 @@ export interface Metadata {
   readonly modifiedNanoseconds?: number;
 }
 
+export interface NativeSettings {
+  readonly capacity: number;
+  readonly workers: number;
+  readonly quirks: string[];
+  readonly backends: string[];
+  readonly ringEntries: number;
+  readonly elasticWorkers: number;
+  readonly elasticIdleMs: number;
+  readonly releaseGraceMs: number;
+}
+
 export interface FileArguments {
   readonly file?: bigint;
   readonly directory?: bigint;
@@ -55,7 +66,7 @@ export interface NativeEngine {
 }
 
 interface Module {
-  readonly NativeEngine: new (capacity: number, workers: number) => NativeEngine;
+  readonly NativeEngine: new (settings: NativeSettings) => NativeEngine;
 }
 
 // `lib` in the repository and `dist` in the package are both next to the module.

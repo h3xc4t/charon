@@ -81,6 +81,23 @@ void suite("engine", { timeout: 60_000 }, () => {
     assert.throws(() => new Engine({ capacity: -1 }), code("InvalidInput"));
   });
 
+  void test("settings", async () => {
+    await using engine = new Engine({
+      quirks: ["dnsMayBlock", "poolMayWait"],
+      backends: ["linuxEpoll", "darwinKqueue", "bsdKqueue", "winIocp"],
+      ringEntries: 8,
+      elasticWorkers: 2,
+      elasticIdleMs: 1,
+      releaseGraceMs: 1,
+    });
+    // Only the workers and io_uring can open a file.
+    await assert.rejects(engine.open("."), code("Unsupported"));
+    // @ts-expect-error -- JavaScript can pass any name
+    assert.throws(() => new Engine({ quirks: ["dns_may_block"] }), code("InvalidInput"));
+    // @ts-expect-error -- as above
+    assert.throws(() => new Engine({ backends: ["none"] }), code("InvalidInput"));
+  });
+
   void test("close ends what runs", async () => {
     const engine = new Engine();
     const sleeping = assert.rejects(engine.sleep(Number.POSITIVE_INFINITY), code("Canceled"));

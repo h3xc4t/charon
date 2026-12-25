@@ -12,11 +12,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
 use charon::buf::IoBuf;
-use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
-    FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, file_kind_name,
+    self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
+    file_kind_name,
 };
 use napi::bindgen_prelude::{AsyncTask, BigInt, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
@@ -76,6 +76,43 @@ impl From<&Found> for Metadata {
             modified_seconds: found.modified.map(|time| time.seconds),
             modified_nanoseconds: found.modified.map(|time| time.nanoseconds),
         }
+    }
+}
+
+/// The settings of an engine. 0 takes the default of a number.
+#[napi(object, object_to_js = false)]
+pub struct NativeSettings {
+    /// The most operations and the most files.
+    pub capacity: u32,
+    /// Threads for calls that block.
+    pub workers: u32,
+    /// Names of quirks.
+    pub quirks: Vec<String>,
+    /// Names of backends.
+    pub backends: Vec<String>,
+    /// Submission entries of `io_uring`.
+    pub ring_entries: u32,
+    /// Threads that the engine may add.
+    pub elastic_workers: u32,
+    /// How long such a thread waits for work.
+    pub elastic_idle_ms: u32,
+    /// The longest wait for buffers at the end.
+    pub release_grace_ms: u32,
+}
+
+impl NativeSettings {
+    fn start(self) -> Result<Host, HostError> {
+        let settings = Settings {
+            capacity: self.capacity,
+            workers: self.workers,
+            quirks: host::quirks(self.quirks)?,
+            backends: host::backends(self.backends)?,
+            ring_entries: self.ring_entries,
+            elastic_workers: self.elastic_workers,
+            elastic_idle_ms: self.elastic_idle_ms,
+            release_grace_ms: self.release_grace_ms,
+        };
+        Host::start(&settings.config()?)
     }
 }
 
@@ -280,10 +317,8 @@ impl NativeEngine {
     ///
     /// Those of [`Host::start`], and one if there is no thread.
     #[napi(constructor)]
-    pub fn new(env: Env, capacity: u32, workers: u32) -> napi::Result<Self> {
-        let workers = usize::try_from(workers).map_err(thrown)?;
-        let config = Config::default().with_capacity(capacity).with_workers(workers);
-        let host = Host::start(&config).map_err(|error| {
+    pub fn new(env: Env, settings: NativeSettings) -> napi::Result<Self> {
+        let host = settings.start().map_err(|error| {
             let refusal = Refusal::from(error);
             thrown(format_args!("{} {}", refusal.kind, refusal.os_code))
         })?;

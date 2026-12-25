@@ -16,6 +16,21 @@ private func expect<T>(
 }
 
 @Suite(.timeLimit(.minutes(1))) struct EngineTests {
+    @Test func settings() async throws {
+        var config = Config()
+        config.quirks = [.dnsMayBlock, .poolMayWait]
+        config.backends = [.linuxEpoll, .darwinKqueue, .bsdKqueue, .winIocp]
+        config.ringEntries = 8
+        config.elasticWorkers = 2
+        config.elasticIdle = .nanoseconds(1)
+        let engine = try Engine(config)
+        // Only the workers and io_uring can open a file.
+        await expect(.unsupported) { () async throws(CharonError) in try await engine.open(".") }
+        await engine.close()
+        config.elasticIdle = .seconds(-1)
+        await expect(.invalidInput) { () throws(CharonError) in try Engine(config) }
+    }
+
     @Test func files() async throws {
         let path = NSTemporaryDirectory() + "charon-swift-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: path) }

@@ -12,8 +12,12 @@ public final class Engine: Sendable {
     /// - Parameters:
     ///   - capacity: The most operations that run at once, and the most open files.
     ///   - workers: The number of threads for calls that block.
-    public init(capacity: UInt32 = 256, workers: UInt32 = 4) throws(CharonError) {
-        native = try Native(capacity: capacity, workers: workers)
+    public convenience init(capacity: UInt32 = 256, workers: UInt32 = 4) throws(CharonError) {
+        try self.init(Config(capacity: capacity, workers: workers))
+    }
+
+    public init(_ config: Config) throws(CharonError) {
+        native = try Native(config)
         // The thread must not hold the engine itself, or it would never end.
         let thread = Thread { [native, pending] in
             while let completion = try? native.wait() {

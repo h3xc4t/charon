@@ -35,17 +35,136 @@ pub const Engine = struct {
     waiting: std.DoublyLinkedList,
     delivery: Io.Future(void),
 
+    /// What an engine may do that it refuses by default. docs/quirks.md of charon explains each.
+    pub const Quirks = packed struct(u24) {
+        /// Linux: closing the engine waits at most the release grace for zero-copy sends, then
+        /// leaks their buffers.
+        leak_unreleased_zero_copy: bool = false,
+        /// macOS: a wait for a signal can hold the thread of the engine if other code takes the
+        /// signal.
+        signal_wait_may_block: bool = false,
+        /// Windows: a wait for the end of the console only reports it. The process still ends.
+        console_end_notify_only: bool = false,
+        /// Windows: a wait for Ctrl-C may never end if the console or a parent has disabled it.
+        console_interrupt_may_never_come: bool = false,
+        /// A name lookup can hold a worker without a limit.
+        dns_may_block: bool = false,
+        /// A commit of memory may succeed although there is no memory behind it.
+        lazy_commit: bool = false,
+        /// A failed map or unmap of a file can lose a part of the reservation.
+        map_may_lose_granules: bool = false,
+        /// FreeBSD: allow opens that create or truncate. One can do so and then fail at the limit
+        /// of open files.
+        open_may_modify_at_fd_limit: bool = false,
+        /// FreeBSD: allow reserving space for a file. That can take space and then fail at the size
+        /// limit.
+        reserve_may_allocate_at_size_limit: bool = false,
+        /// A raw control can hold a worker without a limit.
+        raw_control_may_block: bool = false,
+        /// A connect to a Unix socket may look up its path on the thread of the engine.
+        unix_path_connect_may_block: bool = false,
+        /// A process started at the wrong time can inherit received descriptors.
+        recv_handles_late_cloexec: bool = false,
+        /// Windows: a failed transfer of a socket can leave a copy in the receiver until that ends.
+        windows_socket_transfer_may_leak: bool = false,
+        /// BSD, macOS, illumos and Redox: a failed decommit of memory can lose a part of the
+        /// reservation.
+        decommit_may_lose_granules: bool = false,
+        /// Linux: take the largest ring of the system if more entries are asked for.
+        clamp_ring_entries: bool = false,
+        /// Copy the data of a zero-copy send where the system cannot do without.
+        copy_zero_copy_send: bool = false,
+        /// Linux: copy through memory between file systems that cannot copy themselves.
+        copy_across_filesystems: bool = false,
+        /// Operations that wait for others may hold a worker without a limit.
+        pool_may_wait: bool = false,
+        /// Advice about memory may also reach what shares its first and last page.
+        mem_advise_rounds_out: bool = false,
+        /// Windows: discarded memory may keep its old bytes instead of reading as zeros.
+        windows_discard_may_keep_bytes: bool = false,
+        /// Windows: populating memory is only a hint.
+        windows_populate_may_fault_later: bool = false,
+        /// illumos and Solaris: allow watching files, which reports no truncation.
+        watch_misses_truncation: bool = false,
+        /// Windows: allow the backend that also runs procedure calls queued to the thread of the
+        /// engine.
+        alertable_waits: bool = false,
+        /// Allow offload. A function can hold a worker for ever, and freeing the engine waits for
+        /// it.
+        offload_may_block: bool = false,
+    };
+
+    /// What an engine may use of what the system has. All of them if none is set.
+    pub const Backends = packed struct(u18) {
+        /// What never blocks runs at once on the thread of the engine.
+        @"inline": bool = false,
+        /// Linux io_uring.
+        linux_io_uring: bool = false,
+        /// Linux epoll.
+        linux_epoll: bool = false,
+        /// Linux native AIO.
+        linux_libaio: bool = false,
+        /// Windows IoRing.
+        win_ioring: bool = false,
+        /// Windows registered I/O.
+        win_rio: bool = false,
+        /// Windows I/O completion ports.
+        win_iocp: bool = false,
+        /// Windows alertable I/O. Needs the quirk ALERTABLE_WAITS.
+        win_apc: bool = false,
+        /// macOS kqueue.
+        darwin_kqueue: bool = false,
+        /// macOS kernel AIO.
+        darwin_posix_aio: bool = false,
+        /// BSD kqueue.
+        bsd_kqueue: bool = false,
+        /// FreeBSD kernel AIO.
+        bsd_kernel_aio: bool = false,
+        /// illumos and Solaris event ports.
+        solaris_event_ports: bool = false,
+        /// illumos and Solaris /dev/poll.
+        solaris_devpoll: bool = false,
+        /// Redox events.
+        redox_event: bool = false,
+        /// poll and ppoll.
+        posix_poll: bool = false,
+        /// Parallel work on the processors, in builds that have it.
+        cpu_bound: bool = false,
+        /// Threads for calls that block.
+        blocking_pool: bool = false,
+    };
+
     pub const Config = struct {
         /// The most operations that run at once, and the most open files.
         capacity: u32 = 256,
         /// The number of threads for calls that block.
         workers: u32 = 4,
+        quirks: Quirks = .{},
+        backends: Backends = .{},
+        /// The submission entries of Linux io_uring.
+        ring_entries: u32 = 256,
+        /// The number of threads that the engine may add under load.
+        elastic_workers: u32 = 0,
+        /// How long such a thread waits for work before it ends. 0 takes the default.
+        elastic_idle_ms: u32 = 10_000,
+        /// The longest wait at the end under `leak_unreleased_zero_copy`. 0 takes the default.
+        release_grace_ms: u32 = 5_000,
     };
 
     /// Starts the engine, and a task of `io` that blocks its thread until `deinit`.
     pub fn init(engine: *Engine, io: Io, config: Config) (Error || Io.ConcurrentError)!void {
         engine.* = .{
-            .native = try Native.init(config.capacity, config.workers).get(),
+            .native = try Native.init(.{
+                .size = 0,
+                .capacity = config.capacity,
+                .workers = config.workers,
+                .quirks = @as(u24, @bitCast(config.quirks)),
+                .backends = @as(u18, @bitCast(config.backends)),
+                .ring_entries = config.ring_entries,
+                .elastic_workers = config.elastic_workers,
+                .elastic_idle_ms = config.elastic_idle_ms,
+                .release_grace_ms = config.release_grace_ms,
+            }).get(),
             .mutex = .init,
             .waiting = .{},
             .delivery = undefined,

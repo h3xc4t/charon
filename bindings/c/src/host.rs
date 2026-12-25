@@ -30,9 +30,11 @@ use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod files;
 pub(crate) mod request;
+mod settings;
 
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use request::{FileRequest, file_kind_name};
+pub use settings::{Settings, backends, quirks};
 
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.

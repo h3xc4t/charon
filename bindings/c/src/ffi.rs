@@ -16,15 +16,16 @@ use charon::buf::{Heap, IoBuf};
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
-use charon::quirks::Quirks;
 use charon::state::Unsubmitted;
 
 use crate::fallible;
-use crate::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output};
+use crate::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings};
 
 mod files;
+mod settings;
 
 pub use files::*;
+pub use settings::*;
 
 /// Version of this interface. A library with another number is not compatible.
 pub const CHARON_ABI_VERSION: u32 = 2;
@@ -34,13 +35,6 @@ pub const CHARON_FOREVER: u64 = u64::MAX;
 /// Pipes and other files without offsets need it. Windows keeps no position for the files of
 /// an engine, so there a file with offsets gives CHARON_ERROR_INVALID_INPUT.
 pub const CHARON_CURRENT_POSITION: u64 = u64::MAX;
-
-/// Allow charon_offload(). Nothing bounds a function: it can hold a worker for ever, delay the
-/// engine's other work there, and charon_engine_free() waits for it.
-pub const CHARON_CONFIG_OFFLOAD_MAY_BLOCK: u32 = 1;
-/// Allow charon_open() to create and truncate files on FreeBSD. There it can do so and then fail
-/// at the process's limit of open files, with CHARON_EFFECT_UNCERTAIN. No effect elsewhere.
-pub const CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT: u32 = 2;
 
 /// Open for reading.
 pub const CHARON_OPEN_READ: u32 = 1;
@@ -104,8 +98,19 @@ pub struct charon_config {
     pub capacity: u32,
     /// Threads for calls that block and for charon_offload(). 0 means 4.
     pub workers: u32,
-    /// CHARON_CONFIG_*, or 0.
-    pub flags: u32,
+    /// CHARON_QUIRK_*, or 0: what the engine may do that it refuses by default.
+    pub quirks: u32,
+    /// CHARON_BACKEND_*: what the engine may use of what the system has. 0 means all.
+    pub backends: u32,
+    /// Submission entries of Linux io_uring. 0 means 256.
+    pub ring_entries: u32,
+    /// Threads that the engine may add to its workers under load.
+    pub elastic_workers: u32,
+    /// How long such a thread waits for work before it ends. 0 means 10 seconds.
+    pub elastic_idle_ms: u32,
+    /// How long charon_engine_free() waits for the system to let go of buffers under
+    /// CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY. 0 means 5 seconds.
+    pub release_grace_ms: u32,
 }
 
 /// How one operation ended. Release it with charon_completion_free().
@@ -279,7 +284,7 @@ pub const extern "C" fn charon_error_name(kind: u32) -> *const c_char {
 
 // The layouts of the header, on 64-bit targets for those with pointers.
 const _: () = assert!(size_of::<charon_error>() == 8 && align_of::<charon_error>() == 4);
-const _: () = assert!(size_of::<charon_config>() == 16 && align_of::<charon_config>() == 4);
+const _: () = assert!(size_of::<charon_config>() == 36 && align_of::<charon_config>() == 4);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<charon_completion>() == 80 && align_of::<charon_completion>() == 8);
 
@@ -363,25 +368,21 @@ unsafe fn settings(config: *const charon_config) -> Result<Config, HostError> {
     let later = unsafe { config.cast::<u8>().add(KNOWN) };
     // SAFETY: the record is readable for `size` bytes.
     let later = unsafe { bytes(later, size.saturating_sub(KNOWN)) }?;
-    let flags = [
-        (CHARON_CONFIG_OFFLOAD_MAY_BLOCK, Quirks::OFFLOAD_MAY_BLOCK),
-        (CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT, Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT),
-    ];
-    let all = flags.iter().fold(0, |all, (flag, _)| all | flag);
-    if known.flags & !all != 0 || later.iter().any(|&byte| byte != 0) {
+    if later.iter().any(|&byte| byte != 0) {
         // A newer client asks for what this library does not know.
         return Err(ErrorKind::Unsupported.into());
     }
-    let mut config = Config::default();
-    let asked = flags.into_iter().filter(|(flag, _)| known.flags & flag != 0);
-    config = config.with_quirks(asked.map(|(_, quirk)| quirk).collect());
-    if known.capacity != 0 {
-        config = config.with_capacity(known.capacity);
+    Settings {
+        capacity: known.capacity,
+        workers: known.workers,
+        quirks: known.quirks,
+        backends: known.backends,
+        ring_entries: known.ring_entries,
+        elastic_workers: known.elastic_workers,
+        elastic_idle_ms: known.elastic_idle_ms,
+        release_grace_ms: known.release_grace_ms,
     }
-    if known.workers != 0 {
-        config = config.with_workers(usize::try_from(known.workers).map_err(|_| invalid())?);
-    }
-    Ok(config)
+    .config()
 }
 
 /// Start an engine. `config` may be null for the default settings. Give the engine back with
@@ -701,7 +702,7 @@ impl Call {
 }
 
 /// Call `function(context)` on a worker of the engine. The completion has its result in
-/// `value`. The engine needs CHARON_CONFIG_OFFLOAD_MAY_BLOCK, or this is
+/// `value`. The engine needs CHARON_QUIRK_OFFLOAD_MAY_BLOCK, or this is
 /// CHARON_ERROR_UNSUPPORTED. CHARON_CANCELED means that it was never called. One that runs cannot be stopped.
 ///
 /// # Safety

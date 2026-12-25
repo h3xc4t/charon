@@ -10,6 +10,8 @@ module Charon
   type file_kind = :file | :directory | :symlink | :fifo | :socket | :character_device
                  | :block_device | :other
   type location = _ToS | At
+  type quirk = :leak_unreleased_zero_copy | :signal_wait_may_block | :console_end_notify_only | :console_interrupt_may_never_come | :dns_may_block | :lazy_commit | :map_may_lose_granules | :open_may_modify_at_fd_limit | :reserve_may_allocate_at_size_limit | :raw_control_may_block | :unix_path_connect_may_block | :recv_handles_late_cloexec | :windows_socket_transfer_may_leak | :decommit_may_lose_granules | :clamp_ring_entries | :copy_zero_copy_send | :copy_across_filesystems | :pool_may_wait | :mem_advise_rounds_out | :windows_discard_may_keep_bytes | :windows_populate_may_fault_later | :watch_misses_truncation | :alertable_waits | :offload_may_block
+  type backend = :inline | :linux_io_uring | :linux_epoll | :linux_libaio | :win_ioring | :win_rio | :win_iocp | :win_apc | :darwin_kqueue | :darwin_posix_aio | :bsd_kqueue | :bsd_kernel_aio | :solaris_event_ports | :solaris_devpoll | :redox_event | :posix_poll | :cpu_bound | :blocking_pool
 
   # Private.
   type place = [ Integer, String ]
@@ -128,6 +130,16 @@ module Charon
   end
 
   # Private.
+  module Settings
+    NAMES: Array[Symbol]
+
+    def self.start: (Hash[Symbol, untyped] settings) -> [ Native?, String?, Integer ]
+    def self.check: (Array[Symbol] unknown) -> void
+    def self.positive: (Integer? number) -> Integer
+    def self.milliseconds: (untyped seconds) -> Integer
+  end
+
+  # Private.
   module Numbers
     OPEN: Hash[Symbol, Integer]
     SYNC: Hash[Symbol, Integer]
@@ -145,8 +157,8 @@ module Charon
     @pending: Pending
     @delivery: Thread
 
-    def self.open: [T] (?capacity: Integer, ?workers: Integer) { (Engine engine) -> T } -> T
-    def initialize: (?capacity: Integer, ?workers: Integer) -> void
+    def self.open: [T] (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric) { (Engine engine) -> T } -> T
+    def initialize: (?capacity: Integer, ?workers: Integer, ?quirks: Array[quirk], ?backends: Array[backend], ?ring_entries: Integer, ?elastic_workers: Integer, ?elastic_idle: Numeric, ?release_grace: Numeric) -> void
     def supports?: (String operation) -> bool
     def sleep: (Integer | Float | Rational seconds) -> Operation[nil]
     def close: () -> void
@@ -167,7 +179,7 @@ module Charon
 
   # Private. The methods of src/lib.rs.
   class Native
-    def self.start: (Integer capacity, Integer workers) -> [ Native?, String?, Integer ]
+    def self.start: (Array[Integer] counts, Array[Integer] times, Array[String] quirks, Array[String] backends) -> [ Native?, String?, Integer ]
     def take_pipe: () -> Integer
     def supports: (String name) -> bool?
     def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer

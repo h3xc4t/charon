@@ -21,7 +21,12 @@ internal struct Config
     public uint Size;
     public uint Capacity;
     public uint Workers;
-    public uint Flags;
+    public uint Quirks;
+    public uint Backends;
+    public uint RingEntries;
+    public uint ElasticWorkers;
+    public uint ElasticIdleMs;
+    public uint ReleaseGraceMs;
 }
 
 /// <summary>The structure <c>charon_completion</c>.</summary>

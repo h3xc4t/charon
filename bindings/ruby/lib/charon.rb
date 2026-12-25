@@ -7,14 +7,15 @@ require_relative 'charon/file'
 require_relative 'charon/operation'
 require_relative 'charon/paths'
 require_relative 'charon/pending'
+require_relative 'charon/settings'
 
 # Completion-based system calls. This binding is provisional.
 module Charon
   # An engine on a thread of its own. Any thread may use it. It does not survive a fork.
   class Engine
     # Yields an engine and closes it afterwards.
-    def self.open(capacity: 256, workers: 4)
-      engine = new(capacity: capacity, workers: workers)
+    def self.open(**settings) # steep:ignore DifferentMethodParameterKind
+      engine = new(**settings)
       begin
         yield engine
       ensure
@@ -22,10 +23,10 @@ module Charon
       end
     end
 
-    # `capacity` is the most operations that run at once, and the most open files. `workers` is the
-    # number of threads for calls that block.
-    def initialize(capacity: 256, workers: 4)
-      native, kind, os_code = Native.start(capacity, workers)
+    # The settings are `capacity`, `workers`, `quirks`, `backends`, `ring_entries`,
+    # `elastic_workers`, `elastic_idle` and `release_grace`. lib/charon/settings.rb tells about each.
+    def initialize(**settings) # steep:ignore DifferentMethodParameterKind
+      native, kind, os_code = Settings.start(settings)
       raise Error.new(Error.kind(kind || 'Other'), os_code: os_code) unless native
 
       @native = native

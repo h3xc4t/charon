@@ -58,17 +58,28 @@ func Compatible() bool {
 	return C.charon_abi_version() == C.CHARON_ABI_VERSION
 }
 
+// Config has the members of charon_config.
+type Config struct {
+	Capacity, Workers, Quirks, Backends, RingEntries uint32
+	ElasticWorkers, ElasticIdleMS, ReleaseGraceMS    uint32
+}
+
 // New starts an engine.
-func New(capacity, workers uint32) (Engine, Status) {
-	config := C.charon_config{
-		size:     C.uint32_t(unsafe.Sizeof(C.charon_config{})),
-		capacity: C.uint32_t(capacity),
-		workers:  C.uint32_t(workers),
-		flags:    0,
+func New(config Config) (Engine, Status) {
+	raw := C.charon_config{
+		size:             C.uint32_t(unsafe.Sizeof(C.charon_config{})),
+		capacity:         C.uint32_t(config.Capacity),
+		workers:          C.uint32_t(config.Workers),
+		quirks:           C.uint32_t(config.Quirks),
+		backends:         C.uint32_t(config.Backends),
+		ring_entries:     C.uint32_t(config.RingEntries),
+		elastic_workers:  C.uint32_t(config.ElasticWorkers),
+		elastic_idle_ms:  C.uint32_t(config.ElasticIdleMS),
+		release_grace_ms: C.uint32_t(config.ReleaseGraceMS),
 	}
-	var raw *C.charon_engine
-	made := C.charon_engine_new(&config, &raw)
-	return Engine{raw: raw}, status(made)
+	var engine *C.charon_engine
+	made := C.charon_engine_new(&raw, &engine)
+	return Engine{raw: engine}, status(made)
 }
 
 // Shutdown cancels what runs and accepts nothing more.

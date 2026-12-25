@@ -7,6 +7,7 @@ package charon
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -24,6 +25,27 @@ type Config struct {
 	Capacity uint32
 	// Workers is the number of threads for calls that block. 0 means 4.
 	Workers uint32
+	// Quirks are none by default.
+	Quirks Quirks
+	// Backends are all by default.
+	Backends Backends
+	// RingEntries is the number of submission entries of Linux io_uring. 0 means 256.
+	RingEntries uint32
+	// ElasticWorkers is the number of threads that the engine may add under load.
+	ElasticWorkers uint32
+	// ElasticIdle is how long such a thread waits for work before it ends. 0 means 10 seconds.
+	ElasticIdle time.Duration
+	// ReleaseGrace is the longest wait of Close under QuirkLeakUnreleasedZeroCopy. 0 means 5
+	// seconds.
+	ReleaseGrace time.Duration
+}
+
+// milliseconds rounds up, so that a short time does not become the default.
+func milliseconds(d time.Duration) (uint32, bool) {
+	if d < 0 || d > math.MaxUint32*time.Millisecond {
+		return 0, false
+	}
+	return uint32((d + time.Millisecond - 1) / time.Millisecond), true
 }
 
 // Engine runs operations on a thread of its own. It is safe for concurrent use. Close it.
@@ -46,7 +68,21 @@ func New(config Config) (*Engine, error) {
 	if !ffi.Compatible() {
 		return nil, &Error{Kind: Unsupported}
 	}
-	native, status := ffi.New(config.Capacity, config.Workers)
+	idle, idleFits := milliseconds(config.ElasticIdle)
+	grace, graceFits := milliseconds(config.ReleaseGrace)
+	if !idleFits || !graceFits {
+		return nil, &Error{Kind: InvalidInput}
+	}
+	native, status := ffi.New(ffi.Config{
+		Capacity:       config.Capacity,
+		Workers:        config.Workers,
+		Quirks:         uint32(config.Quirks),
+		Backends:       uint32(config.Backends),
+		RingEntries:    config.RingEntries,
+		ElasticWorkers: config.ElasticWorkers,
+		ElasticIdleMS:  idle,
+		ReleaseGraceMS: grace,
+	})
 	if err := failure(status); err != nil {
 		return nil, err
 	}

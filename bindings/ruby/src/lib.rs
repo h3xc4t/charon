@@ -18,11 +18,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
 use charon::buf::IoBuf;
-use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
-    FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, file_kind_name,
+    self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
+    file_kind_name,
 };
 use magnus::{Class as _, Module as _, Object as _, RArray, RString, Ruby, function, method};
 
@@ -120,8 +120,8 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn start(capacity: u32, workers: usize) -> Result<Self, Failure> {
-        let config = Config::default().with_capacity(capacity).with_workers(workers);
+    fn start(settings: Settings) -> Result<Self, Failure> {
+        let config = settings.config()?;
         let host = Arc::new(Host::start(&config)?);
         let queue = Arc::new(Queue::default());
         let io = |error: std::io::Error| Failure::from(Error::from(error));
@@ -168,8 +168,25 @@ impl Running {
 type Place = (u64, RString);
 
 impl Native {
-    fn start(capacity: u32, workers: usize) -> (Option<Self>, Option<String>, i32) {
-        match Running::start(capacity, workers) {
+    fn start(
+        (capacity, workers, ring_entries, elastic_workers): (u32, u32, u32, u32),
+        (elastic_idle_ms, release_grace_ms): (u32, u32),
+        quirks: Vec<String>,
+        backends: Vec<String>,
+    ) -> (Option<Self>, Option<String>, i32) {
+        let start = || {
+            Running::start(Settings {
+                capacity,
+                workers,
+                quirks: host::quirks(quirks)?,
+                backends: host::backends(backends)?,
+                ring_entries,
+                elastic_workers,
+                elastic_idle_ms,
+                release_grace_ms,
+            })
+        };
+        match start() {
             Ok(running) => (Some(Self(running)), None, 0),
             Err(Failure(kind, os_code)) => (None, Some(kind), os_code),
         }
@@ -335,7 +352,7 @@ fn described(ruby: &Ruby, found: &Metadata) -> Result<RArray, magnus::Error> {
 fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     let class = ruby.define_module("Charon")?.define_class("Native", ruby.class_object())?;
     class.undef_default_alloc_func();
-    class.define_singleton_method("start", function!(Native::start, 2))?;
+    class.define_singleton_method("start", function!(Native::start, 4))?;
     class.define_method("take_pipe", method!(Native::take_pipe, 0))?;
     class.define_method("supports", method!(Native::supports, 1))?;
     class.define_method("file", method!(Native::file, 6))?;

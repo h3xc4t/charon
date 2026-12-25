@@ -58,6 +58,19 @@ class EngineTest < Minitest::Test
     assert_kind(:invalid_input) { Charon::Engine.new(capacity: 0) }
   end
 
+  def test_settings
+    backends = %i[linux_epoll darwin_kqueue bsd_kqueue win_iocp]
+    Charon::Engine.open(quirks: %i[dns_may_block pool_may_wait], backends: backends, ring_entries: 8,
+                        elastic_workers: 2, elastic_idle: 0.001, release_grace: 1) do |engine|
+      # Only the workers and io_uring can open a file.
+      assert_kind(:unsupported) { engine.open('.') }
+    end
+    assert_kind(:invalid_input) { Charon::Engine.new(quirks: [:none]) }
+    assert_kind(:invalid_input) { Charon::Engine.new(backends: [:none]) }
+    assert_kind(:invalid_input) { Charon::Engine.new(elastic_idle: -1) }
+    assert_raises(ArgumentError) { Charon::Engine.new(size: 1) }
+  end
+
   def test_the_end_of_a_waiting_thread_cancels
     Charon::Engine.open(capacity: 1) do |engine|
       long = engine.sleep(HOUR)

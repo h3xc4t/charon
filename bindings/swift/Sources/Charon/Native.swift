@@ -24,14 +24,20 @@ struct Completion: Sendable {
 @safe final class Native: @unchecked Sendable {
     private let raw: OpaquePointer
 
-    init(capacity: UInt32, workers: UInt32) throws(CharonError) {
+    init(_ settings: Config) throws(CharonError) {
         guard charon_abi_version() == UInt32(CHARON_ABI_VERSION) else {
             throw CharonError(.unsupported)
         }
         var config = charon_config()
         config.size = UInt32(MemoryLayout<charon_config>.size)
-        config.capacity = capacity
-        config.workers = workers
+        config.capacity = settings.capacity
+        config.workers = settings.workers
+        config.quirks = settings.quirks.rawValue
+        config.backends = settings.backends.rawValue
+        config.ring_entries = settings.ringEntries
+        config.elastic_workers = settings.elasticWorkers
+        config.elastic_idle_ms = try Config.milliseconds(settings.elasticIdle)
+        config.release_grace_ms = try Config.milliseconds(settings.releaseGrace)
         var made: OpaquePointer?
         try check(unsafe charon_engine_new(&config, &made))
         guard let made = unsafe made else { throw CharonError(.other) }

@@ -57,7 +57,18 @@ class Completion:
 
 @final
 class Engine:
-    def __new__(cls, capacity: int, workers: int, offload_may_block: bool) -> Engine: ...
+    def __new__(
+        cls,
+        *,
+        capacity: int,
+        workers: int,
+        quirks: list[str],
+        backends: list[str],
+        ring_entries: int,
+        elastic_workers: int,
+        elastic_idle_ms: int,
+        release_grace_ms: int,
+    ) -> Engine: ...
     def supports(self, name: str) -> bool: ...
     def open(
         self,

@@ -32,18 +32,6 @@
 #define CHARON_CURRENT_POSITION UINT64_MAX
 
 /**
- * Allow charon_offload(). Nothing bounds a function: it can hold a worker for ever, delay the
- * engine's other work there, and charon_engine_free() waits for it.
- */
-#define CHARON_CONFIG_OFFLOAD_MAY_BLOCK 1
-
-/**
- * Allow charon_open() to create and truncate files on FreeBSD. There it can do so and then fail
- * at the process's limit of open files, with CHARON_EFFECT_UNCERTAIN. No effect elsewhere.
- */
-#define CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT 2
-
-/**
  * Open for reading.
  */
 #define CHARON_OPEN_READ 1
@@ -475,6 +463,218 @@
 #define CHARON_KIND_BLOCK_DEVICE 7
 
 /**
+ * Linux: closing the engine waits at most the release grace for zero-copy sends, then leaks their
+ * buffers.
+ */
+#define CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY (1 << 0)
+
+/**
+ * macOS: a wait for a signal can hold the thread of the engine if other code takes the signal.
+ */
+#define CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK (1 << 1)
+
+/**
+ * Windows: a wait for the end of the console only reports it. The process still ends.
+ */
+#define CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY (1 << 2)
+
+/**
+ * Windows: a wait for Ctrl-C may never end if the console or a parent has disabled it.
+ */
+#define CHARON_QUIRK_CONSOLE_INTERRUPT_MAY_NEVER_COME (1 << 3)
+
+/**
+ * A name lookup can hold a worker without a limit.
+ */
+#define CHARON_QUIRK_DNS_MAY_BLOCK (1 << 4)
+
+/**
+ * A commit of memory may succeed although there is no memory behind it.
+ */
+#define CHARON_QUIRK_LAZY_COMMIT (1 << 5)
+
+/**
+ * A failed map or unmap of a file can lose a part of the reservation.
+ */
+#define CHARON_QUIRK_MAP_MAY_LOSE_GRANULES (1 << 6)
+
+/**
+ * FreeBSD: allow opens that create or truncate. One can do so and then fail at the limit of open
+ * files.
+ */
+#define CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT (1 << 7)
+
+/**
+ * FreeBSD: allow reserving space for a file. That can take space and then fail at the size limit.
+ */
+#define CHARON_QUIRK_RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT (1 << 8)
+
+/**
+ * A raw control can hold a worker without a limit.
+ */
+#define CHARON_QUIRK_RAW_CONTROL_MAY_BLOCK (1 << 9)
+
+/**
+ * A connect to a Unix socket may look up its path on the thread of the engine.
+ */
+#define CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK (1 << 10)
+
+/**
+ * A process started at the wrong time can inherit received descriptors.
+ */
+#define CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC (1 << 11)
+
+/**
+ * Windows: a failed transfer of a socket can leave a copy in the receiver until that ends.
+ */
+#define CHARON_QUIRK_WINDOWS_SOCKET_TRANSFER_MAY_LEAK (1 << 12)
+
+/**
+ * BSD, macOS, illumos and Redox: a failed decommit of memory can lose a part of the reservation.
+ */
+#define CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES (1 << 13)
+
+/**
+ * Linux: take the largest ring of the system if more entries are asked for.
+ */
+#define CHARON_QUIRK_CLAMP_RING_ENTRIES (1 << 14)
+
+/**
+ * Copy the data of a zero-copy send where the system cannot do without.
+ */
+#define CHARON_QUIRK_COPY_ZERO_COPY_SEND (1 << 15)
+
+/**
+ * Linux: copy through memory between file systems that cannot copy themselves.
+ */
+#define CHARON_QUIRK_COPY_ACROSS_FILESYSTEMS (1 << 16)
+
+/**
+ * Operations that wait for others may hold a worker without a limit.
+ */
+#define CHARON_QUIRK_POOL_MAY_WAIT (1 << 17)
+
+/**
+ * Advice about memory may also reach what shares its first and last page.
+ */
+#define CHARON_QUIRK_MEM_ADVISE_ROUNDS_OUT (1 << 18)
+
+/**
+ * Windows: discarded memory may keep its old bytes instead of reading as zeros.
+ */
+#define CHARON_QUIRK_WINDOWS_DISCARD_MAY_KEEP_BYTES (1 << 19)
+
+/**
+ * Windows: populating memory is only a hint.
+ */
+#define CHARON_QUIRK_WINDOWS_POPULATE_MAY_FAULT_LATER (1 << 20)
+
+/**
+ * illumos and Solaris: allow watching files, which reports no truncation.
+ */
+#define CHARON_QUIRK_WATCH_MISSES_TRUNCATION (1 << 21)
+
+/**
+ * Windows: allow the backend that also runs procedure calls queued to the thread of the engine.
+ */
+#define CHARON_QUIRK_ALERTABLE_WAITS (1 << 22)
+
+/**
+ * Allow offload. A function can hold a worker for ever, and freeing the engine waits for it.
+ */
+#define CHARON_QUIRK_OFFLOAD_MAY_BLOCK (1 << 23)
+
+/**
+ * What never blocks runs at once on the thread of the engine.
+ */
+#define CHARON_BACKEND_INLINE (1 << 0)
+
+/**
+ * Linux io_uring.
+ */
+#define CHARON_BACKEND_LINUX_IO_URING (1 << 1)
+
+/**
+ * Linux epoll.
+ */
+#define CHARON_BACKEND_LINUX_EPOLL (1 << 2)
+
+/**
+ * Linux native AIO.
+ */
+#define CHARON_BACKEND_LINUX_LIBAIO (1 << 3)
+
+/**
+ * Windows IoRing.
+ */
+#define CHARON_BACKEND_WIN_IORING (1 << 4)
+
+/**
+ * Windows registered I/O.
+ */
+#define CHARON_BACKEND_WIN_RIO (1 << 5)
+
+/**
+ * Windows I/O completion ports.
+ */
+#define CHARON_BACKEND_WIN_IOCP (1 << 6)
+
+/**
+ * Windows alertable I/O. Needs the quirk ALERTABLE_WAITS.
+ */
+#define CHARON_BACKEND_WIN_APC (1 << 7)
+
+/**
+ * macOS kqueue.
+ */
+#define CHARON_BACKEND_DARWIN_KQUEUE (1 << 8)
+
+/**
+ * macOS kernel AIO.
+ */
+#define CHARON_BACKEND_DARWIN_POSIX_AIO (1 << 9)
+
+/**
+ * BSD kqueue.
+ */
+#define CHARON_BACKEND_BSD_KQUEUE (1 << 10)
+
+/**
+ * FreeBSD kernel AIO.
+ */
+#define CHARON_BACKEND_BSD_KERNEL_AIO (1 << 11)
+
+/**
+ * illumos and Solaris event ports.
+ */
+#define CHARON_BACKEND_SOLARIS_EVENT_PORTS (1 << 12)
+
+/**
+ * illumos and Solaris /dev/poll.
+ */
+#define CHARON_BACKEND_SOLARIS_DEVPOLL (1 << 13)
+
+/**
+ * Redox events.
+ */
+#define CHARON_BACKEND_REDOX_EVENT (1 << 14)
+
+/**
+ * poll and ppoll.
+ */
+#define CHARON_BACKEND_POSIX_POLL (1 << 15)
+
+/**
+ * Parallel work on the processors, in builds that have it.
+ */
+#define CHARON_BACKEND_CPU_BOUND (1 << 16)
+
+/**
+ * Threads for calls that block.
+ */
+#define CHARON_BACKEND_BLOCKING_POOL (1 << 17)
+
+/**
  * Memory of the library that a completion refers to.
  */
 typedef struct charon_buffer charon_buffer;
@@ -516,9 +716,30 @@ typedef struct {
      */
     uint32_t workers;
     /**
-     * CHARON_CONFIG_*, or 0.
+     * CHARON_QUIRK_*, or 0: what the engine may do that it refuses by default.
      */
-    uint32_t flags;
+    uint32_t quirks;
+    /**
+     * CHARON_BACKEND_*: what the engine may use of what the system has. 0 means all.
+     */
+    uint32_t backends;
+    /**
+     * Submission entries of Linux io_uring. 0 means 256.
+     */
+    uint32_t ring_entries;
+    /**
+     * Threads that the engine may add to its workers under load.
+     */
+    uint32_t elastic_workers;
+    /**
+     * How long such a thread waits for work before it ends. 0 means 10 seconds.
+     */
+    uint32_t elastic_idle_ms;
+    /**
+     * How long charon_engine_free() waits for the system to let go of buffers under
+     * CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY. 0 means 5 seconds.
+     */
+    uint32_t release_grace_ms;
 } charon_config;
 
 /**
@@ -767,7 +988,7 @@ charon_error charon_sleep(const charon_engine *engine,
 
 /**
  * Call `function(context)` on a worker of the engine. The completion has its result in
- * `value`. The engine needs CHARON_CONFIG_OFFLOAD_MAY_BLOCK, or this is
+ * `value`. The engine needs CHARON_QUIRK_OFFLOAD_MAY_BLOCK, or this is
  * CHARON_ERROR_UNSUPPORTED. CHARON_CANCELED means that it was never called. One that runs cannot be stopped.
  *
  * # Safety
@@ -828,7 +1049,7 @@ void charon_completion_free(charon_completion *completion);
  * its place now, so a full engine refuses with CHARON_ERROR_BUSY and creates nothing.
  *
  * On Windows, here and in the other functions on paths, a path that starts at an open directory
- * is one name. FreeBSD creates and truncates files only with CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
+ * is one name. FreeBSD creates and truncates files only with CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT.
  *
  * An operation that was canceled can still have opened the file. If `value` is not 0, close it.
  *

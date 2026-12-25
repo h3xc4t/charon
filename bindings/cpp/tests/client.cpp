@@ -45,7 +45,8 @@ class [[nodiscard]] Task {
 };
 
 charon::Loop make_loop() {
-    const charon::Config config{.offload_may_block = true, .open_may_modify_at_fd_limit = true};
+    const charon::Config config{
+        .quirks = charon::Quirk::offload_may_block | charon::Quirk::open_may_modify_at_fd_limit};
     return charon::Loop{charon::Engine::start(config).value()};
 }
 
@@ -219,7 +220,8 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
 }
 
 void blocking() {
-    const charon::Config config{.capacity = 1, .open_may_modify_at_fd_limit = true};
+    const charon::Config config{.capacity = 1, 
+                                .quirks = charon::Quirk::open_may_modify_at_fd_limit};
     auto engine = charon::Engine::start(config).value();
     CHECK(engine.supports("Read").value());
     CHECK(engine.offload(nullptr, nullptr, charon::Tag{0}).error().kind ==
