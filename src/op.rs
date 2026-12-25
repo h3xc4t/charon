@@ -2883,7 +2883,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
-        /// How long to wait.
+        /// How long to wait. kqueue waits at most 2^30 seconds, 34 years.
         duration: Duration,
     },
     /// Bound the operation before it in a chain by `duration`
