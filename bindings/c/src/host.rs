@@ -6,6 +6,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::fs::File;
 use std::path::Path;
@@ -17,6 +18,7 @@ use std::time::Instant;
 use crate::fallible;
 use charon::buf::{Heap, IoBuf};
 use charon::cookie::CompletionCookie;
+use charon::direct::DirectAlign;
 use charon::engine::{Config, Engine, Remote, Wakeup};
 use charon::error::{Error, ErrorKind};
 use charon::offload::{OffloadPlaces, OffloadTicket};
@@ -31,10 +33,12 @@ use charon::state::{Canceling, Completed, Running, Unsubmitted};
 mod files;
 pub(crate) mod request;
 mod settings;
+mod transfer;
 
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
+pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.
@@ -97,6 +101,37 @@ pub enum Operation {
         /// The bytes.
         data: IoBuf<Heap, Unsubmitted>,
     },
+    /// Read into several parts, filled from first to last. [`read_vectored`] makes it.
+    ReadVectored {
+        /// The file.
+        file: FileId,
+        /// Where, as for `Read`.
+        offset: Option<u64>,
+        /// The most bytes of each part.
+        lens: Vec<usize>,
+    },
+    /// Write several parts, from first to last. [`write_vectored`] makes it.
+    WriteVectored {
+        /// The file.
+        file: FileId,
+        /// Where, as for `Write`.
+        offset: Option<u64>,
+        /// The parts.
+        data: Vec<IoBuf<Heap, Unsubmitted>>,
+    },
+    /// Copy up to `len` bytes between two files inside the system.
+    CopyRange {
+        /// The file to read.
+        from: FileId,
+        /// Where, or `None` for the file's own position.
+        from_offset: Option<u64>,
+        /// The file to write.
+        to: FileId,
+        /// Where, or `None` for the file's own position.
+        to_offset: Option<u64>,
+        /// The most bytes to copy.
+        len: u32,
+    },
     /// Work with files and paths.
     File(FileOperation),
     /// Finish after this time.
@@ -121,6 +156,9 @@ impl core::fmt::Debug for Operation {
         f.write_str(match self {
             Self::Read { .. } => "Read",
             Self::Write { .. } => "Write",
+            Self::ReadVectored { .. } => "ReadVectored",
+            Self::WriteVectored { .. } => "WriteVectored",
+            Self::CopyRange { .. } => "CopyRange",
             Self::File(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
@@ -148,6 +186,8 @@ pub enum Output {
     None,
     /// The bytes that were read.
     Bytes(IoBuf<Heap, Completed>),
+    /// The parts of a vectored read. Those that it did not reach are empty.
+    Parts(Vec<IoBuf<Heap, Completed>>),
     /// The result of an offloaded closure that returned.
     Value(u64),
     /// A file that was opened, which the host now owns.
@@ -161,6 +201,12 @@ impl Output {
     #[must_use]
     pub fn bytes(&self) -> Option<&[u8]> {
         if let Self::Bytes(bytes) = self { Some(bytes.as_slice()) } else { None }
+    }
+
+    /// The parts of a vectored read, or none.
+    #[must_use]
+    pub fn parts(&self) -> &[IoBuf<Heap, Completed>] {
+        if let Self::Parts(parts) = self { parts } else { &[] }
     }
 
     /// The number that an offloaded closure returned.
@@ -178,6 +224,7 @@ enum Request {
     /// Fill the place, or give it back.
     Attach(FileId, Option<File>, SyncSender<Result<(), Error>>),
     Detach(FileId, SyncSender<Result<(), Error>>),
+    Align(FileId, SyncSender<Result<Option<DirectAlign>, Error>>),
     Shutdown,
 }
 
@@ -359,6 +406,28 @@ impl Host {
         self.ask(|reply| Request::Detach(file, reply))
     }
 
+    /// The multiple for offsets, that for lengths, and the most bytes of one operation of direct
+    /// I/O on a file. A limit of 0 is none. All are 0 if the file was not opened for direct I/O.
+    ///
+    /// # Errors
+    ///
+    /// `BadDescriptor` for a file that is not open.
+    pub fn alignment(&self, file: FileId) -> Result<[u64; 3], HostError> {
+        let Some(align) = self.direct_align(file)? else { return Ok([0; 3]) };
+        let most = align.max_io_bytes().map_or(0, NonZeroUsize::get);
+        let numbers = [align.offset_align().get(), align.len_align().get(), most];
+        Ok(numbers.map(|number| u64::try_from(number).unwrap_or(u64::MAX)))
+    }
+
+    /// What direct I/O on a file needs, or `None` if it was not opened for that.
+    ///
+    /// # Errors
+    ///
+    /// `BadDescriptor` for a file that is not open.
+    fn direct_align(&self, file: FileId) -> Result<Option<DirectAlign>, HostError> {
+        self.ask(|reply| Request::Align(file, reply))
+    }
+
     /// Start an operation. An error means that it did not start and has no completion.
     ///
     /// The completion carries `tag`. Another thread may take it before this call returns the
@@ -463,6 +532,8 @@ struct Entry<'env> {
     pending: Pending<'env>,
     /// Reserved for the file that the operation opens.
     place: Option<FileId>,
+    /// Room for the parts of a vectored read.
+    parts: Vec<IoBuf<Heap, Completed>>,
 }
 
 /// A place for a file. The generation keeps an old id from naming a later file.
@@ -561,6 +632,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             Request::Reserve(reply) => drop(reply.send(self.reserve())),
             Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
+            Request::Align(file, reply) => drop(reply.send(self.direct_align(file))),
             Request::Shutdown => self.stop(),
         }
     }
@@ -582,12 +654,23 @@ impl<'a, 'env> Owner<'a, 'env> {
             return Err(Error::new(ErrorKind::Busy));
         }
         let op = match operation {
-            Operation::Read { file, offset, len } => {
-                let buf = IoBuf::try_heap(len)?;
-                SyscallOp::Read { target: self.file(file)?.id().into(), buf, offset }
+            Operation::Read { file, offset, len } => self.read(file, offset, len)?,
+            Operation::Write { file, offset, data } => self.write(file, offset, data)?,
+            Operation::ReadVectored { file, offset, lens } => {
+                let room = fallible::list(lens.len())?;
+                let op = self.read_vectored(file, offset, &lens)?;
+                let id = self.start(op, tag)?;
+                if let Some(Some(entry)) = self.pending.get_mut(slot(id)) {
+                    entry.parts = room;
+                }
+                return Ok(id);
             }
-            Operation::Write { file, offset, data } => {
-                SyscallOp::Write { target: self.file(file)?.id().into(), buf: data, offset }
+            Operation::WriteVectored { file, offset, data } => {
+                self.write_vectored(file, offset, data)?
+            }
+            Operation::CopyRange { from, from_offset, to, to_offset, len } => {
+                let (from, to) = (self.target(from)?, self.target(to)?);
+                SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len }
             }
             Operation::File(operation) => return self.submit_file(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
@@ -620,13 +703,13 @@ impl<'a, 'env> Owner<'a, 'env> {
         drop(queue);
         // The engine gives out no slot at or above its capacity.
         if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
-            *place = Some(Entry { tag, pending, place: opened });
+            *place = Some(Entry { tag, pending, place: opened, parts: Vec::new() });
         }
         id(cookie)
     }
 
     fn cancel(&mut self, operation: OperationId) -> Result<(), Error> {
-        let slot = CompletionCookie::new_with_raw_value(operation.0.wrapping_sub(1)).slot_index();
+        let slot = slot(operation);
         let pending = self.pending.get(slot).and_then(Option::as_ref);
         if pending.is_none_or(|entry| id(entry.pending.cookie()) != operation) {
             return Err(Error::new(ErrorKind::NotFound));
@@ -651,9 +734,9 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     fn finish(&mut self, completion: charon::op::Completion<Heap>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
-        let (tag, pending, place) = match entry {
-            Some(Entry { tag, pending, place }) => (tag, Some(pending), place),
-            None => (0, None, None),
+        let (tag, pending, place, mut parts) = match entry {
+            Some(Entry { tag, pending, place, parts }) => (tag, Some(pending), place, parts),
+            None => (0, None, None, Vec::new()),
         };
         let offloaded = match pending {
             Some(Pending::Offload(offload)) => Some(offload.output),
@@ -667,8 +750,14 @@ impl<'a, 'env> Owner<'a, 'env> {
         )]
         let output = match completion.done {
             Done::Read(bytes)
+            | Done::ReadDirect(bytes)
             | Done::GetXattr { buf: bytes, .. }
             | Done::FGetXattr { buf: bytes, .. } => Output::Bytes(bytes),
+            Done::Readv(read) | Done::ReadvDirect(read) => {
+                // `submit` made room for them.
+                parts.extend(read);
+                Output::Parts(parts)
+            }
             Done::Statx { metadata: Some(metadata), .. } => Output::Metadata(metadata),
             Done::OpenAt { file, .. } => self.opened(place, file, &mut outcome),
             Done::Offload => {
@@ -765,6 +854,11 @@ impl<'a, 'env> Owner<'a, 'env> {
         drop(descriptor);
         Ok(())
     }
+}
+
+/// The slot of an operation in the engine, the reverse of [`id`].
+const fn slot(operation: OperationId) -> usize {
+    CompletionCookie::new_with_raw_value(operation.0.wrapping_sub(1)).slot_index()
 }
 
 /// The cookie's bits, moved up so that no operation is 0. No kind has the index 255, so

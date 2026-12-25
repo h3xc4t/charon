@@ -2,6 +2,7 @@
 #include "charon/charon.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,8 +46,8 @@ class [[nodiscard]] Task {
 };
 
 charon::Loop make_loop() {
-    const charon::Config config{
-        .quirks = charon::Quirk::offload_may_block | charon::Quirk::open_may_modify_at_fd_limit};
+    const charon::Config config{.quirks = charon::Quirk::offload_may_block |
+                                          charon::Quirk::open_may_modify_at_fd_limit};
     return charon::Loop{charon::Engine::start(config).value()};
 }
 
@@ -184,6 +185,34 @@ Task paths(const charon::Loop &loop, const std::string base) {
     CHECK(completed(co_await remove_directory(base)));
 }
 
+Task vectored(const charon::Loop &loop, const std::string path) {
+    using charon::Open;
+    const auto how = Open::read | Open::write | Open::create | Open::truncate;
+    const auto file = (co_await loop.open(path, how)).value().file().value();
+    const std::string_view one = "one";
+    const std::string_view two = "two";
+    const std::array parts{std::as_bytes(std::span{one}), std::as_bytes(std::span{two})};
+    CHECK(completed(co_await loop.run(
+        [&](auto &e, auto tag) { return e.write_vectored(file, 0, parts, tag); })));
+    const std::array<std::size_t, 3> lengths{4, 9, 1};
+    const auto read = co_await loop.run(
+        [&](auto &e, auto tag) { return e.read_vectored(file, 0, lengths, tag); });
+    CHECK(completed(read) && read->parts() == 3);
+    const auto first = read->part(0);
+    CHECK(first.size() == 4 && std::memcmp(first.data(), "onet", 4) == 0);
+    CHECK(read->part(1).size() == 2 && read->part(2).empty() && read->part(3).empty());
+    const std::array<std::span<const std::byte>, CHARON_MAX_PARTS + 1> many{};
+    CHECK(failure(co_await loop.run([&](auto &e, auto tag) {
+              return e.write_vectored(file, 0, many, tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(!loop.engine().direct_alignment(file).value());
+    CHECK(!loop.engine().direct_alignment(charon::File{99}));
+    static_cast<void>(optional(co_await loop.run(
+        [=](auto &e, auto tag) { return e.copy_range(file, 0, file, 10, 3, tag); })));
+    CHECK(loop.engine().close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+}
+
 Task open_only(const charon::Loop &loop) {
     static_cast<void>(co_await loop.open(".", charon::Open::read));
 }
@@ -220,7 +249,7 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
 }
 
 void blocking() {
-    const charon::Config config{.capacity = 1, 
+    const charon::Config config{.capacity = 1,
                                 .quirks = charon::Quirk::open_may_modify_at_fd_limit};
     auto engine = charon::Engine::start(config).value();
     CHECK(engine.supports("Read").value());
@@ -248,6 +277,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, task);
         const Task names = paths(loop, std::string{arguments[1]} + "-directory");
         finish(loop, names);
+        const Task parts = vectored(loop, arguments[1]);
+        finish(loop, parts);
         const Task work = offloads(loop);
         finish(loop, work);
     }

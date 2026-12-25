@@ -1,0 +1,164 @@
+//! Reads and writes.
+//!
+//! A file that was opened for direct I/O gets the direct operations. The alignment of memory is
+//! the host's business; that of offsets and lengths is the caller's.
+
+use charon::buf::{Heap, IoBuf};
+use charon::direct::DirectAlign;
+use charon::error::{Error, ErrorKind};
+use charon::op::{MAX_IOV, SyscallOp};
+use charon::state::Unsubmitted;
+
+use super::{FileId, Operation, Owner};
+use crate::fallible;
+
+/// Memory aligned to a page suits most direct writes, so that they need no second copy.
+const PAGE: usize = 4096;
+/// The smallest length that a direct write can have.
+const SECTOR: usize = 512;
+
+type Buffer = IoBuf<Heap, Unsubmitted>;
+
+/// `data` in memory of the host, to write.
+///
+/// # Errors
+///
+/// `OutOfMemory`.
+pub fn copy(data: &[u8]) -> Result<Buffer, Error> {
+    let direct = !data.is_empty() && data.len().is_multiple_of(SECTOR);
+    aligned_copy(data, if direct { PAGE } else { 1 })
+}
+
+fn aligned_copy(data: &[u8], align: usize) -> Result<Buffer, Error> {
+    let mut copy = IoBuf::try_heap_aligned(data.len(), align)?;
+    copy.fill_from(data);
+    Ok(copy)
+}
+
+/// `data`, copied once more if a direct write cannot use its address.
+fn realigned(data: Buffer, align: DirectAlign) -> Result<Buffer, Error> {
+    let align = align.mem_align().get();
+    let fits = data.as_slice().as_ptr().addr().is_multiple_of(align);
+    if fits { Ok(data) } else { aligned_copy(data.as_slice(), align) }
+}
+
+/// Direct I/O has no use for the file's own position.
+fn direct_offset(offset: Option<u64>) -> Result<u64, Error> {
+    offset.ok_or(Error::new(ErrorKind::InvalidInput))
+}
+
+/// The most parts of one vectored operation.
+pub const MAX_PARTS: usize = MAX_IOV;
+
+const fn check_count(parts: usize) -> Result<(), Error> {
+    if parts > MAX_PARTS { Err(Error::new(ErrorKind::InvalidInput)) } else { Ok(()) }
+}
+
+/// The operation as a [`Operation::ReadVectored`] for these lengths.
+///
+/// # Errors
+///
+/// `OutOfMemory`, and `InvalidInput` for more than [`MAX_PARTS`].
+pub fn read_vectored(
+    file: FileId,
+    offset: Option<u64>,
+    lens: &[usize],
+) -> Result<Operation, Error> {
+    check_count(lens.len())?;
+    let mut parts = fallible::list(lens.len())?;
+    parts.extend_from_slice(lens);
+    Ok(Operation::ReadVectored { file, offset, lens: parts })
+}
+
+/// The operation as a [`Operation::WriteVectored`] with a copy of these parts.
+///
+/// # Errors
+///
+/// `OutOfMemory`, and `InvalidInput` for more than [`MAX_PARTS`].
+pub fn write_vectored<'a>(
+    file: FileId,
+    offset: Option<u64>,
+    parts: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> Result<Operation, Error> {
+    check_count(parts.len())?;
+    let mut data = fallible::list(parts.len())?;
+    for part in parts {
+        data.push(copy(part)?);
+    }
+    Ok(Operation::WriteVectored { file, offset, data })
+}
+
+impl<'env> Owner<'_, 'env> {
+    pub(super) fn read(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        len: usize,
+    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+        let target = self.target(file)?;
+        Ok(match self.direct_align(file)? {
+            None => SyscallOp::Read { target, buf: IoBuf::try_heap(len)?, offset },
+            Some(align) => {
+                let buf = IoBuf::try_heap_aligned(len, align.mem_align().get())?;
+                SyscallOp::ReadDirect { target, buf, offset: direct_offset(offset)? }
+            }
+        })
+    }
+
+    pub(super) fn write(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        data: Buffer,
+    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+        let target = self.target(file)?;
+        Ok(match self.direct_align(file)? {
+            None => SyscallOp::Write { target, buf: data, offset },
+            Some(align) => {
+                let buf = realigned(data, align)?;
+                SyscallOp::WriteDirect { target, buf, offset: direct_offset(offset)? }
+            }
+        })
+    }
+
+    pub(super) fn read_vectored(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        lens: &[usize],
+    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+        check_count(lens.len())?;
+        let target = self.target(file)?;
+        let align = self.direct_align(file)?;
+        let memory = align.map_or(1, |align| align.mem_align().get());
+        let bufs = lens.iter().map(|&len| IoBuf::try_heap_aligned(len, memory));
+        let bufs = bufs.collect::<Result<_, _>>()?;
+        Ok(match align {
+            None => SyscallOp::Readv { target, bufs, offset },
+            Some(_) => SyscallOp::ReadvDirect { target, bufs, offset: direct_offset(offset)? },
+        })
+    }
+
+    pub(super) fn write_vectored(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        data: Vec<Buffer>,
+    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+        check_count(data.len())?;
+        let target = self.target(file)?;
+        Ok(match self.direct_align(file)? {
+            None => SyscallOp::Writev { target, bufs: data.into_iter().collect(), offset },
+            Some(align) => {
+                let bufs = data.into_iter().map(|data| realigned(data, align));
+                let bufs = bufs.collect::<Result<_, _>>()?;
+                SyscallOp::WritevDirect { target, bufs, offset: direct_offset(offset)? }
+            }
+        })
+    }
+
+    pub(super) fn direct_align(&mut self, file: FileId) -> Result<Option<DirectAlign>, Error> {
+        let id = self.file(file)?;
+        self.engine.direct_align(id.id())
+    }
+}
