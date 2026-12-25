@@ -1,7 +1,7 @@
 //! The operations on files and paths. The Python package knows the numbers and names of each.
 
 use charon::op::Metadata as Found;
-use charon_c::host::{FileRequest, Host, Operation, file_kind_name};
+use charon_c::host::{FileRequest, Host, file_kind_name};
 use pyo3::prelude::*;
 
 use crate::Engine;
@@ -53,6 +53,6 @@ pub(crate) fn start(
     data: &[u8],
 ) -> PyResult<u64> {
     let request = FileRequest { file, directory, path, second, offset, len: size, flags, data };
-    let submit = |host: &Host| host.submit(Operation::File(request.operation(name)?), tag);
+    let submit = |host: &Host| host.submit(request.operation(name)?, tag);
     engine.get().ask(py, submit).map(|id| id.0)
 }

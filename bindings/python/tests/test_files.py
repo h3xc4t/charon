@@ -123,3 +123,36 @@ def test_vectored(tmp_path: Path) -> None:
         file.close()
         with pytest.raises(errors.BadDescriptorError):
             _ = file.direct_alignment()
+
+
+def test_sockets() -> None:
+    with charon.Engine() as engine:
+        listener = engine.socket("ipv6", "stream", "reuse address", "ipv6 only").result(LIMIT)
+        listener.bind(charon.IPAddress.of("::1", 0)).result(LIMIT)
+        listener.listen(8).result(LIMIT)
+        address = listener.local_address()
+        assert isinstance(address, charon.IPAddress)
+        client = engine.socket("ipv6").result(LIMIT)
+        with pytest.raises(errors.NotConnectedError):
+            _ = client.peer_address()
+        client.connect(address).result(LIMIT)
+        with listener.accept().result(LIMIT) as server:
+            assert server.peer_address() == client.local_address()
+            sent = client.send(b"hello") if engine.supports("Send") else client.file.write(b"hello")
+            assert sent.result(LIMIT) == 5
+            if engine.supports("PollReady"):
+                assert "read" in server.file.poll("read").result(LIMIT)
+            assert server.receive(100).result(LIMIT) == b"hello"
+            client.shutdown("send").result(LIMIT)
+            assert server.receive(100).result(LIMIT) == b""
+
+        waiting = listener.accept()
+        waiting.cancel()
+        with pytest.raises(errors.CanceledError):
+            _ = waiting.result(LIMIT)
+        with pytest.raises(errors.InvalidInputError):
+            _ = client.connect(charon.UnixAddress("a" * 109))
+        with pytest.raises(errors.InvalidInputError):
+            _ = client.connect(charon.VsockAddress(-1, 0))
+        client.close()
+        listener.close()
