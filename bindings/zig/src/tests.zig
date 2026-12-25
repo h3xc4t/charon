@@ -475,3 +475,44 @@ test "a stream without memory for an item ends" {
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(0, try (try client.receive(io, &buffer)).get());
 }
+
+test "files and sockets arrive" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Socket = charon.Socket;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .recv_handles_late_cloexec = true, .unix_path_connect_may_block = true } });
+    defer engine.deinit(io);
+    // A relative path, because the system limits its length.
+    const path = "passing.socket";
+    Io.Dir.cwd().deleteFile(io, path) catch {};
+    const address: charon.Address = try .unixPath(path);
+    const listener = try (try Socket.open(&engine, io, .unix, .stream, .{})).get();
+    const client = try (try Socket.open(&engine, io, .unix, .stream, .{})).get();
+    try (try listener.bind(io, address)).get();
+    try (try listener.listen(io, 1)).get();
+    try (try client.connect(io, address)).get();
+    try Io.Dir.cwd().deleteFile(io, path);
+    const server = try (try listener.accept(io)).get();
+
+    const ends = try (try engine.pipe(io)).get();
+    try (try client.sendFiles(io, 200, &.{ ends.writer, client.file })).get();
+    try ends.writer.close();
+    var room: [Socket.max_files]charon.File = undefined;
+    const received = (try (try server.receiveFiles(io, &room)).get()).?;
+    try testing.expectEqual(200, received.marker);
+    try testing.expectEqual(2, received.files.len);
+    try writeAll(received.files[0], "hello");
+    var buffer: [9]u8 = undefined;
+    try testing.expectEqual(5, try (try ends.reader.read(io, &buffer, null)).get());
+    try testing.expectEqualStrings("hello", buffer[0..5]);
+    try testing.expectEqual(0, try (try ends.reader.read(io, &buffer, null)).get());
+    const copy: Socket = .{ .file = received.files[1] };
+    try (try copy.shutdown(io, .send)).get();
+    try testing.expectEqual(null, try (try server.receiveFiles(io, &room)).get());
+
+    try (try server.sendFiles(io, 0, &.{ client.file, client.file })).get();
+    try testing.expectError(error.LimitReached, (try client.receiveFiles(io, room[0..1])).get());
+    try testing.expectError(error.InvalidInput, (try client.receiveFiles(io, room[0..0])).get());
+    try testing.expectError(error.InvalidInput, (try server.sendFiles(io, 0, &.{})).get());
+    try testing.expectError(error.InvalidInput, (try server.sendFiles(io, 0, &@as([17]charon.File, @splat(client.file)))).get());
+}

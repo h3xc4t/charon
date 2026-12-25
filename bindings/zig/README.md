@@ -26,6 +26,7 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
 - `socket.acceptStream` starts a `Stream` that takes connections with one operation, and `next` gives
   them. `receiveStream` and `readStream` give data the same way. A slow task stops the stream for a
   while. `deinit` ends the operation and closes the sockets that nobody took.
+- `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - Only streams allocate, with the allocator that you pass. The library copies what is read and written.
 - There is no `offload`, because `io.concurrent` does the same.
 
