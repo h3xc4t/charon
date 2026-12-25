@@ -1,5 +1,6 @@
-//! Compiles `client.c` against the header and the shared library, and runs it.
+//! Compiles the C and the C++ client against the headers and the shared library, and runs them.
 //!
+//! The C++ interface is only a header, so its test is here, beside the library it needs.
 //! `CC` and `CXX` choose the compilers.
 
 use std::path::{Path, PathBuf};
@@ -30,37 +31,39 @@ fn compiler(plus: bool, scratch: &Path) -> cc::Tool {
 
 /// The directory of the shared library, which `cargo test` alone does not put there.
 fn library(scratch: &Path) -> PathBuf {
-    run(Command::new(env!("CARGO")).arg("build").current_dir(PACKAGE));
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
+        run(Command::new(env!("CARGO")).arg("build").current_dir(PACKAGE));
+    });
     scratch.parent().expect("the target directory").join("debug")
 }
 
-#[test]
-fn a_c_program_can_use_every_function() {
+/// Compile one client in each standard, and run it. Its warnings are errors.
+fn check(plus: bool, source: &str, standards: &[&str]) {
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let library = library(scratch);
-    let tool = compiler(false, scratch);
-    let msvc = tool.is_like_msvc();
-    // Microsoft's compiler has no C23.
-    let standards: &[&str] = if msvc { &["c11", "c17"] } else { &["c11", "c17", "c23"] };
+    let tool = compiler(plus, scratch);
+    let flags = Path::new(source).parent().expect("a directory");
     for standard in standards {
-        let program = scratch.join(format!("client-{standard}{}", std::env::consts::EXE_SUFFIX));
+        let name = standard.replace([':', '+'], "p");
+        let program = scratch.join(format!("client-{name}{}", std::env::consts::EXE_SUFFIX));
         let mut compile = tool.to_command();
-        compile.current_dir(PACKAGE).arg("tests/client.c");
-        if msvc {
-            compile.args(["/W4", "/WX", "/utf-8", "/Iinclude"]).arg(format!("/std:{standard}"));
-            compile.arg(format!("/Fo{}\\", scratch.display()));
+        compile.current_dir(PACKAGE).arg(source).args(["-Iinclude", "-I../cpp/include"]);
+        if tool.is_like_msvc() {
+            compile.args(["/W4", "/WX", "/utf-8", "/EHsc"]).arg(format!("/std:{standard}"));
+            compile.arg(format!("/Fo{}", program.with_extension("obj").display()));
             compile.arg(format!("/Fe{}", program.display()));
             compile.arg(library.join("charon_c.dll.lib"));
         } else {
-            let flags =
-                if tool.is_like_clang() { "@tests/clang.flags" } else { "@tests/gcc.flags" };
-            compile.arg(format!("-std={standard}")).args([flags, "-Iinclude", "-o"]).arg(&program);
+            let list = if tool.is_like_clang() { "clang.flags" } else { "gcc.flags" };
+            compile.arg(format!("-std={standard}")).arg("-o").arg(&program);
+            compile.arg(format!("@{}", flags.join(list).display()));
             compile.arg("-L").arg(&library).arg("-lcharon_c");
             compile.arg(format!("-Wl,-rpath,{}", library.display()));
         }
         run(&mut compile);
         let mut client = Command::new(&program);
-        client.arg(scratch.join(format!("file-{standard}")));
+        client.arg(scratch.join(format!("file-{name}")));
         if cfg!(windows) {
             // Windows looks for the library beside the program or on the path.
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -69,6 +72,21 @@ fn a_c_program_can_use_every_function() {
         }
         run(&mut client);
     }
+}
+
+#[test]
+fn a_c_program_can_use_every_function() {
+    // Microsoft's compiler has no C23.
+    let standards: &[&str] =
+        if cfg!(target_env = "msvc") { &["c11", "c17"] } else { &["c11", "c17", "c23"] };
+    check(false, "tests/client.c", standards);
+}
+
+#[test]
+fn a_cpp_program_can_use_the_blocking_engine_and_coroutines() {
+    let standards: &[&str] =
+        if cfg!(target_env = "msvc") { &["c++latest"] } else { &["c++23", "c++26"] };
+    check(true, "../cpp/tests/client.cpp", standards);
 }
 
 #[test]

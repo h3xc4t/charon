@@ -10,6 +10,7 @@ and target matrix against the shipped code.
 | Language | State |
 | --- | --- |
 | C | [`bindings/c`](../../bindings/c/README.md): the first step below. `inventory.txt` there lists each operation with its C function, or `-` |
+| C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI
@@ -78,7 +79,7 @@ offload before adopting it.
 | API | Candidate crate | Asynchronous form | First checks |
 |---|---|---|---|
 | C | [`cbindgen`](https://crates.io/crates/cbindgen) for the header | Completion queue and readiness handle | Compile, link and run a standalone client against the installed artifacts |
-| C++ | [`cxx`](https://crates.io/crates/cxx), with a CMake package | C++20 coroutines. Evaluate [`cxx-async`](https://crates.io/crates/cxx-async) | RAII close, moved-from handles, exceptions stopped at the boundary, destroying a suspended coroutine |
+| C++ | A header over the C API, with a CMake package. [`cxx`](https://crates.io/crates/cxx) would publish a C++ ABI, which the [guide](../coding_guidelines/cpp.md#14-public-apis) excludes | C++20 coroutines, resumed by the thread that runs a `Loop` | RAII close, moved-from handles, exceptions stopped at the boundary, destroying a suspended coroutine |
 | Zig | `cbindgen` header through Zig's C translation, with a Zig package over it. [`uniffi-bindgen-zig`](https://crates.io/crates/uniffi-bindgen-zig) is new and little used | `std.Io` | Error unions, allocator and buffer ownership, cancellation through `std.Io`. Pin the Zig version |
 | Python | [`pyo3`](https://crates.io/crates/pyo3), wheels built with [`maturin`](https://crates.io/crates/maturin) | `asyncio` awaitables, through [`pyo3-async-runtimes`](https://crates.io/crates/pyo3-async-runtimes) if it fits an engine on its own thread | Clean install, explicit close, `asyncio` cancellation, runtime-thread handoff. Use `abi3` only if the extension meets the [Limited API](https://docs.python.org/3/c-api/stable.html) |
 | Java | [`jni`](https://crates.io/crates/jni). Compare the [FFM API](https://docs.oracle.com/en/java/javase/25/core/foreign-function-and-memory-api.html) over the C header | `CompletableFuture` | Buffer lifetime, explicit close, thread attachment |
