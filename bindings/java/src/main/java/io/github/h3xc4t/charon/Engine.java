@@ -187,7 +187,8 @@ public final class Engine implements AutoCloseable {
                 engine.await(completion);
                 long tag = completion.tag();
                 Pending operation = completion.more() ? pending.get(tag) : pending.remove(tag);
-                Runnable handOver = operation == null ? () -> {} : operation.finish.apply(completion);
+                Runnable handOver =
+                        operation == null ? () -> {} : operation.finish.apply(completion);
                 completion.release();
                 handOver.run();
             }
@@ -284,8 +285,9 @@ public final class Engine implements AutoCloseable {
     }
 
     /**
-     * Reserves address space for {@code count} granules. It takes no memory yet. The size of a granule
-     * is a power of two and at least a page of the system. An engine has at most 16 reservations.
+     * Reserves address space for {@code count} granules. It takes no memory yet. The size of a
+     * granule is a power of two and at least a page of the system. An engine has at most 16
+     * reservations.
      */
     public Memory reserve(long granule, int count) {
         return new Memory(this, use(api -> api.reserve(granule, count, false)));
@@ -293,8 +295,8 @@ public final class Engine implements AutoCloseable {
 
     /**
      * As {@link #reserve}, but the granules are for {@link Memory#map}. Only the system reads and
-     * writes them: {@link Memory#read} and {@link Memory#write} refuse them. On Windows a granule has
-     * at least 65536 bytes.
+     * writes them: {@link Memory#read} and {@link Memory#write} refuse them. On Windows a granule
+     * has at least 65536 bytes.
      */
     public Memory reserveFiles(long granule, int count) {
         return new Memory(this, use(api -> api.reserve(granule, count, true)));

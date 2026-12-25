@@ -18,7 +18,8 @@ private func refused(_ body: () async throws(CharonError) -> Void) async -> Bool
     config.quirks = [.lazyCommit, .decommitMayLoseGranules, .mapMayLoseGranules]
     let engine = try Engine(config)
     #expect(
-        await refused { () async throws(CharonError) in _ = try engine.reserve(granule: 3, count: 1) })
+        await refused { () async throws(CharonError) in _ = try engine.reserve(granule: 3, count: 1)
+        })
     let memory = try engine.reserve(granule: size, count: 2)
     let data = Array("memory".utf8)
     #expect(await refused { () async throws(CharonError) in try await memory.write(data, to: 0) })

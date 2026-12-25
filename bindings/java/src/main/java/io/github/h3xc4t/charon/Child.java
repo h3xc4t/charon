@@ -1,8 +1,8 @@
 package io.github.h3xc4t.charon;
 
 /**
- * A child process that {@link Engine#spawn} started. Call {@link #await} or {@link #release} once for
- * each, or it stays a zombie on Unix.
+ * A child process that {@link Engine#spawn} started. Call {@link #await} or {@link #release} once
+ * for each, or it stays a zombie on Unix.
  */
 public final class Child {
     private final Engine engine;

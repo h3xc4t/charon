@@ -169,7 +169,11 @@ void suite("files", { timeout: 60_000 }, () => {
     assert.ok(own !== undefined);
     await socket.sendTo(new TextEncoder().encode("hello"), own);
     const got = await socket.receiveFrom(2);
-    assert.deepEqual(got, { data: new TextEncoder().encode("he"), sender: own, truncated: true });
+    assert.deepEqual(got, {
+      data: new TextEncoder().encode("he"),
+      sender: own,
+      truncated: true,
+    });
     await fails(
       "InvalidInput",
       socket.sendTo(new Uint8Array(), { family: "ipv4", address: "one", port: 1 }),

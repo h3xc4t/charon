@@ -141,8 +141,7 @@ void suite("engine", { timeout: 60_000 }, () => {
   });
 
   void test("the types of the native module match its source", () => {
-    const read = (name: string): string =>
-      readFileSync(new URL(name, import.meta.url), "utf8");
+    const read = (name: string): string => readFileSync(new URL(name, import.meta.url), "utf8");
     const source = read("../src/lib.rs");
     const types = read("../lib/native.ts");
     const effects = [...source.matchAll(/\("(\w+)", (?:0|moved|transferred)/g)];

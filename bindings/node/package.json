@@ -21,14 +21,19 @@
   "scripts": {
     "native": "node build.ts",
     "build": "tsc -p tsconfig.build.json",
-    "lint": "tsc && eslint .",
+    "lint": "tsc && eslint . && prettier --check .",
     "test": "node --test tests/*.test.ts",
     "check": "npm run native && npm run lint && npm run types && npm run build && npm test",
     "types": "node node_modules/typescript-5/bin/tsc && node node_modules/typescript-7/bin/tsc"
   },
+  "prettier": {
+    "printWidth": 100,
+    "tabWidth": 2
+  },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
     "typescript": "6.0",
     "typescript-5": "npm:typescript@5.9",
     "typescript-7": "npm:typescript@7.1",

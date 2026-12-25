@@ -73,7 +73,8 @@ public final class Child: Sendable {
     /// While this runs, every other use of the child fails with `busy`. Cancel the task that waits
     /// first, for example to end the child after some time.
     public func wait(observe: Bool = false) async throws(CharonError) -> Exit {
-        let ended = try await engine.run { [native = engine.native, number] tag throws(CharonError) in
+        let ended = try await engine.run {
+            [native = engine.native, number] tag throws(CharonError) in
             try native.waitChild(number, observe: observe, tag: tag)
         }
         return ended.second == 0

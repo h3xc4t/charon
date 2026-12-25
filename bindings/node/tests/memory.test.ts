@@ -26,7 +26,11 @@ void test("granules hold memory and files", { timeout: 60_000 }, async () => {
     assert.equal(text(await memory.read(0, 8)), "memory\0\0");
     await memory.advise(0, "willNeed");
 
-    const file = await engine.open(join(base, "file"), { read: true, write: true, create: true });
+    const file = await engine.open(join(base, "file"), {
+      read: true,
+      write: true,
+      create: true,
+    });
     assert.equal(await memory.writeFile(0, 6, file, { offset: 0 }), 6);
     assert.equal(await memory.readFile(1, file, { offset: 0 }), 6);
     assert.equal(text(await memory.read(1, 6)), "memory");

@@ -21,6 +21,10 @@ JARS = {
         "com/google/errorprone/error_prone_core/2.54.0/error_prone_core-2.54.0-with-dependencies.jar",
         "e0d348616bc1634db1e885406c749462e5dbae3dd88cb9020dad1cb89d0af35d",
     ),
+    "format": (
+        "com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0-all-deps.jar",
+        "c78feb48c549fa7114b7ea11db3b456808f7b371ffe84e6643a44dd2f9588639",
+    ),
     "nullaway": (
         "com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar",
         "98c2efffc689fe6061b62da5390f6bbd53ddd88445b22d46e8946665669044ed",
@@ -85,10 +89,16 @@ def main() -> None:
     for old in (classes, tests):
         shutil.rmtree(old, ignore_errors=True)
 
-    javac = homes[0] / "bin" / "javac"
     exports = [
-        f"-J--add-exports=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED" for part in INTERNALS
+        f"--add-exports=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED" for part in INTERNALS
     ]
+    # `--replace` instead of the last two options formats the files.
+    run(
+        homes[0] / "bin" / "java", *exports, "-jar", jars["format"], "--aosp",
+        "--dry-run", "--set-exit-if-changed", *sorted((HERE / "src").rglob("*.java")),
+    )  # fmt: skip
+    javac = homes[0] / "bin" / "javac"
+    exports = [f"-J{option}" for option in exports]
     opens = [
         f"-J--add-opens=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED"
         for part in ("code", "comp")

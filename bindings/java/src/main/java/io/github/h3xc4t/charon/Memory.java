@@ -8,8 +8,8 @@ import org.jspecify.annotations.Nullable;
  * Address space that {@link Engine#reserve} or {@link Engine#reserveFiles} reserved, in granules of
  * one size.
  *
- * <p>A granule is a buffer that the engine keeps. While an operation uses it, others are refused with
- * {@link ErrorKind#BUSY}. The address space stays until the engine is closed.
+ * <p>A granule is a buffer that the engine keeps. While an operation uses it, others are refused
+ * with {@link ErrorKind#BUSY}. The address space stays until the engine is closed.
  */
 public final class Memory {
     /** The file's own position, as the offset of {@link #readFile} and {@link #writeFile}. */
@@ -32,8 +32,8 @@ public final class Memory {
     }
 
     /**
-     * Takes the memory of granules away. Their bytes are lost. Except on Linux and Windows this needs
-     * {@link Quirk#DECOMMIT_MAY_LOSE_GRANULES}.
+     * Takes the memory of granules away. Their bytes are lost. Except on Linux and Windows this
+     * needs {@link Quirk#DECOMMIT_MAY_LOSE_GRANULES}.
      */
     public Operation<@Nullable Void> decommit(int first, int count) {
         return engine.act((api, tag) -> api.decommit(number, first, count, tag));
@@ -62,7 +62,9 @@ public final class Memory {
         return engine.act((api, tag) -> api.adviseMemory(number, granule, advice.number, tag));
     }
 
-    /** Copies the data to the start of a granule that has memory. The result is the number of bytes. */
+    /**
+     * Copies the data to the start of a granule that has memory. The result is the number of bytes.
+     */
     public Operation<Integer> write(int granule, byte[] data) {
         return engine.run(
                 (api, tag) -> api.writeMemory(number, granule, data, tag),

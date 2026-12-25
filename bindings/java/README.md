@@ -45,4 +45,5 @@ same package `internal`.
 python3 check.py JDK_HOME...    # compiles with the first one, and tests on each
 ```
 
-The program compiles with Error Prone and NullAway, whose jars it fetches by checksum.
+The program checks the format with google-java-format, and compiles with Error Prone and NullAway. It
+fetches their jars by checksum.

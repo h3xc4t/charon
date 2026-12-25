@@ -7,6 +7,7 @@ capability queries.
 
 ```sh
 cargo build --release   # target/release: a shared and a static library
+clang-format --dry-run -Werror tests/client.c    # version 23
 cargo test              # Rust tests, header check, and a C client in C11, C17 and C23
 ```
 

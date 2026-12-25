@@ -1,6 +1,8 @@
 package io.github.h3xc4t.charon;
 
-/** How a granule of {@link Memory} will be used. macOS and the BSDs have only {@link #WILL_NEED}. */
+/**
+ * How a granule of {@link Memory} will be used. macOS and the BSDs have only {@link #WILL_NEED}.
+ */
 public enum MemoryAdvice {
     /** It will be used soon. */
     WILL_NEED(1),

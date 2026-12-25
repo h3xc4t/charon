@@ -1,8 +1,8 @@
 package io.github.h3xc4t.charon;
 
-import io.github.h3xc4t.charon.internal.Native;
-
 import static java.nio.charset.StandardCharsets.UTF_8;
+
+import io.github.h3xc4t.charon.internal.Native;
 
 import org.jspecify.annotations.Nullable;
 
@@ -87,9 +87,7 @@ public final class Socket implements AutoCloseable {
         return engine.act((api, tag) -> api.connect(file.number, raw, tag));
     }
 
-    /**
-     * Receives up to {@code size} bytes. No bytes mean that the peer of a stream ended sending.
-     */
+    /** Receives up to {@code size} bytes. No bytes mean that the peer of a stream ended sending. */
     public Operation<byte[]> receive(int size) {
         if (size < 0) {
             throw new CharonException(ErrorKind.INVALID_INPUT, 0);
@@ -108,9 +106,9 @@ public final class Socket implements AutoCloseable {
     }
 
     /**
-     * As {@link #send}, but the kernel reads the library's copy in place, and the operation ends once
-     * it has let go of that. It needs io_uring, or {@link Quirk#COPY_ZERO_COPY_SEND}, which allows an
-     * ordinary send.
+     * As {@link #send}, but the kernel reads the library's copy in place, and the operation ends
+     * once it has let go of that. It needs io_uring, or {@link Quirk#COPY_ZERO_COPY_SEND}, which
+     * allows an ordinary send.
      */
     public Operation<Integer> sendZeroCopy(byte[] data) {
         return engine.run(
@@ -226,20 +224,23 @@ public final class Socket implements AutoCloseable {
                     switch (ip.getAddress()) {
                         case Inet4Address four ->
                                 new Native.Address(
-                                        Address.Family.IPV4.number, ip.getPort(), 0, four.getAddress());
+                                        Address.Family.IPV4.number,
+                                        ip.getPort(),
+                                        0,
+                                        four.getAddress());
                         case Inet6Address six ->
                                 new Native.Address(
                                         Address.Family.IPV6.number,
                                         ip.getPort(),
                                         six.getScopeId(),
                                         six.getAddress());
-                        case null, default ->
-                                throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+                        case null, default -> throw new CharonException(ErrorKind.INVALID_INPUT, 0);
                     };
             case Address.Unix(String path) ->
                     new Native.Address(Address.Family.UNIX.number, 0, 0, path.getBytes(UTF_8));
             case Address.UnixAbstract abstracted ->
-                    new Native.Address(Address.Family.UNIX_ABSTRACT.number, 0, 0, abstracted.name());
+                    new Native.Address(
+                            Address.Family.UNIX_ABSTRACT.number, 0, 0, abstracted.name());
             case Address.Vsock(int cid, int port) ->
                     new Native.Address(Address.Family.VSOCK.number, port, cid, new byte[0]);
             case Address.Unnamed() -> throw new CharonException(ErrorKind.INVALID_INPUT, 0);

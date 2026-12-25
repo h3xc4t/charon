@@ -37,7 +37,9 @@ struct [[nodiscard]] Error {
     std::int32_t os_code;
 
     /// Such as "NotFound".
-    [[nodiscard]] std::string_view name() const noexcept { return charon_error_name(kind); }
+    [[nodiscard]] std::string_view name() const noexcept {
+        return charon_error_name(kind);
+    }
     [[nodiscard]] friend bool operator==(const Error &, const Error &) = default;
 };
 
@@ -239,14 +241,15 @@ template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noe
 class Address {
   public:
     explicit constexpr Address(const charon_address &raw) noexcept : raw_{raw} {}
-    [[nodiscard]] static constexpr Address ipv4(const std::array<std::uint8_t, 4> &ip,
-                                                const std::uint16_t port) noexcept {
+    [[nodiscard]] static constexpr Address
+    ipv4(const std::array<std::uint8_t, 4> &ip, const std::uint16_t port) noexcept {
         return make(Family::ipv4, ip, 0, port);
     }
     /// `scope` is the number of the interface of a link-local address.
-    [[nodiscard]] static constexpr Address ipv6(const std::array<std::uint8_t, 16> &ip,
-                                                const std::uint16_t port,
-                                                const std::uint32_t scope = 0) noexcept {
+    [[nodiscard]] static constexpr Address ipv6(
+        const std::array<std::uint8_t, 16> &ip,
+        const std::uint16_t port,
+        const std::uint32_t scope = 0) noexcept {
         return make(Family::ipv6, ip, 0, port, scope);
     }
     [[nodiscard]] static constexpr Address unix_path(const std::string_view path) noexcept {
@@ -255,15 +258,21 @@ class Address {
     [[nodiscard]] static constexpr Address unix_abstract(const std::string_view name) noexcept {
         return make(Family::unix_abstract, name, name.size());
     }
-    [[nodiscard]] static constexpr Address vsock(const std::uint32_t cid,
-                                                 const std::uint32_t port) noexcept {
+    [[nodiscard]] static constexpr Address
+    vsock(const std::uint32_t cid, const std::uint32_t port) noexcept {
         return make(Family::vsock, std::string_view{}, 0, port, cid);
     }
 
-    [[nodiscard]] constexpr Family family() const noexcept { return Family{raw_.family}; }
-    [[nodiscard]] constexpr std::uint32_t port() const noexcept { return raw_.port; }
+    [[nodiscard]] constexpr Family family() const noexcept {
+        return Family{raw_.family};
+    }
+    [[nodiscard]] constexpr std::uint32_t port() const noexcept {
+        return raw_.port;
+    }
     /// The scope of an IPv6 address, or the context identifier of a virtual machine.
-    [[nodiscard]] constexpr std::uint32_t number() const noexcept { return raw_.number; }
+    [[nodiscard]] constexpr std::uint32_t number() const noexcept {
+        return raw_.number;
+    }
     /// The bytes of an IP address, a path or a name, valid as long as this object.
     [[nodiscard]] constexpr std::span<const std::uint8_t> bytes() const & noexcept {
         const std::size_t size = family() == Family::ipv4   ? 4
@@ -272,22 +281,28 @@ class Address {
         return std::span{raw_.bytes}.first(std::min(size, std::size(raw_.bytes)));
     }
     void bytes() const && = delete;
-    [[nodiscard]] constexpr const charon_address &raw() const noexcept { return raw_; }
+    [[nodiscard]] constexpr const charon_address &raw() const noexcept {
+        return raw_;
+    }
 
   private:
     template <std::ranges::input_range T>
-    [[nodiscard]] static constexpr Address
-    make(const Family family, const T &bytes, const std::size_t length,
-         const std::uint32_t port = 0, const std::uint32_t number = 0) noexcept {
+    [[nodiscard]] static constexpr Address make(
+        const Family family,
+        const T &bytes,
+        const std::size_t length,
+        const std::uint32_t port = 0,
+        const std::uint32_t number = 0) noexcept {
         charon_address raw{};
         raw.family = std::to_underlying(family);
         raw.port = port;
         raw.number = number;
         // Longer than `bytes` is refused later.
         raw.len = static_cast<std::uint32_t>(std::min(length, std::size(raw.bytes) + 1));
-        std::ranges::transform(bytes | std::views::take(std::size(raw.bytes)),
-                               std::ranges::begin(raw.bytes),
-                               [](const auto byte) { return static_cast<std::uint8_t>(byte); });
+        std::ranges::transform(
+            bytes | std::views::take(std::size(raw.bytes)),
+            std::ranges::begin(raw.bytes),
+            [](const auto byte) { return static_cast<std::uint8_t>(byte); });
         return Address{raw};
     }
 
@@ -307,7 +322,9 @@ class At {
     [[nodiscard]] constexpr std::uint64_t directory() const noexcept {
         return std::to_underlying(directory_);
     }
-    [[nodiscard]] constexpr std::string_view path() const noexcept { return path_; }
+    [[nodiscard]] constexpr std::string_view path() const noexcept {
+        return path_;
+    }
 
   private:
     File directory_{};
@@ -455,7 +472,9 @@ class Command {
     explicit Command(const std::string_view program) : program_{program} {}
 
     /// Add an argument after the program's own name.
-    Command &argument(const std::string_view text) { return add(arguments_, text); }
+    Command &argument(const std::string_view text) {
+        return add(arguments_, text);
+    }
     /// Give the child a variable. A later one replaces an earlier one.
     Command &variable(const std::string_view name, const std::string_view value) {
         // Windows has names that start with it.
@@ -525,14 +544,24 @@ class [[nodiscard]] Completion {
     }
     Completion(const Completion &) = delete;
     Completion &operator=(const Completion &) = delete;
-    ~Completion() { charon_completion_free(&raw_); }
+    ~Completion() {
+        charon_completion_free(&raw_);
+    }
 
-    [[nodiscard]] Operation operation() const noexcept { return Operation{raw_.operation}; }
-    [[nodiscard]] Tag tag() const noexcept { return Tag{raw_.tag}; }
+    [[nodiscard]] Operation operation() const noexcept {
+        return Operation{raw_.operation};
+    }
+    [[nodiscard]] Tag tag() const noexcept {
+        return Tag{raw_.tag};
+    }
     /// The result of an offloaded function.
-    [[nodiscard]] std::uint64_t value() const noexcept { return raw_.value; }
+    [[nodiscard]] std::uint64_t value() const noexcept {
+        return raw_.value;
+    }
     /// The operation is a stream that goes on and has more completions.
-    [[nodiscard]] bool more() const noexcept { return raw_.more != 0; }
+    [[nodiscard]] bool more() const noexcept {
+        return raw_.more != 0;
+    }
     /// What Engine::poll found.
     [[nodiscard]] Ready ready() const noexcept {
         return Ready{static_cast<std::uint32_t>(raw_.value)};
@@ -550,16 +579,16 @@ class [[nodiscard]] Completion {
     /// The child that Engine::spawn started. One that did not complete started none.
     [[nodiscard]] std::optional<Spawned> child() const noexcept {
         return has(CHARON_CARRIES_CHILD)
-                   ? std::optional{Spawned{.child = Child{raw_.value},
-                                           .id = static_cast<std::uint32_t>(raw_.second)}}
+                   ? std::optional{Spawned{
+                         .child = Child{raw_.value}, .id = static_cast<std::uint32_t>(raw_.second)}}
                    : std::nullopt;
     }
     /// How the child of Engine::wait_child ended.
     [[nodiscard]] std::optional<Exit> exit() const noexcept {
-        return has(CHARON_CARRIES_EXIT)
-                   ? std::optional{Exit{.code = static_cast<std::uint32_t>(raw_.value),
-                                        .signal = static_cast<std::uint32_t>(raw_.second)}}
-                   : std::nullopt;
+        return has(CHARON_CARRIES_EXIT) ? std::optional{Exit{
+                                              .code = static_cast<std::uint32_t>(raw_.value),
+                                              .signal = static_cast<std::uint32_t>(raw_.second)}}
+                                        : std::nullopt;
     }
     /// The signal that Engine::wait_signal took, and who sent it.
     [[nodiscard]] std::optional<charon_signal> signal() const noexcept {
@@ -622,8 +651,9 @@ class [[nodiscard]] Completion {
             .size = known(CHARON_METADATA_SIZE, raw.size),
             .links = known(CHARON_METADATA_LINKS, raw.links),
             .inode = known(CHARON_METADATA_INODE, raw.inode),
-            .modified = known(CHARON_METADATA_MODIFIED,
-                              std::chrono::sys_seconds{std::chrono::seconds{raw.modified_seconds}}),
+            .modified = known(
+                CHARON_METADATA_MODIFIED,
+                std::chrono::sys_seconds{std::chrono::seconds{raw.modified_seconds}}),
             .modified_nanoseconds = raw.modified_nanoseconds,
         };
     }
@@ -657,7 +687,9 @@ class [[nodiscard]] Completion {
     }
 
   private:
-    [[nodiscard]] bool has(const std::uint32_t what) const noexcept { return raw_.carries == what; }
+    [[nodiscard]] bool has(const std::uint32_t what) const noexcept {
+        return raw_.carries == what;
+    }
 
     charon_completion raw_;
 };
@@ -722,8 +754,10 @@ inline constexpr std::size_t max_signals = 128;
 [[nodiscard]] constexpr std::array<std::uint32_t, max_signals>
 numbers(const std::span<const Signal> signals) noexcept {
     std::array<std::uint32_t, max_signals> numbers{};
-    std::ranges::transform(signals | std::views::take(max_signals), numbers.begin(),
-                           [](const Signal signal) { return std::to_underlying(signal); });
+    std::ranges::transform(
+        signals | std::views::take(max_signals), numbers.begin(), [](const Signal signal) {
+            return std::to_underlying(signal);
+        });
     return numbers;
 }
 } // namespace detail
@@ -787,66 +821,101 @@ class [[nodiscard]] Engine {
 
     /// Start to read. Without an offset it uses the file's own position, which Windows refuses for
     /// a file that has offsets.
-    [[nodiscard]] Result<Operation> read(const File file, const std::optional<std::uint64_t> offset,
-                                         const std::size_t length, const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> read(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::size_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_read(raw_.get(), std::to_underlying(file),
-                               offset.value_or(CHARON_CURRENT_POSITION), length,
-                               std::to_underlying(tag), operation);
+            return charon_read(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write a copy of `data`.
-    [[nodiscard]] Result<Operation> write(const File file,
-                                          const std::optional<std::uint64_t> offset,
-                                          const std::span<const std::byte> data,
-                                          const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> write(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::span<const std::byte> data,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_write(raw_.get(), std::to_underlying(file),
-                                offset.value_or(CHARON_CURRENT_POSITION), detail::octets(data),
-                                data.size(), std::to_underlying(tag), operation);
+            return charon_write(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                detail::octets(data),
+                data.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to read into parts, filled from first to last. `lengths` has the most bytes of each,
     /// none of them 0, for at most CHARON_MAX_PARTS. Completion::part() gives them.
-    [[nodiscard]] Result<Operation> read_vectored(const File file,
-                                                  const std::optional<std::uint64_t> offset,
-                                                  const std::span<const std::size_t> lengths,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> read_vectored(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::span<const std::size_t> lengths,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_read_vectored(raw_.get(), std::to_underlying(file),
-                                        offset.value_or(CHARON_CURRENT_POSITION), lengths.data(),
-                                        lengths.size(), std::to_underlying(tag), operation);
+            return charon_read_vectored(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                lengths.data(),
+                lengths.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write a copy of at most CHARON_MAX_PARTS parts, none of them empty, from first to
     /// last.
-    [[nodiscard]] Result<Operation>
-    write_vectored(const File file, const std::optional<std::uint64_t> offset,
-                   const std::span<const std::span<const std::byte>> parts,
-                   const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> write_vectored(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::span<const std::span<const std::byte>> parts,
+        const Tag tag) const noexcept {
         std::array<charon_part, CHARON_MAX_PARTS> raw{};
-        std::ranges::transform(parts | std::views::take(raw.size()), raw.begin(),
-                               [](const std::span<const std::byte> part) {
-                                   return charon_part{detail::octets(part), part.size()};
-                               });
+        std::ranges::transform(
+            parts | std::views::take(raw.size()),
+            raw.begin(),
+            [](const std::span<const std::byte> part) {
+                return charon_part{detail::octets(part), part.size()};
+            });
         return submit([&](std::uint64_t *const operation) {
             // The library refuses a size above that of `raw` before it reads the parts.
-            return charon_write_vectored(raw_.get(), std::to_underlying(file),
-                                         offset.value_or(CHARON_CURRENT_POSITION), raw.data(),
-                                         parts.size(), std::to_underlying(tag), operation);
+            return charon_write_vectored(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                raw.data(),
+                parts.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to copy up to `length` bytes between two files inside the system. Linux and FreeBSD
     /// only.
-    [[nodiscard]] Result<Operation>
-    copy_range(const File from, const std::optional<std::uint64_t> from_offset, const File to,
-               const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
-               const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> copy_range(
+        const File from,
+        const std::optional<std::uint64_t> from_offset,
+        const File to,
+        const std::optional<std::uint64_t> to_offset,
+        const std::uint32_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_copy_range(
-                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
-                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
-                std::to_underlying(tag), operation);
+                raw_.get(),
+                std::to_underlying(from),
+                from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to),
+                to_offset.value_or(CHARON_CURRENT_POSITION),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to create a pipe. Completion::pipe() then has its ends, which are closed like files.
@@ -862,18 +931,19 @@ class [[nodiscard]] Engine {
         if (!command.valid_) {
             return std::unexpected{Error{CHARON_ERROR_INVALID_INPUT, 0}};
         }
-        const charon_command raw{.program = command.program_.data(),
-                                 .program_len = command.program_.size(),
-                                 .arguments = command.arguments_.data(),
-                                 .arguments_len = command.arguments_.size(),
-                                 .environment = command.environment_.data(),
-                                 .environment_len = command.environment_.size(),
-                                 .directory = command.directory_.data(),
-                                 .directory_len = command.directory_.size(),
-                                 .input = command.input_,
-                                 .output = command.output_,
-                                 .error = command.error_,
-                                 .flags = command.flags_};
+        const charon_command raw{
+            .program = command.program_.data(),
+            .program_len = command.program_.size(),
+            .arguments = command.arguments_.data(),
+            .arguments_len = command.arguments_.size(),
+            .environment = command.environment_.data(),
+            .environment_len = command.environment_.size(),
+            .directory = command.directory_.data(),
+            .directory_len = command.directory_.size(),
+            .input = command.input_,
+            .output = command.output_,
+            .error = command.error_,
+            .flags = command.flags_};
         return submit([&](std::uint64_t *const operation) {
             return charon_spawn(raw_.get(), &raw, std::to_underlying(tag), operation);
         });
@@ -881,11 +951,15 @@ class [[nodiscard]] Engine {
     /// Start to wait for the end of a child, which Completion::exit() then tells. Meanwhile every
     /// other use of the child gives CHARON_ERROR_BUSY: cancel the wait first, for example to end
     /// the child after some time.
-    [[nodiscard]] Result<Operation> wait_child(const Child child, const ChildWait how,
-                                               const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    wait_child(const Child child, const ChildWait how, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_wait_child(raw_.get(), std::to_underlying(child), std::to_underlying(how),
-                                     std::to_underlying(tag), operation);
+            return charon_wait_child(
+                raw_.get(),
+                std::to_underlying(child),
+                std::to_underlying(how),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to wait for one of `signals`, and take it. Completion::signal() then tells which.
@@ -896,12 +970,12 @@ class [[nodiscard]] Engine {
     /// Quirk::signal_wait_may_block. On Windows Signal::interrupt needs
     /// Quirk::console_interrupt_may_never_come, and Signal::hangup and Signal::terminate need
     /// Quirk::console_end_notify_only.
-    [[nodiscard]] Result<Operation> wait_signal(const std::span<const Signal> signals,
-                                                const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    wait_signal(const std::span<const Signal> signals, const Tag tag) const noexcept {
         const auto numbers = detail::numbers(signals);
         return submit([&](std::uint64_t *const operation) {
-            return charon_wait_signal(raw_.get(), numbers.data(), signals.size(),
-                                      std::to_underlying(tag), operation);
+            return charon_wait_signal(
+                raw_.get(), numbers.data(), signals.size(), std::to_underlying(tag), operation);
         });
     }
     /// Send a signal to a child. It must still be waited for.
@@ -915,15 +989,23 @@ class [[nodiscard]] Engine {
     }
     /// Start to move up to `length` bytes inside the system. One of the two is a pipe, which takes
     /// no offset. It waits while the input is empty or the output is full. Linux only.
-    [[nodiscard]] Result<Operation>
-    splice(const File from, const std::optional<std::uint64_t> from_offset, const File to,
-           const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
-           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> splice(
+        const File from,
+        const std::optional<std::uint64_t> from_offset,
+        const File to,
+        const std::optional<std::uint64_t> to_offset,
+        const std::uint32_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_splice(
-                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
-                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
-                std::to_underlying(tag), operation);
+                raw_.get(),
+                std::to_underlying(from),
+                from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to),
+                to_offset.value_or(CHARON_CURRENT_POSITION),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to move up to `length` bytes from one file to another, by the best way that the system
@@ -932,24 +1014,37 @@ class [[nodiscard]] Engine {
     /// time. A file needs an offset and must not be open for direct I/O. A pipe, a socket or a
     /// device has no offset. If it is canceled or fails, bytes that it took from a pipe, a socket
     /// or a device can be lost.
-    [[nodiscard]] Result<Operation>
-    transfer(const File from, const std::optional<std::uint64_t> from_offset, const File to,
-             const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
-             const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> transfer(
+        const File from,
+        const std::optional<std::uint64_t> from_offset,
+        const File to,
+        const std::optional<std::uint64_t> to_offset,
+        const std::uint32_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_transfer(
-                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
-                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
-                std::to_underlying(tag), operation);
+                raw_.get(),
+                std::to_underlying(from),
+                from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to),
+                to_offset.value_or(CHARON_CURRENT_POSITION),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to copy up to `length` bytes from one pipe to another. They stay in the first.
     /// Otherwise like splice().
-    [[nodiscard]] Result<Operation> tee(const File from, const File to, const std::uint32_t length,
-                                        const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    tee(const File from, const File to, const std::uint32_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_tee(raw_.get(), std::to_underlying(from), std::to_underlying(to), length,
-                              std::to_underlying(tag), operation);
+            return charon_tee(
+                raw_.get(),
+                std::to_underlying(from),
+                std::to_underlying(to),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// What the offsets and lengths of a file that was opened with Open::direct must be. None for
@@ -965,37 +1060,50 @@ class [[nodiscard]] Engine {
     }
     /// Start to create a socket. Completion::file() then has it, maybe also if it was canceled. It
     /// is closed like a file.
-    [[nodiscard]] Result<Operation> socket(const Family family, const SocketKind kind,
-                                           const SocketOption options,
-                                           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    socket(const Family family, const SocketKind kind, const SocketOption options, const Tag tag)
+        const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_socket(raw_.get(), std::to_underlying(family), std::to_underlying(kind),
-                                 std::to_underlying(options), std::to_underlying(tag), operation);
+            return charon_socket(
+                raw_.get(),
+                std::to_underlying(family),
+                std::to_underlying(kind),
+                std::to_underlying(options),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to give a socket its own address. Port 0 takes a free one, which address() tells.
-    [[nodiscard]] Result<Operation> bind(const File socket, const Address &address,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    bind(const File socket, const Address &address, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_bind(raw_.get(), std::to_underlying(socket), &address.raw(),
-                               std::to_underlying(tag), operation);
+            return charon_bind(
+                raw_.get(),
+                std::to_underlying(socket),
+                &address.raw(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to let a socket take connections, of which at most `backlog` wait. The socket must
     /// have no other operation, and takes none until this one is complete.
-    [[nodiscard]] Result<Operation> listen(const File socket, const std::uint32_t backlog,
-                                           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    listen(const File socket, const std::uint32_t backlog, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_listen(raw_.get(), std::to_underlying(socket), backlog,
-                                 std::to_underlying(tag), operation);
+            return charon_listen(
+                raw_.get(),
+                std::to_underlying(socket),
+                backlog,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to take a connection. Completion::file() then has its socket, maybe also if the
     /// operation was canceled.
     [[nodiscard]] Result<Operation> accept(const File socket, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_accept(raw_.get(), std::to_underlying(socket), std::to_underlying(tag),
-                                 operation);
+            return charon_accept(
+                raw_.get(), std::to_underlying(socket), std::to_underlying(tag), operation);
         });
     }
     /// Start to take connections until the operation is canceled. Each completion with
@@ -1004,167 +1112,222 @@ class [[nodiscard]] Engine {
     ///
     /// The stream waits after `credit` such completions, which is at least 1, until
     /// stream_credit(). A few that had arrived can still come.
-    [[nodiscard]] Result<Operation> accept_stream(const File socket, const std::uint32_t credit,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    accept_stream(const File socket, const std::uint32_t credit, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_accept_stream(raw_.get(), std::to_underlying(socket), credit,
-                                        std::to_underlying(tag), operation);
+            return charon_accept_stream(
+                raw_.get(), std::to_underlying(socket), credit, std::to_underlying(tag), operation);
         });
     }
     /// Start to receive until the peer ends or the operation is canceled. It needs
     /// Config::stream_buffers. Each completion with Completion::more() has bytes, or one datagram.
     /// `credit` is that of accept_stream().
-    [[nodiscard]] Result<Operation> receive_stream(const File socket, const std::uint32_t credit,
-                                                   const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    receive_stream(const File socket, const std::uint32_t credit, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_receive_stream(raw_.get(), std::to_underlying(socket), credit,
-                                         std::to_underlying(tag), operation);
+            return charon_receive_stream(
+                raw_.get(), std::to_underlying(socket), credit, std::to_underlying(tag), operation);
         });
     }
     /// Start to read a pipe or a device until its end, as receive_stream() does for a socket.
-    [[nodiscard]] Result<Operation> read_stream(const File file, const std::uint32_t credit,
-                                                const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    read_stream(const File file, const std::uint32_t credit, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_read_stream(raw_.get(), std::to_underlying(file), credit,
-                                      std::to_underlying(tag), operation);
+            return charon_read_stream(
+                raw_.get(), std::to_underlying(file), credit, std::to_underlying(tag), operation);
         });
     }
     /// Let a stream give `items` more completions. CHARON_ERROR_NOT_FOUND means that it has ended.
-    [[nodiscard]] Result<void> stream_credit(const Operation operation,
-                                             const std::uint32_t items) const noexcept {
+    [[nodiscard]] Result<void>
+    stream_credit(const Operation operation, const std::uint32_t items) const noexcept {
         return detail::check(
             charon_stream_credit(raw_.get(), std::to_underlying(operation), items));
     }
     /// Start to connect a socket. Close the socket after a failure or a cancellation: its state is
     /// unknown. The path of a Unix-domain socket needs Quirk::unix_path_connect_may_block.
-    [[nodiscard]] Result<Operation> connect(const File socket, const Address &address,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    connect(const File socket, const Address &address, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_connect(raw_.get(), std::to_underlying(socket), &address.raw(),
-                                  std::to_underlying(tag), operation);
+            return charon_connect(
+                raw_.get(),
+                std::to_underlying(socket),
+                &address.raw(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to receive up to `length` bytes. None mean that the peer of a stream ended sending.
-    [[nodiscard]] Result<Operation> receive(const File socket, const std::size_t length,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    receive(const File socket, const std::size_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_receive(raw_.get(), std::to_underlying(socket), length,
-                                  std::to_underlying(tag), operation);
+            return charon_receive(
+                raw_.get(), std::to_underlying(socket), length, std::to_underlying(tag), operation);
         });
     }
     /// Start to send a copy of `data`. Fewer bytes may be sent. macOS refuses it: use write().
-    [[nodiscard]] Result<Operation> send(const File socket, const std::span<const std::byte> data,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    send(const File socket, const std::span<const std::byte> data, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_send(raw_.get(), std::to_underlying(socket), detail::octets(data),
-                               data.size(), std::to_underlying(tag), operation);
+            return charon_send(
+                raw_.get(),
+                std::to_underlying(socket),
+                detail::octets(data),
+                data.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// As send(), but the kernel reads the library's copy in place. The completion comes once the
     /// kernel has let go of it. This needs io_uring, or Quirk::copy_zero_copy_send, which allows an
     /// ordinary send.
-    [[nodiscard]] Result<Operation> send_zero_copy(const File socket,
-                                                   const std::span<const std::byte> data,
-                                                   const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> send_zero_copy(
+        const File socket, const std::span<const std::byte> data, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_send_zero_copy(raw_.get(), std::to_underlying(socket),
-                                         detail::octets(data), data.size(), std::to_underlying(tag),
-                                         operation);
+            return charon_send_zero_copy(
+                raw_.get(),
+                std::to_underlying(socket),
+                detail::octets(data),
+                data.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to send a copy of one datagram to an address, or to the peer of a connected socket.
-    [[nodiscard]] Result<Operation> send_to(const File socket,
-                                            const std::span<const std::byte> data,
-                                            const std::optional<Address> &to,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> send_to(
+        const File socket,
+        const std::span<const std::byte> data,
+        const std::optional<Address> &to,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_send_to(raw_.get(), std::to_underlying(socket), detail::octets(data),
-                                  data.size(), to ? &to->raw() : nullptr, std::to_underlying(tag),
-                                  operation);
+            return charon_send_to(
+                raw_.get(),
+                std::to_underlying(socket),
+                detail::octets(data),
+                data.size(),
+                to ? &to->raw() : nullptr,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// As send_to(), but without the copy of the kernel, as for send_zero_copy().
-    [[nodiscard]] Result<Operation> send_to_zero_copy(const File socket,
-                                                      const std::span<const std::byte> data,
-                                                      const std::optional<Address> &to,
-                                                      const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> send_to_zero_copy(
+        const File socket,
+        const std::span<const std::byte> data,
+        const std::optional<Address> &to,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_send_to_zero_copy(
-                raw_.get(), std::to_underlying(socket), detail::octets(data), data.size(),
-                to ? &to->raw() : nullptr, std::to_underlying(tag), operation);
+                raw_.get(),
+                std::to_underlying(socket),
+                detail::octets(data),
+                data.size(),
+                to ? &to->raw() : nullptr,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to receive one datagram of up to `length` bytes, which is not 0. Completion::address()
     /// gives its sender, and Completion::truncated() tells whether it was longer.
-    [[nodiscard]] Result<Operation> receive_from(const File socket, const std::size_t length,
-                                                 const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    receive_from(const File socket, const std::size_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_receive_from(raw_.get(), std::to_underlying(socket), length,
-                                       std::to_underlying(tag), operation);
+            return charon_receive_from(
+                raw_.get(), std::to_underlying(socket), length, std::to_underlying(tag), operation);
         });
     }
     /// Start to send copies of 1 to 16 open files and a byte over a connected Unix-domain socket.
     /// The files stay open here. Both sides then share the position of a file, and whether a socket
     /// or pipe waits. Windows refuses it.
-    [[nodiscard]] Result<Operation> send_files(const File socket, const std::uint8_t marker,
-                                               const std::span<const File> files,
-                                               const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> send_files(
+        const File socket,
+        const std::uint8_t marker,
+        const std::span<const File> files,
+        const Tag tag) const noexcept {
         std::array<std::uint64_t, CHARON_MAX_PARTS> numbers{};
-        std::ranges::transform(files.first(std::min(files.size(), numbers.size())), numbers.begin(),
-                               [](const File file) { return std::to_underlying(file); });
+        std::ranges::transform(
+            files.first(std::min(files.size(), numbers.size())),
+            numbers.begin(),
+            [](const File file) { return std::to_underlying(file); });
         return submit([&](std::uint64_t *const operation) {
             // It refuses more files than fit here.
-            return charon_send_files(raw_.get(), std::to_underlying(socket), marker, numbers.data(),
-                                     files.size(), std::to_underlying(tag), operation);
+            return charon_send_files(
+                raw_.get(),
+                std::to_underlying(socket),
+                marker,
+                numbers.data(),
+                files.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to receive one byte and up to `most` files that were sent with it, at most 16.
     /// Completion::marker() and Completion::file() give them. The engine needs room for `most` more
     /// files. If more of them come, all are closed: CHARON_ERROR_LIMIT_REACHED. macOS and Solaris
     /// need Quirk::recv_handles_late_cloexec. Windows refuses it.
-    [[nodiscard]] Result<Operation> receive_files(const File socket, const std::size_t most,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    receive_files(const File socket, const std::size_t most, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_receive_files(raw_.get(), std::to_underlying(socket), most,
-                                        std::to_underlying(tag), operation);
+            return charon_receive_files(
+                raw_.get(), std::to_underlying(socket), most, std::to_underlying(tag), operation);
         });
     }
     /// Start to change an option of an IPv4 or IPv6 stream socket.
-    [[nodiscard]] Result<Operation> set_option(const File socket, const StreamOption option,
-                                               const std::uint64_t value,
-                                               const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> set_option(
+        const File socket,
+        const StreamOption option,
+        const std::uint64_t value,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_set_option(raw_.get(), std::to_underlying(socket),
-                                     std::to_underlying(option), value, std::to_underlying(tag),
-                                     operation);
+            return charon_set_option(
+                raw_.get(),
+                std::to_underlying(socket),
+                std::to_underlying(option),
+                value,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to find the addresses of a host, of one family or both, for Completion::address().
     /// Each gets the port. Except on Windows this needs Quirk::dns_may_block.
-    [[nodiscard]] Result<Operation> resolve(const std::string_view host, const std::uint16_t port,
-                                            const std::optional<Family> family,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> resolve(
+        const std::string_view host,
+        const std::uint16_t port,
+        const std::optional<Family> family,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_resolve(raw_.get(), detail::octets(std::as_bytes(std::span{host})),
-                                  host.size(), port, family ? std::to_underlying(*family) : 0,
-                                  std::to_underlying(tag), operation);
+            return charon_resolve(
+                raw_.get(),
+                detail::octets(std::as_bytes(std::span{host})),
+                host.size(),
+                port,
+                family ? std::to_underlying(*family) : 0,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to end one or both directions of a connection.
-    [[nodiscard]] Result<Operation> shutdown(const File socket, const Shutdown how,
-                                             const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    shutdown(const File socket, const Shutdown how, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_shutdown(raw_.get(), std::to_underlying(socket), std::to_underlying(how),
-                                   std::to_underlying(tag), operation);
+            return charon_shutdown(
+                raw_.get(),
+                std::to_underlying(socket),
+                std::to_underlying(how),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to wait until a socket, pipe or device is ready. Completion::ready() then tells for
     /// what.
-    [[nodiscard]] Result<Operation> poll(const File file, const Ready interest,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    poll(const File file, const Ready interest, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_poll(raw_.get(), std::to_underlying(file), std::to_underlying(interest),
-                               std::to_underlying(tag), operation);
+            return charon_poll(
+                raw_.get(),
+                std::to_underlying(file),
+                std::to_underlying(interest),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// The address of a socket.
@@ -1176,304 +1339,466 @@ class [[nodiscard]] Engine {
         return address(socket, 1);
     }
     /// Start to open a file. Completion::file() then has it, maybe also if it was canceled.
-    [[nodiscard]] Result<Operation> open(const At at, const Open how,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    open(const At at, const Open how, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_open(raw_.get(), at.directory(), at.path().data(), at.path().size(),
-                               std::to_underlying(how), std::to_underlying(tag), operation);
+            return charon_open(
+                raw_.get(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(how),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to close a file, and learn of errors that the system reports only then.
     [[nodiscard]] Result<Operation> close(const File file, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_close(raw_.get(), std::to_underlying(file), std::to_underlying(tag),
-                                operation);
+            return charon_close(
+                raw_.get(), std::to_underlying(file), std::to_underlying(tag), operation);
         });
     }
     /// Start to read what Completion::metadata() then gives.
-    [[nodiscard]] Result<Operation> stat(const At at, const Links links,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    stat(const At at, const Links links, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_stat(raw_.get(), at.directory(), at.path().data(), at.path().size(),
-                               std::to_underlying(links), std::to_underlying(tag), operation);
+            return charon_stat(
+                raw_.get(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(links),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write a file through to storage.
     [[nodiscard]] Result<Operation> sync(const File file, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_sync(raw_.get(), std::to_underlying(file), 0U, std::to_underlying(tag),
-                               operation);
+            return charon_sync(
+                raw_.get(), std::to_underlying(file), 0U, std::to_underlying(tag), operation);
         });
     }
     /// As sync, but metadata that reading the data does not need may stay behind.
     [[nodiscard]] Result<Operation> sync_data(const File file, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_sync(raw_.get(), std::to_underlying(file), 1U, std::to_underlying(tag),
-                               operation);
+            return charon_sync(
+                raw_.get(), std::to_underlying(file), 1U, std::to_underlying(tag), operation);
         });
     }
     /// Start to write a range to storage. It covers no metadata, so the data may not survive a
     /// power failure.
-    [[nodiscard]] Result<Operation> sync_range(const File file, const Range range,
-                                               const SyncStep steps, const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> sync_range(
+        const File file, const Range range, const SyncStep steps, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_sync_range(raw_.get(), std::to_underlying(file), range.offset,
-                                     range.length, std::to_underlying(steps),
-                                     std::to_underlying(tag), operation);
+            return charon_sync_range(
+                raw_.get(),
+                std::to_underlying(file),
+                range.offset,
+                range.length,
+                std::to_underlying(steps),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to reserve, release or zero the space of a range, whose length must not be 0.
-    [[nodiscard]] Result<Operation> allocate(const File file, const Range range,
-                                             const Allocation how, const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> allocate(
+        const File file, const Range range, const Allocation how, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_allocate(raw_.get(), std::to_underlying(file), range.offset, range.length,
-                                   std::to_underlying(how), std::to_underlying(tag), operation);
+            return charon_allocate(
+                raw_.get(),
+                std::to_underlying(file),
+                range.offset,
+                range.length,
+                std::to_underlying(how),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to set the length. What is added reads as zeros.
-    [[nodiscard]] Result<Operation> truncate(const File file, const std::uint64_t length,
-                                             const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    truncate(const File file, const std::uint64_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_truncate(raw_.get(), std::to_underlying(file), length,
-                                   std::to_underlying(tag), operation);
+            return charon_truncate(
+                raw_.get(), std::to_underlying(file), length, std::to_underlying(tag), operation);
         });
     }
     /// Reserve address space for `count` granules of `granule_length` bytes, which is a power of
     /// two and at least a page of the system; on Windows at least 65536 for files. Nothing is
     /// behind them yet. The address space stays until the engine is gone.
-    [[nodiscard]] Result<Reservation> reserve(const std::size_t granule_length,
-                                              const std::uint32_t count,
-                                              const Backing backing) const noexcept {
+    [[nodiscard]] Result<Reservation> reserve(
+        const std::size_t granule_length,
+        const std::uint32_t count,
+        const Backing backing) const noexcept {
         std::uint64_t reservation = 0;
-        const auto error = charon_reserve(raw_.get(), granule_length, count,
-                                          std::to_underlying(backing), &reservation);
+        const auto error = charon_reserve(
+            raw_.get(), granule_length, count, std::to_underlying(backing), &reservation);
         return detail::check(error).transform([&] { return Reservation{reservation}; });
     }
     /// Start to put memory behind granules that have nothing behind them. It reads as zero. Except
     /// on Linux and Windows this needs Quirk::lazy_commit.
     [[nodiscard]] Result<Operation> commit(const Granules granules, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_commit(raw_.get(), std::to_underlying(granules.reservation),
-                                 granules.first, granules.count, std::to_underlying(tag),
-                                 operation);
+            return charon_commit(
+                raw_.get(),
+                std::to_underlying(granules.reservation),
+                granules.first,
+                granules.count,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to take the memory of granules away. Their bytes are lost. Except on Linux and Windows
     /// this needs Quirk::decommit_may_lose_granules.
-    [[nodiscard]] Result<Operation> decommit(const Granules granules,
-                                             const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    decommit(const Granules granules, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_decommit(raw_.get(), std::to_underlying(granules.reservation),
-                                   granules.first, granules.count, std::to_underlying(tag),
-                                   operation);
+            return charon_decommit(
+                raw_.get(),
+                std::to_underlying(granules.reservation),
+                granules.first,
+                granules.count,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to map a file into granules of Backing::files. What is read into them changes the
     /// file, which is open to read and write. The offset is a multiple of the size of a page, and
     /// of 65536 on Windows. Except on Linux and Windows this needs Quirk::map_may_lose_granules.
-    [[nodiscard]] Result<Operation> map(const Granules granules, const File file,
-                                        const std::uint64_t offset, const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    map(const Granules granules,
+        const File file,
+        const std::uint64_t offset,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_map(raw_.get(), std::to_underlying(granules.reservation), granules.first,
-                              granules.count, std::to_underlying(file), offset,
-                              std::to_underlying(tag), operation);
+            return charon_map(
+                raw_.get(),
+                std::to_underlying(granules.reservation),
+                granules.first,
+                granules.count,
+                std::to_underlying(file),
+                offset,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to take a file out of granules. The quirk is that of map().
     [[nodiscard]] Result<Operation> unmap(const Granules granules, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_unmap(raw_.get(), std::to_underlying(granules.reservation),
-                                granules.first, granules.count, std::to_underlying(tag), operation);
+            return charon_unmap(
+                raw_.get(),
+                std::to_underlying(granules.reservation),
+                granules.first,
+                granules.count,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to tell the system how a granule will be used. macOS and the BSDs have only
     /// MemoryAdvice::will_need.
-    [[nodiscard]] Result<Operation> advise_memory(const Granule granule, const MemoryAdvice advice,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    advise_memory(const Granule granule, const MemoryAdvice advice, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_advise_memory(raw_.get(), std::to_underlying(granule.reservation),
-                                        granule.index, std::to_underlying(advice),
-                                        std::to_underlying(tag), operation);
+            return charon_advise_memory(
+                raw_.get(),
+                std::to_underlying(granule.reservation),
+                granule.index,
+                std::to_underlying(advice),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to copy `data` to the start of a granule that has memory.
-    [[nodiscard]] Result<Operation> write_memory(const Granule granule,
-                                                 const std::span<const std::byte> data,
-                                                 const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> write_memory(
+        const Granule granule,
+        const std::span<const std::byte> data,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_write_memory(raw_.get(), std::to_underlying(granule.reservation),
-                                       granule.index, detail::octets(data), data.size(),
-                                       std::to_underlying(tag), operation);
+            return charon_write_memory(
+                raw_.get(),
+                std::to_underlying(granule.reservation),
+                granule.index,
+                detail::octets(data),
+                data.size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to copy the first `length` bytes of a granule that has memory.
-    [[nodiscard]] Result<Operation> read_memory(const Granule granule, const std::size_t length,
-                                                const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    read_memory(const Granule granule, const std::size_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_read_memory(raw_.get(), std::to_underlying(granule.reservation),
-                                      granule.index, length, std::to_underlying(tag), operation);
+            return charon_read_memory(
+                raw_.get(),
+                std::to_underlying(granule.reservation),
+                granule.index,
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to read from a file into a granule, at most until the end of the granule. The offset
     /// is that of read().
-    [[nodiscard]] Result<Operation> read_to_memory(const File file,
-                                                   const std::optional<std::uint64_t> offset,
-                                                   const Granule granule,
-                                                   const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> read_to_memory(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const Granule granule,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_read_to_memory(raw_.get(), std::to_underlying(file),
-                                         offset.value_or(CHARON_CURRENT_POSITION),
-                                         std::to_underlying(granule.reservation), granule.index,
-                                         std::to_underlying(tag), operation);
+            return charon_read_to_memory(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(granule.reservation),
+                granule.index,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write the first `length` bytes of a granule to a file. The offset is that of
     /// write().
-    [[nodiscard]] Result<Operation> write_from_memory(const File file,
-                                                      const std::optional<std::uint64_t> offset,
-                                                      const Granule granule,
-                                                      const std::size_t length,
-                                                      const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> write_from_memory(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const Granule granule,
+        const std::size_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_write_from_memory(raw_.get(), std::to_underlying(file),
-                                            offset.value_or(CHARON_CURRENT_POSITION),
-                                            std::to_underlying(granule.reservation), granule.index,
-                                            length, std::to_underlying(tag), operation);
+            return charon_write_from_memory(
+                raw_.get(),
+                std::to_underlying(file),
+                offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(granule.reservation),
+                granule.index,
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to tell the system how a range will be used.
-    [[nodiscard]] Result<Operation> advise(const File file, const Range range, const Advice advice,
-                                           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    advise(const File file, const Range range, const Advice advice, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_advise(raw_.get(), std::to_underlying(file), range.offset, range.length,
-                                 std::to_underlying(advice), std::to_underlying(tag), operation);
+            return charon_advise(
+                raw_.get(),
+                std::to_underlying(file),
+                range.offset,
+                range.length,
+                std::to_underlying(advice),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to create a directory.
     [[nodiscard]] Result<Operation> create_directory(const At at, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_create_directory(raw_.get(), at.directory(), at.path().data(),
-                                           at.path().size(), std::to_underlying(tag), operation);
+            return charon_create_directory(
+                raw_.get(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to remove a file, or a symbolic link itself.
     [[nodiscard]] Result<Operation> remove_file(const At at, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_remove_file(raw_.get(), at.directory(), at.path().data(),
-                                      at.path().size(), std::to_underlying(tag), operation);
+            return charon_remove_file(
+                raw_.get(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to remove an empty directory.
     [[nodiscard]] Result<Operation> remove_directory(const At at, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_remove_directory(raw_.get(), at.directory(), at.path().data(),
-                                           at.path().size(), std::to_underlying(tag), operation);
+            return charon_remove_directory(
+                raw_.get(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to rename a file or directory. It replaces a file that has the new name.
-    [[nodiscard]] Result<Operation> rename(const At from, const At to,
-                                           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    rename(const At from, const At to, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_rename(raw_.get(), from.directory(), from.path().data(),
-                                 from.path().size(), to.directory(), to.path().data(),
-                                 to.path().size(), std::to_underlying(tag), operation);
+            return charon_rename(
+                raw_.get(),
+                from.directory(),
+                from.path().data(),
+                from.path().size(),
+                to.directory(),
+                to.path().data(),
+                to.path().size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to create a symbolic link that says `target`.
-    [[nodiscard]] Result<Operation> symlink(const std::string_view target, const At at,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    symlink(const std::string_view target, const At at, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_symlink(raw_.get(), target.data(), target.size(), at.directory(),
-                                  at.path().data(), at.path().size(), std::to_underlying(tag),
-                                  operation);
+            return charon_symlink(
+                raw_.get(),
+                target.data(),
+                target.size(),
+                at.directory(),
+                at.path().data(),
+                at.path().size(),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to give a file another name.
-    [[nodiscard]] Result<Operation> link(const At from, const At to, const Links links,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    link(const At from, const At to, const Links links, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_link(raw_.get(), from.directory(), from.path().data(), from.path().size(),
-                               to.directory(), to.path().data(), to.path().size(),
-                               std::to_underlying(links), std::to_underlying(tag), operation);
+            return charon_link(
+                raw_.get(),
+                from.directory(),
+                from.path().data(),
+                from.path().size(),
+                to.directory(),
+                to.path().data(),
+                to.path().size(),
+                std::to_underlying(links),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to read an extended attribute of up to `length` bytes.
-    [[nodiscard]] Result<Operation> get_attribute(const File file, const std::string_view name,
-                                                  const std::size_t length,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> get_attribute(
+        const File file,
+        const std::string_view name,
+        const std::size_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_get_attribute(raw_.get(), std::to_underlying(file), nullptr, 0,
-                                        name.data(), name.size(), length, std::to_underlying(tag),
-                                        operation);
+            return charon_get_attribute(
+                raw_.get(),
+                std::to_underlying(file),
+                nullptr,
+                0,
+                name.data(),
+                name.size(),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write a copy of `value` to an extended attribute.
-    [[nodiscard]] Result<Operation> set_attribute(const File file, const std::string_view name,
-                                                  const std::span<const std::byte> value,
-                                                  const AttributeMode mode,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> set_attribute(
+        const File file,
+        const std::string_view name,
+        const std::span<const std::byte> value,
+        const AttributeMode mode,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_set_attribute(raw_.get(), std::to_underlying(file), nullptr, 0,
-                                        name.data(), name.size(), detail::octets(value),
-                                        value.size(), std::to_underlying(mode),
-                                        std::to_underlying(tag), operation);
+            return charon_set_attribute(
+                raw_.get(),
+                std::to_underlying(file),
+                nullptr,
+                0,
+                name.data(),
+                name.size(),
+                detail::octets(value),
+                value.size(),
+                std::to_underlying(mode),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to read an extended attribute of up to `length` bytes.
-    [[nodiscard]] Result<Operation> get_attribute(const std::string_view path,
-                                                  const std::string_view name,
-                                                  const std::size_t length,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> get_attribute(
+        const std::string_view path,
+        const std::string_view name,
+        const std::size_t length,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_get_attribute(raw_.get(), 0, path.data(), path.size(), name.data(),
-                                        name.size(), length, std::to_underlying(tag), operation);
+            return charon_get_attribute(
+                raw_.get(),
+                0,
+                path.data(),
+                path.size(),
+                name.data(),
+                name.size(),
+                length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to write a copy of `value` to an extended attribute.
-    [[nodiscard]] Result<Operation> set_attribute(const std::string_view path,
-                                                  const std::string_view name,
-                                                  const std::span<const std::byte> value,
-                                                  const AttributeMode mode,
-                                                  const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> set_attribute(
+        const std::string_view path,
+        const std::string_view name,
+        const std::span<const std::byte> value,
+        const AttributeMode mode,
+        const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_set_attribute(raw_.get(), 0, path.data(), path.size(), name.data(),
-                                        name.size(), detail::octets(value), value.size(),
-                                        std::to_underlying(mode), std::to_underlying(tag),
-                                        operation);
+            return charon_set_attribute(
+                raw_.get(),
+                0,
+                path.data(),
+                path.size(),
+                name.data(),
+                name.size(),
+                detail::octets(value),
+                value.size(),
+                std::to_underlying(mode),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to lock a range. The lock ends with `unlock` or when the file is closed.
-    [[nodiscard]] Result<Operation> lock(const File file, const Range range, const Lock how,
-                                         const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    lock(const File file, const Range range, const Lock how, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_lock(raw_.get(), std::to_underlying(file), range.offset, range.length,
-                               std::to_underlying(how), std::to_underlying(tag), operation);
+            return charon_lock(
+                raw_.get(),
+                std::to_underlying(file),
+                range.offset,
+                range.length,
+                std::to_underlying(how),
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start to release a lock, given as for `lock`.
-    [[nodiscard]] Result<Operation> unlock(const File file, const Range range,
-                                           const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    unlock(const File file, const Range range, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_unlock(raw_.get(), std::to_underlying(file), range.offset, range.length,
-                                 std::to_underlying(tag), operation);
+            return charon_unlock(
+                raw_.get(),
+                std::to_underlying(file),
+                range.offset,
+                range.length,
+                std::to_underlying(tag),
+                operation);
         });
     }
     /// Start a timer.
     template <class Rep, class Period>
-    [[nodiscard]] Result<Operation> sleep(const std::chrono::duration<Rep, Period> time,
-                                          const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    sleep(const std::chrono::duration<Rep, Period> time, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_sleep(raw_.get(), detail::nanoseconds(time), std::to_underlying(tag),
-                                operation);
+            return charon_sleep(
+                raw_.get(), detail::nanoseconds(time), std::to_underlying(tag), operation);
         });
     }
     /// Call `function(context)` on a worker. `context` must live until the completion, and no
     /// exception may leave `function`. Loop::offload has neither duty.
-    [[nodiscard]] Result<Operation> offload(const charon_function function, void *const context,
-                                            const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation>
+    offload(const charon_function function, void *const context, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
-            return charon_offload(raw_.get(), function, context, std::to_underlying(tag),
-                                  operation);
+            return charon_offload(
+                raw_.get(), function, context, std::to_underlying(tag), operation);
         });
     }
     /// Ask to stop an operation. Its completion still comes.
@@ -1482,7 +1807,9 @@ class [[nodiscard]] Engine {
     }
 
     /// Take the next completion, however long it takes.
-    [[nodiscard]] Result<Completion> wait() const noexcept { return take(CHARON_FOREVER); }
+    [[nodiscard]] Result<Completion> wait() const noexcept {
+        return take(CHARON_FOREVER);
+    }
     /// Take the next completion, or fail with CHARON_ERROR_TIMED_OUT after `limit`.
     template <class Rep, class Period>
     [[nodiscard]] Result<Completion>
@@ -1498,7 +1825,9 @@ class [[nodiscard]] Engine {
 
   private:
     struct Free {
-        void operator()(charon_engine *engine) const noexcept { charon_engine_free(&engine); }
+        void operator()(charon_engine *engine) const noexcept {
+            charon_engine_free(&engine);
+        }
     };
     explicit Engine(charon_engine *const raw) noexcept : raw_{raw} {}
 
@@ -1507,8 +1836,8 @@ class [[nodiscard]] Engine {
         std::uint64_t operation = 0;
         return detail::check(start(&operation)).transform([&] { return Operation{operation}; });
     }
-    [[nodiscard]] Result<Address> address(const File socket,
-                                          const std::uint32_t peer) const noexcept {
+    [[nodiscard]] Result<Address>
+    address(const File socket, const std::uint32_t peer) const noexcept {
         charon_address raw{};
         return detail::check(
                    charon_socket_address(raw_.get(), std::to_underlying(socket), peer, &raw))
@@ -1597,7 +1926,9 @@ template <class Start> class [[nodiscard]] Awaitable {
         }
     }
 
-    [[nodiscard]] static bool await_ready() noexcept { return false; }
+    [[nodiscard]] static bool await_ready() noexcept {
+        return false;
+    }
     [[nodiscard]] bool await_suspend(const std::coroutine_handle<> waiting) {
         state_ = std::make_shared<detail::State>();
         state_->waiting = waiting;
@@ -1657,7 +1988,9 @@ class [[nodiscard]] Stream {
 
     /// `co_await` the next completion. The last one has no Completion::more(), and its outcome says
     /// how the stream ended. After it this gives CHARON_ERROR_CLOSED.
-    [[nodiscard]] auto next() const { return Next{state_}; }
+    [[nodiscard]] auto next() const {
+        return Next{state_};
+    }
 
     /// Ask to end it. What has arrived still comes, and then the last completion.
     void cancel() const noexcept {
@@ -1679,7 +2012,9 @@ class [[nodiscard]] Stream {
         Next &operator=(Next &&) = delete;
         Next(const Next &) = delete;
         Next &operator=(const Next &) = delete;
-        ~Next() { state_->waiting = nullptr; }
+        ~Next() {
+            state_->waiting = nullptr;
+        }
 
         [[nodiscard]] bool await_ready() const noexcept {
             return !state_->items->waiting.empty() || !state_->running;
@@ -1740,7 +2075,9 @@ class [[nodiscard]] Loop {
 
     /// For what does not complete through this loop, such as `open` without a tag. Do not call
     /// its `wait` and do not submit to it.
-    [[nodiscard]] const Engine &engine() const & noexcept { return *engine_; }
+    [[nodiscard]] const Engine &engine() const & noexcept {
+        return *engine_;
+    }
 
     /// Wait for one completion and resume the coroutine that waits for it. False after `limit`.
     template <class Rep, class Period>
@@ -1799,8 +2136,10 @@ class [[nodiscard]] Loop {
         });
     }
     /// As for open().
-    [[nodiscard]] auto socket(const Family family, const SocketKind kind,
-                              const SocketOption options = SocketOption::none) const {
+    [[nodiscard]] auto socket(
+        const Family family,
+        const SocketKind kind,
+        const SocketOption options = SocketOption::none) const {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.socket(family, kind, options, tag);
@@ -1852,15 +2191,19 @@ class [[nodiscard]] Loop {
                 return engine.spawn(command, tag);
             });
     }
-    [[nodiscard]] auto read(const File file, const std::optional<std::uint64_t> offset,
-                            const std::size_t length) const {
+    [[nodiscard]] auto read(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::size_t length) const {
         return awaitable([=](const Engine &engine, detail::State &, const Tag tag) {
             return engine.read(file, offset, length, tag);
         });
     }
     /// `data` must live until the operation is awaited, which copies it.
-    [[nodiscard]] auto write(const File file, const std::optional<std::uint64_t> offset,
-                             const std::span<const std::byte> data) const {
+    [[nodiscard]] auto write(
+        const File file,
+        const std::optional<std::uint64_t> offset,
+        const std::span<const std::byte> data) const {
         return awaitable([=](const Engine &engine, detail::State &, const Tag tag) {
             return engine.write(file, offset, data, tag);
         });
@@ -1890,7 +2233,9 @@ class [[nodiscard]] Loop {
       public:
         Offload(const Engine &engine, Start start, std::shared_ptr<detail::Call<F>> call)
             : inner_{engine, std::move(start)}, call_{std::move(call)} {}
-        [[nodiscard]] static bool await_ready() noexcept { return false; }
+        [[nodiscard]] static bool await_ready() noexcept {
+            return false;
+        }
         [[nodiscard]] bool await_suspend(const std::coroutine_handle<> waiting) {
             return inner_.await_suspend(waiting);
         }

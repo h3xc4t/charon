@@ -39,4 +39,5 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
   which must not throw.
 
 In CMake, build `../c` with `cargo build --release`, add this directory, and link
-`charon::charon`. `cargo test` in `../c` compiles and runs the test.
+`charon::charon`. `cargo test` in `../c` compiles and runs the test. Check the format with
+`clang-format --dry-run -Werror include/charon/charon.hpp tests/client.cpp`, version 23.

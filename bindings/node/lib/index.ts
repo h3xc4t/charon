@@ -86,7 +86,9 @@ export class Engine implements AsyncDisposable {
       this.#native = new NativeEngine(settings);
     } catch (error) {
       const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
-      throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, { cause: error });
+      throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, {
+        cause: error,
+      });
     }
   }
 

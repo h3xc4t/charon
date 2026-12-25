@@ -268,8 +268,8 @@ public final class ItemStream<T> implements AutoCloseable {
     }
 
     /**
-     * As {@link #closeAsync}, and waits for the end. On the thread that delivers completions it does
-     * not wait.
+     * As {@link #closeAsync}, and waits for the end. On the thread that delivers completions it
+     * does not wait.
      */
     @Override
     public void close() {

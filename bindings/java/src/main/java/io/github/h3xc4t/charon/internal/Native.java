@@ -130,8 +130,7 @@ public final class Native {
                     JAVA_INT.withName("flags"),
                     MemoryLayout.paddingLayout(4));
     private static final MethodHandle SPAWN = start("charon_spawn", ADDRESS);
-    private static final MethodHandle WAIT_CHILD =
-            start("charon_wait_child", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle WAIT_CHILD = start("charon_wait_child", JAVA_LONG, JAVA_INT);
     private static final MethodHandle CHILD_SIGNAL =
             call("charon_child_signal", ADDRESS, JAVA_LONG, JAVA_INT);
     private static final MethodHandle RESERVE =
@@ -187,8 +186,7 @@ public final class Native {
             MemoryLayout.structLayout(
                     MemoryLayout.sequenceLayout(5, JAVA_INT),
                     MemoryLayout.sequenceLayout(MAX_NAME, JAVA_BYTE));
-    private static final MethodHandle SOCKET =
-            start("charon_socket", JAVA_INT, JAVA_INT, JAVA_INT);
+    private static final MethodHandle SOCKET = start("charon_socket", JAVA_INT, JAVA_INT, JAVA_INT);
     private static final MethodHandle BIND = start("charon_bind", JAVA_LONG, ADDRESS);
     private static final MethodHandle LISTEN = start("charon_listen", JAVA_LONG, JAVA_INT);
     private static final MethodHandle ACCEPT = start("charon_accept", JAVA_LONG);
@@ -441,7 +439,10 @@ public final class Native {
                     MemorySegment status =
                             (MemorySegment)
                                     ADDRESS_OF.invokeExact(
-                                            (SegmentAllocator) arena, raw, (long) found.size(), place);
+                                            (SegmentAllocator) arena,
+                                            raw,
+                                            (long) found.size(),
+                                            place);
                     if (status.get(JAVA_INT, 0) != 0) {
                         return found;
                     }
@@ -461,7 +462,10 @@ public final class Native {
                     MemorySegment status =
                             (MemorySegment)
                                     FILE_OF.invokeExact(
-                                            (SegmentAllocator) arena, raw, (long) found.size(), number);
+                                            (SegmentAllocator) arena,
+                                            raw,
+                                            (long) found.size(),
+                                            number);
                     if (status.get(JAVA_INT, 0) != 0) {
                         return found;
                     }
@@ -705,7 +709,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         COMMIT.invokeExact(
-                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                first,
+                                count,
+                                tag,
+                                operation));
     }
 
     /** Starts to take the memory of granules away. */
@@ -713,7 +723,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         DECOMMIT.invokeExact(
-                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                first,
+                                count,
+                                tag,
+                                operation));
     }
 
     /** Starts to map a file into granules. */
@@ -738,7 +754,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         UNMAP.invokeExact(
-                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                first,
+                                count,
+                                tag,
+                                operation));
     }
 
     /** Starts to tell how a granule will be used. */
@@ -746,12 +768,17 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         ADVISE_MEMORY.invokeExact(
-                                (SegmentAllocator) arena, engine, memory, granule, advice, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                granule,
+                                advice,
+                                tag,
+                                operation));
     }
 
     /** Starts to write a copy of the data to a granule. */
-    public long writeMemory(long memory, int granule, byte[] data, long tag)
-            throws Refused {
+    public long writeMemory(long memory, int granule, byte[] data, long tag) throws Refused {
         return start((arena, operation) ->
                 (MemorySegment)
                         WRITE_MEMORY.invokeExact(
@@ -770,7 +797,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         READ_MEMORY.invokeExact(
-                                (SegmentAllocator) arena, engine, memory, granule, size, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                granule,
+                                size,
+                                tag,
+                                operation));
     }
 
     /** Starts to read from a file into a granule. */
@@ -790,8 +823,8 @@ public final class Native {
     }
 
     /** Starts to write the start of a granule to a file. */
-    public long writeFromMemory(long file, long offset, long memory, int granule, long size, long tag)
-            throws Refused {
+    public long writeFromMemory(
+            long file, long offset, long memory, int granule, long size, long tag) throws Refused {
         return start((arena, operation) ->
                 (MemorySegment)
                         WRITE_FROM_MEMORY.invokeExact(
@@ -813,7 +846,8 @@ public final class Native {
             check(
                     signal == 0
                             ? (MemorySegment) CHILD_RELEASE.invokeExact(room, engine, child)
-                            : (MemorySegment) CHILD_SIGNAL.invokeExact(room, engine, child, signal));
+                            : (MemorySegment)
+                                    CHILD_SIGNAL.invokeExact(room, engine, child, signal));
         } catch (Refused refused) {
             throw refused;
         } catch (Throwable error) {
@@ -932,18 +966,37 @@ public final class Native {
     }
 
     /** Starts to move bytes to or from a pipe. */
-    public long splice(long from, long fromOffset, long to, long toOffset, int length, long tag) throws Refused {
+    public long splice(long from, long fromOffset, long to, long toOffset, int length, long tag)
+            throws Refused {
         return start((arena, operation) ->
                 (MemorySegment)
                         SPLICE.invokeExact(
-                                (SegmentAllocator) arena, engine, from, fromOffset, to, toOffset, length, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                from,
+                                fromOffset,
+                                to,
+                                toOffset,
+                                length,
+                                tag,
+                                operation));
     }
+
     /** Starts to move bytes between two files, by the way that they allow. */
-    public long transfer(long from, long fromOffset, long to, long toOffset, int length, long tag) throws Refused {
+    public long transfer(long from, long fromOffset, long to, long toOffset, int length, long tag)
+            throws Refused {
         return start((arena, operation) ->
                 (MemorySegment)
                         TRANSFER.invokeExact(
-                                (SegmentAllocator) arena, engine, from, fromOffset, to, toOffset, length, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                from,
+                                fromOffset,
+                                to,
+                                toOffset,
+                                length,
+                                tag,
+                                operation));
     }
 
     /** Starts to copy from one pipe to another. */
@@ -951,15 +1004,19 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         TEE.invokeExact(
-                                (SegmentAllocator) arena, engine, from, to, length, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                from,
+                                to,
+                                length,
+                                tag,
+                                operation));
     }
 
     /** Starts to create a pipe. */
     public long pipe(long tag) throws Refused {
         return start((arena, operation) ->
-                (MemorySegment)
-                        PIPE.invokeExact(
-                                (SegmentAllocator) arena, engine, tag, operation));
+                (MemorySegment) PIPE.invokeExact((SegmentAllocator) arena, engine, tag, operation));
     }
 
     /** Starts to look a host up. */
@@ -968,7 +1025,14 @@ public final class Native {
             MemorySegment name = text(arena, host);
             return (MemorySegment)
                     RESOLVE.invokeExact(
-                            (SegmentAllocator) arena, engine, name, name.byteSize(), port, family, tag, operation);
+                            (SegmentAllocator) arena,
+                            engine,
+                            name,
+                            name.byteSize(),
+                            port,
+                            family,
+                            tag,
+                            operation);
         });
     }
 
@@ -979,18 +1043,33 @@ public final class Native {
             MemorySegment address = to == null ? MemorySegment.NULL : place(arena, to);
             return (MemorySegment)
                     SEND_TO.invokeExact(
-                            (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, address, tag, operation);
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            bytes,
+                            (long) data.length,
+                            address,
+                            tag,
+                            operation);
         });
     }
 
     /** As {@link #sendTo}, without the copy of the kernel. */
-    public long sendToZeroCopy(long socket, byte[] data, @Nullable Address to, long tag) throws Refused {
+    public long sendToZeroCopy(long socket, byte[] data, @Nullable Address to, long tag)
+            throws Refused {
         return start((arena, operation) -> {
             MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
             MemorySegment address = to == null ? MemorySegment.NULL : place(arena, to);
             return (MemorySegment)
                     SEND_TO_ZERO_COPY.invokeExact(
-                            (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, address, tag, operation);
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            bytes,
+                            (long) data.length,
+                            address,
+                            tag,
+                            operation);
         });
     }
 
@@ -1008,7 +1087,14 @@ public final class Native {
             MemorySegment numbers = arena.allocateFrom(JAVA_LONG, files);
             return (MemorySegment)
                     SEND_FILES.invokeExact(
-                            (SegmentAllocator) arena, engine, socket, marker, numbers, (long) files.length, tag, operation);
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            marker,
+                            numbers,
+                            (long) files.length,
+                            tag,
+                            operation);
         });
     }
 
@@ -1025,7 +1111,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         SET_OPTION.invokeExact(
-                                (SegmentAllocator) arena, engine, socket, option, value, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                socket,
+                                option,
+                                value,
+                                tag,
+                                operation));
     }
 
     /** What divides offsets, what divides lengths, and the limit of direct I/O, or zeros. */
@@ -1049,7 +1141,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         SOCKET.invokeExact(
-                                (SegmentAllocator) arena, engine, family, kind, options, tag, operation));
+                                (SegmentAllocator) arena,
+                                engine,
+                                family,
+                                kind,
+                                options,
+                                tag,
+                                operation));
     }
 
     /** Starts to give a socket its address. */
@@ -1057,8 +1155,8 @@ public final class Native {
         return start((arena, operation) -> {
             MemorySegment address = place(arena, to);
             return (MemorySegment)
-                        BIND.invokeExact(
-                                (SegmentAllocator) arena, engine, socket, address, tag, operation);
+                    BIND.invokeExact(
+                            (SegmentAllocator) arena, engine, socket, address, tag, operation);
         });
     }
 
@@ -1121,8 +1219,8 @@ public final class Native {
         return start((arena, operation) -> {
             MemorySegment address = place(arena, to);
             return (MemorySegment)
-                        CONNECT.invokeExact(
-                                (SegmentAllocator) arena, engine, socket, address, tag, operation);
+                    CONNECT.invokeExact(
+                            (SegmentAllocator) arena, engine, socket, address, tag, operation);
         });
     }
 
@@ -1139,8 +1237,14 @@ public final class Native {
         return start((arena, operation) -> {
             MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
             return (MemorySegment)
-                        SEND.invokeExact(
-                                (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, tag, operation);
+                    SEND.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            bytes,
+                            (long) data.length,
+                            tag,
+                            operation);
         });
     }
 
@@ -1149,8 +1253,14 @@ public final class Native {
         return start((arena, operation) -> {
             MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
             return (MemorySegment)
-                        SEND_ZERO_COPY.invokeExact(
-                                (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, tag, operation);
+                    SEND_ZERO_COPY.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            bytes,
+                            (long) data.length,
+                            tag,
+                            operation);
         });
     }
 

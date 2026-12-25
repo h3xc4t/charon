@@ -17,34 +17,35 @@ static const uint64_t TAG = UINT64_C(0xfedcba9876543210);
         }                                                                                          \
     } while (0)
 
-static void ok_at(const charon_error error, const int line)
-{
+static void ok_at(const charon_error error, const int line) {
     if (error.kind != CHARON_ERROR_NONE) {
-        (void)fprintf(stderr, "%s:%d: %s, system code %d\n", __FILE__, line,
-                      charon_error_name(error.kind), error.os_code);
+        (void)fprintf(
+            stderr,
+            "%s:%d: %s, system code %d\n",
+            __FILE__,
+            line,
+            charon_error_name(error.kind),
+            error.os_code);
         exit(1);
     }
 }
 
 #define ok(call) ok_at((call), __LINE__)
 
-static charon_completion take(const charon_engine *const engine, const uint64_t operation)
-{
+static charon_completion take(const charon_engine *const engine, const uint64_t operation) {
     charon_completion completion = {0};
     ok(charon_wait(engine, LIMIT, &completion));
     CHECK(completion.operation == operation && completion.tag == TAG);
     return completion;
 }
 
-static uint64_t twice(void *const context)
-{
+static uint64_t twice(void *const context) {
     uint64_t *const number = context;
     *number *= 2;
     return *number;
 }
 
-static void files(const charon_engine *const engine, const char *const path)
-{
+static void files(const charon_engine *const engine, const char *const path) {
     static const uint8_t text[] = "carried across";
     const size_t len = sizeof text - 1;
     const uint32_t flags =
@@ -125,8 +126,7 @@ static void files(const charon_engine *const engine, const char *const path)
 
 /* Take the completion of an operation that must succeed, and return its number.
  */
-static uint64_t finish(const charon_engine *const engine, const uint64_t operation)
-{
+static uint64_t finish(const charon_engine *const engine, const uint64_t operation) {
     charon_completion done = take(engine, operation);
     ok(done.error);
     CHECK(done.outcome == CHARON_COMPLETED);
@@ -138,9 +138,10 @@ static uint64_t finish(const charon_engine *const engine, const uint64_t operati
 /* What a system lacks is refused before or by the system, always with this
  * kind. `operation` is a pointer because C may evaluate it before the call that
  * gives `started`. */
-static void optional(const charon_engine *const engine, const charon_error started,
-                     const uint64_t *const operation)
-{
+static void optional(
+    const charon_engine *const engine,
+    const charon_error started,
+    const uint64_t *const operation) {
     charon_error error = started;
     if (started.kind == CHARON_ERROR_NONE) {
         charon_completion done = take(engine, *operation);
@@ -152,8 +153,7 @@ static void optional(const charon_engine *const engine, const charon_error start
     }
 }
 
-static void paths(const charon_engine *const engine, const char *const base)
-{
+static void paths(const charon_engine *const engine, const char *const base) {
     char directory[1024];
     char one[1100];
     char two[1100];
@@ -175,22 +175,38 @@ static void paths(const charon_engine *const engine, const char *const base)
     (void)finish(engine, operation);
     ok(charon_sync(engine, file, 1, TAG, &operation));
     (void)finish(engine, operation);
-    optional(engine, charon_sync_range(engine, file, 0, 0, CHARON_SYNC_WRITE, TAG, &operation),
-             &operation);
-    optional(engine, charon_advise(engine, file, 0, 0, CHARON_ADVICE_RANDOM, TAG, &operation),
-             &operation);
-    optional(engine,
-             charon_allocate(engine, file, 0, 4, CHARON_ALLOCATE_KEEP_SIZE, TAG, &operation),
-             &operation);
+    optional(
+        engine,
+        charon_sync_range(engine, file, 0, 0, CHARON_SYNC_WRITE, TAG, &operation),
+        &operation);
+    optional(
+        engine,
+        charon_advise(engine, file, 0, 0, CHARON_ADVICE_RANDOM, TAG, &operation),
+        &operation);
+    optional(
+        engine,
+        charon_allocate(engine, file, 0, 4, CHARON_ALLOCATE_KEEP_SIZE, TAG, &operation),
+        &operation);
     ok(charon_lock(engine, file, 0, 0, CHARON_LOCK_NO_WAIT, TAG, &operation));
     (void)finish(engine, operation);
     ok(charon_unlock(engine, file, 0, 0, TAG, &operation));
     (void)finish(engine, operation);
     static const uint8_t value[] = {1, 2, 3};
-    optional(engine,
-             charon_set_attribute(engine, file, "", 0, "user.charon", 11, value, sizeof value,
-                                  CHARON_ATTRIBUTE_SET, TAG, &operation),
-             &operation);
+    optional(
+        engine,
+        charon_set_attribute(
+            engine,
+            file,
+            "",
+            0,
+            "user.charon",
+            11,
+            value,
+            sizeof value,
+            CHARON_ATTRIBUTE_SET,
+            TAG,
+            &operation),
+        &operation);
     const charon_error got =
         charon_get_attribute(engine, 0, one, one_len, "user.charon", 11, 16, TAG, &operation);
     if (got.kind == CHARON_ERROR_NONE) {
@@ -234,25 +250,29 @@ static void paths(const charon_engine *const engine, const char *const base)
     (void)finish(engine, operation);
 
     /* Nothing starts with a wrong argument. */
-    CHECK(charon_open(engine, 0, one, one_len, 0, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_open(engine, 0, "a\0b", 3, CHARON_OPEN_READ, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_open(engine, 0, one, one_len, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_open(engine, 0, "a\0b", 3, CHARON_OPEN_READ, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     CHECK(
         charon_open(engine, 0, one, one_len, CHARON_OPEN_READ | CHARON_OPEN_CREATE, TAG, &operation)
             .kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_open(engine, 0, one, one_len, 1U << 31, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_stat(engine, 77, one, one_len, 0, TAG, &operation).kind ==
-          CHARON_ERROR_BAD_DESCRIPTOR);
+    CHECK(
+        charon_open(engine, 0, one, one_len, 1U << 31, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_stat(engine, 77, one, one_len, 0, TAG, &operation).kind ==
+        CHARON_ERROR_BAD_DESCRIPTOR);
     CHECK(charon_allocate(engine, 77, 0, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_get_attribute(engine, 77, one, one_len, "user.charon", 11, 16, TAG, &operation)
-              .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_get_attribute(engine, 77, one, one_len, "user.charon", 11, 16, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_lock(engine, 77, 1, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
 }
 
-static void refusals(const charon_engine *const engine)
-{
+static void refusals(const charon_engine *const engine) {
     uint64_t number = 0;
     uint8_t supported = 2;
     ok(charon_engine_supports(engine, "Read", 4, &supported));
@@ -260,8 +280,9 @@ static void refusals(const charon_engine *const engine)
     CHECK(charon_engine_supports(engine, "read", 4, &supported).kind == CHARON_ERROR_NOT_FOUND);
     CHECK(charon_engine_supports(NULL, "Read", 4, &supported).kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_file_open(engine, "a", 1, 64, &number).kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_file_open(engine, NULL, 1, CHARON_OPEN_READ, &number).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_file_open(engine, NULL, 1, CHARON_OPEN_READ, &number).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_read(engine, 77, 0, 1, TAG, &number).kind == CHARON_ERROR_BAD_DESCRIPTOR);
     CHECK(charon_read(engine, 77, 0, 1, TAG, NULL).kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_offload(engine, NULL, NULL, TAG, &number).kind == CHARON_ERROR_INVALID_INPUT);
@@ -292,8 +313,9 @@ static void refusals(const charon_engine *const engine)
     config.backends = ~(uint32_t)(CHARON_BACKEND_BLOCKING_POOL | CHARON_BACKEND_LINUX_IO_URING) &
                       (CHARON_BACKEND_BLOCKING_POOL * 2U - 1U);
     ok(charon_engine_new(&config, &other));
-    CHECK(charon_open(other, 0, "a", 1, CHARON_OPEN_READ, TAG, &number).kind ==
-          CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_open(other, 0, "a", 1, CHARON_OPEN_READ, TAG, &number).kind ==
+        CHARON_ERROR_UNSUPPORTED);
     charon_engine_free(&other);
     CHECK(other == NULL);
     /* A record of a later version works while its new fields are 0. */
@@ -319,8 +341,7 @@ static void refusals(const charon_engine *const engine)
     charon_engine_free(NULL);
 }
 
-static void vectored(const charon_engine *const engine, const char *const path)
-{
+static void vectored(const charon_engine *const engine, const char *const path) {
     const uint32_t flags =
         CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE | CHARON_OPEN_TRUNCATE;
     uint64_t file = 0;
@@ -348,12 +369,15 @@ static void vectored(const charon_engine *const engine, const char *const path)
     charon_completion_free(&done);
 
     const size_t many[CHARON_MAX_PARTS + 1] = {1};
-    CHECK(charon_read_vectored(engine, file, 0, many, CHARON_MAX_PARTS + 1, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_read_vectored(engine, file, 0, NULL, 1, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_write_vectored(engine, file, 0, NULL, 0, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_vectored(engine, file, 0, many, CHARON_MAX_PARTS + 1, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_vectored(engine, file, 0, NULL, 1, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_write_vectored(engine, file, 0, NULL, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
 
     charon_alignment alignment = {1, 1, 1};
     ok(charon_direct_alignment(engine, file, &alignment));
@@ -372,13 +396,13 @@ static void vectored(const charon_engine *const engine, const char *const path)
     CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 3);
     charon_completion_free(&done);
     /* A file needs an offset. */
-    CHECK(charon_transfer(engine, file, CHARON_CURRENT_POSITION, file, 10, 3, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_transfer(engine, file, CHARON_CURRENT_POSITION, file, 10, 3, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     ok(charon_file_close(engine, file));
 }
 
-static uint64_t opened(const charon_engine *const engine, const uint64_t operation)
-{
+static uint64_t opened(const charon_engine *const engine, const uint64_t operation) {
     charon_completion done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED && done.value != 0);
     const uint64_t file = done.value;
@@ -386,8 +410,7 @@ static uint64_t opened(const charon_engine *const engine, const uint64_t operati
     return file;
 }
 
-static uint64_t value(const charon_engine *const engine, const uint64_t operation)
-{
+static uint64_t value(const charon_engine *const engine, const uint64_t operation) {
     charon_completion done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED);
     const uint64_t result = done.value;
@@ -395,12 +418,16 @@ static uint64_t value(const charon_engine *const engine, const uint64_t operatio
     return result;
 }
 
-static void sockets(const charon_engine *const engine)
-{
+static void sockets(const charon_engine *const engine) {
     uint64_t operation = 0;
     charon_address address = {.family = CHARON_ADDRESS_IPV4, .bytes = {127, 0, 0, 1}};
-    ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, CHARON_SOCKET_REUSE_ADDRESS,
-                     TAG, &operation));
+    ok(charon_socket(
+        engine,
+        CHARON_ADDRESS_IPV4,
+        CHARON_SOCKET_STREAM,
+        CHARON_SOCKET_REUSE_ADDRESS,
+        TAG,
+        &operation));
     const uint64_t listener = opened(engine, operation);
     ok(charon_bind(engine, listener, &address, TAG, &operation));
     (void)value(engine, operation);
@@ -409,8 +436,13 @@ static void sockets(const charon_engine *const engine)
     ok(charon_socket_address(engine, listener, 0, &address));
     CHECK(address.family == CHARON_ADDRESS_IPV4 && address.port != 0 && address.bytes[0] == 127);
 
-    ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, CHARON_SOCKET_NO_DELAY, TAG,
-                     &operation));
+    ok(charon_socket(
+        engine,
+        CHARON_ADDRESS_IPV4,
+        CHARON_SOCKET_STREAM,
+        CHARON_SOCKET_NO_DELAY,
+        TAG,
+        &operation));
     const uint64_t client = opened(engine, operation);
     ok(charon_connect(engine, client, &address, TAG, &operation));
     (void)value(engine, operation);
@@ -425,8 +457,8 @@ static void sockets(const charon_engine *const engine)
     const charon_error sent =
         charon_send(engine, client, (const uint8_t *)"hello", 5, TAG, &operation);
     if (sent.kind == CHARON_ERROR_UNSUPPORTED) {
-        ok(charon_write(engine, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5, TAG,
-                        &operation));
+        ok(charon_write(
+            engine, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5, TAG, &operation));
     } else {
         ok(sent);
     }
@@ -438,8 +470,9 @@ static void sockets(const charon_engine *const engine)
     }
     ok(charon_receive(engine, server, 100, TAG, &operation));
     charon_completion done = take(engine, operation);
-    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 5 &&
-          memcmp(done.data, "hello", 5) == 0);
+    CHECK(
+        done.outcome == CHARON_COMPLETED && done.data_len == 5 &&
+        memcmp(done.data, "hello", 5) == 0);
     charon_completion_free(&done);
     ok(charon_shutdown(engine, client, CHARON_SHUTDOWN_SEND, TAG, &operation));
     (void)value(engine, operation);
@@ -458,8 +491,9 @@ static void sockets(const charon_engine *const engine)
     const uint32_t invalid = CHARON_ERROR_INVALID_INPUT;
     CHECK(charon_socket(engine, 99, CHARON_SOCKET_STREAM, 0, TAG, &operation).kind == invalid);
     CHECK(charon_socket(engine, CHARON_ADDRESS_IPV4, 0, 0, TAG, &operation).kind == invalid);
-    CHECK(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 1U << 7, TAG, &operation)
-              .kind == invalid);
+    CHECK(
+        charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 1U << 7, TAG, &operation)
+            .kind == invalid);
     CHECK(charon_connect(engine, client, NULL, TAG, &operation).kind == invalid);
     address.port = 65536;
     CHECK(charon_bind(engine, client, &address, TAG, &operation).kind == invalid);
@@ -476,8 +510,7 @@ static void sockets(const charon_engine *const engine)
     ok(charon_file_close(engine, listener));
 }
 
-static void streams(void)
-{
+static void streams(void) {
     const charon_config config = {
         .size = (uint32_t)sizeof config, .stream_buffers = 4, .stream_buffer_size = 1024};
     charon_engine *engine = NULL;
@@ -508,8 +541,8 @@ static void streams(void)
         servers[index] = taken.value;
         charon_completion_free(&taken);
         ok(charon_stream_credit(engine, accepting, 1));
-        ok(charon_write(other, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5,
-                        TAG, &operation));
+        ok(charon_write(
+            other, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5, TAG, &operation));
         (void)value(other, operation);
         charon_engine_free(&other);
     }
@@ -524,8 +557,9 @@ static void streams(void)
         size_t received = 0;
         done = take(engine, operation);
         while (done.more != 0) {
-            CHECK(done.data_len <= 5 - received &&
-                  memcmp(done.data, "hello" + received, done.data_len) == 0);
+            CHECK(
+                done.data_len <= 5 - received &&
+                memcmp(done.data, "hello" + received, done.data_len) == 0);
             received += done.data_len;
             charon_completion_free(&done);
             done = take(engine, operation);
@@ -534,37 +568,43 @@ static void streams(void)
         charon_completion_free(&done);
         ok(charon_file_close(engine, servers[index]));
     }
-    CHECK(charon_accept_stream(engine, listener, 0, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_read_stream(engine, servers[0], 1, TAG, &operation).kind ==
-          CHARON_ERROR_BAD_DESCRIPTOR);
+    CHECK(
+        charon_accept_stream(engine, listener, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_stream(engine, servers[0], 1, TAG, &operation).kind ==
+        CHARON_ERROR_BAD_DESCRIPTOR);
     ok(charon_file_close(engine, listener));
     charon_engine_free(&engine);
 }
 
 /* Files that travel over a Unix-domain socket. Windows refuses to pass them. */
-static void passing(const char *const path)
-{
-    #ifndef _WIN32
+static void passing(const char *const path) {
+#ifndef _WIN32
     static const char name[] = "c.socket";
 #endif
-    const charon_config config = {.size = (uint32_t)sizeof config,
-                                  .quirks = CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC |
-                                            CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK};
+    const charon_config config = {
+        .size = (uint32_t)sizeof config,
+        .quirks =
+            CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC | CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK};
     charon_engine *engine = NULL;
     ok(charon_engine_new(&config, &engine));
     uint64_t operation = 0;
     uint64_t file = 0;
-    ok(charon_file_open(engine, path, strlen(path),
-                        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE |
-                            CHARON_OPEN_TRUNCATE,
-                        &file));
+    ok(charon_file_open(
+        engine,
+        path,
+        strlen(path),
+        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE | CHARON_OPEN_TRUNCATE,
+        &file));
     const uint64_t files[2] = {file, file};
-    CHECK(charon_send_files(engine, file, 1, files, 0, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_send_files(engine, file, 1, files, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
 #ifdef _WIN32
-    CHECK(charon_send_files(engine, file, 1, files, 1, TAG, &operation).kind ==
-          CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_send_files(engine, file, 1, files, 1, TAG, &operation).kind ==
+        CHARON_ERROR_UNSUPPORTED);
     CHECK(charon_receive_files(engine, file, 1, TAG, &operation).kind == CHARON_ERROR_UNSUPPORTED);
 #else
     charon_address address = {.family = CHARON_ADDRESS_UNIX, .len = sizeof name - 1};
@@ -609,8 +649,7 @@ static void passing(const char *const path)
     charon_engine_free(&engine);
 }
 
-static void datagrams(const charon_engine *const engine)
-{
+static void datagrams(const charon_engine *const engine) {
     uint64_t operation = 0;
     charon_completion done;
     charon_address address = {.family = CHARON_ADDRESS_IPV4, .bytes = {127, 0, 0, 1}};
@@ -634,8 +673,8 @@ static void datagrams(const charon_engine *const engine)
     const size_t sizes[] = {5, 5, 0};
     const size_t room[] = {100, 2, 100};
     for (size_t index = 0; index < 3; index++) {
-        ok(charon_send_to(engine, ends[1], (const uint8_t *)"hello", sizes[index], &address, TAG,
-                          &operation));
+        ok(charon_send_to(
+            engine, ends[1], (const uint8_t *)"hello", sizes[index], &address, TAG, &operation));
         (void)value(engine, operation);
         ok(charon_receive_from(engine, ends[0], room[index], TAG, &operation));
         done = take(engine, operation);
@@ -673,8 +712,7 @@ static void datagrams(const charon_engine *const engine)
     ok(charon_file_close(engine, ends[1]));
 }
 
-static void names_and_options(const charon_engine *const engine)
-{
+static void names_and_options(const charon_engine *const engine) {
     uint64_t operation = 0;
     const uint32_t invalid = CHARON_ERROR_INVALID_INPUT;
     ok(charon_resolve(engine, (const uint8_t *)"127.0.0.1", 9, 0, 0, TAG, &operation));
@@ -689,40 +727,41 @@ static void names_and_options(const charon_engine *const engine)
 
     ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 0, TAG, &operation));
     const uint64_t stream = opened(engine, operation);
-    const uint64_t options[][2] = {{CHARON_OPTION_NO_DELAY, 1},
-                                   {CHARON_OPTION_KEEP_ALIVE, 1},
-                                   {CHARON_OPTION_LINGER, 0},
-                                   {CHARON_OPTION_LINGER, CHARON_LINGER_OFF},
-                                   {CHARON_OPTION_RECEIVE_BUFFER, 65536},
-                                   {CHARON_OPTION_SEND_BUFFER, 65536},
-                                   {CHARON_OPTION_TTL, 9}};
+    const uint64_t options[][2] = {
+        {CHARON_OPTION_NO_DELAY, 1},
+        {CHARON_OPTION_KEEP_ALIVE, 1},
+        {CHARON_OPTION_LINGER, 0},
+        {CHARON_OPTION_LINGER, CHARON_LINGER_OFF},
+        {CHARON_OPTION_RECEIVE_BUFFER, 65536},
+        {CHARON_OPTION_SEND_BUFFER, 65536},
+        {CHARON_OPTION_TTL, 9}};
     for (size_t index = 0; index < sizeof options / sizeof options[0]; index++) {
-        ok(charon_set_option(engine, stream, (uint32_t)options[index][0], options[index][1], TAG,
-                             &operation));
+        ok(charon_set_option(
+            engine, stream, (uint32_t)options[index][0], options[index][1], TAG, &operation));
         (void)value(engine, operation);
     }
     CHECK(charon_set_option(engine, stream, 0, 1, TAG, &operation).kind == invalid);
-    CHECK(charon_set_option(engine, stream, CHARON_OPTION_TTL, 256, TAG, &operation).kind ==
-          invalid);
+    CHECK(
+        charon_set_option(engine, stream, CHARON_OPTION_TTL, 256, TAG, &operation).kind == invalid);
     /* Closing would hold the engine up for a second. */
-    CHECK(charon_set_option(engine, stream, CHARON_OPTION_LINGER, 1, TAG, &operation).kind ==
-          CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_set_option(engine, stream, CHARON_OPTION_LINGER, 1, TAG, &operation).kind ==
+        CHARON_ERROR_UNSUPPORTED);
     ok(charon_file_close(engine, stream));
 }
 
 /* The bytes that the end of a pipe gives must be these. */
-static void expect(const charon_engine *const engine, const uint64_t pipe, const char *const text)
-{
+static void expect(const charon_engine *const engine, const uint64_t pipe, const char *const text) {
     uint64_t operation = 0;
     ok(charon_read(engine, pipe, CHARON_CURRENT_POSITION, 100, TAG, &operation));
     charon_completion done = take(engine, operation);
-    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == strlen(text) &&
-          memcmp(done.data, text, done.data_len) == 0);
+    CHECK(
+        done.outcome == CHARON_COMPLETED && done.data_len == strlen(text) &&
+        memcmp(done.data, text, done.data_len) == 0);
     charon_completion_free(&done);
 }
 
-static void pipes(const charon_engine *const engine)
-{
+static void pipes(const charon_engine *const engine) {
     uint64_t operation = 0;
     uint64_t readers[2];
     uint64_t writers[2];
@@ -738,24 +777,44 @@ static void pipes(const charon_engine *const engine)
         writers[index] = done.second;
         charon_completion_free(&done);
     }
-    ok(charon_write(engine, writers[0], CHARON_CURRENT_POSITION, (const uint8_t *)"pipe", 4, TAG,
-                    &operation));
+    ok(charon_write(
+        engine, writers[0], CHARON_CURRENT_POSITION, (const uint8_t *)"pipe", 4, TAG, &operation));
     (void)value(engine, operation);
     const charon_error copied = charon_tee(engine, readers[0], writers[1], 100, TAG, &operation);
     if (copied.kind != CHARON_ERROR_UNSUPPORTED) {
         ok(copied);
         (void)value(engine, operation);
         expect(engine, readers[1], "pipe");
-        ok(charon_splice(engine, readers[0], CHARON_CURRENT_POSITION, writers[1],
-                         CHARON_CURRENT_POSITION, 100, TAG, &operation));
+        ok(charon_splice(
+            engine,
+            readers[0],
+            CHARON_CURRENT_POSITION,
+            writers[1],
+            CHARON_CURRENT_POSITION,
+            100,
+            TAG,
+            &operation));
         (void)value(engine, operation);
         expect(engine, readers[1], "pipe");
-        ok(charon_write(engine, writers[0], CHARON_CURRENT_POSITION, (const uint8_t *)"pipe", 4, TAG,
-                        &operation));
+        ok(charon_write(
+            engine,
+            writers[0],
+            CHARON_CURRENT_POSITION,
+            (const uint8_t *)"pipe",
+            4,
+            TAG,
+            &operation));
         (void)value(engine, operation);
     }
-    ok(charon_transfer(engine, readers[0], CHARON_CURRENT_POSITION, writers[1],
-                       CHARON_CURRENT_POSITION, 100, TAG, &operation));
+    ok(charon_transfer(
+        engine,
+        readers[0],
+        CHARON_CURRENT_POSITION,
+        writers[1],
+        CHARON_CURRENT_POSITION,
+        100,
+        TAG,
+        &operation));
     (void)value(engine, operation);
     expect(engine, readers[1], "pipe");
     for (size_t index = 0; index < 2; index++) {
@@ -765,19 +824,19 @@ static void pipes(const charon_engine *const engine)
 }
 
 /* The child is this program, which main() lets wait for its input. */
-static uint64_t spawned(const charon_engine *const engine, const char *const program,
-                        const uint64_t input)
-{
+static uint64_t
+spawned(const charon_engine *const engine, const char *const program, const uint64_t input) {
     static const char arguments[] = "child\0two words";
     static const char environment[] = "CHARON_CODE=9\0CHARON_CODE=7";
-    const charon_command command = {.program = program,
-                                    .program_len = strlen(program),
-                                    .arguments = arguments,
-                                    .arguments_len = sizeof arguments,
-                                    .environment = environment,
-                                    .environment_len = sizeof environment,
-                                    .input = input,
-                                    .flags = CHARON_SPAWN_INHERIT_ENVIRONMENT};
+    const charon_command command = {
+        .program = program,
+        .program_len = strlen(program),
+        .arguments = arguments,
+        .arguments_len = sizeof arguments,
+        .environment = environment,
+        .environment_len = sizeof environment,
+        .input = input,
+        .flags = CHARON_SPAWN_INHERIT_ENVIRONMENT};
     uint64_t operation = 0;
     ok(charon_spawn(engine, &command, TAG, &operation));
     charon_completion done = take(engine, operation);
@@ -788,13 +847,13 @@ static uint64_t spawned(const charon_engine *const engine, const char *const pro
     return child;
 }
 
-static void processes(const charon_engine *const engine, const char *const program)
-{
+static void processes(const charon_engine *const engine, const char *const program) {
     uint64_t operation = 0;
-    charon_command command = {.program = program,
-                              .program_len = strlen(program),
-                              .arguments = "no end",
-                              .arguments_len = 6};
+    charon_command command = {
+        .program = program,
+        .program_len = strlen(program),
+        .arguments = "no end",
+        .arguments_len = 6};
     CHECK(charon_spawn(engine, NULL, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_spawn(engine, &command, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
     command.arguments_len = 0;
@@ -835,9 +894,11 @@ static const uint32_t SIGNALS[] = {CHARON_SIGNAL_TERMINATE, CHARON_SIGNAL_QUIT};
 
 /* main() blocked them before any thread started. */
 /* The bytes at the start of a granule. */
-static void holds(const charon_engine *const engine, const uint64_t reservation,
-                  const uint32_t granule, const char *const text)
-{
+static void holds(
+    const charon_engine *const engine,
+    const uint64_t reservation,
+    const uint32_t granule,
+    const char *const text) {
     uint64_t operation = 0;
     ok(charon_read_memory(engine, reservation, granule, strlen(text), TAG, &operation));
     charon_completion done = take(engine, operation);
@@ -846,8 +907,7 @@ static void holds(const charon_engine *const engine, const uint64_t reservation,
     charon_completion_free(&done);
 }
 
-static uint32_t moved(const charon_engine *const engine, const uint64_t operation)
-{
+static uint32_t moved(const charon_engine *const engine, const uint64_t operation) {
     charon_completion done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED && done.data == NULL);
     const uint32_t transferred = done.transferred;
@@ -855,21 +915,23 @@ static uint32_t moved(const charon_engine *const engine, const uint64_t operatio
     return transferred;
 }
 
-static void memory(const charon_engine *const engine, const char *const base)
-{
+static void memory(const charon_engine *const engine, const char *const base) {
     enum { GRANULE = 65536 };
     char path[512];
     CHECK(snprintf(path, sizeof path, "%s.memory", base) < (int)sizeof path);
     uint64_t memory = 0;
     uint64_t operation = 0;
-    CHECK(charon_reserve(engine, 3, 1, CHARON_RESERVE_MEMORY, &memory).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_reserve(engine, 3, 1, CHARON_RESERVE_MEMORY, &memory).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_reserve(engine, GRANULE, 1, 2, &memory).kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_reserve(engine, GRANULE, 1, CHARON_RESERVE_MEMORY, NULL).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_reserve(engine, GRANULE, 1, CHARON_RESERVE_MEMORY, NULL).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     ok(charon_reserve(engine, GRANULE, 4, CHARON_RESERVE_MEMORY, &memory));
-    CHECK(charon_commit(engine, memory + 1, 0, 1, TAG, &operation).kind ==
-          CHARON_ERROR_BAD_DESCRIPTOR);
+    CHECK(
+        charon_commit(engine, memory + 1, 0, 1, TAG, &operation).kind ==
+        CHARON_ERROR_BAD_DESCRIPTOR);
     CHECK(charon_commit(engine, memory, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
     ok(charon_commit(engine, memory, 0, 2, TAG, &operation));
     (void)moved(engine, operation);
@@ -878,20 +940,25 @@ static void memory(const charon_engine *const engine, const char *const base)
     ok(charon_write_memory(engine, memory, 0, text, 6, TAG, &operation));
     CHECK(moved(engine, operation) == 6);
     holds(engine, memory, 0, "memory");
-    CHECK(charon_read_memory(engine, memory, 3, 1, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_read_memory(engine, memory, 0, GRANULE + 1, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_memory(engine, memory, 3, 1, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_memory(engine, memory, 0, GRANULE + 1, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     ok(charon_advise_memory(engine, memory, 0, CHARON_MEMORY_WILL_NEED, TAG, &operation));
     (void)moved(engine, operation);
-    CHECK(charon_advise_memory(engine, memory, 0, 0, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_advise_memory(engine, memory, 0, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
 
     uint64_t file = 0;
-    ok(charon_file_open(engine, path, strlen(path),
-                        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE |
-                            CHARON_OPEN_TRUNCATE,
-                        &file));
+    ok(charon_file_open(
+        engine,
+        path,
+        strlen(path),
+        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE | CHARON_OPEN_TRUNCATE,
+        &file));
     ok(charon_write_from_memory(engine, file, 0, memory, 0, 6, TAG, &operation));
     CHECK(moved(engine, operation) == 6);
     ok(charon_read_to_memory(engine, file, 0, memory, 1, TAG, &operation));
@@ -905,8 +972,9 @@ static void memory(const charon_engine *const engine, const char *const base)
     (void)moved(engine, operation);
     ok(charon_map(engine, mapped, 0, 1, file, 0, TAG, &operation));
     (void)moved(engine, operation);
-    CHECK(charon_read_memory(engine, mapped, 0, 6, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_memory(engine, mapped, 0, 6, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     ok(charon_write_from_memory(engine, file, GRANULE, mapped, 0, 6, TAG, &operation));
     CHECK(moved(engine, operation) == 6);
     ok(charon_unmap(engine, mapped, 0, 1, TAG, &operation));
@@ -919,12 +987,12 @@ static void memory(const charon_engine *const engine, const char *const base)
 
     ok(charon_decommit(engine, memory, 0, 2, TAG, &operation));
     (void)moved(engine, operation);
-    CHECK(charon_read_memory(engine, memory, 0, 1, TAG, &operation).kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_read_memory(engine, memory, 0, 1, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
 }
 
-static void signals(const charon_engine *const engine)
-{
+static void signals(const charon_engine *const engine) {
     uint64_t operation = 0;
     static const uint32_t wrong[] = {CHARON_SIGNAL_QUIT, CHARON_SIGNAL_KILL};
     CHECK(charon_block_signals(wrong, 2).kind == CHARON_ERROR_INVALID_INPUT);
@@ -945,10 +1013,11 @@ static void signals(const charon_engine *const engine)
 #ifndef _WIN32
     static const char shell[] = "/bin/sh";
     static const char arguments[] = "-c\0kill -TERM $PPID";
-    const charon_command command = {.program = shell,
-                                    .program_len = sizeof shell - 1,
-                                    .arguments = arguments,
-                                    .arguments_len = sizeof arguments};
+    const charon_command command = {
+        .program = shell,
+        .program_len = sizeof shell - 1,
+        .arguments = arguments,
+        .arguments_len = sizeof arguments};
     ok(charon_spawn(engine, &command, TAG, &operation));
     done = take(engine, operation);
     const uint64_t child = done.value;
@@ -973,8 +1042,7 @@ static void signals(const charon_engine *const engine)
 #endif
 }
 
-int main(const int count, char *const *const arguments)
-{
+int main(const int count, char *const *const arguments) {
     if (count == 3 && strcmp(arguments[1], "child") == 0) {
         const char *const code = getenv("CHARON_CODE");
         CHECK(getchar() == EOF && strcmp(arguments[2], "two words") == 0 && code != NULL);
@@ -984,9 +1052,9 @@ int main(const int count, char *const *const arguments)
     CHECK(charon_abi_version() == CHARON_ABI_VERSION);
     ok(charon_block_signals(SIGNALS, 2));
     charon_engine *engine = NULL;
-    const charon_config signaled = {.size = (uint32_t)sizeof signaled,
-                                    .quirks = CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK |
-                                              CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY};
+    const charon_config signaled = {
+        .size = (uint32_t)sizeof signaled,
+        .quirks = CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK | CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY};
     ok(charon_engine_new(&signaled, &engine));
     signals(engine);
     charon_engine_free(&engine);
@@ -995,27 +1063,26 @@ int main(const int count, char *const *const arguments)
     refusals(engine);
     charon_engine_free(&engine);
 
-    const charon_config lazy = {.size = (uint32_t)sizeof lazy,
-                                .quirks = CHARON_QUIRK_LAZY_COMMIT |
-                                          CHARON_QUIRK_MAP_MAY_LOSE_GRANULES |
-                                          CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES |
-                                          CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
+    const charon_config lazy = {
+        .size = (uint32_t)sizeof lazy,
+        .quirks = CHARON_QUIRK_LAZY_COMMIT | CHARON_QUIRK_MAP_MAY_LOSE_GRANULES |
+                  CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES |
+                  CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&lazy, &engine));
     memory(engine, arguments[1]);
     charon_engine_free(&engine);
 
     /* Windows reads and writes a pipe only with this quirk. */
-    const charon_config waiting = {.size = (uint32_t)sizeof waiting,
-                                   .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
+    const charon_config waiting = {
+        .size = (uint32_t)sizeof waiting, .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
     ok(charon_engine_new(&waiting, &engine));
     pipes(engine);
     charon_engine_free(&engine);
 
-    const charon_config config = {.size = (uint32_t)sizeof config,
-                                  .quirks = CHARON_QUIRK_OFFLOAD_MAY_BLOCK |
-                                            CHARON_QUIRK_DNS_MAY_BLOCK |
-                                            CHARON_QUIRK_COPY_ZERO_COPY_SEND |
-                                            CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
+    const charon_config config = {
+        .size = (uint32_t)sizeof config,
+        .quirks = CHARON_QUIRK_OFFLOAD_MAY_BLOCK | CHARON_QUIRK_DNS_MAY_BLOCK |
+                  CHARON_QUIRK_COPY_ZERO_COPY_SEND | CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&config, &engine));
     files(engine, arguments[1]);
     paths(engine, arguments[1]);

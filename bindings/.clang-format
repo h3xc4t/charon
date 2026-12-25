@@ -1,0 +1,18 @@
+# LLVM conventions with rustfmt-like indentation, width, and wrapping.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+UseTab: Never
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+AlignAfterOpenBracket: AlwaysBreak
+BinPackArguments: false
+BinPackParameters: false
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+IndentCaseLabels: true
+# Closest match to gnu++23: clang-format has no GNU or C dialect settings. It formats
+# C with the same parser and accepts GNU extensions in both languages.
+# `c++23` requires clang-format 23 or newer.
+Standard: c++23
