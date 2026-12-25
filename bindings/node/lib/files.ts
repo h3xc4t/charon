@@ -1,0 +1,339 @@
+/** Files and paths. */
+
+import { CharonError, invalid } from "./errors.ts";
+import type { FileArguments, Metadata as Found, NativeEngine, Started } from "./native.ts";
+import { accepted, act, type OperationOptions, position, run, U32, whole } from "./run.ts";
+
+export interface TransferOptions extends OperationOptions {
+  /**
+   * Where in the file. Without it this uses the file's own position, which Windows refuses for a
+   * file that has offsets.
+   */
+  readonly offset?: number;
+}
+
+/** How to open a file. Without `read` or `write` it is for reading. */
+export interface OpenOptions extends OperationOptions {
+  readonly read?: boolean;
+  readonly write?: boolean;
+  /** Create the file if it does not exist. Needs `write`. */
+  readonly create?: boolean;
+  /** Empty the file. Needs `write`. */
+  readonly truncate?: boolean;
+  /** Fail if the file exists. Needs `create`. */
+  readonly exclusive?: boolean;
+  /** Go around the system's cache, which demands aligned offsets and sizes. */
+  readonly direct?: boolean;
+  /** The file will be read from start to end. */
+  readonly sequential?: boolean;
+  /** The file will be read in no order. */
+  readonly random?: boolean;
+  /** Fail if the path leaves the file system where it starts. */
+  readonly sameFileSystem?: boolean;
+  /** Fail if the path goes through a link that the system makes up, such as those in /proc. */
+  readonly noMagicLinks?: boolean;
+  /** Fail if any part of the path is a symbolic link. */
+  readonly noSymlinks?: boolean;
+  /** Fail if the path leaves the directory where it starts. */
+  readonly beneath?: boolean;
+  /** Treat the directory where the path starts as the root directory. */
+  readonly inRoot?: boolean;
+}
+
+/** A part of a file, from 0 and up to the end by default. */
+export interface ByteRange {
+  readonly offset?: number;
+  /** 0 is up to the end. */
+  readonly size?: number;
+}
+
+export interface RangeOptions extends ByteRange, OperationOptions {}
+
+export interface SyncOptions extends OperationOptions {
+  /** Metadata that reading the data does not need may stay behind. */
+  readonly dataOnly?: boolean;
+}
+
+export interface LockOptions extends RangeOptions {
+  /** Others may lock it in this mode too. */
+  readonly shared?: boolean;
+  /** If false, fail with "WouldBlock" if another holds the lock. True by default. */
+  readonly wait?: boolean;
+}
+
+export interface AttributeOptions extends OperationOptions {
+  /** Whether it may or must exist. It may by default. */
+  readonly mode?: "set" | "create" | "replace";
+}
+
+export interface LinkOptions extends OperationOptions {
+  /** Whether to use the target of a symbolic link, as by default, or the link itself. */
+  readonly followSymlinks?: boolean;
+}
+
+export type SyncStep = keyof typeof STEPS;
+export type Allocation = keyof typeof ALLOCATIONS;
+export type Advice = keyof typeof ADVICE;
+export type FileKind = (typeof KINDS)[number];
+
+/** What the system told about a file. What it did not tell is undefined. */
+export interface Metadata {
+  readonly kind: FileKind | undefined;
+  readonly permissions: number | undefined;
+  readonly size: number | undefined;
+  readonly links: number | undefined;
+  readonly inode: bigint | undefined;
+  /** The last change of the content, in nanoseconds since 1970. */
+  readonly modifiedNs: bigint | undefined;
+}
+
+// The numbers of the C API.
+const MODES = {
+  read: 1 << 0,
+  write: 1 << 1,
+  create: 1 << 2,
+  truncate: 1 << 3,
+  exclusive: 1 << 4,
+  direct: 1 << 5,
+  sequential: 1 << 6,
+  random: 1 << 7,
+  sameFileSystem: 1 << 8,
+  noMagicLinks: 1 << 9,
+  noSymlinks: 1 << 10,
+  beneath: 1 << 11,
+  inRoot: 1 << 12,
+} as const;
+const STEPS = { waitBefore: 1, write: 2, waitAfter: 4 } as const;
+const ALLOCATIONS = { reserve: 0, reserveKeepSize: 1, punchHole: 2, zero: 3 } as const;
+const ADVICE = {
+  normal: 0,
+  random: 1,
+  sequential: 2,
+  willNeed: 3,
+  dontNeed: 4,
+  noReuse: 5,
+} as const;
+const ATTRIBUTE_MODES = { set: 0, create: 1, replace: 2 } as const;
+const KINDS = [
+  "file",
+  "directory",
+  "symlink",
+  "fifo",
+  "socket",
+  "character device",
+  "block device",
+  "other",
+] as const;
+
+/** The number of a name, which JavaScript may have wrong. */
+function numbered<Name extends string>(numbers: Readonly<Record<Name, number>>, name: Name): number {
+  if (!Object.hasOwn(numbers, name)) throw invalid();
+  return numbers[name];
+}
+
+export function openFlags(options: OpenOptions): number {
+  let flags = options.read === true || options.write !== true ? MODES.read : 0;
+  const given: Readonly<Record<string, unknown>> = { ...options };
+  for (const [name, flag] of Object.entries(MODES)) {
+    if (given[name] === true) flags |= flag;
+  }
+  return flags;
+}
+
+/** A path that starts at an open directory. `File.at` makes it. */
+export class At {
+  readonly #directory: bigint;
+  readonly path: string;
+
+  /** @internal */
+  constructor(directory: bigint, path: string) {
+    this.#directory = directory;
+    this.path = path;
+  }
+
+  /** @internal */
+  static start(location: Location): bigint {
+    return typeof location === "string" ? 0n : location.#directory;
+  }
+}
+
+/** A path, which starts at the current directory if it is a relative string. */
+export type Location = string | At;
+
+export function first(location: Location): FileArguments {
+  const path = typeof location === "string" ? location : location.path;
+  return { file: At.start(location), path };
+}
+
+export function second(location: Location): FileArguments {
+  const path = typeof location === "string" ? location : location.path;
+  return { directory: At.start(location), second: path };
+}
+
+export function followFlags(options: LinkOptions): number {
+  return options.followSymlinks === false ? 1 : 0;
+}
+
+export function metadata(found: Found | undefined): Metadata {
+  if (found === undefined) throw new CharonError({ kind: "Other", osCode: 0 });
+  const seconds = found.modifiedSeconds;
+  return {
+    kind: KINDS.find((kind) => kind === found.kind),
+    permissions: found.permissions,
+    size: found.size === undefined ? undefined : Number(found.size),
+    links: found.links,
+    inode: found.inode,
+    modifiedNs:
+      seconds === undefined
+        ? undefined
+        : BigInt(seconds) * 1_000_000_000n + BigInt(found.modifiedNanoseconds ?? 0),
+  };
+}
+
+export async function getAttribute(
+  native: NativeEngine,
+  owner: FileArguments,
+  name: string,
+  size: number,
+  options: OperationOptions,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const request = { ...owner, second: name, size: BigInt(whole(size, U32)) };
+  const start = (): Started => native.file("get_attribute", request);
+  return (await run(native, options.signal, start)).data ?? new Uint8Array();
+}
+
+export async function setAttribute(
+  native: NativeEngine,
+  owner: FileArguments,
+  name: string,
+  value: Uint8Array,
+  options: AttributeOptions,
+): Promise<void> {
+  if (!(value instanceof Uint8Array)) throw invalid();
+  const flags = numbered(ATTRIBUTE_MODES, options.mode ?? "set");
+  await act(native, options.signal, "set_attribute", { ...owner, second: name, data: value, flags });
+}
+
+/** An open file or directory. Close it. The engine closes it at the latest. */
+export class File implements AsyncDisposable {
+  readonly #native: NativeEngine;
+  readonly #number: bigint;
+
+  /** @internal Use `Engine.open`. */
+  constructor(native: NativeEngine, number: bigint) {
+    this.#native = native;
+    this.#number = number;
+  }
+
+  /** Reads up to `size` bytes. No bytes mean the end of the file. */
+  async read(size: number, options: TransferOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
+    whole(size, U32);
+    const offset = position(options.offset);
+    const start = (): Started => this.#native.read(this.#number, offset, size);
+    return (await run(this.#native, options.signal, start)).data ?? new Uint8Array();
+  }
+
+  /** Writes a copy of `data`. Returns the number of bytes written, maybe fewer. */
+  async write(data: Uint8Array, options: TransferOptions = {}): Promise<number> {
+    if (!(data instanceof Uint8Array)) throw invalid();
+    const offset = position(options.offset);
+    const start = (): Started => this.#native.write(this.#number, offset, data);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /** A path that starts at this directory. */
+  at(path: string): At {
+    return new At(this.#number, path);
+  }
+
+  /** Writes the file through to storage. */
+  async sync(options: SyncOptions = {}): Promise<void> {
+    const flags = options.dataOnly === true ? 1 : 0;
+    await act(this.#native, options.signal, "sync", { file: this.#number, flags });
+  }
+
+  /**
+   * Writes a range to storage. It covers no metadata, so the data may not survive a power failure.
+   */
+  async syncRange(
+    range: ByteRange,
+    steps: readonly SyncStep[],
+    options: OperationOptions = {},
+  ): Promise<void> {
+    let flags = 0;
+    for (const step of steps) flags |= numbered(STEPS, step);
+    await act(this.#native, options.signal, "sync_range", { ...this.#range(range), flags });
+  }
+
+  /** Reserves, releases or zeroes the space of a range, whose size must not be 0. */
+  async allocate(
+    range: ByteRange,
+    how: Allocation = "reserve",
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const flags = numbered(ALLOCATIONS, how);
+    await act(this.#native, options.signal, "allocate", { ...this.#range(range), flags });
+  }
+
+  /** Sets the length. What is added reads as zeros. */
+  async truncate(size: number, options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "truncate", this.#range({ size }));
+  }
+
+  /** Tells the system how a range will be used. */
+  async advise(advice: Advice, options: RangeOptions = {}): Promise<void> {
+    const flags = numbered(ADVICE, advice);
+    await act(this.#native, options.signal, "advise", { ...this.#range(options), flags });
+  }
+
+  /** Locks a range, or the whole file without one, until `unlock` or until the file is closed. */
+  async lock(options: LockOptions = {}): Promise<void> {
+    const flags = (options.shared === true ? 1 : 0) | (options.wait === false ? 2 : 0);
+    await act(this.#native, options.signal, "lock", { ...this.#range(options), flags });
+  }
+
+  /** Releases a lock, given as for `lock`. */
+  async unlock(options: RangeOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "unlock", this.#range(options));
+  }
+
+  /** Reads an extended attribute of up to `size` bytes. */
+  async getAttribute(
+    name: string,
+    size: number,
+    options: OperationOptions = {},
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    return getAttribute(this.#native, { file: this.#number }, name, size, options);
+  }
+
+  /** Writes a copy of `value` to an extended attribute. */
+  async setAttribute(
+    name: string,
+    value: Uint8Array,
+    options: AttributeOptions = {},
+  ): Promise<void> {
+    await setAttribute(this.#native, { file: this.#number }, name, value, options);
+  }
+
+  #range(range: ByteRange): FileArguments {
+    return {
+      file: this.#number,
+      offset: BigInt(whole(range.offset ?? 0, Number.MAX_SAFE_INTEGER)),
+      size: BigInt(whole(range.size ?? 0, Number.MAX_SAFE_INTEGER)),
+    };
+  }
+
+  /** Closes the file. A `CharonError` with the code "Busy" means that an operation uses it. */
+  async close(): Promise<void> {
+    accepted(await this.#native.closeFile(this.#number));
+  }
+
+  /** Closes the file, unless that was done or the engine is closed. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    const answer = await this.#native.closeFile(this.#number);
+    if (typeof answer === "bigint" || answer.kind === "Closed" || answer.kind === "BadDescriptor") {
+      return;
+    }
+    throw new CharonError(answer);
+  }
+}

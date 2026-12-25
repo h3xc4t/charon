@@ -1,8 +1,8 @@
 # Node binding
 
 A provisional binding of charon for Node 24 and later, with types for TypeScript 5.9 and later. It
-is not published, and it may change. It covers files, timers and cancellation, like the
-[C API](../c/README.md).
+is not published, and it may change. It covers files, paths, timers and cancellation, like
+the [C API](../c/README.md).
 
 ```ts
 import { Engine } from "charon";
@@ -17,7 +17,9 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
 - Failures are `CharonError`, with the kind as `code`, the system's code, and what the operation
   did before it failed. After an abort, `cause` is the reason of the signal.
 - Reads and writes copy, so a buffer may be used again at once.
-- Files are opened and closed on Node's pool. The event loop never waits for the disk.
+- A path is a string, or `directory.at("name")` for one that starts at an open directory. An aborted
+  `open` leaves no file open.
+- Files are closed on Node's pool. The event loop never waits for the disk.
 - A running operation keeps the process alive, an idle engine does not. A worker thread may end
   with operations in flight.
 - There is no `offload`, because JavaScript functions cannot run on the engine's workers.
