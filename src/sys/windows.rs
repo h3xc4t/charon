@@ -647,13 +647,20 @@ pub(crate) fn open_at(
         FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_RANDOM_ACCESS, FILE_SEQUENTIAL_ONLY,
     };
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
     use crate::op::{Disposition, FileAccess};
     use crate::options::{AccessPattern, CacheMode};
 
+    // Directories can be read, as on Unix, and neither written nor created here.
+    let kind = match (access, disposition) {
+        (FileAccess::Read, Disposition::OpenExisting) => 0,
+        _ => FILE_NON_DIRECTORY_FILE,
+    };
     let access = match access {
         FileAccess::Read => GENERIC_READ,
-        FileAccess::Write => GENERIC_WRITE,
+        // `CreateFileW` adds this right too. `classify` needs it to register the handle.
+        FileAccess::Write => GENERIC_WRITE | FILE_READ_ATTRIBUTES,
         FileAccess::ReadWrite => GENERIC_READ | GENERIC_WRITE,
     };
     let create_disp = match disposition {
@@ -663,12 +670,11 @@ pub(crate) fn open_at(
         Disposition::TruncateExisting => FILE_OVERWRITE,
         Disposition::CreateOrTruncate => FILE_OVERWRITE_IF,
     };
-    let options = FILE_NON_DIRECTORY_FILE
-        | match setup.cache {
+    let options =
+        kind | match setup.cache {
             CacheMode::Cached => 0,
             CacheMode::Direct => FILE_NO_INTERMEDIATE_BUFFERING,
-        }
-        | match setup.pattern {
+        } | match setup.pattern {
             AccessPattern::Unspecified => 0,
             AccessPattern::Sequential => FILE_SEQUENTIAL_ONLY,
             AccessPattern::Random => FILE_RANDOM_ACCESS,
@@ -1002,9 +1008,12 @@ fn set_name(
         return Err(Error::new(ErrorKind::InvalidInput));
     };
     header_dst.copy_from_slice(bytemuck::bytes_of(&header));
+    // Windows refuses less than the whole record, which has room for more than one letter.
     let total_len = u32::try_from(NAME_OFFSET)
         .ok()
         .and_then(|off| off.checked_add(name_bytes))
+        .zip(u32::try_from(size_of::<FILE_RENAME_INFORMATION>()).ok())
+        .map(|(used, record)| used.max(record))
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: `handle` is live, `status` is writable, and `buf` holds at least `total_len` bytes.

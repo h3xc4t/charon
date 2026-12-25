@@ -2127,6 +2127,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// name under a live local directory handle without following reparse
     /// points, returning an overlapped non-inheritable handle.
     ///
+    /// [`FileAccess::Read`] with [`Disposition::OpenExisting`] also opens a
+    /// directory, which can then be the start of other paths.
+    ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].
     OpenAt {
