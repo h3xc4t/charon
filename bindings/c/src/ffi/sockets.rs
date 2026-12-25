@@ -27,6 +27,7 @@ use charon::options::windows::{KeepAliveVals, WindowsOption};
 use charon::options::{Linger, ReuseMode, SocketFlags, SocketOption, SocketSetup};
 use charon::stream::StreamKind;
 
+use super::setups::{SetupOption, add_all};
 use super::{
     bytes, charon_completion, charon_engine, charon_error, copy, guarded, host, invalid, submit,
 };
@@ -339,9 +340,15 @@ fn setup(flags: u32) -> Result<SocketSetup<'static>, HostError> {
 }
 
 /// `CHARON_ADDRESS_*`, `CHARON_SOCKET_*` for the kind, and those for the options.
-pub(crate) fn new_socket(family: u32, kind: u32, flags: u32) -> Result<SocketOperation, HostError> {
+pub(crate) fn new_socket<'a>(
+    family: u32,
+    kind: u32,
+    flags: u32,
+    options: impl Iterator<Item = Result<SetupOption<'a>, HostError>>,
+) -> Result<SocketOperation, HostError> {
     let (domain, kind) = (domain(family)?, self::kind(kind)?);
-    let setup = Box::write(fallible::room()?, setup(flags)?);
+    let mut setup = Box::write(fallible::room()?, setup(flags)?);
+    add_all(&mut setup, options)?;
     Ok(SocketOperation::Create { domain, kind, setup })
 }
 
@@ -443,7 +450,7 @@ pub(crate) fn option(option: u32, value: u64) -> Result<SocketOption, HostError>
     })
 }
 
-fn switch(value: u64) -> Result<bool, HostError> {
+pub(super) fn switch(value: u64) -> Result<bool, HostError> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
@@ -451,7 +458,7 @@ fn switch(value: u64) -> Result<bool, HostError> {
     }
 }
 
-fn nonzero(value: u64) -> Result<NonZeroU32, HostError> {
+pub(super) fn nonzero(value: u64) -> Result<NonZeroU32, HostError> {
     u32::try_from(value).ok().and_then(NonZeroU32::new).ok_or_else(invalid)
 }
 
@@ -674,7 +681,7 @@ pub unsafe extern "C" fn charon_socket(
     tag: u64,
     operation: *mut u64,
 ) -> charon_error {
-    let start = || new_socket(family, kind, flags).map(Operation::Socket);
+    let start = || new_socket(family, kind, flags, core::iter::empty()).map(Operation::Socket);
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
 }
