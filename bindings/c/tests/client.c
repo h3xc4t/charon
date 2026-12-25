@@ -535,6 +535,73 @@ static void streams(void)
     charon_engine_free(&engine);
 }
 
+/* Files that travel over a Unix-domain socket. Windows refuses to pass them. */
+static void passing(const char *const path)
+{
+    #ifndef _WIN32
+    static const char name[] = "c.socket";
+#endif
+    const charon_config config = {.size = (uint32_t)sizeof config,
+                                  .quirks = CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC |
+                                            CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK};
+    charon_engine *engine = NULL;
+    ok(charon_engine_new(&config, &engine));
+    uint64_t operation = 0;
+    uint64_t file = 0;
+    ok(charon_file_open(engine, path, strlen(path),
+                        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE |
+                            CHARON_OPEN_TRUNCATE,
+                        &file));
+    const uint64_t files[2] = {file, file};
+    CHECK(charon_send_files(engine, file, 1, files, 0, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+#ifdef _WIN32
+    CHECK(charon_send_files(engine, file, 1, files, 1, TAG, &operation).kind ==
+          CHARON_ERROR_UNSUPPORTED);
+    CHECK(charon_receive_files(engine, file, 1, TAG, &operation).kind == CHARON_ERROR_UNSUPPORTED);
+#else
+    charon_address address = {.family = CHARON_ADDRESS_UNIX, .len = sizeof name - 1};
+    memcpy(address.bytes, name, sizeof name - 1);
+    (void)remove(name); /* An aborted run leaves it. */
+    uint64_t ends[3];
+    for (size_t index = 0; index < 2; index++) {
+        ok(charon_socket(engine, CHARON_ADDRESS_UNIX, CHARON_SOCKET_STREAM, 0, TAG, &operation));
+        ends[index] = opened(engine, operation);
+    }
+    ok(charon_bind(engine, ends[0], &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_listen(engine, ends[0], 1, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_connect(engine, ends[1], &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_accept(engine, ends[0], TAG, &operation));
+    ends[2] = opened(engine, operation);
+    CHECK(remove(name) == 0);
+
+    ok(charon_send_files(engine, ends[1], 200, files, 2, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_receive_files(engine, ends[2], 16, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 1);
+    CHECK(done.carries == CHARON_CARRIES_FILES && done.value == 200 && done.second == 2);
+    for (size_t index = 0; index < 2; index++) {
+        uint64_t received = 0;
+        ok(charon_completion_file(&done, index, &received));
+        CHECK(received != 0 && received != file);
+        ok(charon_file_close(engine, received));
+    }
+    CHECK(charon_completion_file(&done, 2, &file).kind == CHARON_ERROR_NOT_FOUND);
+    charon_completion_free(&done);
+
+    ok(charon_file_close(engine, ends[1]));
+    ok(charon_receive_files(engine, ends[2], 1, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 0 && done.second == 0);
+    charon_completion_free(&done);
+#endif
+    charon_engine_free(&engine);
+}
+
 static void datagrams(const charon_engine *const engine)
 {
     uint64_t operation = 0;
@@ -689,6 +756,7 @@ int main(const int count, char *const *const arguments)
     vectored(engine, arguments[1]);
     sockets(engine);
     streams();
+    passing(arguments[1]);
     datagrams(engine);
     names_and_options(engine);
 

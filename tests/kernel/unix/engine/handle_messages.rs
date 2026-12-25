@@ -824,6 +824,60 @@ fn max_handles_round_trip_and_eof_returns_no_marker() {
 }
 
 #[test]
+fn messages_of_a_closed_peer_arrive_before_the_end() {
+    use crate::net::{HandleBuf, HandleReceipt};
+
+    each_q13(ROUTES, |engine| {
+        let (sender, receiver) = UnixStream::pair().expect("streams");
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let _sent = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.as_fd().into(),
+                marker: b'L',
+                transfer: crate::op::HandleTransfer::Copy,
+                handles: [OwnedFd::from(reader)].into_iter().collect(),
+            })
+            .expect("send");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        drop(sender);
+        let mut receive = || {
+            let _ticket = engine
+                .submit(SyscallOp::RecvHandles {
+                    target: receiver.as_fd().into(),
+                    buf: HandleBuf::try_new().expect("allocate"),
+                })
+                .expect("receive");
+            let done = only(engine);
+            core::assert_matches!(done.outcome, TerminalOutcome::Completed(_));
+            let Done::RecvHandles(mut buf) = done.done else { panic!("receive buffer") };
+            buf.take().expect("a receipt")
+        };
+        core::assert_matches!(
+            receive(),
+            HandleReceipt::Message { marker: b'L', handles } if handles.len() == 1
+        );
+        core::assert_matches!(receive(), HandleReceipt::NoMarker);
+    });
+}
+
+#[test]
+fn a_receive_on_an_unconnected_stream_is_refused() {
+    use crate::net::HandleBuf;
+    use rustix::net::{AddressFamily, SocketType, socket};
+
+    each_q13(ROUTES, |engine| {
+        let alone = socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("a socket");
+        let refused = engine
+            .submit(SyscallOp::RecvHandles {
+                target: alone.as_fd().into(),
+                buf: HandleBuf::try_new().expect("allocate"),
+            })
+            .expect_err("it has no peer");
+        assert_eq!(refused.error.kind(), ErrorKind::NotConnected);
+    });
+}
+
+#[test]
 fn rejected_handle_ops_return_ownership_intact() {
     use crate::net::HandleBuf;
 

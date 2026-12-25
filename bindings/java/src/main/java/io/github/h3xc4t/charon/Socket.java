@@ -21,8 +21,12 @@ public final class Socket implements AutoCloseable {
     private final OpenFile file;
 
     Socket(Engine engine, long number) {
+        this(engine, new OpenFile(engine, number));
+    }
+
+    Socket(Engine engine, OpenFile file) {
         this.engine = engine;
-        this.file = new OpenFile(engine, number);
+        this.file = file;
     }
 
     /** The socket as a file, which reads, writes and closes it too. */
@@ -128,6 +132,40 @@ public final class Socket implements AutoCloseable {
                             sender.isEmpty() ? null : address(sender.getFirst()),
                             completion.value() != 0);
                 });
+    }
+
+    /**
+     * Sends copies of 1 to 16 open files and a byte over a connected Unix-domain socket. The files
+     * stay open here. Both sides then share the position of a file, and whether a socket or pipe
+     * waits. Windows refuses it.
+     */
+    public Operation<@Nullable Void> sendFiles(byte marker, List<OpenFile> files) {
+        long[] numbers = files.stream().mapToLong(sent -> sent.number).toArray();
+        return engine.act((api, tag) -> api.sendFiles(file.number, marker, numbers, tag));
+    }
+
+    /**
+     * Receives one byte and up to {@code most} files that were sent with it, at most 16. The result
+     * is null at the end of the connection. If nobody takes the result, no file stays open.
+     *
+     * <p>The engine needs room for {@code most} more files. If more of them come, all are closed:
+     * {@link ErrorKind#LIMIT_REACHED}. macOS needs {@link Quirk#RECV_HANDLES_LATE_CLOEXEC}. Windows
+     * refuses it.
+     */
+    public Operation<@Nullable ReceivedFiles> receiveFiles(int most) {
+        if (most < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        return engine.run(
+                (api, tag) -> api.receiveFiles(file.number, most, tag),
+                completion ->
+                        completion.transferred() == 0
+                                ? null
+                                : new ReceivedFiles(
+                                        (byte) completion.value(),
+                                        completion.files().stream()
+                                                .map(number -> new OpenFile(engine, number))
+                                                .toList()));
     }
 
     /** Sets an option. */

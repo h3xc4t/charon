@@ -176,6 +176,13 @@ pub fn addressOf(completion: *const Completion, index: usize) ?Address {
     return if (failed(status) == null) found else null;
 }
 
+/// File `index` that `receive_files` brought.
+pub fn fileOf(completion: *const Completion, index: usize) ?u64 {
+    var found: u64 = 0;
+    const status = c.charon_completion_file(completion, index, &found);
+    return if (failed(status) == null) found else null;
+}
+
 /// The bytes that were read. They live until `release`.
 pub fn bytes(completion: *const Completion) []const u8 {
     if (completion.data_len == 0) return &.{};

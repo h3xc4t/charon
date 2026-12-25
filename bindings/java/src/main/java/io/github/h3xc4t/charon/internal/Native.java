@@ -122,6 +122,12 @@ public final class Native {
             start("charon_set_option", JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle ADDRESS_OF =
             call("charon_completion_address", ADDRESS, JAVA_LONG, ADDRESS);
+    private static final MethodHandle SEND_FILES =
+            start("charon_send_files", JAVA_LONG, JAVA_BYTE, ADDRESS, JAVA_LONG);
+    private static final MethodHandle RECEIVE_FILES =
+            start("charon_receive_files", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FILE_OF =
+            call("charon_completion_file", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle DIRECT_ALIGNMENT =
             call("charon_direct_alignment", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle PART_OF =
@@ -393,6 +399,26 @@ public final class Native {
                         return found;
                     }
                     var _ = found.add(taken(place));
+                }
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
+        }
+
+        /** The numbers of the files that a message brought. */
+        public List<Long> files() {
+            List<Long> found = new ArrayList<>();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment number = arena.allocate(JAVA_LONG);
+                while (true) {
+                    MemorySegment status =
+                            (MemorySegment)
+                                    FILE_OF.invokeExact(
+                                            (SegmentAllocator) arena, raw, (long) found.size(), number);
+                    if (status.get(JAVA_INT, 0) != 0) {
+                        return found;
+                    }
+                    var _ = found.add(number.get(JAVA_LONG, 0));
                 }
             } catch (Throwable error) {
                 throw unexpected(error);
@@ -719,6 +745,24 @@ public final class Native {
                 (MemorySegment)
                         RECEIVE_FROM.invokeExact(
                                 (SegmentAllocator) arena, engine, socket, size, tag, operation));
+    }
+
+    /** Starts to send copies of open files and a byte. */
+    public long sendFiles(long socket, byte marker, long[] files, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment numbers = arena.allocateFrom(JAVA_LONG, files);
+            return (MemorySegment)
+                    SEND_FILES.invokeExact(
+                            (SegmentAllocator) arena, engine, socket, marker, numbers, (long) files.length, tag, operation);
+        });
+    }
+
+    /** Starts to receive one byte and the files that were sent with it. */
+    public long receiveFiles(long socket, long most, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        RECEIVE_FILES.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, most, tag, operation));
     }
 
     /** Starts to set an option of a stream socket. */

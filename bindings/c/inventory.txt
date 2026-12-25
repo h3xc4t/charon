@@ -47,8 +47,8 @@ RecvMultishot charon_receive_stream
 ReadMultishot charon_read_stream
 SendZeroCopy -
 SendMsgZeroCopy -
-SendHandles -
-RecvHandles -
+SendHandles charon_send_files
+RecvHandles charon_receive_files
 RecvZeroCopy -
 Shutdown charon_shutdown
 PipeConnect -

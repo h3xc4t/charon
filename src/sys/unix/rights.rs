@@ -87,6 +87,46 @@ impl Send {
     event_ports
 ))]
 pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+    kind(socket)?;
+    // Darwin may succeed with no address for an unnamed Unix peer.
+    rustix::net::getpeername(socket).map(|_| ()).map_err(Error::from)
+}
+
+/// [`check`] for a receive. A stream may still hold messages of a peer that has closed. Linux
+/// goes on naming that peer, but the BSDs answer `ENOTCONN`, as for a socket that never had one,
+/// and Darwin and illumos `EINVAL`. A look at the next byte tells whether there was a peer.
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
+pub(crate) fn check_receive(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+    use rustix::io::Errno;
+    use rustix::net::{RecvFlags, SocketType};
+
+    if cfg!(target_os = "linux") || kind(socket)? != SocketType::STREAM {
+        return check(socket);
+    }
+    match rustix::net::getpeername(socket) {
+        Ok(_) => return Ok(()),
+        Err(Errno::INVAL) if cfg!(target_vendor = "apple") => return Ok(()),
+        Err(_) => {}
+    }
+    match rustix::net::recv(socket, &mut [0_u8; 1], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+        Ok(_) | Err(Errno::AGAIN | Errno::INTR) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// The type of a Unix-domain stream or datagram socket. Others are refused.
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal,
+    event_ports
+))]
+fn kind(socket: std::os::fd::BorrowedFd<'_>) -> Result<rustix::net::SocketType, Error> {
     use rustix::net::{AddressFamily, SocketType};
 
     let local = rustix::net::getsockname(socket)?;
@@ -96,8 +136,7 @@ pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
     {
         return Err(Error::new(ErrorKind::Unsupported));
     }
-    // Darwin may succeed with no address for an unnamed Unix peer.
-    rustix::net::getpeername(socket).map(|_| ()).map_err(Error::from)
+    Ok(kind)
 }
 
 /// Receive one marker and any descriptors transferred with it.

@@ -27,6 +27,8 @@ asyncio.run(main())
 - `with listener.accept_stream() as connections` takes connections with one operation, for `for` or
   `async for`. `receive_stream` and `read_stream` give data the same way. A slow program stops the
   stream for a while, so little waits in memory.
+- `socket.send_files` and `receive_files` pass open files to another process over a Unix-domain
+  socket. `Socket.of` makes a socket of such a file.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
 - `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.

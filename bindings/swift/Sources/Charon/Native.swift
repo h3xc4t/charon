@@ -19,6 +19,8 @@ struct Completion: Sendable {
     let value: UInt64
     /// The end of a pipe to write.
     let second: UInt64
+    /// The numbers of files that a message brought. `value` is the byte that came with them.
+    let files: [UInt64]
     /// Those that a lookup found, or the sender of a datagram.
     let addresses: [SocketAddress]
     let data: [UInt8]
@@ -228,6 +230,21 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_receive_from($0, socket, count, tag, $1) }
     }
 
+    func sendFiles(
+        _ socket: UInt64, _ marker: UInt8, _ files: [UInt64], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            files.withUnsafeBufferPointer {
+                unsafe charon_send_files(
+                    engine, socket, marker, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func receiveFiles(_ socket: UInt64, _ most: Int, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_receive_files($0, socket, most, tag, $1) }
+    }
+
     func setOption(
         _ socket: UInt64, _ option: UInt32, _ value: UInt64, tag: UInt64
     ) throws(CharonError) -> UInt64 {
@@ -428,7 +445,7 @@ struct Completion: Sendable {
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
             osCode: taken.error.os_code, more: taken.more != 0,
             hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value, second: taken.second,
-            addresses: addresses(of: &taken),
+            files: files(of: &taken), addresses: addresses(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
             parts: parts(of: &taken), metadata: metadata(of: &taken))
     }
@@ -495,6 +512,15 @@ private func addresses(of completion: inout charon_completion) -> [SocketAddress
         let address = try? socketAddress(of: record)
     {
         found.append(address)
+    }
+    return found
+}
+
+private func files(of completion: inout charon_completion) -> [UInt64] {
+    var found: [UInt64] = []
+    var number: UInt64 = 0
+    while unsafe charon_completion_file(&completion, found.count, &number).kind == 0 {
+        found.append(number)
     }
     return found
 }

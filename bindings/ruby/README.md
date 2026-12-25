@@ -20,6 +20,8 @@ end
 - `listener.accept_stream { |socket| ... }` takes connections with one operation. `receive_stream` and
   `read_stream` give data the same way. A slow block stops the stream for a while. Leaving the block
   ends the operation and closes the sockets that it did not get.
+- `socket.send_files` and `receive_files` pass open files to another process over a Unix-domain
+  socket. `file.socket` makes a socket of such a file.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
 - Close each engine. One that is not closed stays until the program ends.
 - There is no `offload`, because Ruby code cannot run on the engine's workers.
@@ -34,6 +36,7 @@ bundle exec ruby -w test/engine_test.rb
 bundle exec ruby -w test/files_test.rb
 bundle exec ruby -w test/sockets_test.rb
 bundle exec ruby -w test/streams_test.rb
+bundle exec ruby -w test/passing_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

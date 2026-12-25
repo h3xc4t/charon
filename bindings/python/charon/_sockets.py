@@ -15,7 +15,7 @@ from charon._stream import WINDOW, Stream
 from charon.errors import InvalidInputError, UnsupportedError
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable
+    from collections.abc import Buffer, Callable, Iterable
     from types import TracebackType
 
     from charon._operation import Pending
@@ -175,6 +175,22 @@ class Datagram:
     """The datagram was longer. The rest is gone."""
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class ReceivedFiles:
+    """Open files that came over a Unix-domain socket. Close them."""
+
+    marker: int
+    """The byte that came with them."""
+    files: list[File]
+    """The files. Use `Socket.of` for a socket."""
+
+    def close(self) -> None:
+        """Close all of them."""
+        for file in self.files:
+            file.close()
+
+
 def _datagram(completion: native.Completion) -> Datagram:
     sender = _address(completion.addresses[0]) if completion.addresses else None
     return Datagram(completion.data or b"", sender, bool(completion.value))
@@ -245,6 +261,11 @@ class Socket:
         self._inner = inner
         self._pending = pending
         self.file = File(inner, pending, number)
+
+    @classmethod
+    def of(cls, file: File) -> Self:
+        """Use a file that is a socket, such as one that `receive_files` gave. Close one of them."""
+        return cls(file._inner, file._pending, file.number)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
 
     def _do(
         self, name: str, *, offset: int = 0, size: int = 0, flags: int = 0, data: bytes = b""
@@ -382,6 +403,58 @@ class Socket:
                 self._inner, "receive_from", tag, file=self.file.number, size=size
             ),
             _datagram,
+        )
+
+    def send_files(self, files: Iterable[File], marker: int = 0) -> Operation[None]:
+        """Send copies of 1 to 16 open files and a byte over a connected Unix-domain socket.
+
+        The files stay open here. Both sides then share the position of a file, and whether a
+        socket or pipe waits. Windows refuses it.
+        """
+        if not 0 <= marker <= _U32:
+            raise InvalidInputError
+        numbers = [file.number for file in files]
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "send_files",
+                tag,
+                file=self.file.number,
+                flags=marker,
+                files=numbers,
+            ),
+            lambda _: None,
+        )
+
+    def receive_files(self, most: int = 16) -> Operation[ReceivedFiles | None]:
+        """Receive one byte and up to `most` files that were sent with it, at most 16.
+
+        The result is `None` at the end of the connection. The engine needs room for `most` more
+        files. If more of them come, all are closed: `LimitReachedError`. macOS and Solaris need
+        the quirk `"recv_handles_late_cloexec"`. Windows refuses it.
+        """
+        if not 0 <= most <= _U32:
+            raise InvalidInputError
+        inner, pending = self._inner, self._pending
+
+        def finish(completion: native.Completion) -> ReceivedFiles | None:
+            if completion.value is None:
+                return None
+            files = [File(inner, pending, number) for number in completion.files]
+            return ReceivedFiles(completion.value, files)
+
+        def discard(received: ReceivedFiles | None) -> None:
+            if received is not None:
+                received.close()
+
+        return Operation(
+            inner,
+            pending,
+            lambda tag: native.start(inner, "receive_files", tag, file=self.file.number, size=most),
+            finish,
+            discard,
         )
 
     def set_option(self, option: StreamOption, value: int | None) -> Operation[None]:

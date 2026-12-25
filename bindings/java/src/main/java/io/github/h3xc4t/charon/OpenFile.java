@@ -19,6 +19,11 @@ public final class OpenFile implements AutoCloseable {
         this.number = number;
     }
 
+    /** Uses a file that is a socket, such as one that was received. Close one of the two. */
+    public Socket socket() {
+        return new Socket(engine, this);
+    }
+
     private static long checked(long offset) {
         if (offset < 0) {
             throw new CharonException(ErrorKind.INVALID_INPUT, 0);

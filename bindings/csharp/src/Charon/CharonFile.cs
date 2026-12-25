@@ -456,6 +456,12 @@ public sealed class CharonFile : IDisposable
     }
 
     /// <summary>
+    /// Uses a file that is a socket, such as one that was received. Dispose of one of the two.
+    /// </summary>
+    /// <returns>The socket.</returns>
+    public CharonSocket AsSocket() => new(_engine, this);
+
+    /// <summary>
     /// Closes the file. A second call does nothing, and neither does one after the engine.
     /// </summary>
     /// <exception cref="CharonException">

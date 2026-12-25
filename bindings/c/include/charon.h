@@ -118,6 +118,12 @@
 #define CHARON_CARRIES_DATAGRAM 8
 
 /**
+ * `second` is the number of files, for charon_completion_file(). `value` is the byte that came
+ * with them.
+ */
+#define CHARON_CARRIES_FILES 9
+
+/**
  * An operation that did not complete changed nothing.
  */
 #define CHARON_EFFECT_NONE 0
@@ -1921,6 +1927,60 @@ charon_error charon_receive_from(const charon_engine *engine,
                                  size_t len,
                                  uint64_t tag,
                                  uint64_t *operation);
+
+/**
+ * Start to send copies of `count` open files, 1 to 16, and the byte `marker` over a connected
+ * Unix-domain socket, also to another process. The files stay open here. Both sides then share
+ * the position of a file, and whether a socket or pipe waits.
+ *
+ * Windows refuses it: it needs a handle of the peer's process.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `files` is readable for `count` numbers.
+ */
+CHARON_NODISCARD
+charon_error charon_send_files(const charon_engine *engine,
+                               uint64_t socket,
+                               uint8_t marker,
+                               const uint64_t *files,
+                               size_t count,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to receive one byte and the files that were sent with it, up to `most`, which is 1 to 16.
+ * The engine needs room for that many more files. charon_completion_file() gives them.
+ * `transferred` is 0 at the end of the connection. If more files come, the operation fails with
+ * CHARON_ERROR_LIMIT_REACHED, and all of them are closed.
+ *
+ * macOS and Solaris need CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC. Windows refuses it: nobody can
+ * vouch for the handles that a peer names.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_receive_files(const charon_engine *engine,
+                                  uint64_t socket,
+                                  size_t most,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Write the number of file `index` that charon_receive_files() received to `*file`. Close it. The
+ * error is CHARON_ERROR_NOT_FOUND if there is none.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `file` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_completion_file(const charon_completion *completion,
+                                    size_t index,
+                                    uint64_t *file);
 
 /**
  * Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.

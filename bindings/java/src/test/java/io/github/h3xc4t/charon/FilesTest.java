@@ -4,10 +4,13 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
 
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -205,6 +208,56 @@ final class FilesTest {
                     assertEquals(name, named.localAddress());
                 }
             }
+        }
+    }
+
+    @Test
+    void filesAndSocketsArrive() throws IOException {
+        assumeFalse(System.getProperty("os.name").startsWith("Windows"));
+        // A relative path, because the system limits its length.
+        Path path = Path.of("passing.socket");
+        boolean _ = Files.deleteIfExists(path);
+        Address address = new Address.Unix(path.toString());
+        Engine.Config config =
+                new Engine.Config()
+                        .with(
+                                Quirk.RECV_HANDLES_LATE_CLOEXEC,
+                                Quirk.UNIX_PATH_CONNECT_MAY_BLOCK);
+        try (Engine engine = new Engine(config);
+                Socket listener = engine.socket(Address.Family.UNIX, SocketKind.STREAM).join();
+                Socket client = engine.socket(Address.Family.UNIX, SocketKind.STREAM).join()) {
+            done(() -> listener.bind(address));
+            done(() -> listener.listen(1));
+            done(() -> client.connect(address));
+            Files.delete(path);
+            Socket server = listener.accept().join();
+            Pipe pipe = engine.pipe().join();
+            done(() -> client.sendFiles((byte) -56, List.of(pipe.writer(), client.file())));
+            pipe.writer().close();
+            ReceivedFiles received = requireNonNull(server.receiveFiles(16).join());
+            assertEquals(-56, received.marker());
+            assertEquals(2, received.files().size());
+            byte[] hello = "hello".getBytes(UTF_8);
+            assertEquals(5, received.files().getFirst().write(hello).join());
+            received.files().getFirst().close();
+            assertArrayEquals(hello, pipe.reader().read(9).join());
+            assertEquals(0, pipe.reader().read(9).join().length);
+            done(() -> received.files().getLast().socket().shutdown(Direction.SEND));
+            received.close();
+            assertNull(server.receiveFiles(1).join());
+
+            done(() -> server.sendFiles((byte) 0, List.of(client.file(), client.file())));
+            assertEquals(ErrorKind.LIMIT_REACHED, failure(() -> client.receiveFiles(1)));
+            // A result that comes too late is closed.
+            Pipe late = engine.pipe().join();
+            Operation<@Nullable ReceivedFiles> receiving = client.receiveFiles(1);
+            assertTrue(receiving.complete(null));
+            done(() -> server.sendFiles((byte) 0, List.of(late.writer())));
+            late.writer().close();
+            assertEquals(0, late.reader().read(1).join().length);
+            assertEquals(ErrorKind.INVALID_INPUT, failure(() -> client.receiveFiles(17)));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT, failure(() -> client.sendFiles((byte) 0, List.of())));
         }
     }
 

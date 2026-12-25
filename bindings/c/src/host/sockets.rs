@@ -6,17 +6,23 @@ use std::net::Shutdown;
 
 use charon::buf::{Heap, IoBuf};
 use charon::error::{Error, ErrorKind};
-use charon::net::{ReceiveControl, SendSegmentation, SocketAddress, SocketName};
+use charon::net::{HandleReceipt, ReceiveControl, SendSegmentation, SocketAddress, SocketName};
 use charon::op::{
-    BorrowedDescriptor, IpFamily, OwnedDescriptor, PollInterest, SocketDomain, SocketType,
-    SyscallOp, TargetDescriptor,
+    BorrowedDescriptor, FailureEffect, IpFamily, OwnedDescriptor, PollInterest, SocketDomain,
+    SocketType, SyscallOp, TargetDescriptor, TerminalOutcome,
 };
 use charon::options::{SocketOption, SocketSetup};
 use charon::path::{AddrBuf, KernelPath};
 use charon::state::Unsubmitted;
 use charon::stream::StreamKind;
 
-use super::{FileId, OperationId, Owner, Pending, PlaceState};
+#[cfg(unix)]
+use super::slot;
+use super::{FileId, OperationId, Output, Owner, Pending, PlaceState};
+#[cfg(unix)]
+use charon::net::HandleBuf;
+#[cfg(unix)]
+use charon::op::{HandleList, HandleTransfer, MAX_HANDLES};
 
 /// An operation on a socket, which has a number like a file.
 #[derive(Debug)]
@@ -60,6 +66,18 @@ pub enum SocketOperation {
     SendTo(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
     /// Receive a datagram of up to this many bytes, and who sent it.
     ReceiveFrom(FileId, usize),
+    /// Send a byte and copies of one to 16 open files over a connected Unix-domain socket.
+    SendFiles {
+        /// The socket.
+        socket: FileId,
+        /// The byte.
+        marker: u8,
+        /// The files, which stay open here.
+        files: Vec<FileId>,
+    },
+    /// Receive a byte and the files sent with it, up to this many. More of them are a failure,
+    /// and none is kept.
+    ReceiveFiles(FileId, usize),
     /// Change an option of a socket.
     SetOption(FileId, SocketOption),
     /// Find the addresses of a host.
@@ -155,6 +173,10 @@ impl Owner<'_, '_> {
                     tag,
                 )
             }
+            SocketOperation::SendFiles { socket, marker, files } => {
+                self.send_files(socket, marker, &files, tag)
+            }
+            SocketOperation::ReceiveFiles(socket, most) => self.receive_files(socket, most, tag),
             SocketOperation::SetOption(socket, option) => {
                 let target = self.target(socket)?;
                 self.start(SyscallOp::SetOption { target, option }, tag)
@@ -162,6 +184,133 @@ impl Owner<'_, '_> {
             SocketOperation::Resolve { host, port, family } => {
                 let buf = AddrBuf::try_new()?;
                 self.start(SyscallOp::ResolveDns { host, port, family, buf }, tag)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[expect(clippy::unused_self, clippy::needless_pass_by_ref_mut, reason = "as on Unix")]
+    const fn send_files(
+        &mut self,
+        _: FileId,
+        _: u8,
+        _: &[FileId],
+        _: u64,
+    ) -> Result<OperationId, Error> {
+        // It needs a handle of the peer's process.
+        Err(Error::new(ErrorKind::Unsupported))
+    }
+
+    #[cfg(windows)]
+    #[expect(clippy::unused_self, clippy::needless_pass_by_ref_mut, reason = "as on Unix")]
+    const fn receive_files(&mut self, _: FileId, _: usize, _: u64) -> Result<OperationId, Error> {
+        // The peer chooses the handle numbers, for which nobody here can vouch.
+        Err(Error::new(ErrorKind::Unsupported))
+    }
+
+    #[cfg(unix)]
+    fn send_files(
+        &mut self,
+        socket: FileId,
+        marker: u8,
+        files: &[FileId],
+        tag: u64,
+    ) -> Result<OperationId, Error> {
+        let target = self.target(socket)?;
+        let mut handles = HandleList::new();
+        for &file in files {
+            let file = self.file(file)?.id();
+            let copy = self.engine.duplicate(file)?;
+            handles.push(copy).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        }
+        let transfer = HandleTransfer::Copy;
+        self.start(SyscallOp::SendHandles { target, marker, transfer, handles }, tag)
+    }
+
+    #[cfg(unix)]
+    fn receive_files(
+        &mut self,
+        socket: FileId,
+        most: usize,
+        tag: u64,
+    ) -> Result<OperationId, Error> {
+        if !(1..=MAX_HANDLES).contains(&most) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let target = self.target(socket)?;
+        let (mut places, buf) = (crate::fallible::list(most)?, HandleBuf::try_new()?);
+        let reserved = (0..most).try_for_each(|_| {
+            places.push(self.reserve()?);
+            Ok(())
+        });
+        let started =
+            reserved.and_then(|()| self.start(SyscallOp::RecvHandles { target, buf }, tag));
+        match started {
+            Ok(id) => {
+                if let Some(Some(entry)) = self.pending.get_mut(slot(id)) {
+                    entry.files = places;
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                self.give_back(places);
+                Err(error)
+            }
+        }
+    }
+
+    /// Put the files of a message into their reserved places. If one of them cannot be kept,
+    /// none is, and the operation failed.
+    pub(super) fn received(
+        &mut self,
+        mut places: Vec<FileId>,
+        receipt: Option<HandleReceipt>,
+        outcome: &mut TerminalOutcome,
+    ) -> Output {
+        let too_many = Error::new(ErrorKind::LimitReached);
+        let kept = match receipt {
+            Some(HandleReceipt::Message { marker, handles }) if handles.len() <= places.len() => {
+                self.give_back(places.drain(handles.len()..));
+                let mut pairs = places.iter().zip(handles);
+                pairs
+                    .try_for_each(|(&place, handle)| self.keep_file(place, handle))
+                    .map(|()| Some(marker))
+            }
+            Some(HandleReceipt::Message { .. } | HandleReceipt::Truncated { .. }) => Err(too_many),
+            Some(HandleReceipt::NoMarker) => {
+                self.give_back(places.drain(..));
+                Ok(None)
+            }
+            None => {
+                // It did not complete.
+                self.give_back(places);
+                return Output::None;
+            }
+        };
+        match kept {
+            Ok(marker) => Output::Files { marker, files: places },
+            Err(error) => {
+                self.give_back(places);
+                *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+                Output::None
+            }
+        }
+    }
+
+    fn keep_file(&mut self, place: FileId, file: OwnedDescriptor) -> Result<(), Error> {
+        let resource = self.engine.register(file).map_err(|(error, _)| error)?;
+        self.place(place)?.state = PlaceState::Open(resource);
+        Ok(())
+    }
+
+    /// Free places that were reserved, and close what is in them.
+    fn give_back(&mut self, places: impl IntoIterator<Item = FileId>) {
+        for place in places {
+            // A file in it was registered just now, and nothing uses it.
+            if self.detach(place).is_err()
+                && let Ok(place) = self.place(place)
+            {
+                place.free();
             }
         }
     }

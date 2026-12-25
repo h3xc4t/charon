@@ -78,6 +78,14 @@ export interface Datagram {
   readonly truncated: boolean;
 }
 
+/** Open files that came over a Unix-domain socket. Close them. */
+export interface ReceivedFiles {
+  /** The byte that came with them. */
+  readonly marker: number;
+  /** The files. Use `Engine.asSocket` for a socket. */
+  readonly files: File[];
+}
+
 export interface ResolveOptions extends OperationOptions {
   /** The port that each address gets. */
   readonly port?: number;
@@ -286,6 +294,38 @@ export class Socket implements AsyncDisposable {
     const sender = found === undefined ? undefined : described(found);
     const datagram = { data: ended.data ?? new Uint8Array(), truncated: ended.ready === 1 };
     return sender === undefined ? datagram : { ...datagram, sender };
+  }
+
+  /**
+   * Sends copies of 1 to 16 open files and a byte over a connected Unix-domain socket. The files stay
+   * open here. Both sides then share the position of a file, and whether a socket or pipe waits.
+   * Windows refuses it.
+   */
+  async sendFiles(
+    files: readonly File[],
+    marker = 0,
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const numbers = files.map((file) => File.number(file));
+    const request = { file: this.#number, flags: whole(marker, 255), files: numbers };
+    await act(this.#native, options.signal, "send_files", request);
+  }
+
+  /**
+   * Receives one byte and up to `most` files that were sent with it, at most 16. The result is
+   * undefined at the end of the connection. The engine needs room for `most` more files. If more of
+   * them come, all are closed: "LimitReached". macOS and Solaris need the quirk
+   * "recvHandlesLateCloexec". Windows refuses it.
+   */
+  async receiveFiles(
+    most = 16,
+    options: OperationOptions = {},
+  ): Promise<ReceivedFiles | undefined> {
+    const request = { file: this.#number, size: BigInt(whole(most, U32)) };
+    const start = (): Started => this.#native.file("receive_files", request);
+    const { ready: marker, files = [] } = await run(this.#native, options.signal, start);
+    if (marker === undefined) return undefined;
+    return { marker, files: files.map((file) => new File(this.#native, file)) };
   }
 
   /**

@@ -77,6 +77,9 @@ pub const CHARON_CARRIES_ADDRESSES: u32 = 7;
 /// `data` has a datagram, `value` is 1 if it was cut short, and charon_completion_address() with
 /// the index 0 has its sender.
 pub const CHARON_CARRIES_DATAGRAM: u32 = 8;
+/// `second` is the number of files, for charon_completion_file(). `value` is the byte that came
+/// with them.
+pub const CHARON_CARRIES_FILES: u32 = 9;
 
 /// An operation that did not complete changed nothing.
 pub const CHARON_EFFECT_NONE: u32 = 0;
@@ -810,6 +813,7 @@ const fn carries(output: &Output) -> u32 {
         Output::Metadata(_) => CHARON_CARRIES_METADATA,
         Output::Addresses(_) => CHARON_CARRIES_ADDRESSES,
         Output::Datagram { .. } => CHARON_CARRIES_DATAGRAM,
+        Output::Files { .. } => CHARON_CARRIES_FILES,
     }
 }
 
@@ -824,6 +828,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
             value
         }
         Output::Datagram { truncated, .. } => truncated.into(),
+        Output::Files { marker, .. } => marker.map_or(0, u64::from),
         Output::None
         | Output::Bytes(_)
         | Output::Item(_)
@@ -835,6 +840,8 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         writer
     } else if let Output::Addresses(found) = &finished.output {
         count(found.addresses().len())
+    } else if let Output::Files { files, .. } = &finished.output {
+        count(files.len())
     } else {
         count(finished.output.parts().len())
     };

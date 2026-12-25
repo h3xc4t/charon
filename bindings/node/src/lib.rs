@@ -144,6 +144,8 @@ pub struct FileArguments {
     pub flags: Option<u32>,
     /// The value of an attribute.
     pub data: Option<Uint8Array>,
+    /// The files to send.
+    pub files: Option<Vec<BigInt>>,
 }
 
 /// The address of a socket in the numbers of the C API.
@@ -201,7 +203,9 @@ pub struct Completion {
     pub second: Option<BigInt>,
     /// The addresses of a host, or the sender of a datagram.
     pub addresses: Option<Vec<NativeAddress>>,
-    /// What a file is ready for, or 1 if a datagram was longer.
+    /// The files that a message brought.
+    pub files: Option<Vec<BigInt>>,
+    /// What a file is ready for, 1 if a datagram was longer, or the byte that came with files.
     pub ready: Option<u32>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
@@ -227,6 +231,7 @@ impl Completion {
             file: None,
             second: None,
             addresses: None,
+            files: None,
             ready: None,
             metadata: None,
             more: false,
@@ -263,6 +268,7 @@ impl Completion {
         let ready = match finished.output {
             Output::Value(value) => value.try_into().ok(),
             Output::Datagram { truncated, .. } => Some(u32::from(truncated)),
+            Output::Files { marker, .. } => marker.map(u32::from),
             Output::None
             | Output::Bytes(_)
             | Output::Item(_)
@@ -286,6 +292,7 @@ impl Completion {
             file: file.map(|file| file.0.into()),
             second: second.map(|file| file.0.into()),
             addresses: None,
+            files: Some(finished.output.received().iter().map(|file| file.0.into()).collect()),
             ready,
             metadata,
             more: finished.more,
@@ -809,7 +816,9 @@ impl NativeEngine {
         let data = arguments.data.as_deref().unwrap_or_default();
         // The data of a datagram comes second, after its address.
         let (second, data) = if datagram { (data, &[][..]) } else { (text, data) };
+        let files: Vec<u64> = arguments.files.iter().flatten().map(number).collect();
         let request = FileRequest {
+            files: &files,
             file: long(&arguments.file),
             directory: long(&arguments.directory),
             path: arguments.path.as_deref().unwrap_or_default().as_bytes(),

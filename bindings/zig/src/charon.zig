@@ -1140,6 +1140,50 @@ pub const Socket = struct {
         }
     }
 
+    /// The most files of one message.
+    pub const max_files = native_api.max_parts;
+
+    /// Sends copies of 1 to `max_files` open files and a byte over a connected Unix-domain socket. The
+    /// files stay open here. Both sides then share the position of a file, and whether a socket or
+    /// pipe waits. Windows refuses it.
+    pub fn sendFiles(socket: Socket, io: Io, marker: u8, files: []const File) Io.Cancelable!Outcome(void) {
+        var numbers: [max_files]u64 = undefined;
+        if (files.len > numbers.len) return .{ .failed = .{ .kind = .invalid_input } };
+        for (files, numbers[0..files.len]) |file, *number| number.* = file.number;
+        // It takes the numbers before it returns.
+        const list: [*]const u64 = &numbers;
+        return socket.file.engine.do(io, "send_files", .{ socket.file.number, marker, list, files.len });
+    }
+
+    pub const ReceivedFiles = struct {
+        /// The byte that came with them.
+        marker: u8,
+        /// Close each. One that is a socket works as `Socket{ .file = file }`.
+        files: []File,
+    };
+
+    /// Receives one byte and the files that were sent with it into `buffer`, which has room for 1 to
+    /// `max_files`. Null is the end of the connection.
+    ///
+    /// The engine needs room for as many files as `buffer`. If more come, all are closed:
+    /// `error.LimitReached`. macOS needs the quirk `recv_handles_late_cloexec`. Windows refuses it.
+    pub fn receiveFiles(socket: Socket, io: Io, buffer: []File) Io.Cancelable!Outcome(?ReceivedFiles) {
+        const engine = socket.file.engine;
+        const args = .{ socket.file.number, buffer.len };
+        switch (try engine.run(io, Native.start, .{ engine.native, "receive_files", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                if (completion.transferred == 0) return .{ .completed = null };
+                var len: usize = 0;
+                while (native_api.fileOf(&completion, len)) |number| : (len += 1)
+                    buffer[len] = .{ .engine = engine, .number = number };
+                return .{ .completed = .{ .marker = @truncate(completion.value), .files = buffer[0..len] } };
+            },
+        }
+    }
+
     /// An option of an IPv4 or IPv6 stream socket.
     pub const Option = enum(u32) {
         /// Send small amounts at once: 0 or 1.

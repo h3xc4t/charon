@@ -137,9 +137,12 @@ public sealed class CharonSocket : IDisposable
     private readonly Engine _engine;
 
     internal CharonSocket(Engine engine, ulong number)
+        : this(engine, new CharonFile(engine, number)) { }
+
+    internal CharonSocket(Engine engine, CharonFile file)
     {
         _engine = engine;
-        File = new CharonFile(engine, number);
+        File = file;
     }
 
     /// <summary>The socket as a file, which reads, writes and closes it too.</summary>
@@ -319,6 +322,53 @@ public sealed class CharonSocket : IDisposable
         ended.Data.CopyTo(buffer);
         Address? sender = ended.Addresses is [RawAddress first, ..] ? Address.From(first) : null;
         return new Datagram(ended.Data.Length, sender, ended.Value != 0);
+    }
+
+    /// <summary>
+    /// Sends copies of open files and a byte over a connected Unix-domain socket. The files stay
+    /// open here. Both sides then share the position of a file, and whether a socket or pipe waits.
+    /// Windows refuses it.
+    /// </summary>
+    /// <param name="marker">The byte that goes with them.</param>
+    /// <param name="files">1 to 16 files of the same engine.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SendFilesAsync(
+        byte marker, IEnumerable<CharonFile> files, CancellationToken cancellationToken = default)
+    {
+        ulong[] numbers = [.. files.Select(file => file.Number)];
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SendFiles(
+                engine, File.Number, marker, numbers, (nuint)numbers.Length, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Receives one byte and the files that were sent with it. macOS needs
+    /// <see cref="Quirks.RecvHandlesLateCloexec"/>. Windows refuses it.
+    /// </summary>
+    /// <param name="most">
+    /// The most files, up to 16, for which the engine needs room. If more come, all are closed:
+    /// <see cref="ErrorKind.LimitReached"/>.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The byte and the files, or null at the end of the connection.</returns>
+    public async Task<ReceivedFiles?> ReceiveFilesAsync(
+        int most = 16, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(most);
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.ReceiveFiles(engine, File.Number, (nuint)most, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return ended.Transferred == 0
+            ? null
+            : new ReceivedFiles(
+                (byte)ended.Value,
+                [.. (ended.Files ?? []).Select(number => new CharonFile(_engine, number))]);
     }
 
     /// <summary>

@@ -403,9 +403,29 @@ class [[nodiscard]] Completion {
     }
     /// The ends that a pipe gave. A canceled one can have them too: close both.
     [[nodiscard]] std::optional<Pipe> pipe() const noexcept {
-        return has(CHARON_CARRIES_PIPE)
-                   ? std::optional{Pipe{File{raw_.value}, File{raw_.second}}}
+        return has(CHARON_CARRIES_PIPE) ? std::optional{Pipe{File{raw_.value}, File{raw_.second}}}
+                                        : std::nullopt;
+    }
+    /// The byte that came with the files of Engine::receive_files, or nothing at the end of the
+    /// connection.
+    [[nodiscard]] std::optional<std::uint8_t> marker() const noexcept {
+        return has(CHARON_CARRIES_FILES) && raw_.transferred != 0
+                   ? std::optional{static_cast<std::uint8_t>(raw_.value)}
                    : std::nullopt;
+    }
+    /// The number of files that Engine::receive_files received.
+    [[nodiscard]] std::size_t files() const noexcept {
+        return has(CHARON_CARRIES_FILES) ? static_cast<std::size_t>(raw_.second) : 0;
+    }
+    /// A file that Engine::receive_files received. Close it. The error is CHARON_ERROR_NOT_FOUND if
+    /// there is none.
+    [[nodiscard]] Result<File> file(const std::size_t index) const noexcept {
+        std::uint64_t file = 0;
+        const charon_error error = charon_completion_file(&raw_, index, &file);
+        if (error.kind != CHARON_ERROR_NONE) {
+            return std::unexpected{Error{error.kind, error.os_code}};
+        }
+        return File{file};
     }
     /// Whether a datagram was longer than the room for it. The rest is gone.
     [[nodiscard]] bool truncated() const noexcept {
@@ -476,9 +496,7 @@ class [[nodiscard]] Completion {
     }
 
   private:
-    [[nodiscard]] bool has(const std::uint32_t what) const noexcept {
-        return raw_.carries == what;
-    }
+    [[nodiscard]] bool has(const std::uint32_t what) const noexcept { return raw_.carries == what; }
 
     charon_completion raw_;
 };
@@ -726,8 +744,8 @@ class [[nodiscard]] Engine {
     /// Completion::more() has a socket, also after cancel(): close it. The last has none. It fails
     /// with CHARON_ERROR_BUSY once no further file fits into the engine.
     ///
-    /// The stream waits after `credit` such completions, which is at least 1, until stream_credit().
-    /// A few that had arrived can still come.
+    /// The stream waits after `credit` such completions, which is at least 1, until
+    /// stream_credit(). A few that had arrived can still come.
     [[nodiscard]] Result<Operation> accept_stream(const File socket, const std::uint32_t credit,
                                                   const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
@@ -802,6 +820,32 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_receive_from(raw_.get(), std::to_underlying(socket), length,
                                        std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to send copies of 1 to 16 open files and a byte over a connected Unix-domain socket.
+    /// The files stay open here. Both sides then share the position of a file, and whether a socket
+    /// or pipe waits. Windows refuses it.
+    [[nodiscard]] Result<Operation> send_files(const File socket, const std::uint8_t marker,
+                                               const std::span<const File> files,
+                                               const Tag tag) const noexcept {
+        std::array<std::uint64_t, CHARON_MAX_PARTS> numbers{};
+        std::ranges::transform(files.first(std::min(files.size(), numbers.size())), numbers.begin(),
+                               [](const File file) { return std::to_underlying(file); });
+        return submit([&](std::uint64_t *const operation) {
+            // It refuses more files than fit here.
+            return charon_send_files(raw_.get(), std::to_underlying(socket), marker, numbers.data(),
+                                     files.size(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to receive one byte and up to `most` files that were sent with it, at most 16.
+    /// Completion::marker() and Completion::file() give them. The engine needs room for `most` more
+    /// files. If more of them come, all are closed: CHARON_ERROR_LIMIT_REACHED. macOS and Solaris
+    /// need Quirk::recv_handles_late_cloexec. Windows refuses it.
+    [[nodiscard]] Result<Operation> receive_files(const File socket, const std::size_t most,
+                                                  const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_receive_files(raw_.get(), std::to_underlying(socket), most,
+                                        std::to_underlying(tag), operation);
         });
     }
     /// Start to change an option of an IPv4 or IPv6 stream socket.
@@ -1345,12 +1389,15 @@ class [[nodiscard]] Loop {
             if (const auto file = state->completion->file()) {
                 static_cast<void>(engine_->close(*file));
             }
+            for (std::size_t index = 0; index < state->completion->files(); ++index) {
+                static_cast<void>(engine_->close(*state->completion->file(index)));
+            }
         }
         return true;
     }
 
-    /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `pipe`, `offload` and
-    /// the streams, which have their own:
+    /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `receive_files`,
+    /// `pipe`, `offload` and the streams, which have their own:
     /// `loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); })`.
     template <std::invocable<const Engine &, Tag> F> [[nodiscard]] auto run(F submit) const {
         return awaitable(
@@ -1378,6 +1425,13 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.accept(socket, tag);
+        });
+    }
+    /// The completion has the files. If the coroutine is destroyed first, the loop closes them.
+    [[nodiscard]] auto receive_files(const File socket, const std::size_t most) const {
+        return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
+            state.opens = true;
+            return engine.receive_files(socket, most, tag);
         });
     }
     /// Take connections with one operation. Each completion with Completion::more() has a socket.

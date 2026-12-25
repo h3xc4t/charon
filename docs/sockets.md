@@ -522,6 +522,8 @@ illumos adopts atomically, and Solaris needs Q13.
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no
 descriptors.
+Messages of a stream peer that has closed still arrive, and then the end.
+`Engine::duplicate` copies a registered descriptor for a send.
 
 On Windows, IOCP sends ordinary handles as non-inheritable copies into
 a retained peer process. The caller keeps a handle to the intended

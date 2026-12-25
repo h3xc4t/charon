@@ -26,7 +26,7 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    direction, interest, ip, new_socket, option, resolve,
+    direction, interest, ip, new_socket, option, resolve, send_files,
 };
 
 fn invalid() -> HostError {
@@ -183,12 +183,15 @@ pub struct FileRequest<'a> {
     /// The start of a range, the port of an address, or the family of a new socket.
     pub offset: u64,
     /// A length, the number of an address, the kind of a new socket, a backlog, or the credit of
-    /// a stream.
+    /// a stream, or the most files to receive.
     pub len: u64,
-    /// The flags or the mode, as the C function takes them, or the family of an address.
+    /// The flags or the mode, as the C function takes them, the family of an address, or the byte
+    /// to send with files.
     pub flags: u32,
     /// The value of an attribute, what to send, or the bytes of an address.
     pub data: &'a [u8],
+    /// The files to send.
+    pub files: &'a [u64],
 }
 
 impl FileRequest<'_> {
@@ -298,6 +301,10 @@ impl FileRequest<'_> {
             }
             "receive_from" => {
                 SocketOperation::ReceiveFrom(socket, usize::try_from(len).map_err(|_| invalid())?)
+            }
+            "send_files" => send_files(self.file, flags, self.files)?,
+            "receive_files" => {
+                SocketOperation::ReceiveFiles(socket, usize::try_from(len).map_err(|_| invalid())?)
             }
             "set_option" => SocketOperation::SetOption(socket, option(flags, len)?),
             "resolve" => resolve(self.path, small(offset)?, flags)?,

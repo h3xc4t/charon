@@ -180,6 +180,31 @@ func (e Engine) ReceiveFrom(socket uint64, size int, tag uint64) (uint64, Status
 	return uint64(operation), status(started)
 }
 
+// SendFiles starts to send copies of open files and a byte.
+func (e Engine) SendFiles(socket uint64, marker byte, files []uint64, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_send_files(e.raw, C.uint64_t(socket), C.uint8_t(marker), (*C.uint64_t)(unsafe.SliceData(files)), C.size_t(len(files)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// ReceiveFiles starts to receive a byte and the files that were sent with it.
+func (e Engine) ReceiveFiles(socket uint64, most int, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_receive_files(e.raw, C.uint64_t(socket), C.size_t(most), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+func received(raw *C.charon_completion) []uint64 {
+	if raw.carries != C.CHARON_CARRIES_FILES {
+		return nil
+	}
+	files := make([]uint64, raw.second)
+	for i := range files {
+		C.charon_completion_file(raw, C.size_t(i), (*C.uint64_t)(&files[i]))
+	}
+	return files
+}
+
 // SetOption starts to change an option of a socket.
 func (e Engine) SetOption(socket uint64, option uint32, value, tag uint64) (uint64, Status) {
 	var operation C.uint64_t

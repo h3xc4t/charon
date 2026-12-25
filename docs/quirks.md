@@ -1713,6 +1713,12 @@ See the [socket catalogue](sockets.md) for the current routes.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, older illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
   races a concurrent `fork`+`exec`. See Q13.
+- **`getpeername` after the peer closed:** a Unix stream can still hold
+  messages then. Linux 7.3 goes on naming the peer. macOS 27.3 and illumos
+  answer `EINVAL`. FreeBSD 15.2, NetBSD 11.1, OpenBSD 8.0 and DragonFly 6.4
+  answer `ENOTCONN`, as for a socket that never had one. Before a receive
+  there, charon looks at the next byte with `MSG_PEEK` to tell the two
+  apart; macOS needs no look. Test: `messages_of_a_closed_peer_arrive_before_the_end`.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing

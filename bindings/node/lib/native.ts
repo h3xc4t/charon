@@ -39,6 +39,7 @@ export interface FileArguments {
   readonly size?: bigint;
   readonly flags?: number;
   readonly data?: Uint8Array;
+  readonly files?: bigint[];
 }
 
 export interface Completion {
@@ -51,6 +52,7 @@ export interface Completion {
   readonly file?: bigint;
   readonly second?: bigint;
   readonly addresses?: NativeAddress[];
+  readonly files?: bigint[];
   readonly ready?: number;
   readonly metadata?: Metadata;
   readonly more: boolean;

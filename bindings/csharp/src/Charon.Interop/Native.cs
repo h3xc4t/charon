@@ -118,6 +118,8 @@ internal static partial class Native
     public const ulong CurrentPosition = ulong.MaxValue;
     public const uint Completed = 1;
     public const uint Canceled = 2;
+    private const uint CarriesFile = 2;
+    private const uint CarriesPipe = 3;
     private const uint CarriesParts = 5;
 
     private const string Library = "charon_c";
@@ -249,6 +251,19 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_receive_from")]
     internal static partial Status ReceiveFrom(
         EngineHandle engine, ulong socket, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_send_files")]
+    internal static partial Status SendFiles(
+        EngineHandle engine, ulong socket, byte marker, ReadOnlySpan<ulong> files, nuint count,
+        ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_receive_files")]
+    internal static partial Status ReceiveFiles(
+        EngineHandle engine, ulong socket, nuint most, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_completion_file")]
+    private static partial Status CompletionFile(
+        in Completion completion, nuint index, out ulong file);
 
     [LibraryImport(Library, EntryPoint = "charon_set_option")]
     internal static partial Status SetOption(
@@ -428,6 +443,22 @@ internal static partial class Native
 
         return [.. found];
     }
+
+    /// <summary>The numbers of the files that a message brought.</summary>
+    internal static ulong[] Files(in Completion completion)
+    {
+        List<ulong> found = [];
+        while (CompletionFile(completion, (nuint)found.Count, out ulong file).Kind == 0)
+        {
+            found.Add(file);
+        }
+
+        return [.. found];
+    }
+
+    /// <summary>The number of the opened file, or 0.</summary>
+    internal static ulong Opened(in Completion completion) =>
+        completion.Carries is CarriesFile or CarriesPipe ? completion.Value : 0;
 
     private static byte[] Copy(nint from, nuint length)
     {

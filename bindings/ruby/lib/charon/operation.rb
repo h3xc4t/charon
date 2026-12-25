@@ -70,14 +70,19 @@ module Charon
       discard if done?
     end
 
-    # Closes the file, or the ends of the pipe, if there is one. A second time does nothing.
+    # Closes the files that it gave. A second time does nothing.
     def discard
       file = @completion[1]
-      return unless file
+      data = @completion[7]
+      files = file ? [file, data].grep(Integer) : received(data)
+      files.each { |number| @native.close_file(number, 0) }
+    end
 
-      @native.close_file(file, 0)
-      writer = @completion[7]
-      @native.close_file(writer, 0) if writer
+    # The files of a message, if that is what the data is.
+    def received(data)
+      return [] unless data.is_a?(Array) && data.size == 2 && data[0].is_a?(Integer)
+
+      data[1]
     end
   end
 end

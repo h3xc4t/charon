@@ -7,6 +7,7 @@ from charon._operation import Operation
 from charon._sockets import (
     Datagram,
     IPAddress,
+    ReceivedFiles,
     Socket,
     UnixAbstractAddress,
     UnixAddress,
@@ -26,6 +27,7 @@ __all__ = [
     "Metadata",
     "Operation",
     "Pipe",
+    "ReceivedFiles",
     "Socket",
     "Stream",
     "UnixAbstractAddress",
