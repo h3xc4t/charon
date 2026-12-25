@@ -730,6 +730,20 @@ internal static partial class Native
     internal static partial Status SocketAddress(
         EngineHandle engine, ulong socket, uint peer, out RawAddress address);
 
+    [LibraryImport(Library, EntryPoint = "charon_chain_new")]
+    internal static partial Status ChainNew(out EngineHandle chain);
+
+    [LibraryImport(Library, EntryPoint = "charon_chain_submit")]
+    internal static partial Status ChainSubmit(
+        EngineHandle engine, EngineHandle chain, [Out] ulong[] operations, nuint count);
+
+    [LibraryImport(Library, EntryPoint = "charon_deadline")]
+    internal static partial Status Deadline(
+        EngineHandle engine, ulong nanoseconds, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_cancel_tag")]
+    internal static partial Status CancelTag(EngineHandle engine, ulong tag);
+
     [LibraryImport(Library, EntryPoint = "charon_cancel")]
     internal static partial Status Cancel(EngineHandle engine, ulong operation);
 

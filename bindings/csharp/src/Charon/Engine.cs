@@ -112,16 +112,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     /// </param>
     public async Task SleepAsync(TimeSpan time, CancellationToken cancellationToken = default)
     {
-        bool endless = time == Timeout.InfiniteTimeSpan;
-        if (!endless)
-        {
-            ArgumentOutOfRangeException.ThrowIfLessThan(time, TimeSpan.Zero);
-        }
-
-        // The longest TimeSpan does not fit, and the largest number would mean no limit.
-        UInt128 wanted = (UInt128)(ulong)Math.Max(time.Ticks, 0) * TimeSpan.NanosecondsPerTick;
-        ulong most = ulong.MaxValue - 1;
-        ulong nanoseconds = endless || wanted > most ? most : (ulong)wanted;
+        ulong nanoseconds = Nanoseconds(time);
         _ = await RunAsync(
             (EngineHandle engine, ulong tag, out ulong operation) =>
                 Native.Sleep(engine, nanoseconds, tag, out operation),
@@ -169,15 +160,29 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         return Address.From(address);
     }
 
+    private static ulong Nanoseconds(TimeSpan time)
+    {
+        bool endless = time == Timeout.InfiniteTimeSpan;
+        if (!endless)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(time, TimeSpan.Zero);
+        }
+
+        // The longest TimeSpan does not fit, and the largest number would mean no limit.
+        UInt128 wanted = (UInt128)(ulong)Math.Max(time.Ticks, 0) * TimeSpan.NanosecondsPerTick;
+        ulong most = ulong.MaxValue - 1;
+        return endless || wanted > most ? most : (ulong)wanted;
+    }
+
     internal async Task<Ended> RunAsync(Start start, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // No continuation may run on the thread that delivers.
         TaskCompletionSource<Ended> source = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        ulong operation = Begin(start, source.SetResult);
+        (ulong operation, ulong tag) = Begin(start, source.SetResult, cancellationToken);
         Ended ended;
         CancellationTokenRegistration registration =
-            cancellationToken.UnsafeRegister(_ => Cancel(operation), null);
+            cancellationToken.UnsafeRegister(_ => Cancel(operation, tag), null);
         await using (registration.ConfigureAwait(false))
         {
             ended = await source.Task.ConfigureAwait(false);
@@ -213,30 +218,35 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Starts an operation, whose completions go to the action.</summary>
-    /// <returns>The number of the operation.</returns>
-    private ulong Begin(Start start, Action<Ended> take)
+    /// <returns>The number of the operation, or 0 in a chain, and its tag.</returns>
+    private (ulong Operation, ulong Tag) Begin(
+        Start start, Action<Ended> take, CancellationToken cancellationToken)
     {
         ulong tag = Interlocked.Increment(ref _tags);
+        Chained? chain = _chain?.Engine == this ? _chain : null;
         // Before the start, because the completion may come before it returns.
         _pending[tag] = take;
         try
         {
-            CharonException.ThrowIfRefused(start(_handle, tag, out ulong operation));
-            return operation;
+            CharonException.ThrowIfRefused(
+                start(chain?.Handle ?? _handle, tag, out ulong operation));
+            chain?.Steps.Add((tag, cancellationToken));
+            return (operation, tag);
         }
-        catch
+        catch (Exception refusal)
         {
             _ = _pending.TryRemove(tag, out _);
+            chain?.Refusal ??= refusal;
             throw;
         }
     }
 
-    private void Cancel(ulong operation)
+    private void Cancel(ulong operation, ulong tag)
     {
         try
         {
             // It fails if the operation has ended: its completion is on its way.
-            _ = Native.Cancel(_handle, operation);
+            _ = operation == 0 ? Native.CancelTag(_handle, tag) : Native.Cancel(_handle, operation);
         }
         catch (ObjectDisposedException)
         {
