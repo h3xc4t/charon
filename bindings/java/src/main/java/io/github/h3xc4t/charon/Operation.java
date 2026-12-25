@@ -43,14 +43,31 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
         return false;
     }
 
+    static CharonException failure(Native.Completion completion) {
+        ErrorKind kind =
+                completion.outcome() == Native.CANCELED
+                        ? ErrorKind.CANCELED
+                        : ErrorKind.of(completion.kind());
+        return new CharonException(
+                kind,
+                completion.osCode(),
+                Effect.of(completion.effect()),
+                completion.transferred(),
+                completion.lost());
+    }
+
     /** Closes a result that nobody takes. */
-    private static void close(@Nullable Object result) {
+    static void close(@Nullable Object result) {
         switch (result) {
             case OpenFile file -> file.close();
             case Socket socket -> socket.close();
             case Pipe pipe -> pipe.close();
             case null, default -> {}
         }
+    }
+
+    void lose(CharonException lost) {
+        boolean _ = completeExceptionally(lost);
     }
 
     /** Takes the result out of the completion. The returned action hands it over. */
@@ -72,17 +89,7 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
                     new OpenFile(engine, completion.second()).close();
                 }
             }
-            ErrorKind kind =
-                    completion.outcome() == Native.CANCELED
-                            ? ErrorKind.CANCELED
-                            : ErrorKind.of(completion.kind());
-            CharonException failure =
-                    new CharonException(
-                            kind,
-                            completion.osCode(),
-                            Effect.of(completion.effect()),
-                            completion.transferred(),
-                            completion.lost());
+            CharonException failure = failure(completion);
             return () -> {
                 boolean _ = completeExceptionally(failure);
             };

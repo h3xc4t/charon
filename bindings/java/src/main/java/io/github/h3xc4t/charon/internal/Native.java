@@ -39,8 +39,9 @@ public final class Native {
     /** The value of {@link Completion#outcome} for a canceled operation. */
     public static final int CANCELED = 2;
 
+    private static final int CARRIES_PARTS = 5;
     private static final long FOREVER = -1;
-    private static final int ABI_VERSION = 2;
+    private static final int ABI_VERSION = 3;
     private static final int KIND_UNSUPPORTED = 10;
     private static final int KIND_INVALID_INPUT = 8;
 
@@ -56,7 +57,9 @@ public final class Native {
                     JAVA_INT.withName("ring_entries"),
                     JAVA_INT.withName("elastic_workers"),
                     JAVA_INT.withName("elastic_idle_ms"),
-                    JAVA_INT.withName("release_grace_ms"));
+                    JAVA_INT.withName("release_grace_ms"),
+                    JAVA_INT.withName("stream_buffers"),
+                    JAVA_INT.withName("stream_buffer_size"));
     private static final StructLayout COMPLETION =
             MemoryLayout.structLayout(
                     JAVA_LONG.withName("operation"),
@@ -70,7 +73,9 @@ public final class Native {
                     JAVA_INT.withName("effect"),
                     JAVA_INT.withName("transferred"),
                     JAVA_INT.withName("lost"),
-                    STATUS.withName("error"));
+                    STATUS.withName("error"),
+                    JAVA_INT.withName("carries"),
+                    JAVA_INT.withName("more"));
 
     private static final StructLayout METADATA =
             MemoryLayout.structLayout(
@@ -134,6 +139,14 @@ public final class Native {
     private static final MethodHandle BIND = start("charon_bind", JAVA_LONG, ADDRESS);
     private static final MethodHandle LISTEN = start("charon_listen", JAVA_LONG, JAVA_INT);
     private static final MethodHandle ACCEPT = start("charon_accept", JAVA_LONG);
+    private static final MethodHandle ACCEPT_STREAM =
+            start("charon_accept_stream", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle RECEIVE_STREAM =
+            start("charon_receive_stream", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle READ_STREAM =
+            start("charon_read_stream", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle STREAM_CREDIT =
+            call("charon_stream_credit", ADDRESS, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CONNECT = start("charon_connect", JAVA_LONG, ADDRESS);
     private static final MethodHandle RECEIVE = start("charon_receive", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SEND = start("charon_send", JAVA_LONG, ADDRESS, JAVA_LONG);
@@ -328,8 +341,7 @@ public final class Native {
 
         /** A copy of the parts of a vectored read. */
         public List<byte[]> parts() {
-            // With a value, the second one is the end of a pipe.
-            long count = value() == 0 ? second() : 0;
+            long count = number("carries") == CARRIES_PARTS ? second() : 0;
             List<byte[]> parts = new ArrayList<>();
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment length = arena.allocate(JAVA_LONG);
@@ -346,6 +358,11 @@ public final class Native {
                 throw unexpected(error);
             }
             return parts;
+        }
+
+        /** Whether the operation is a stream that goes on. */
+        public boolean more() {
+            return number("more") != 0;
         }
 
         /** The number of the file that was opened, or 0. */
@@ -760,6 +777,44 @@ public final class Native {
                 (MemorySegment)
                         ACCEPT.invokeExact(
                                 (SegmentAllocator) arena, engine, socket, tag, operation));
+    }
+
+    /** Starts to take connections. */
+    public long acceptStream(long socket, int credit, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        ACCEPT_STREAM.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, credit, tag, operation));
+    }
+
+    /** Starts to receive until the peer ends. */
+    public long receiveStream(long socket, int credit, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        RECEIVE_STREAM.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, credit, tag, operation));
+    }
+
+    /** Starts to read a pipe or a device until its end. */
+    public long readStream(long file, int credit, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        READ_STREAM.invokeExact(
+                                (SegmentAllocator) arena, engine, file, credit, tag, operation));
+    }
+
+    /** Lets a stream give more items. */
+    public void streamCredit(long operation, int items) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            check(
+                    (MemorySegment)
+                            STREAM_CREDIT.invokeExact(
+                                    (SegmentAllocator) arena, engine, operation, items));
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
     }
 
     /** Starts to connect a socket. */

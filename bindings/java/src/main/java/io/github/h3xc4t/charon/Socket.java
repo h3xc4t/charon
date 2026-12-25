@@ -55,6 +55,26 @@ public final class Socket implements AutoCloseable {
     }
 
     /**
+     * Takes connections with one operation. It fails with {@link ErrorKind#BUSY} once no further
+     * file fits into the engine.
+     */
+    public ItemStream<Socket> acceptStream() {
+        return engine.stream(
+                (api, tag) -> api.acceptStream(file.number, ItemStream.WINDOW, tag),
+                completion -> new Socket(engine, completion.value()));
+    }
+
+    /**
+     * Receives with one operation until the peer ends. Each item has bytes, or one datagram. It
+     * needs {@link Engine.Config#streamBuffers}.
+     */
+    public ItemStream<byte[]> receiveStream() {
+        return engine.stream(
+                (api, tag) -> api.receiveStream(file.number, ItemStream.WINDOW, tag),
+                Native.Completion::data);
+    }
+
+    /**
      * Connects the socket. Close the socket after a failure: its state is unknown. The path of a
      * Unix-domain socket needs {@link Quirk#UNIX_PATH_CONNECT_MAY_BLOCK}.
      */
