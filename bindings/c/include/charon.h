@@ -645,6 +645,161 @@
 #define CHARON_KEY_DER 1
 
 /**
+ * No parity bit.
+ */
+#define CHARON_PARITY_NONE 0
+
+/**
+ * Even parity.
+ */
+#define CHARON_PARITY_EVEN 1
+
+/**
+ * Odd parity.
+ */
+#define CHARON_PARITY_ODD 2
+
+/**
+ * No flow control.
+ */
+#define CHARON_FLOW_NONE 0
+
+/**
+ * The RTS and CTS lines.
+ */
+#define CHARON_FLOW_HARDWARE 1
+
+/**
+ * The characters XON and XOFF, in both directions.
+ */
+#define CHARON_FLOW_SOFTWARE 2
+
+/**
+ * Bytes that came and were not read.
+ */
+#define CHARON_SERIAL_RECEIVED 1
+
+/**
+ * Bytes that were written and not sent.
+ */
+#define CHARON_SERIAL_UNSENT (1 << 1)
+
+/**
+ * A byte arrived. Windows only.
+ */
+#define CHARON_LINE_INPUT 1
+
+/**
+ * The last byte to send left the buffer. Windows only.
+ */
+#define CHARON_LINE_OUTPUT_EMPTY (1 << 2)
+
+/**
+ * Clear to send changed.
+ */
+#define CHARON_LINE_CTS (1 << 3)
+
+/**
+ * Data set ready changed.
+ */
+#define CHARON_LINE_DSR (1 << 4)
+
+/**
+ * Carrier detect changed.
+ */
+#define CHARON_LINE_CARRIER (1 << 5)
+
+/**
+ * The peer sent a break. Windows only.
+ */
+#define CHARON_LINE_BREAK (1 << 6)
+
+/**
+ * A byte arrived broken or was lost. Windows only.
+ */
+#define CHARON_LINE_ERROR (1 << 7)
+
+/**
+ * The line rang, or stopped to.
+ */
+#define CHARON_LINE_RING (1 << 8)
+
+/**
+ * A name of the file was removed. It may have others.
+ */
+#define CHARON_CHANGE_DELETE 1
+
+/**
+ * The contents changed, or an entry of the directory was added or removed.
+ */
+#define CHARON_CHANGE_WRITE (1 << 1)
+
+/**
+ * A write made the file longer.
+ */
+#define CHARON_CHANGE_EXTEND (1 << 2)
+
+/**
+ * The attributes changed, or the size by truncation.
+ */
+#define CHARON_CHANGE_ATTRIBUTES (1 << 3)
+
+/**
+ * The file got another name.
+ */
+#define CHARON_CHANGE_LINK (1 << 4)
+
+/**
+ * The file was renamed.
+ */
+#define CHARON_CHANGE_RENAME (1 << 5)
+
+/**
+ * The file system was unmounted, or access was revoked. This always ends the wait.
+ */
+#define CHARON_CHANGE_REVOKE (1 << 6)
+
+/**
+ * Only the address, with the read bit.
+ */
+#define CHARON_SMBUS_QUICK_READ 0
+
+/**
+ * Only the address, with the write bit.
+ */
+#define CHARON_SMBUS_QUICK_WRITE 1
+
+/**
+ * Read a byte without a command.
+ */
+#define CHARON_SMBUS_RECEIVE_BYTE 2
+
+/**
+ * Write the byte `value` without a command.
+ */
+#define CHARON_SMBUS_SEND_BYTE 3
+
+/**
+ * Read the byte at `command`.
+ */
+#define CHARON_SMBUS_READ_BYTE 4
+
+/**
+ * Write the byte `value` at `command`.
+ */
+#define CHARON_SMBUS_WRITE_BYTE 5
+
+/**
+ * Read the word at `command`, whose low byte comes first.
+ */
+#define CHARON_SMBUS_READ_WORD 6
+
+/**
+ * Write the word `value` at `command`, its low byte first.
+ */
+#define CHARON_SMBUS_WRITE_WORD 7
+
+/**
  * Bypass the page cache. Offsets and lengths must then be as charon_direct_alignment() tells.
  * For charon_open() only, as are the flags below.
  */
@@ -1613,6 +1768,32 @@ typedef struct {
 } charon_input;
 
 /**
+ * How a serial line sends and receives.
+ */
+typedef struct {
+    /**
+     * Bits per second, in both directions.
+     */
+    uint32_t baud;
+    /**
+     * Bits of a character, 5 to 8.
+     */
+    uint32_t data_bits;
+    /**
+     * CHARON_PARITY_*.
+     */
+    uint32_t parity;
+    /**
+     * 1 or 2.
+     */
+    uint32_t stop_bits;
+    /**
+     * CHARON_FLOW_*.
+     */
+    uint32_t flow;
+} charon_serial;
+
+/**
  * What the system told about a file. A field that it did not tell is 0 and has no bit in
  * `known`.
  */
@@ -2183,6 +2364,158 @@ charon_error charon_checksum(const charon_engine *engine,
                              const charon_input *input,
                              uint64_t tag,
                              uint64_t *operation);
+
+/**
+ * Start to put a serial line in raw mode with these settings. If the system does not take all of them,
+ * it gets the old ones back and the error is CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * `settings` is null or readable. The rest is as for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_serial_configure(const charon_engine *engine,
+                                     uint64_t file,
+                                     const charon_serial *settings,
+                                     uint64_t tag,
+                                     uint64_t *operation);
+
+/**
+ * Start to discard bytes of a serial line. `queues` has CHARON_SERIAL_RECEIVED, CHARON_SERIAL_UNSENT
+ * or both.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_serial_discard(const charon_engine *engine,
+                                   uint64_t file,
+                                   uint32_t queues,
+                                   uint64_t tag,
+                                   uint64_t *operation);
+
+/**
+ * Start to refuse further opens of a serial line, or with 0 to allow them again. A superuser can
+ * always open it. Windows never allows two.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_serial_exclusive(const charon_engine *engine,
+                                     uint64_t file,
+                                     uint32_t exclusive,
+                                     uint64_t tag,
+                                     uint64_t *operation);
+
+/**
+ * Start to wait until a serial line has sent everything that was written. This needs
+ * CHARON_QUIRK_POOL_MAY_WAIT, because a cancellation does not end a wait that has started.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_serial_drain(const charon_engine *engine,
+                                 uint64_t file,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to wait for one of the events CHARON_LINE_*. The value of the completion has those that
+ * happened. Linux has only the changes of its four lines and needs CHARON_QUIRK_POOL_MAY_WAIT,
+ * because a cancellation does not end a wait that has started. Only Linux and Windows have this.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_serial_wait(const charon_engine *engine,
+                                uint64_t file,
+                                uint32_t events,
+                                uint64_t tag,
+                                uint64_t *operation);
+
+/**
+ * Start to wait for one of the changes CHARON_CHANGE_* of a file or directory. The value of the
+ * completion has those that happened since the start. Only macOS, the BSDs, illumos and Solaris have
+ * this.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_watch(const charon_engine *engine,
+                          uint64_t file,
+                          uint32_t changes,
+                          uint64_t tag,
+                          uint64_t *operation);
+
+/**
+ * Start to wait for the work behind a `sync_file`, such as that of a GPU. If the work failed, the
+ * error is CHARON_ERROR_FENCE_FAILED. Linux only.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_fence_wait(const charon_engine *engine,
+                               uint64_t file,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to ask an I2C adapter, `/dev/i2c-*`, for its functions. The value of the completion has the
+ * bits I2C_FUNC_* of Linux, the only system that has this.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_i2c_functions(const charon_engine *engine,
+                                  uint64_t file,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to select the device that later transfers of this file go to, by its address, 0 to 127. No
+ * transfer may run meanwhile.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_i2c_select(const charon_engine *engine,
+                               uint64_t file,
+                               uint8_t address,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start an SMBus transfer with the selected device. `transfer` is one of CHARON_SMBUS_*, which tells
+ * what `command` and `value` are; one that it does not name is 0. The value of the completion is the
+ * byte or word that was read.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_i2c_transfer(const charon_engine *engine,
+                                 uint64_t file,
+                                 uint32_t transfer,
+                                 uint8_t command,
+                                 uint16_t value,
+                                 uint64_t tag,
+                                 uint64_t *operation);
 
 /**
  * Start to open a file. The completion has its number in `value`. A relative path starts at

@@ -23,6 +23,7 @@ use crate::host::{
 };
 
 pub(crate) mod compute;
+mod devices;
 mod files;
 mod memory;
 mod processes;
@@ -32,6 +33,7 @@ mod sockets;
 mod transfer;
 
 pub use compute::*;
+pub use devices::*;
 pub use files::*;
 pub use memory::*;
 pub use processes::*;

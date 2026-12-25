@@ -1042,6 +1042,102 @@ static void signals(const charon_engine *const engine) {
 #endif
 }
 
+/* It was refused at once, or it failed. */
+static void
+refused(const charon_engine *const engine, const charon_error started, const uint64_t operation) {
+    if (started.kind == CHARON_ERROR_NONE) {
+        charon_completion done = take(engine, operation);
+        CHECK(done.outcome == CHARON_FAILED);
+        charon_completion_free(&done);
+    }
+}
+
+/* A change of a file, and what every system refuses. */
+static void devices(const charon_engine *const engine, const char *const base) {
+    enum { INVALID = CHARON_ERROR_INVALID_INPUT };
+    char path[512];
+    CHECK(snprintf(path, sizeof path, "%s.devices", base) < (int)sizeof path);
+    uint64_t file = 0;
+    uint64_t operation = 0;
+    ok(charon_file_open(
+        engine,
+        path,
+        strlen(path),
+        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE | CHARON_OPEN_TRUNCATE,
+        &file));
+
+    CHECK(charon_watch(engine, file, 1U << 7, TAG, &operation).kind == INVALID);
+    const charon_error watched =
+        charon_watch(engine, file, CHARON_CHANGE_WRITE | CHARON_CHANGE_DELETE, TAG, &operation);
+    if (watched.kind == CHARON_ERROR_NONE) {
+        const uint64_t watch = operation;
+        ok(charon_write(engine, file, 0, (const uint8_t *)"new", 3, TAG, &operation));
+        uint64_t changes = 0;
+        for (int index = 0; index < 2; index++) {
+            charon_completion done = {0};
+            ok(charon_wait(engine, LIMIT, &done));
+            CHECK(done.outcome == CHARON_COMPLETED);
+            changes |= done.operation == watch ? done.value : 0;
+            charon_completion_free(&done);
+        }
+        CHECK(changes == CHARON_CHANGE_WRITE);
+    } else {
+        CHECK(watched.kind == CHARON_ERROR_UNSUPPORTED);
+    }
+
+    charon_serial settings = {.baud = 9600, .data_bits = 8, .stop_bits = 1};
+    CHECK(charon_serial_configure(engine, file, NULL, TAG, &operation).kind == INVALID);
+    settings.data_bits = 9;
+    CHECK(charon_serial_configure(engine, file, &settings, TAG, &operation).kind == INVALID);
+    settings.data_bits = 8;
+    settings.baud = 0;
+    CHECK(charon_serial_configure(engine, file, &settings, TAG, &operation).kind == INVALID);
+    CHECK(charon_serial_discard(engine, file, 0, TAG, &operation).kind == INVALID);
+    CHECK(charon_serial_exclusive(engine, file, 2, TAG, &operation).kind == INVALID);
+    CHECK(charon_serial_wait(engine, file, 1U << 1, TAG, &operation).kind == INVALID);
+    CHECK(charon_i2c_select(engine, file, 128, TAG, &operation).kind == INVALID);
+    CHECK(charon_i2c_transfer(engine, file, 8, 0, 0, TAG, &operation).kind == INVALID);
+    CHECK(
+        charon_i2c_transfer(engine, file, CHARON_SMBUS_SEND_BYTE, 0, 256, TAG, &operation).kind ==
+        INVALID);
+    CHECK(
+        charon_i2c_transfer(engine, file, CHARON_SMBUS_READ_BYTE, 1, 1, TAG, &operation).kind ==
+        INVALID);
+    /* A file is neither of them. The engine or the system says so. */
+    refused(engine, charon_serial_drain(engine, file, TAG, &operation), operation);
+    refused(engine, charon_i2c_functions(engine, file, TAG, &operation), operation);
+    refused(engine, charon_fence_wait(engine, file, TAG, &operation), operation);
+    ok(charon_file_close(engine, file));
+    CHECK(remove(path) == 0);
+
+    /* The controlling end of a terminal stands for its line. */
+    static const char terminal[] = "/dev/ptmx";
+    if (charon_file_open(
+            engine, terminal, strlen(terminal), CHARON_OPEN_READ | CHARON_OPEN_WRITE, &file)
+            .kind != CHARON_ERROR_NONE) {
+        return;
+    }
+    settings.baud = 19200;
+    const charon_error set = charon_serial_configure(engine, file, &settings, TAG, &operation);
+#ifdef __linux__
+    ok(set);
+    (void)value(engine, operation);
+    ok(charon_serial_discard(
+        engine, file, CHARON_SERIAL_RECEIVED | CHARON_SERIAL_UNSENT, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_serial_exclusive(engine, file, 1, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_serial_drain(engine, file, TAG, &operation));
+    (void)value(engine, operation);
+#else
+    if (set.kind == CHARON_ERROR_NONE) {
+        charon_completion done = take(engine, operation);
+        charon_completion_free(&done);
+    }
+#endif
+    ok(charon_file_close(engine, file));
+}
+
 int main(const int count, char *const *const arguments) {
     if (count == 3 && strcmp(arguments[1], "child") == 0) {
         const char *const code = getenv("CHARON_CODE");
@@ -1077,6 +1173,7 @@ int main(const int count, char *const *const arguments) {
         .size = (uint32_t)sizeof waiting, .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
     ok(charon_engine_new(&waiting, &engine));
     pipes(engine);
+    devices(engine, arguments[1]);
     charon_engine_free(&engine);
 
     const charon_config config = {
