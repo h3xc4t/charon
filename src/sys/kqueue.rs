@@ -151,6 +151,11 @@ const fn slot_data(cookie: CompletionCookie) -> *mut core::ffi::c_void {
     ptr::without_provenance_mut(usize_from(cookie.slot().value()))
 }
 
+/// The longest timer, 34 years. rustix casts a much longer one to a negative number of
+/// nanoseconds, which macOS ends at once and FreeBSD refuses. FreeBSD adds the time since boot
+/// and ends a timer at once if the sum reaches 2^31 seconds.
+const LONGEST_TIMER: Duration = Duration::from_secs(1 << 30);
+
 /// A timer's kqueue identifier: its operation's slot, unique among the
 /// operations in flight.
 const fn timer_ident(cookie: CompletionCookie) -> isize {
@@ -387,7 +392,7 @@ impl<'env> Driver<'env> {
     fn start_timer(&mut self, cookie: CompletionCookie, duration: Duration) -> Start {
         let filter = EventFilter::Timer {
             ident: timer_ident(cookie),
-            timer: Some(crate::num::round_up_to_millis(duration)),
+            timer: Some(crate::num::round_up_to_millis(duration).min(LONGEST_TIMER)),
         };
         if self.timers.insert(cookie, ()).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));

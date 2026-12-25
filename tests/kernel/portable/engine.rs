@@ -598,6 +598,29 @@ fn timeout_completes_without_a_descriptor() {
     });
 }
 
+/// Durations that overflow the units of a kernel's timers.
+#[test]
+fn a_timeout_beyond_the_kernels_range_does_not_end_early() {
+    let years = Duration::from_hours(365 * 24);
+    let nanoseconds = [i64::MAX.unsigned_abs(), u64::MAX].map(Duration::from_nanos);
+    let [signed, unsigned] = nanoseconds;
+    for duration in
+        [years * 40, years * 68, years * 100, signed, years * 600, unsigned, Duration::MAX]
+    {
+        each(&POLLERS, |engine| {
+            let long = engine.submit(SyscallOp::Timeout { duration }).expect("a long timeout");
+            let short = SyscallOp::Timeout { duration: Duration::from_millis(5) };
+            let short = engine.submit(short).expect("a short timeout");
+            let first = only(engine);
+            assert_eq!(first.cookie, short.cookie(), "{duration:?} ended early");
+            let long = engine.cancel(long);
+            let last = only(engine);
+            assert_eq!(last.cookie, long.cookie());
+            assert_eq!(last.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        });
+    }
+}
+
 #[test]
 fn cancelled_timeout_completes_cancelled() {
     each(&POLLERS, |engine| {

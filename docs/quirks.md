@@ -1238,6 +1238,14 @@ Windows 11 arm64 and Windows Server 2025 x64 (NTFS).
 [`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex) ·
 [MS-FSCC extended attributes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0eb94f48-6aac-41df-a878-79f4dcfd8989).
 
+### Very long timers
+
+A `Timeout` on kqueue waits at most 2^30 seconds (34 years). `Duration::MAX` asks for a wait
+without end, but the kernel's timer overflows and ends it at once: rustix casts more than
+2^63 nanoseconds to a negative number, and FreeBSD 15.2 adds the time since boot, whose sum
+must stay below 2^31 seconds. `a_timeout_beyond_the_kernels_range_does_not_end_early` covers
+every primary.
+
 ### Serial devices
 
 `SerialControl` acts on terminal devices: UARTs, USB serial adapters and
