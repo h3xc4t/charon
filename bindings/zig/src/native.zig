@@ -133,6 +133,11 @@ pub const Native = struct {
         return failed(c.charon_cancel(native.raw, operation));
     }
 
+    /// It fails if the stream has ended.
+    pub fn streamCredit(native: Native, operation: u64, items: u32) ?Failure {
+        return failed(c.charon_stream_credit(native.raw, operation, items));
+    }
+
     /// Waits for the next completion. Null means that none comes any more. Pass it to `release`.
     pub fn wait(native: Native) ?Completion {
         var completion: Completion = undefined;

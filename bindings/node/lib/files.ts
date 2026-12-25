@@ -2,7 +2,7 @@
 
 import { CharonError, invalid } from "./errors.ts";
 import type { FileArguments, Metadata as Found, NativeEngine, Started } from "./native.ts";
-import { accepted, act, type OperationOptions, position, run, U32, whole } from "./run.ts";
+import { accepted, act, chunks, type OperationOptions, position, run, U32, whole } from "./run.ts";
 
 export interface TransferOptions extends OperationOptions {
   /**
@@ -249,6 +249,16 @@ export class File implements AsyncDisposable {
     const offset = position(options.offset);
     const start = (): Started => this.#native.read(this.#number, offset, size);
     return (await run(this.#native, options.signal, start)).data ?? new Uint8Array();
+  }
+
+  /**
+   * Reads a pipe or a device with one operation until its end. It needs `streamBuffers`. Leaving the
+   * loop early loses what has arrived.
+   */
+  readStream(
+    options: OperationOptions = {},
+  ): AsyncGenerator<Uint8Array<ArrayBuffer>, void, undefined> {
+    return chunks(this.#native, options.signal, "read_stream", this.#number);
   }
 
   /** Writes a copy of `data`. Returns the number of bytes written, maybe fewer. */

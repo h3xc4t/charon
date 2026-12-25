@@ -17,7 +17,7 @@
 /**
  * Version of this interface. A library with another number is not compatible.
  */
-#define CHARON_ABI_VERSION 2
+#define CHARON_ABI_VERSION 3
 
 /**
  * Wait without a limit.
@@ -70,6 +70,52 @@
  * The operation failed. The error says why.
  */
 #define CHARON_FAILED 3
+
+/**
+ * The completion has only an outcome.
+ */
+#define CHARON_CARRIES_NOTHING 0
+
+/**
+ * `value` is the result of an offloaded function, or what charon_poll() found.
+ */
+#define CHARON_CARRIES_VALUE 1
+
+/**
+ * `value` is the number of a file or socket. Close it.
+ */
+#define CHARON_CARRIES_FILE 2
+
+/**
+ * `value` is the end of a pipe to read and `second` the end to write. Close both.
+ */
+#define CHARON_CARRIES_PIPE 3
+
+/**
+ * `data` has bytes.
+ */
+#define CHARON_CARRIES_BYTES 4
+
+/**
+ * `second` is the number of parts, for charon_completion_part().
+ */
+#define CHARON_CARRIES_PARTS 5
+
+/**
+ * charon_completion_metadata() has the metadata of a file.
+ */
+#define CHARON_CARRIES_METADATA 6
+
+/**
+ * `second` is the number of addresses, for charon_completion_address().
+ */
+#define CHARON_CARRIES_ADDRESSES 7
+
+/**
+ * `data` has a datagram, `value` is 1 if it was cut short, and charon_completion_address() with
+ * the index 0 has its sender.
+ */
+#define CHARON_CARRIES_DATAGRAM 8
 
 /**
  * An operation that did not complete changed nothing.
@@ -916,6 +962,15 @@ typedef struct {
      * CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY. 0 means 5 seconds.
      */
     uint32_t release_grace_ms;
+    /**
+     * Buffers for charon_receive_stream() and charon_read_stream(), a power of two up to 32768.
+     * 0 means that the engine has no such streams.
+     */
+    uint32_t stream_buffers;
+    /**
+     * The size of each. 0 means 4096 bytes.
+     */
+    uint32_t stream_buffer_size;
 } charon_config;
 
 /**
@@ -925,7 +980,7 @@ typedef struct {
 typedef uint64_t (*charon_function)(void *context);
 
 /**
- * How one operation ended. Release it with charon_completion_free().
+ * How one operation ended, or with `more` what a stream gave so far. Release it with charon_completion_free().
  */
 typedef struct {
     /**
@@ -937,14 +992,11 @@ typedef struct {
      */
     uint64_t tag;
     /**
-     * The result of an offloaded function, the number of a file or socket that was opened, the
-     * end of a pipe to read, what charon_poll() found, or 1 for a datagram that was cut short. 0
-     * if there is none.
+     * What `carries` says, or 0.
      */
     uint64_t value;
     /**
-     * The number of parts of a vectored read, for charon_completion_part(), or of addresses, for
-     * charon_completion_address(), or the end of a pipe to write, or 0.
+     * What `carries` says, or 0.
      */
     uint64_t second;
     /**
@@ -979,6 +1031,14 @@ typedef struct {
      * Why it failed.
      */
     charon_error error;
+    /**
+     * One of CHARON_CARRIES_*: what else is in this record.
+     */
+    uint32_t carries;
+    /**
+     * 1 if the operation goes on and has more completions, else 0.
+     */
+    uint32_t more;
 } charon_completion;
 
 /**
@@ -1672,6 +1732,72 @@ charon_error charon_accept(const charon_engine *engine,
                            uint64_t socket,
                            uint64_t tag,
                            uint64_t *operation);
+
+/**
+ * Start to take connections until the operation is canceled. Each completion with `more` has a
+ * socket, also after a call of charon_cancel(): close it. The last has none. It fails with
+ * CHARON_ERROR_BUSY once no further file fits into the engine. If its effect is then
+ * CHARON_EFFECT_UNCERTAIN, connections that had arrived were closed.
+ *
+ * The stream waits once it gave `credit` such completions, which is at least 1, until
+ * charon_stream_credit() adds to that. What had arrived by then still comes, so there can be a few
+ * more of them.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_accept_stream(const charon_engine *engine,
+                                  uint64_t socket,
+                                  uint32_t credit,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to receive until the peer ends or the operation is canceled. It needs `stream_buffers`
+ * in charon_config, or gives CHARON_ERROR_INVALID_INPUT. Each completion with `more` has bytes,
+ * or one datagram, which may be empty. The last has none, and is CHARON_COMPLETED if the peer
+ * ended. `credit` is that of charon_accept_stream(). Data that is not taken stays in the system.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_receive_stream(const charon_engine *engine,
+                                   uint64_t socket,
+                                   uint32_t credit,
+                                   uint64_t tag,
+                                   uint64_t *operation);
+
+/**
+ * Start to read a pipe or a device until its end or until the operation is canceled, as
+ * charon_receive_stream() does for a socket. Windows refuses a pipe of charon_pipe() with
+ * CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_read_stream(const charon_engine *engine,
+                                uint64_t file,
+                                uint32_t credit,
+                                uint64_t tag,
+                                uint64_t *operation);
+
+/**
+ * Let a stream give `items` more completions. The error is CHARON_ERROR_NOT_FOUND if it has ended.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call.
+ */
+CHARON_NODISCARD
+charon_error charon_stream_credit(const charon_engine *engine,
+                                  uint64_t operation,
+                                  uint32_t items);
 
 /**
  * Start to connect a socket. After a failure or a cancellation, close the socket: its state is

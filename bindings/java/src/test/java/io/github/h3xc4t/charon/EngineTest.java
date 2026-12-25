@@ -85,7 +85,9 @@ final class EngineTest {
                         8,
                         2,
                         Duration.ofNanos(1),
-                        Duration.ofSeconds(1));
+                        Duration.ofSeconds(1),
+                        0,
+                        0);
         try (Engine engine = new Engine(config)) {
             // Only the workers and io_uring can open a file.
             refused(

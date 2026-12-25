@@ -51,6 +51,10 @@ type Completion struct {
 	Transferred uint32
 	Lost        uint32
 	Status      Status
+	// File tells that Value is the number of a file or socket.
+	File bool
+	// More tells that the operation is a stream that goes on.
+	More bool
 }
 
 func status(raw C.charon_error) Status {
@@ -71,20 +75,23 @@ func Compatible() bool {
 type Config struct {
 	Capacity, Workers, Quirks, Backends, RingEntries uint32
 	ElasticWorkers, ElasticIdleMS, ReleaseGraceMS    uint32
+	StreamBuffers, StreamBufferSize                  uint32
 }
 
 // New starts an engine.
 func New(config Config) (Engine, Status) {
 	raw := C.charon_config{
-		size:             C.uint32_t(unsafe.Sizeof(C.charon_config{})),
-		capacity:         C.uint32_t(config.Capacity),
-		workers:          C.uint32_t(config.Workers),
-		quirks:           C.uint32_t(config.Quirks),
-		backends:         C.uint32_t(config.Backends),
-		ring_entries:     C.uint32_t(config.RingEntries),
-		elastic_workers:  C.uint32_t(config.ElasticWorkers),
-		elastic_idle_ms:  C.uint32_t(config.ElasticIdleMS),
-		release_grace_ms: C.uint32_t(config.ReleaseGraceMS),
+		size:               C.uint32_t(unsafe.Sizeof(C.charon_config{})),
+		capacity:           C.uint32_t(config.Capacity),
+		workers:            C.uint32_t(config.Workers),
+		quirks:             C.uint32_t(config.Quirks),
+		backends:           C.uint32_t(config.Backends),
+		ring_entries:       C.uint32_t(config.RingEntries),
+		elastic_workers:    C.uint32_t(config.ElasticWorkers),
+		elastic_idle_ms:    C.uint32_t(config.ElasticIdleMS),
+		release_grace_ms:   C.uint32_t(config.ReleaseGraceMS),
+		stream_buffers:     C.uint32_t(config.StreamBuffers),
+		stream_buffer_size: C.uint32_t(config.StreamBufferSize),
 	}
 	var engine *C.charon_engine
 	made := C.charon_engine_new(&raw, &engine)
@@ -187,8 +194,7 @@ func (e Engine) DirectAlignment(file uint64) (Alignment, Status) {
 }
 
 func parts(raw *C.charon_completion) [][]byte {
-	// With a value, second is the end of a pipe.
-	if raw.value != 0 || raw.second == 0 {
+	if raw.carries != C.CHARON_CARRIES_PARTS || raw.second == 0 {
 		return nil
 	}
 	list := make([][]byte, raw.second)
@@ -238,5 +244,7 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 		Transferred: uint32(raw.transferred),
 		Lost:        uint32(raw.lost),
 		Status:      status(raw.error),
+		File:        raw.carries == C.CHARON_CARRIES_FILE,
+		More:        raw.more != 0,
 	}, Status{}
 }

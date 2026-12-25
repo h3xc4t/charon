@@ -12,6 +12,7 @@ from charon._sockets import (
     UnixAddress,
     VsockAddress,
 )
+from charon._stream import Stream
 from charon.errors import CharonError
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "Operation",
     "Pipe",
     "Socket",
+    "Stream",
     "UnixAbstractAddress",
     "UnixAddress",
     "VsockAddress",

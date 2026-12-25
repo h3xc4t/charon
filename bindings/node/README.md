@@ -1,7 +1,7 @@
 # Node binding
 
 A provisional binding of charon for Node 24 and later, with types for TypeScript 5.9 and later. It
-is not published, and it may change. It covers files, paths, sockets, pipes, timers and
+is not published, and it may change. It covers files, paths, sockets, pipes, streams, timers and
 cancellation, like the [C API](../c/README.md).
 
 ```ts
@@ -16,6 +16,9 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
 - An `AbortSignal` cancels its operation. The promise settles once that has ended.
 - Failures are `CharonError`, with the kind as `code`, the system's code, and what the operation
   did before it failed. After an abort, `cause` is the reason of the signal.
+- `for await (const socket of listener.acceptStream())` takes connections with one operation.
+  `receiveStream` and `readStream` give data the same way. A slow loop stops the stream for a while.
+  Leaving the loop ends the operation and closes the sockets that it did not get.
 - Reads and writes copy, so a buffer may be used again at once.
 - A path is a string, or `directory.at("name")` for one that starts at an open directory. An aborted
   `open` leaves no file open.

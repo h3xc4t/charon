@@ -1,7 +1,7 @@
 # C API
 
 A provisional C interface to charon. It is not published, and it may change. It covers files,
-paths, timers, offloaded functions, cancellation and capability queries.
+paths, sockets, pipes, streams, timers, offloaded functions, cancellation and capability queries.
 [`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.
 
 ```sh
@@ -19,9 +19,10 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Threads | The library runs each engine on a thread of its own. Any thread may call any function, except that nothing else may use an engine during `charon_engine_free` |
 | Errors | Each function returns a `charon_error` by value. There is no per-thread state, so runtimes that move tasks between threads can use it |
 | Submission | The call waits for the engine to accept or refuse. An error means that nothing started and no completion comes |
-| Completion | Each accepted operation has exactly one, also after a cancellation or shutdown. `charon_wait` takes it |
+| Completion | Each accepted operation has exactly one, also after a cancellation or shutdown. Only streams have more. `charon_wait` takes it |
+| Streams | `charon_accept_stream`, `charon_receive_stream` and `charon_read_stream` have several completions with one number and tag. All but the last have `more`. A stream waits once it has used up its credit, until `charon_stream_credit` adds to that |
 | Tags | A completion carries the tag that the caller gave the operation. A waiting thread can take it before the submitting call returns the operation's number, so find your own state by the tag |
-| Capacity | An operation keeps its place until its completion is taken. A full engine refuses with `CHARON_ERROR_BUSY`: take a completion before you retry |
+| Capacity | An operation keeps its place until its last completion is taken. A full engine refuses with `CHARON_ERROR_BUSY`: take a completion before you retry |
 | Memory | `charon_write` copies its input. A completion owns the bytes of a read until `charon_completion_free` |
 | Numbers | Files and operations are numbers, not pointers. A file number stays invalid after its close. An operation number can return after 65,536 further uses of its slot |
 | Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |

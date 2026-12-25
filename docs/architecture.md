@@ -775,7 +775,7 @@ routes re-arm single-shot requests. Return each receive buffer to its ring or
 pool only after its token drops. A zero-byte message can be an empty item.
 For stream and sequenced-packet sockets it ends the receive stream. Reserve
 completion headroom for other work. Single-shot waits and stream waits have
-separate event APIs.
+separate event APIs. `Engine::wait_event` waits for both and for a `Remote`.
 
 A repeated graph claims its source stream and reserves enough slots and graph
 records for its bounded in-flight lanes. Preserve item order at each shared

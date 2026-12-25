@@ -11,6 +11,10 @@ struct Completion: Sendable {
     let lost: UInt32
     let kind: UInt32
     let osCode: Int32
+    /// The operation is a stream that goes on.
+    let more: Bool
+    /// `value` is the number of a file or socket.
+    let hasFile: Bool
     /// The number of an opened file, or 0.
     let value: UInt64
     /// The end of a pipe to write.
@@ -44,6 +48,8 @@ struct Completion: Sendable {
         config.elastic_workers = settings.elasticWorkers
         config.elastic_idle_ms = try Config.milliseconds(settings.elasticIdle)
         config.release_grace_ms = try Config.milliseconds(settings.releaseGrace)
+        config.stream_buffers = settings.streamBuffers
+        config.stream_buffer_size = settings.streamBufferSize
         var made: OpaquePointer?
         try check(unsafe charon_engine_new(&config, &made))
         guard let made = unsafe made else { throw CharonError(.other) }
@@ -392,6 +398,22 @@ struct Completion: Sendable {
         return try socketAddress(of: found)
     }
 
+    func acceptStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_accept_stream($0, socket, credit, tag, $1) }
+    }
+
+    func receiveStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_receive_stream($0, socket, credit, tag, $1) }
+    }
+
+    func readStream(_ file: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_read_stream($0, file, credit, tag, $1) }
+    }
+
+    func streamCredit(_ operation: UInt64, _ items: UInt32) throws(CharonError) {
+        try check(unsafe charon_stream_credit(raw, operation, items))
+    }
+
     func cancel(_ operation: UInt64) throws(CharonError) {
         try check(unsafe charon_cancel(raw, operation))
     }
@@ -404,7 +426,8 @@ struct Completion: Sendable {
         return unsafe Completion(
             tag: taken.tag, outcome: taken.outcome, effect: taken.effect,
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
-            osCode: taken.error.os_code, value: taken.value, second: taken.second,
+            osCode: taken.error.os_code, more: taken.more != 0,
+            hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value, second: taken.second,
             addresses: addresses(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
             parts: parts(of: &taken), metadata: metadata(of: &taken))
@@ -477,8 +500,7 @@ private func addresses(of completion: inout charon_completion) -> [SocketAddress
 }
 
 private func parts(of completion: inout charon_completion) -> [[UInt8]] {
-    // With a value, `second` is the end of a pipe.
-    let count = unsafe completion.value == 0 ? Int(completion.second) : 0
+    let count = unsafe completion.carries == UInt32(CHARON_CARRIES_PARTS) ? Int(completion.second) : 0
     return (0..<count).map { index in
         var size = 0
         let data = unsafe charon_completion_part(&completion, index, &size)

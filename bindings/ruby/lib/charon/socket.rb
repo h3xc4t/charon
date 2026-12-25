@@ -98,6 +98,26 @@ module Charon
       run('accept') { |number, *| Socket.new(@engine, Integer(number)) }
     end
 
+    # Takes connections with one operation and yields each, which the block then owns. Leaving the
+    # block ends the operation and closes the connections that it did not get. The error :busy means
+    # that no further file fits into the engine. Without a block it returns an Enumerator.
+    def accept_stream
+      return enum_for(:accept_stream) unless block_given?
+
+      @engine.stream('accept_stream', @file.number) do |number, _|
+        yield Socket.new(@engine, Integer(number))
+      end
+    end
+
+    # Receives with one operation until the peer ends, and yields the bytes, or one datagram, each
+    # time. It needs the setting `stream_buffers`. Leaving the block early loses what has arrived.
+    # Without a block it returns an Enumerator.
+    def receive_stream
+      return enum_for(:receive_stream) unless block_given?
+
+      @engine.stream('receive_stream', @file.number) { |_, data| yield data || ''.b }
+    end
+
     # Connects the socket. Close the socket after a failure: its state is unknown. A `UnixAddress`
     # needs the quirk :unix_path_connect_may_block.
     def connect(address)

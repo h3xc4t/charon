@@ -32,7 +32,7 @@ pub use sockets::*;
 pub use transfer::*;
 
 /// Version of this interface. A library with another number is not compatible.
-pub const CHARON_ABI_VERSION: u32 = 2;
+pub const CHARON_ABI_VERSION: u32 = 3;
 /// Wait without a limit.
 pub const CHARON_FOREVER: u64 = u64::MAX;
 /// Use and move the file's own position instead of an offset, which is at most INT64_MAX.
@@ -57,6 +57,26 @@ pub const CHARON_COMPLETED: u32 = 1;
 pub const CHARON_CANCELED: u32 = 2;
 /// The operation failed. The error says why.
 pub const CHARON_FAILED: u32 = 3;
+
+/// The completion has only an outcome.
+pub const CHARON_CARRIES_NOTHING: u32 = 0;
+/// `value` is the result of an offloaded function, or what charon_poll() found.
+pub const CHARON_CARRIES_VALUE: u32 = 1;
+/// `value` is the number of a file or socket. Close it.
+pub const CHARON_CARRIES_FILE: u32 = 2;
+/// `value` is the end of a pipe to read and `second` the end to write. Close both.
+pub const CHARON_CARRIES_PIPE: u32 = 3;
+/// `data` has bytes.
+pub const CHARON_CARRIES_BYTES: u32 = 4;
+/// `second` is the number of parts, for charon_completion_part().
+pub const CHARON_CARRIES_PARTS: u32 = 5;
+/// charon_completion_metadata() has the metadata of a file.
+pub const CHARON_CARRIES_METADATA: u32 = 6;
+/// `second` is the number of addresses, for charon_completion_address().
+pub const CHARON_CARRIES_ADDRESSES: u32 = 7;
+/// `data` has a datagram, `value` is 1 if it was cut short, and charon_completion_address() with
+/// the index 0 has its sender.
+pub const CHARON_CARRIES_DATAGRAM: u32 = 8;
 
 /// An operation that did not complete changed nothing.
 pub const CHARON_EFFECT_NONE: u32 = 0;
@@ -115,9 +135,14 @@ pub struct charon_config {
     /// How long charon_engine_free() waits for the system to let go of buffers under
     /// CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY. 0 means 5 seconds.
     pub release_grace_ms: u32,
+    /// Buffers for charon_receive_stream() and charon_read_stream(), a power of two up to 32768.
+    /// 0 means that the engine has no such streams.
+    pub stream_buffers: u32,
+    /// The size of each. 0 means 4096 bytes.
+    pub stream_buffer_size: u32,
 }
 
-/// How one operation ended. Release it with charon_completion_free().
+/// How one operation ended, or with `more` what a stream gave so far. Release it with charon_completion_free().
 #[allow(non_camel_case_types)]
 #[repr(C)]
 #[derive(Debug)]
@@ -126,12 +151,9 @@ pub struct charon_completion {
     pub operation: u64,
     /// The tag that the caller gave it.
     pub tag: u64,
-    /// The result of an offloaded function, the number of a file or socket that was opened, the
-    /// end of a pipe to read, what charon_poll() found, or 1 for a datagram that was cut short. 0
-    /// if there is none.
+    /// What `carries` says, or 0.
     pub value: u64,
-    /// The number of parts of a vectored read, for charon_completion_part(), or of addresses, for
-    /// charon_completion_address(), or the end of a pipe to write, or 0.
+    /// What `carries` says, or 0.
     pub second: u64,
     /// The bytes that a read returned, valid until the completion is released.
     pub data: *const u8,
@@ -149,6 +171,10 @@ pub struct charon_completion {
     pub lost: u32,
     /// Why it failed.
     pub error: charon_error,
+    /// One of CHARON_CARRIES_*: what else is in this record.
+    pub carries: u32,
+    /// 1 if the operation goes on and has more completions, else 0.
+    pub more: u32,
 }
 
 /// A function that a worker of the engine calls. It must return, and no exception, longjmp or
@@ -290,9 +316,9 @@ pub const extern "C" fn charon_error_name(kind: u32) -> *const c_char {
 
 // The layouts of the header, on 64-bit targets for those with pointers.
 const _: () = assert!(size_of::<charon_error>() == 8 && align_of::<charon_error>() == 4);
-const _: () = assert!(size_of::<charon_config>() == 36 && align_of::<charon_config>() == 4);
+const _: () = assert!(size_of::<charon_config>() == 44 && align_of::<charon_config>() == 4);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<charon_completion>() == 80 && align_of::<charon_completion>() == 8);
+const _: () = assert!(size_of::<charon_completion>() == 88 && align_of::<charon_completion>() == 8);
 
 const SUCCESS: charon_error = charon_error { kind: CHARON_ERROR_NONE, os_code: 0 };
 
@@ -387,6 +413,8 @@ unsafe fn settings(config: *const charon_config) -> Result<Config, HostError> {
         elastic_workers: known.elastic_workers,
         elastic_idle_ms: known.elastic_idle_ms,
         release_grace_ms: known.release_grace_ms,
+        stream_buffers: known.stream_buffers,
+        stream_buffer_size: known.stream_buffer_size,
     }
     .config()
 }
@@ -771,6 +799,20 @@ fn count(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+const fn carries(output: &Output) -> u32 {
+    match output {
+        Output::None => CHARON_CARRIES_NOTHING,
+        Output::Value(_) => CHARON_CARRIES_VALUE,
+        Output::File(_) => CHARON_CARRIES_FILE,
+        Output::Pipe(..) => CHARON_CARRIES_PIPE,
+        Output::Bytes(_) | Output::Item(_) => CHARON_CARRIES_BYTES,
+        Output::Parts(_) => CHARON_CARRIES_PARTS,
+        Output::Metadata(_) => CHARON_CARRIES_METADATA,
+        Output::Addresses(_) => CHARON_CARRIES_ADDRESSES,
+        Output::Datagram { .. } => CHARON_CARRIES_DATAGRAM,
+    }
+}
+
 fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> charon_completion {
     let (outcome, effect, transferred, lost) = describe(finished.outcome);
     let error = match finished.outcome {
@@ -784,6 +826,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         Output::Datagram { truncated, .. } => truncated.into(),
         Output::None
         | Output::Bytes(_)
+        | Output::Item(_)
         | Output::Parts(_)
         | Output::Metadata(_)
         | Output::Addresses(_) => 0,
@@ -795,6 +838,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
     } else {
         count(finished.output.parts().len())
     };
+    let carries = carries(&finished.output);
     let owned = !matches!(
         finished.output,
         Output::None | Output::Value(_) | Output::File(_) | Output::Pipe(..)
@@ -819,6 +863,8 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         transferred,
         lost,
         error,
+        carries,
+        more: finished.more.into(),
     }
 }
 

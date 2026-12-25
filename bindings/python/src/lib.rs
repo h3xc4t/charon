@@ -58,7 +58,7 @@ fn raw(py: Python<'_>, address: &Address<Vec<u8>>) -> RawAddress {
     (address.family, address.port, address.number, bytes)
 }
 
-/// How one operation ended.
+/// How one operation ended, or what a stream gave so far.
 #[pyclass(frozen, get_all, module = "charon._native")]
 struct Completion {
     tag: u64,
@@ -83,6 +83,8 @@ struct Completion {
     /// The addresses of a host, or the sender of a datagram.
     addresses: Vec<RawAddress>,
     metadata: Option<Py<Metadata>>,
+    /// The operation is a stream that goes on.
+    more: bool,
 }
 
 impl Completion {
@@ -126,6 +128,7 @@ impl Completion {
             Output::Datagram { truncated, .. } => Some(u64::from(truncated)),
             Output::None
             | Output::Bytes(_)
+            | Output::Item(_)
             | Output::Parts(_)
             | Output::File(_)
             | Output::Pipe(..)
@@ -156,6 +159,7 @@ impl Completion {
             value,
             addresses: addresses.iter().map(|address| raw(py, address)).collect(),
             metadata,
+            more: finished.more,
         })
     }
 }
@@ -195,7 +199,7 @@ impl Drop for Engine {
 impl Engine {
     #[new]
     #[pyo3(signature = (*, capacity, workers, quirks, backends, ring_entries, elastic_workers,
-        elastic_idle_ms, release_grace_ms))]
+        elastic_idle_ms, release_grace_ms, stream_buffers, stream_buffer_size))]
     #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
     fn new(
         py: Python<'_>,
@@ -207,6 +211,8 @@ impl Engine {
         elastic_workers: u32,
         elastic_idle_ms: u32,
         release_grace_ms: u32,
+        stream_buffers: u32,
+        stream_buffer_size: u32,
     ) -> PyResult<Self> {
         let settings = || {
             let settings = Settings {
@@ -218,6 +224,8 @@ impl Engine {
                 elastic_workers,
                 elastic_idle_ms,
                 release_grace_ms,
+                stream_buffers,
+                stream_buffer_size,
             };
             settings.config()
         };
@@ -391,6 +399,11 @@ impl Engine {
 
     fn cancel(&self, py: Python<'_>, operation: u64) -> PyResult<()> {
         self.ask(py, |host| host.cancel(OperationId(operation)))
+    }
+
+    /// Let a stream give more items.
+    fn stream_credit(&self, py: Python<'_>, operation: u64, items: u32) -> PyResult<()> {
+        self.ask(py, |host| host.credit(OperationId(operation), items))
     }
 
     /// Take the next completion, or `None` after `limit`.

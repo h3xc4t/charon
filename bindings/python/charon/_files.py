@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Self, final
 
 import charon._native as native
 from charon._operation import Operation
+from charon._stream import WINDOW, Stream
 from charon.errors import BadDescriptorError, ClosedError, InvalidInputError
 
 if TYPE_CHECKING:
@@ -211,6 +212,17 @@ class File:
             self._inner,
             self._pending,
             lambda tag: self._inner.read(self.number, offset, size, tag),
+            lambda completion: completion.data or b"",
+        )
+
+    def read_stream(self) -> Stream[bytes]:
+        """Read a pipe or a device until its end. It needs the setting `stream_buffers`."""
+        return Stream(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "read_stream", tag, file=self.number, size=WINDOW
+            ),
             lambda completion: completion.data or b"",
         )
 

@@ -1,7 +1,7 @@
 # Java binding
 
 A provisional binding of charon for Java 25 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, pipes,
+calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, pipes, streams,
 timers and cancellation.
 
 ```java
@@ -21,6 +21,10 @@ try (Engine engine = new Engine();
   failed.
 - `engine.open` waits for the system. `openAt` starts an operation, takes a path that may start at an
   open directory, `directory.at("name")`, and leaves no file open if nobody takes its result.
+- `listener.acceptStream()` takes connections with one operation, and `next` gives each as a future,
+  or null at the end. `receiveStream` and `readStream` give data the same way. A slow program stops
+  the stream for a while. Closing the `ItemStream` ends the operation and closes the sockets that
+  nobody took.
 - Reads and writes copy. Virtual threads may call every method.
 - There is no `offload`, because an executor does the same.
 

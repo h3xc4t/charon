@@ -47,6 +47,16 @@ public final class OpenFile implements AutoCloseable {
                 (api, tag) -> api.read(number, offset, size, tag), Native.Completion::data);
     }
 
+    /**
+     * Reads a pipe or a device with one operation until its end. It needs {@link
+     * Engine.Config#streamBuffers}.
+     */
+    public ItemStream<byte[]> readStream() {
+        return engine.stream(
+                (api, tag) -> api.readStream(number, ItemStream.WINDOW, tag),
+                Native.Completion::data);
+    }
+
     /** Writes a copy of the data at an offset. The result is the number of bytes, maybe fewer. */
     public Operation<Integer> write(byte[] data, long offset) {
         return start(data, checked(offset));

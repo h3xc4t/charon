@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Charon.Interop;
 
 namespace Charon;
@@ -191,6 +192,42 @@ public sealed class CharonSocket : IDisposable
             cancellationToken).ConfigureAwait(false);
         return new CharonSocket(_engine, ended.Value);
     }
+
+    /// <summary>
+    /// Takes connections with one operation, until the loop or the token ends. It fails with
+    /// <see cref="ErrorKind.Busy"/> once no further file fits into the engine.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The loop still gets what has arrived, and then the exception.
+    /// </param>
+    /// <returns>The connections. Dispose of each. Each loop starts an operation.</returns>
+    public async IAsyncEnumerable<CharonSocket> AcceptStreamAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        IAsyncEnumerable<Engine.Ended> connections = _engine.StreamAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.AcceptStream(
+                engine, File.Number, Engine.StreamWindow, tag, out operation),
+            cancellationToken);
+        await foreach (Engine.Ended item in connections.ConfigureAwait(false))
+        {
+            yield return new CharonSocket(_engine, item.Value);
+        }
+    }
+
+    /// <summary>
+    /// Receives with one operation until the peer ends. Each item has bytes, or one datagram. It
+    /// needs <see cref="EngineOptions.StreamBuffers"/>.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The loop still gets what has arrived, and then the exception.
+    /// </param>
+    /// <returns>The data. Leaving the loop early loses what has arrived.</returns>
+    public IAsyncEnumerable<byte[]> ReceiveStreamAsync(
+        CancellationToken cancellationToken = default) =>
+        _engine.BytesAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.ReceiveStream(
+                engine, File.Number, Engine.StreamWindow, tag, out operation),
+            cancellationToken);
 
     /// <summary>
     /// Connects the socket. Dispose of the socket after a failure: its state is unknown.

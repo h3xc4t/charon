@@ -18,7 +18,7 @@ pub const Failure = failure.Failure;
 pub const Kind = failure.Kind;
 pub const Outcome = failure.Outcome;
 
-/// One call that waits. It lives in the frame of that call.
+/// One call that waits, in the frame of that call, or a stream.
 const Waiting = struct {
     node: std.DoublyLinkedList.Node = .{},
     /// Whether the engine has it in `waiting`. Whoever takes it out sets `ended`.
@@ -26,6 +26,7 @@ const Waiting = struct {
     /// Null if the engine ended without it.
     completion: ?Completion = null,
     ended: Io.Event = .unset,
+    items: ?*Items = null,
 };
 
 /// An engine on a thread of its own. It must not move after `init`. The fields are private.
@@ -149,6 +150,11 @@ pub const Engine = struct {
         elastic_idle_ms: u32 = 10_000,
         /// The longest wait at the end under `leak_unreleased_zero_copy`. 0 takes the default.
         release_grace_ms: u32 = 5_000,
+        /// The buffers for `Socket.receiveStream` and `File.readStream`, a power of two up to 32768.
+        /// With 0 the engine has no such streams.
+        stream_buffers: u32 = 0,
+        /// The size of each. 0 takes the default.
+        stream_buffer_size: u32 = 4096,
     };
 
     /// Starts the engine, and a task of `io` that blocks its thread until `deinit`.
@@ -164,6 +170,8 @@ pub const Engine = struct {
                 .elastic_workers = config.elastic_workers,
                 .elastic_idle_ms = config.elastic_idle_ms,
                 .release_grace_ms = config.release_grace_ms,
+                .stream_buffers = config.stream_buffers,
+                .stream_buffer_size = config.stream_buffer_size,
             }).get(),
             .mutex = .init,
             .waiting = .{},
@@ -186,7 +194,12 @@ pub const Engine = struct {
     fn deliver(engine: *Engine, io: Io) void {
         while (engine.native.wait()) |completion| {
             const waiting = native_api.fromTag(Waiting, &completion);
-            waiting.completion = completion;
+            if (waiting.items) |items| {
+                items.give(io, completion);
+                if (completion.more != 0) continue;
+            } else {
+                waiting.completion = completion;
+            }
             std.debug.assert(engine.take(io, waiting));
             waiting.ended.set(io);
         }
@@ -197,7 +210,9 @@ pub const Engine = struct {
             const waiting: ?*Waiting = if (node) |first| @fieldParentPtr("node", first) else null;
             if (waiting) |left| left.listed = false;
             engine.mutex.unlock(io);
-            (waiting orelse return).ended.set(io);
+            const left = waiting orelse return;
+            if (left.items) |items| items.end(io, .{ .kind = .closed, .effect = .uncertain });
+            left.ended.set(io);
         }
     }
 
@@ -689,6 +704,12 @@ pub const File = struct {
         return transferred(try file.engine.run(io, Native.start, .{ file.engine.native, name, args }));
     }
 
+    /// Reads a pipe or a device with one operation until its end. It needs
+    /// `Engine.Config.stream_buffers`.
+    pub fn readStream(file: File, io: Io, allocator: std.mem.Allocator, stream: *Stream([]const u8)) Outcome(void) {
+        return stream.items.start(io, allocator, file, "read_stream");
+    }
+
     /// The ends of a pipe. Close both.
     pub const Pipe = struct { reader: File, writer: File };
 
@@ -836,6 +857,162 @@ pub const Address = union(Family) {
     }
 };
 
+/// What a stream gave and nobody has taken. The task of `Engine.deliver` fills it.
+const Items = struct {
+    /// How many wait before the engine stops the stream. A few more can come.
+    const window = 16;
+
+    file: File,
+    allocator: std.mem.Allocator,
+    waiting: Waiting,
+    mutex: Io.Mutex = .init,
+    arrived: Io.Condition = .init,
+    queue: std.Deque(Completion),
+    /// The one that the caller of `next` still uses.
+    current: ?Completion = null,
+    operation: ?u64 = null,
+    taken: u32 = 0,
+    /// Whether an item was lost because there was no memory for it.
+    lost: bool = false,
+    abandoned: bool = false,
+    ended: bool = false,
+    /// Why it ended, until `next` has told it.
+    why: ?Failure = null,
+
+    fn start(items: *Items, io: Io, allocator: std.mem.Allocator, file: File, comptime name: []const u8) Outcome(void) {
+        const queue = std.Deque(Completion).initCapacity(allocator, 2 * window) catch
+            return .{ .failed = .{ .kind = .out_of_memory } };
+        items.* = .{
+            .file = file,
+            .allocator = allocator,
+            .waiting = .{ .items = items },
+            .queue = queue,
+        };
+        const engine = file.engine;
+        {
+            engine.mutex.lockUncancelable(io);
+            defer engine.mutex.unlock(io);
+            engine.waiting.append(&items.waiting.node);
+        }
+        const args = .{ file.number, @as(u32, window) };
+        switch (engine.native.start(name, args, native_api.tagOf(&items.waiting))) {
+            .completed => |operation| {
+                items.mutex.lockUncancelable(io);
+                defer items.mutex.unlock(io);
+                items.operation = operation;
+                if (items.lost) _ = engine.native.cancel(operation);
+                return .{ .completed = {} };
+            },
+            .failed => |refused| {
+                if (!engine.take(io, &items.waiting)) items.waiting.ended.waitUncancelable(io);
+                items.queue.deinit(allocator);
+                items.* = undefined;
+                return .{ .failed = refused };
+            },
+        }
+    }
+
+    fn give(items: *Items, io: Io, completion: Completion) void {
+        var item = completion;
+        if (item.more == 0) {
+            const why = native_api.why(&item);
+            native_api.release(&item);
+            return items.end(io, why);
+        }
+        items.mutex.lockUncancelable(io);
+        defer items.mutex.unlock(io);
+        if (!items.abandoned and !items.lost) {
+            if (items.queue.pushBack(items.allocator, item)) |_| {
+                return items.arrived.signal(io);
+            } else |_| {
+                items.lost = true;
+                // Without a number yet, `start` does this.
+                if (items.operation) |operation| _ = items.file.engine.native.cancel(operation);
+            }
+        }
+        items.file.engine.native.abandon(&item);
+    }
+
+    fn end(items: *Items, io: Io, why: ?Failure) void {
+        items.mutex.lockUncancelable(io);
+        defer items.mutex.unlock(io);
+        items.ended = true;
+        items.why = if (items.lost) .{ .kind = .out_of_memory, .effect = .uncertain } else why;
+        items.arrived.broadcast(io);
+    }
+
+    /// Null is the end. The item lives until the next call.
+    fn next(items: *Items, io: Io) Io.Cancelable!Outcome(?*const Completion) {
+        const engine = items.file.engine;
+        try items.mutex.lock(io);
+        defer items.mutex.unlock(io);
+        while (items.queue.len == 0 and !items.ended) try items.arrived.wait(io, &items.mutex);
+        if (items.current) |*last| native_api.release(last);
+        items.current = items.queue.popFront();
+        if (items.current == null) {
+            defer items.why = null;
+            return if (items.why) |why| .{ .failed = why } else .{ .completed = null };
+        }
+        items.taken += 1;
+        if (items.taken == window / 2) {
+            items.taken = 0;
+            // It fails if the stream has ended, and then it needs none.
+            if (items.operation) |operation| _ = engine.native.streamCredit(operation, window / 2);
+        }
+        return .{ .completed = &items.current.? };
+    }
+
+    fn deinit(items: *Items, io: Io) void {
+        const native = items.file.engine.native;
+        {
+            items.mutex.lockUncancelable(io);
+            defer items.mutex.unlock(io);
+            items.abandoned = true;
+            if (items.current) |*last| native_api.release(last);
+            while (items.queue.popFront()) |item| {
+                var dropped = item;
+                native.abandon(&dropped);
+            }
+            // It fails if the operation has ended.
+            if (!items.ended) _ = native.cancel(items.operation.?);
+        }
+        items.waiting.ended.waitUncancelable(io);
+        items.queue.deinit(items.allocator);
+        items.* = undefined;
+    }
+};
+
+/// One operation that gives many items, in the order in which they arrived. It must not move while
+/// it runs. The fields are private.
+///
+/// A task that takes no items stops the operation for a while, so few wait in memory. The allocator
+/// has the list of those that wait, and other threads use it too. Call `deinit` before the engine's.
+pub fn Stream(comptime Item: type) type {
+    return struct {
+        items: Items,
+
+        /// Waits for an item. Null is the end, after a failure too. Bytes live until the next call.
+        /// Canceling the task leaves the stream as it is, and loses no item.
+        pub fn next(stream: *@This(), io: Io) Io.Cancelable!Outcome(?Item) {
+            const completion = switch (try stream.items.next(io)) {
+                .failed => |failed| return .{ .failed = failed },
+                .completed => |item| item orelse return .{ .completed = null },
+            };
+            return .{ .completed = switch (Item) {
+                Socket => .{ .file = .{ .engine = stream.items.file.engine, .number = completion.value } },
+                []const u8 => native_api.bytes(completion),
+                else => comptime unreachable,
+            } };
+        }
+
+        /// Ends the operation and waits for that. Items that nobody took are lost, and sockets among
+        /// them are closed.
+        pub fn deinit(stream: *@This(), io: Io) void {
+            stream.items.deinit(io);
+        }
+    };
+}
+
 /// A socket. `file` reads, writes and closes it too.
 pub const Socket = struct {
     file: File,
@@ -891,6 +1068,18 @@ pub const Socket = struct {
     /// Takes a connection. A canceled call closes it if it was there by then.
     pub fn accept(socket: Socket, io: Io) Io.Cancelable!Outcome(Socket) {
         return opened(try socket.file.engine.openWith(io, "accept", .{socket.file.number}));
+    }
+
+    /// Takes connections with one operation. It fails with `error.Busy` once no further file fits
+    /// into the engine.
+    pub fn acceptStream(socket: Socket, io: Io, allocator: std.mem.Allocator, stream: *Stream(Socket)) Outcome(void) {
+        return stream.items.start(io, allocator, socket.file, "accept_stream");
+    }
+
+    /// Receives with one operation until the peer ends. Each item has bytes, or one datagram. It
+    /// needs `Engine.Config.stream_buffers`.
+    pub fn receiveStream(socket: Socket, io: Io, allocator: std.mem.Allocator, stream: *Stream([]const u8)) Outcome(void) {
+        return stream.items.start(io, allocator, socket.file, "receive_stream");
     }
 
     /// Connects the socket. Close the socket after a failure or a cancelation: its state is unknown.

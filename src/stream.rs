@@ -26,8 +26,11 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use arbitrary_int::u24;
+
+use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::op::{OwnedDescriptor, TerminalOutcome};
+use crate::op::{OwnedDescriptor, SyscallOpKind, TerminalOutcome};
 use crate::sys::pbuf::LeasedBuf;
 
 mod sealed {
@@ -87,18 +90,18 @@ flat_enum! {
 /// that stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId {
-    slot: u32,
+    slot: u24,
     generation: u16,
     kind: StreamKind,
 }
 
 impl StreamId {
-    pub(crate) const fn new(slot: u32, generation: u16, kind: StreamKind) -> Self {
+    pub(crate) const fn new(slot: u24, generation: u16, kind: StreamKind) -> Self {
         Self { slot, generation, kind }
     }
 
     pub(crate) const fn slot(self) -> u32 {
-        self.slot
+        self.slot.value()
     }
 
     pub(crate) const fn generation(self) -> u16 {
@@ -109,6 +112,18 @@ impl StreamId {
     #[must_use]
     pub const fn kind(self) -> StreamKind {
         self.kind
+    }
+
+    /// A cookie that no operation or other stream in flight has: they share
+    /// the engine's slots.
+    #[must_use]
+    pub const fn cookie(self) -> CompletionCookie {
+        let kind = match self.kind {
+            StreamKind::Accept => SyscallOpKind::AcceptMultishot,
+            StreamKind::Recv => SyscallOpKind::RecvMultishot,
+            StreamKind::Read => SyscallOpKind::ReadMultishot,
+        };
+        CompletionCookie::for_slot(kind, self.slot, self.generation)
     }
 }
 
@@ -162,7 +177,7 @@ impl<'e, P: StreamPhase> StreamTicket<'e, P> {
 }
 
 impl<'e> StreamTicket<'e, StreamRunning> {
-    pub(crate) const fn new(slot: u32, generation: u16, kind: StreamKind) -> Self {
+    pub(crate) const fn new(slot: u24, generation: u16, kind: StreamKind) -> Self {
         Self { id: StreamId::new(slot, generation, kind), phase: PhantomData, brand: PhantomData }
     }
 

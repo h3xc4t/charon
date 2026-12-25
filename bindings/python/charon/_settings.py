@@ -77,6 +77,11 @@ class Settings(TypedDict, total=False):
     """How long such a thread waits for work before it ends. 10 seconds by default."""
     release_grace: timedelta
     """The longest wait of `close` under `leak_unreleased_zero_copy`. 5 seconds by default."""
+    stream_buffers: int
+    """The buffers for `Socket.receive_stream` and `File.read_stream`, a power of two up to 32768.
+    By default the engine has no such streams."""
+    stream_buffer_size: int
+    """The size of each. 4096 bytes by default."""
 
 
 def positive(number: int) -> int:

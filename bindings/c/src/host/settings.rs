@@ -28,6 +28,10 @@ pub struct Settings {
     pub elastic_idle_ms: u32,
     /// How long the end of the engine waits under `CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY`.
     pub release_grace_ms: u32,
+    /// Buffers for receive and read streams, a power of two up to 32768. 0 means no such streams.
+    pub stream_buffers: u32,
+    /// The size of each.
+    pub stream_buffer_size: u32,
 }
 
 impl Settings {
@@ -59,6 +63,11 @@ impl Settings {
         config = config.with_elastic_workers(count(self.elastic_workers)?, idle);
         if self.release_grace_ms != 0 {
             config = config.with_release_grace(Duration::from_millis(self.release_grace_ms.into()));
+        }
+        let buffers = u16::try_from(self.stream_buffers).map_err(|_| ErrorKind::InvalidInput)?;
+        config = config.with_stream_buffers(buffers);
+        if self.stream_buffer_size != 0 {
+            config = config.with_stream_buffer_size(count(self.stream_buffer_size)?);
         }
         Ok(config)
     }

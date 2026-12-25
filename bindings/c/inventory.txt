@@ -35,7 +35,7 @@ SerialDrain -
 SerialWait -
 Socket charon_socket
 Accept charon_accept
-AcceptMultishot -
+AcceptMultishot charon_accept_stream
 Connect charon_connect
 Bind charon_bind
 Listen charon_listen
@@ -43,8 +43,8 @@ Send charon_send
 SendMsg charon_send_to
 Recv charon_receive
 RecvMsg charon_receive_from
-RecvMultishot -
-ReadMultishot -
+RecvMultishot charon_receive_stream
+ReadMultishot charon_read_stream
 SendZeroCopy -
 SendMsgZeroCopy -
 SendHandles -

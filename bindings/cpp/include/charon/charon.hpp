@@ -11,6 +11,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <expected>
 #include <functional>
@@ -389,6 +390,8 @@ class [[nodiscard]] Completion {
     [[nodiscard]] Tag tag() const noexcept { return Tag{raw_.tag}; }
     /// The result of an offloaded function.
     [[nodiscard]] std::uint64_t value() const noexcept { return raw_.value; }
+    /// The operation is a stream that goes on and has more completions.
+    [[nodiscard]] bool more() const noexcept { return raw_.more != 0; }
     /// What Engine::poll found.
     [[nodiscard]] Ready ready() const noexcept {
         return Ready{static_cast<std::uint32_t>(raw_.value)};
@@ -396,18 +399,21 @@ class [[nodiscard]] Completion {
     /// The file or socket that an open, socket or accept gave. A canceled one can have one too:
     /// close it.
     [[nodiscard]] std::optional<File> file() const noexcept {
-        return raw_.value == 0 ? std::nullopt : std::optional{File{raw_.value}};
+        return has(CHARON_CARRIES_FILE) ? std::optional{File{raw_.value}} : std::nullopt;
     }
     /// The ends that a pipe gave. A canceled one can have them too: close both.
     [[nodiscard]] std::optional<Pipe> pipe() const noexcept {
-        return raw_.value == 0 ? std::nullopt
-                               : std::optional{Pipe{File{raw_.value}, File{raw_.second}}};
+        return has(CHARON_CARRIES_PIPE)
+                   ? std::optional{Pipe{File{raw_.value}, File{raw_.second}}}
+                   : std::nullopt;
     }
     /// Whether a datagram was longer than the room for it. The rest is gone.
-    [[nodiscard]] bool truncated() const noexcept { return raw_.value != 0; }
+    [[nodiscard]] bool truncated() const noexcept {
+        return has(CHARON_CARRIES_DATAGRAM) && raw_.value != 0;
+    }
     /// The number of addresses that Engine::resolve found, up to 16.
     [[nodiscard]] std::size_t addresses() const noexcept {
-        return raw_.value == 0 && address(0) ? static_cast<std::size_t>(raw_.second) : 0;
+        return has(CHARON_CARRIES_ADDRESSES) ? static_cast<std::size_t>(raw_.second) : 0;
     }
     /// An address that Engine::resolve found, or as number 0 the sender of a datagram. The error is
     /// CHARON_ERROR_NOT_FOUND if there is none.
@@ -446,8 +452,7 @@ class [[nodiscard]] Completion {
     }
     /// The number of parts of a vectored read, or 0.
     [[nodiscard]] std::size_t parts() const noexcept {
-        // Otherwise it is the end of a pipe or the number of addresses.
-        return raw_.value == 0 && !address(0) ? static_cast<std::size_t>(raw_.second) : 0;
+        return has(CHARON_CARRIES_PARTS) ? static_cast<std::size_t>(raw_.second) : 0;
     }
     /// A part of a vectored read, valid as long as this object. It is empty if the read did not
     /// reach it or if it does not exist.
@@ -471,6 +476,10 @@ class [[nodiscard]] Completion {
     }
 
   private:
+    [[nodiscard]] bool has(const std::uint32_t what) const noexcept {
+        return raw_.carries == what;
+    }
+
     charon_completion raw_;
 };
 
@@ -491,6 +500,11 @@ struct Config {
     std::chrono::duration<std::uint32_t, std::milli> elastic_idle{};
     /// The longest wait at the end under Quirk::leak_unreleased_zero_copy. 0 means 5 seconds.
     std::chrono::duration<std::uint32_t, std::milli> release_grace{};
+    /// Buffers for receive_stream() and read_stream(), a power of two up to 32768. 0 means that the
+    /// engine has no such streams.
+    std::uint32_t stream_buffers = 0;
+    /// The size of each. 0 means 4096 bytes.
+    std::uint32_t stream_buffer_size = 0;
 };
 
 namespace detail {
@@ -541,6 +555,8 @@ class [[nodiscard]] Engine {
             .elastic_workers = config.elastic_workers,
             .elastic_idle_ms = config.elastic_idle.count(),
             .release_grace_ms = config.release_grace.count(),
+            .stream_buffers = config.stream_buffers,
+            .stream_buffer_size = config.stream_buffer_size,
         };
         charon_engine *engine = nullptr;
         return detail::check(charon_engine_new(&raw, &engine)).transform([&] {
@@ -705,6 +721,43 @@ class [[nodiscard]] Engine {
             return charon_accept(raw_.get(), std::to_underlying(socket), std::to_underlying(tag),
                                  operation);
         });
+    }
+    /// Start to take connections until the operation is canceled. Each completion with
+    /// Completion::more() has a socket, also after cancel(): close it. The last has none. It fails
+    /// with CHARON_ERROR_BUSY once no further file fits into the engine.
+    ///
+    /// The stream waits after `credit` such completions, which is at least 1, until stream_credit().
+    /// A few that had arrived can still come.
+    [[nodiscard]] Result<Operation> accept_stream(const File socket, const std::uint32_t credit,
+                                                  const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_accept_stream(raw_.get(), std::to_underlying(socket), credit,
+                                        std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to receive until the peer ends or the operation is canceled. It needs
+    /// Config::stream_buffers. Each completion with Completion::more() has bytes, or one datagram.
+    /// `credit` is that of accept_stream().
+    [[nodiscard]] Result<Operation> receive_stream(const File socket, const std::uint32_t credit,
+                                                   const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_receive_stream(raw_.get(), std::to_underlying(socket), credit,
+                                         std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to read a pipe or a device until its end, as receive_stream() does for a socket.
+    [[nodiscard]] Result<Operation> read_stream(const File file, const std::uint32_t credit,
+                                                const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_read_stream(raw_.get(), std::to_underlying(file), credit,
+                                      std::to_underlying(tag), operation);
+        });
+    }
+    /// Let a stream give `items` more completions. CHARON_ERROR_NOT_FOUND means that it has ended.
+    [[nodiscard]] Result<void> stream_credit(const Operation operation,
+                                             const std::uint32_t items) const noexcept {
+        return detail::check(
+            charon_stream_credit(raw_.get(), std::to_underlying(operation), items));
     }
     /// Start to connect a socket. Close the socket after a failure or a cancellation: its state is
     /// unknown. The path of a Unix-domain socket needs Quirk::unix_path_connect_may_block.
@@ -1048,6 +1101,15 @@ static_assert(std::is_nothrow_move_constructible_v<Engine>);
 class Loop;
 
 namespace detail {
+/// What a stream gave and its coroutine has not taken.
+struct Items {
+    std::deque<Completion> waiting;
+    /// The loop, and its engine, may go first.
+    std::weak_ptr<const Engine> engine;
+    std::uint32_t taken = 0;
+    bool abandoned = false;
+};
+
 /// What an awaited operation and its completion share. The loop's thread alone uses it.
 struct State {
     std::coroutine_handle<> waiting;
@@ -1057,6 +1119,8 @@ struct State {
     bool opens = false;
     bool pipes = false;
     const Engine *engine = nullptr;
+    /// Only for a stream.
+    std::unique_ptr<Items> items;
 };
 
 /// An offloaded callable and what came of it.
@@ -1136,6 +1200,92 @@ template <class Start> class [[nodiscard]] Awaitable {
     std::optional<Error> refused_;
 };
 
+/// An operation of a Loop with several completions, for one coroutine at a time.
+///
+/// Destroying it ends the operation. Items that nobody took are then lost, and sockets among them
+/// are closed.
+class [[nodiscard]] Stream {
+  public:
+    Stream(Stream &&) noexcept = default;
+    Stream &operator=(Stream &&) = delete;
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
+    ~Stream() {
+        if (!state_) {
+            return;
+        }
+        auto &items = *state_->items;
+        items.abandoned = true;
+        if (const auto engine = items.engine.lock()) {
+            for (const Completion &item : items.waiting) {
+                if (const auto file = item.file()) {
+                    static_cast<void>(engine->close(*file));
+                }
+            }
+        }
+        items.waiting.clear();
+        cancel();
+    }
+
+    /// `co_await` the next completion. The last one has no Completion::more(), and its outcome says
+    /// how the stream ended. After it this gives CHARON_ERROR_CLOSED.
+    [[nodiscard]] auto next() const { return Next{state_}; }
+
+    /// Ask to end it. What has arrived still comes, and then the last completion.
+    void cancel() const noexcept {
+        const auto engine = state_->items->engine.lock();
+        if (engine && state_->running) {
+            static_cast<void>(engine->cancel(*state_->running));
+        }
+    }
+
+  private:
+    friend class Loop;
+    /// How many items wait for the coroutine before the engine stops the stream.
+    static constexpr std::uint32_t window = 16;
+
+    class [[nodiscard]] Next {
+      public:
+        explicit Next(std::shared_ptr<detail::State> state) noexcept : state_{std::move(state)} {}
+        Next(Next &&) = delete;
+        Next &operator=(Next &&) = delete;
+        Next(const Next &) = delete;
+        Next &operator=(const Next &) = delete;
+        ~Next() { state_->waiting = nullptr; }
+
+        [[nodiscard]] bool await_ready() const noexcept {
+            return !state_->items->waiting.empty() || !state_->running;
+        }
+        void await_suspend(const std::coroutine_handle<> waiting) const noexcept {
+            state_->waiting = waiting;
+        }
+        [[nodiscard]] Result<Completion> await_resume() const noexcept {
+            auto &items = *state_->items;
+            if (items.waiting.empty()) {
+                return std::unexpected{Error{CHARON_ERROR_CLOSED, 0}};
+            }
+            Completion item = std::move(items.waiting.front());
+            items.waiting.pop_front();
+            if (++items.taken == window / 2) {
+                items.taken = 0;
+                const auto engine = items.engine.lock();
+                if (engine && state_->running) {
+                    // It may have ended, and then it needs none.
+                    static_cast<void>(engine->stream_credit(*state_->running, window / 2));
+                }
+            }
+            return item;
+        }
+
+      private:
+        std::shared_ptr<detail::State> state_;
+    };
+
+    explicit Stream(std::shared_ptr<detail::State> state) noexcept : state_{std::move(state)} {}
+
+    std::shared_ptr<detail::State> state_;
+};
+
 /// Runs coroutines on the thread that calls run_once(). Use it, and destroy the coroutines that
 /// wait on it, on that thread only.
 ///
@@ -1143,7 +1293,7 @@ template <class Start> class [[nodiscard]] Awaitable {
 /// resumed; whoever owns it destroys it.
 class [[nodiscard]] Loop {
   public:
-    explicit Loop(Engine engine) : engine_{std::make_unique<Engine>(std::move(engine))} {}
+    explicit Loop(Engine engine) : engine_{std::make_shared<Engine>(std::move(engine))} {}
     Loop(Loop &&) noexcept = default;
     Loop &operator=(Loop &&) = delete;
     Loop(const Loop &) = delete;
@@ -1175,7 +1325,13 @@ class [[nodiscard]] Loop {
             return std::unexpected{completion.error()};
         }
         const auto state = claim(*completion);
-        state->running.reset();
+        if (!completion->more()) {
+            state->running.reset();
+        }
+        if (state->items) {
+            give(*state, std::move(*completion));
+            return true;
+        }
         state->completion = std::move(*completion);
         if (const auto waiting = std::exchange(state->waiting, nullptr)) {
             waiting.resume();
@@ -1193,8 +1349,8 @@ class [[nodiscard]] Loop {
         return true;
     }
 
-    /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `pipe` and
-    /// `offload`, which have their own:
+    /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `pipe`, `offload` and
+    /// the streams, which have their own:
     /// `loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); })`.
     template <std::invocable<const Engine &, Tag> F> [[nodiscard]] auto run(F submit) const {
         return awaitable(
@@ -1222,6 +1378,24 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.accept(socket, tag);
+        });
+    }
+    /// Take connections with one operation. Each completion with Completion::more() has a socket.
+    [[nodiscard]] Result<Stream> accept_stream(const File socket) const {
+        return stream([=](const Engine &engine, const Tag tag) {
+            return engine.accept_stream(socket, Stream::window, tag);
+        });
+    }
+    /// Receive with one operation until the peer ends. It needs Config::stream_buffers.
+    [[nodiscard]] Result<Stream> receive_stream(const File socket) const {
+        return stream([=](const Engine &engine, const Tag tag) {
+            return engine.receive_stream(socket, Stream::window, tag);
+        });
+    }
+    /// Read a pipe or a device until its end, as receive_stream() does for a socket.
+    [[nodiscard]] Result<Stream> read_stream(const File file) const {
+        return stream([=](const Engine &engine, const Tag tag) {
+            return engine.read_stream(file, Stream::window, tag);
         });
     }
     /// The completion has both ends. If the coroutine is destroyed first, the loop closes them.
@@ -1300,16 +1474,48 @@ class [[nodiscard]] Loop {
     template <class Start> [[nodiscard]] Awaitable<Start> awaitable(Start start) const {
         return Awaitable<Start>{*engine_, std::move(start)};
     }
-    /// The state that a completion's tag owns.
+    template <class Start> [[nodiscard]] Result<Stream> stream(const Start &start) const {
+        auto state = std::make_shared<detail::State>();
+        state->items = std::make_unique<detail::Items>();
+        state->items->engine = engine_;
+        // The tag of the completions owns one reference, until the last of them.
+        auto reference = std::make_unique<std::shared_ptr<detail::State>>(state);
+        const Tag tag{std::bit_cast<std::uintptr_t>(reference.get())};
+        const Result<Operation> started = start(*engine_, tag);
+        if (!started) {
+            return std::unexpected{started.error()};
+        }
+        state->running = *started;
+        static_cast<void>(reference.release());
+        return Stream{std::move(state)};
+    }
+    void give(detail::State &state, Completion item) const {
+        if (state.items->abandoned) {
+            // Nobody is left who could close the socket.
+            if (const auto file = item.file()) {
+                static_cast<void>(engine_->close(*file));
+            }
+            return;
+        }
+        state.items->waiting.push_back(std::move(item));
+        if (const auto waiting = std::exchange(state.waiting, nullptr)) {
+            waiting.resume();
+        }
+    }
+    /// The state that a completion's tag owns. The last completion gives up the tag's reference.
     [[nodiscard]] static std::shared_ptr<detail::State> claim(const Completion &completion) {
         using Reference = std::shared_ptr<detail::State>;
         const auto address = static_cast<std::uintptr_t>(std::to_underlying(completion.tag()));
-        const std::unique_ptr<Reference> reference{std::bit_cast<Reference *>(address)};
-        return *reference;
+        std::unique_ptr<Reference> reference{std::bit_cast<Reference *>(address)};
+        auto state = *reference;
+        if (completion.more()) {
+            static_cast<void>(reference.release());
+        }
+        return state;
     }
 
     // Its address stays when the loop moves, because operations refer to it.
-    std::unique_ptr<Engine> engine_;
+    std::shared_ptr<Engine> engine_;
 };
 
 } // namespace v1

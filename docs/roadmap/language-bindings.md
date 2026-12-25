@@ -9,7 +9,7 @@ and target matrix against the shipped code.
 
 | Language | State |
 | --- | --- |
-| C | [`bindings/c`](../../bindings/c/README.md): the first step below, and the operations on files and paths. `inventory.txt` there lists each operation with its C function, or `-` |
+| C | [`bindings/c`](../../bindings/c/README.md): the first step below, the operations on files, paths, sockets and pipes, and the streams that accept, receive and read. `inventory.txt` there lists each operation with its C function, or `-` |
 | C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
 | Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
 | Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |
@@ -43,7 +43,7 @@ Use the [engine contract](../architecture.md#contract) and
 [backend coverage](../coverage.md) to order the rest.
 
 The settings of an engine have all quirks and backends of the Rust API. The numbers of registered
-buffers, reservations, graphs, streams and Registered I/O queues follow with the operations that
+buffers, reservations, graphs and Registered I/O queues follow with the operations that
 need them. `local_workers` stays out, because it has no effect without a shared pool.
 
 Pin completeness by a test: each operation kind, option and opt-in is exposed in the C

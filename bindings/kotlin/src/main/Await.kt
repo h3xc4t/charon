@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -51,7 +52,7 @@ private suspend fun Operation<*>.failure(): Throwable? =
         )
     }
 
-private fun <T> Operation<T>.onEnd(
+internal fun <T> CompletableFuture<T>.onEnd(
     succeeded: (T) -> Unit,
     failed: (Throwable) -> Unit,
 ) {

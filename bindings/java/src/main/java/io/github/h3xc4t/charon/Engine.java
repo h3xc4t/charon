@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -33,6 +34,9 @@ public final class Engine implements AutoCloseable {
      * @param elasticIdle how long such a thread waits for work before it ends
      * @param releaseGrace the longest wait of {@link #close} under {@link
      *     Quirk#LEAK_UNRELEASED_ZERO_COPY}
+     * @param streamBuffers the buffers for {@link Socket#receiveStream} and {@link
+     *     OpenFile#readStream}, a power of two up to 32768, or 0 for an engine without such streams
+     * @param streamBufferSize the size of each
      */
     public record Config(
             int capacity,
@@ -42,7 +46,9 @@ public final class Engine implements AutoCloseable {
             int ringEntries,
             int elasticWorkers,
             Duration elasticIdle,
-            Duration releaseGrace) {
+            Duration releaseGrace,
+            int streamBuffers,
+            int streamBufferSize) {
         /** Copies the sets. */
         public Config {
             quirks = Set.copyOf(quirks);
@@ -59,7 +65,9 @@ public final class Engine implements AutoCloseable {
                     256,
                     0,
                     Duration.ofSeconds(10),
-                    Duration.ofSeconds(5));
+                    Duration.ofSeconds(5),
+                    0,
+                    4096);
         }
 
         /** The defaults. */
@@ -77,7 +85,24 @@ public final class Engine implements AutoCloseable {
                     ringEntries,
                     elasticWorkers,
                     elasticIdle,
-                    releaseGrace);
+                    releaseGrace,
+                    streamBuffers,
+                    streamBufferSize);
+        }
+
+        /** The same settings with buffers for streams. */
+        public Config withStreams(int buffers, int size) {
+            return new Config(
+                    capacity,
+                    workers,
+                    quirks,
+                    backends,
+                    ringEntries,
+                    elasticWorkers,
+                    elasticIdle,
+                    releaseGrace,
+                    buffers,
+                    size);
         }
 
         /** The numbers of {@code charon_config} after its size. */
@@ -90,7 +115,9 @@ public final class Engine implements AutoCloseable {
                 ringEntries,
                 elasticWorkers,
                 milliseconds(elasticIdle),
-                milliseconds(releaseGrace)
+                milliseconds(releaseGrace),
+                streamBuffers,
+                streamBufferSize
             };
         }
 
@@ -102,6 +129,16 @@ public final class Engine implements AutoCloseable {
             return Math.max(1, Math.toIntExact(time.toMillis()));
         }
     }
+
+    /**
+     * What waits for the completions of an operation.
+     *
+     * @param finish takes what it needs out of a completion, and returns the action that hands it
+     *     over
+     * @param lose is told that no completion comes any more
+     */
+    private record Pending(
+            Function<Native.Completion, Runnable> finish, Consumer<CharonException> lose) {}
 
     interface Call<T> {
         T on(Native engine) throws Native.Refused;
@@ -119,7 +156,7 @@ public final class Engine implements AutoCloseable {
     // Held for reading during each call, so that nothing uses the engine once it is released.
     private final ReentrantReadWriteLock life = new ReentrantReadWriteLock();
     private boolean released;
-    private final ConcurrentHashMap<Long, Operation<?>> pending = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Pending> pending = new ConcurrentHashMap<>();
     private final AtomicLong tags = new AtomicLong();
     private final Thread delivery;
 
@@ -148,19 +185,20 @@ public final class Engine implements AutoCloseable {
             Native.Completion completion = new Native.Completion(arena);
             while (true) {
                 engine.await(completion);
-                Operation<?> operation = pending.remove(completion.tag());
-                Runnable handOver = operation == null ? () -> {} : operation.finish(completion);
+                long tag = completion.tag();
+                Pending operation = completion.more() ? pending.get(tag) : pending.remove(tag);
+                Runnable handOver = operation == null ? () -> {} : operation.finish.apply(completion);
                 completion.release();
                 handOver.run();
             }
         } catch (Native.Refused ended) {
             // Nothing is left here, unless the engine broke.
             for (Long tag : pending.keySet()) {
-                Operation<?> left = pending.remove(tag);
+                Pending left = pending.remove(tag);
                 if (left != null) {
                     CharonException lost =
                             new CharonException(ErrorKind.CLOSED, 0, Effect.UNCERTAIN, 0, 0);
-                    boolean _ = left.completeExceptionally(lost);
+                    left.lose.accept(lost);
                 }
             }
         } finally {
@@ -199,14 +237,25 @@ public final class Engine implements AutoCloseable {
     <T extends @Nullable Object> Operation<T> run(
             Start start, Function<Native.Completion, T> result) {
         Operation<T> operation = new Operation<>(this, result);
+        operation.started(start(start, new Pending(operation::finish, operation::lose)));
+        return operation;
+    }
+
+    <T> ItemStream<T> stream(Start start, Function<Native.Completion, T> item) {
+        ItemStream<T> stream = new ItemStream<>(this, item);
+        stream.started(start(start, new Pending(stream::finish, stream::end)));
+        return stream;
+    }
+
+    private long start(Start start, Pending operation) {
         // Before the start, because the completion may come before it returns.
         long tag = tags.incrementAndGet();
         var _ = pending.put(tag, operation);
         boolean accepted = false;
         try {
-            operation.started(use(api -> start.on(api, tag)));
+            long number = use(api -> start.on(api, tag));
             accepted = true;
-            return operation;
+            return number;
         } finally {
             if (!accepted) {
                 var _ = pending.remove(tag);
@@ -223,6 +272,10 @@ public final class Engine implements AutoCloseable {
             }
             // It has ended: its completion is on its way.
         }
+    }
+
+    boolean delivers() {
+        return Thread.currentThread() == delivery;
     }
 
     /** Whether this engine can run an operation of charon, such as "Read". */
@@ -375,7 +428,7 @@ public final class Engine implements AutoCloseable {
                 throw refused;
             }
         }
-        if (Thread.currentThread() == delivery) {
+        if (delivers()) {
             return;
         }
         boolean interrupted = false;
