@@ -15,28 +15,126 @@ type StreamOption uint32
 // The options of a stream socket.
 const (
 	// OptionNoDelay sends small amounts at once: 0 or 1.
-	OptionNoDelay StreamOption = iota + 1
+	OptionNoDelay StreamOption = 1
 	// OptionKeepAlive probes an idle connection: 0 or 1.
-	OptionKeepAlive
+	OptionKeepAlive StreamOption = 2
 	// OptionLinger with 0 makes closing reset the connection, and LingerOff undoes that. Other
 	// values are refused.
-	OptionLinger
-	OptionReceiveBuffer
-	OptionSendBuffer
+	OptionLinger StreamOption = 3
+	// OptionReceiveBuffer is the size of the buffer for receiving.
+	OptionReceiveBuffer StreamOption = 4
+	// OptionSendBuffer is the size of the buffer for sending.
+	OptionSendBuffer StreamOption = 5
 	// OptionTTL is the time to live of IPv4 packets.
-	OptionTTL
+	OptionTTL StreamOption = 6
 	// OptionHopLimit is the hop limit of IPv6 packets.
-	OptionHopLimit
+	OptionHopLimit StreamOption = 7
 	// OptionTypeOfService is of IPv4 packets.
-	OptionTypeOfService
+	OptionTypeOfService StreamOption = 8
 	// OptionTrafficClass is of IPv6 packets.
-	OptionTrafficClass
+	OptionTrafficClass StreamOption = 9
+	// OptionNotSentLow: the unsent bytes below which the socket is ready to write. Linux and
+	// Apple systems.
+	OptionNotSentLow StreamOption = 10
+	// OptionReceiveLow: the bytes that make the socket ready to read, at least 1. Not on
+	// Windows.
+	OptionReceiveLow StreamOption = 11
+	// OptionMaxSegment: the largest segment in bytes, at least 1. Not on Windows. Apple systems
+	// want a connected socket.
+	OptionMaxSegment StreamOption = 12
+	// OptionAckFrequency: the segments received before an acknowledgement, at least 1. Windows.
+	OptionAckFrequency StreamOption = 13
+	// OptionKeepAliveTimes: probe an idle connection: the milliseconds before the first probe,
+	// shifted left by 32 bits, plus those between probes. Windows.
+	OptionKeepAliveTimes StreamOption = 14
+	// OptionBusyPoll: the nanoseconds for which a receive polls the queue of the device. Linux.
+	OptionBusyPoll StreamOption = 15
+	// OptionPreferBusyPoll: prefer polling to interrupts: 0 or 1. Linux.
+	OptionPreferBusyPoll StreamOption = 16
+	// OptionBusyPollBudget: the packets of one poll. Linux.
+	OptionBusyPollBudget StreamOption = 17
+	// OptionMaxPacingRate: the highest rate for sending in bytes per second, where 0xffffffff
+	// is no limit. Linux.
+	OptionMaxPacingRate StreamOption = 18
+	// OptionMark: the mark for routing. Linux.
+	OptionMark StreamOption = 19
+	// OptionPriority: the priority in queues. Linux.
+	OptionPriority StreamOption = 20
+	// OptionQuickAck: acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+	OptionQuickAck StreamOption = 21
+	// OptionUserTimeout: the nanoseconds for which sent data may stay unacknowledged. 0
+	// restores the default. Linux.
+	OptionUserTimeout StreamOption = 22
+	// OptionThinLinearTimeouts: retransmit thin streams at a constant interval: 0 or 1. Linux.
+	OptionThinLinearTimeouts StreamOption = 23
+	// OptionCork: hold back partial segments: 0 or 1. 0 sends them. Linux.
+	OptionCork StreamOption = 24
+	// OptionNoPush: hold back partial segments: 0 or 1. Apple systems.
+	OptionNoPush StreamOption = 25
+	// OptionConnectTimeout: the nanoseconds after which connecting fails, in whole seconds. 0
+	// restores the default. Apple systems.
+	OptionConnectTimeout StreamOption = 26
+	// OptionServiceType: what the traffic is for, a number of the constants Service. Apple
+	// systems.
+	OptionServiceType StreamOption = 27
+	// OptionUserCookie: a number that the firewall can match. FreeBSD.
+	OptionUserCookie StreamOption = 28
+	// OptionVsockBuffer: the size of the buffer of a VM socket. Linux.
+	OptionVsockBuffer StreamOption = 29
+	// OptionVsockBufferMin: the smallest buffer of a VM socket. Linux.
+	OptionVsockBufferMin StreamOption = 30
+	// OptionVsockBufferMax: the largest buffer of a VM socket. Linux.
+	OptionVsockBufferMax StreamOption = 31
+	// OptionVsockConnectTimeout: the nanoseconds for which connecting a VM socket waits. 0
+	// restores the default. Linux.
+	OptionVsockConnectTimeout StreamOption = 32
+)
+
+// The values of OptionServiceType.
+const (
+	// ServiceBestEffort: ordinary traffic, the default.
+	ServiceBestEffort uint64 = 0
+	// ServiceBackground: transfers that nobody waits for.
+	ServiceBackground uint64 = 1
+	// ServiceSignaling: call signalling.
+	ServiceSignaling uint64 = 2
+	// ServiceInteractiveVideo: video of a call.
+	ServiceInteractiveVideo uint64 = 3
+	// ServiceInteractiveVoice: voice of a call.
+	ServiceInteractiveVoice uint64 = 4
+	// ServiceResponsiveMedia: audio and video that reacts to the user.
+	ServiceResponsiveMedia uint64 = 5
+	// ServiceStreamingMedia: audio and video that is streamed ahead.
+	ServiceStreamingMedia uint64 = 6
+	// ServiceManagement: operation and management of networks.
+	ServiceManagement uint64 = 7
+	// ServiceResponsiveData: data that a user waits for.
+	ServiceResponsiveData uint64 = 8
+)
+
+// NameOption is an option of a stream socket whose value is a name.
+type NameOption uint32
+
+// The options that have names.
+const (
+	// NameCongestion is the algorithm for congestion control. Linux and FreeBSD.
+	NameCongestion NameOption = 1
+	// NameTCPStack is the TCP stack. FreeBSD.
+	NameTCPStack NameOption = 2
 )
 
 // LingerOff lets the system send what is left after closing.
 const LingerOff uint64 = math.MaxUint64
 
-// SetOption changes an option of an IPv4 or IPv6 stream socket.
+// SetOptionName changes an option of an IPv4 or IPv6 stream socket whose value is a name.
+func (s *Socket) SetOptionName(ctx context.Context, option NameOption, name string) error {
+	return s.engine.do(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.SetOptionName(s.number, uint32(option), name, tag)
+	})
+}
+
+// SetOption changes an option of a stream socket. The error is Unsupported for one that this
+// system does not have.
 func (s *Socket) SetOption(ctx context.Context, option StreamOption, value uint64) error {
 	return s.engine.do(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
 		return native.SetOption(s.number, uint32(option), value, tag)

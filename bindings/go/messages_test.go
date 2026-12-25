@@ -3,6 +3,7 @@ package charon_test
 import (
 	"context"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -21,6 +22,13 @@ func TestDatagramsAndNames(t *testing.T) {
 	stream, err := engine.Socket(ctx, charon.IPv4, charon.Stream, 0)
 	want(t, err, nil)
 	want(t, stream.SetOption(ctx, charon.OptionTTL, 9), nil)
+	want(t, stream.SetOption(ctx, charon.OptionReceiveLow, 2), nil)
+	want(t, stream.SetOptionName(ctx, charon.NameCongestion, ""), charon.InvalidInput)
+	if runtime.GOOS == "linux" {
+		want(t, stream.SetOptionName(ctx, charon.NameCongestion, "cubic"), nil)
+	} else {
+		want(t, stream.SetOptionName(ctx, charon.NameTCPStack, "freebsd"), charon.Unsupported)
+	}
 	want(t, stream.SetOption(ctx, charon.OptionLinger, charon.LingerOff), nil)
 	want(t, stream.SetOption(ctx, charon.OptionTTL, 256), charon.InvalidInput)
 

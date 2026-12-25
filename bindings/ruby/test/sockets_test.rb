@@ -61,6 +61,13 @@ class SocketsTest < Minitest::Test
       assert_equal Charon::IPAddress.new('127.0.0.1', 0), found
       stream = engine.socket(:ipv4).value
       stream.set_option(:ttl, 9).value
+      stream.set_option(:receive_low, 2).value
+      assert_kind(:invalid_input) { stream.set_option_name(:congestion, '').value }
+      if RUBY_PLATFORM.include?('linux')
+        stream.set_option_name(:congestion, 'cubic').value
+      else
+        assert_kind(:unsupported) { stream.set_option_name(:tcp_stack, 'freebsd').value }
+      end
       stream.set_option(:linger, nil).value
       assert_kind(:invalid_input) { stream.set_option(:ttl, 256).value }
 

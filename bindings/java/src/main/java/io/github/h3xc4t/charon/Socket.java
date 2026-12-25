@@ -188,6 +188,11 @@ public final class Socket implements AutoCloseable {
                                                 .toList()));
     }
 
+    /** Sets an option to a name. */
+    public Operation<@Nullable Void> setOption(NameOption option, String name) {
+        return engine.act((api, tag) -> api.setOptionName(file.number, option.number, name, tag));
+    }
+
     /** Sets an option. */
     public Operation<@Nullable Void> setOption(StreamOption option, long value) {
         return engine.act((api, tag) -> api.setOption(file.number, option.number, value, tag));

@@ -172,6 +172,14 @@ def test_datagrams_names_and_options() -> None:
         assert found == charon.IPAddress.of("127.0.0.1", 0)
         stream = engine.socket("ipv4").result(LIMIT)
         stream.set_option("ttl", 9).result(LIMIT)
+        stream.set_option("receive low", 2).result(LIMIT)
+        with pytest.raises(errors.InvalidInputError):
+            _ = stream.set_option_name("congestion", "")
+        if sys.platform == "linux":
+            stream.set_option_name("congestion", "cubic").result(LIMIT)
+        else:
+            with pytest.raises(errors.UnsupportedError):
+                _ = stream.set_option_name("tcp stack", "freebsd")
         stream.set_option("linger", None).result(LIMIT)
         with pytest.raises(errors.InvalidInputError):
             stream.set_option("ttl", 256).result(LIMIT)

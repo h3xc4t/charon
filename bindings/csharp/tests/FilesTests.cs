@@ -211,6 +211,19 @@ public sealed class FilesTests
         using CharonSocket stream = await engine.CreateSocketAsync(
             AddressKind.IPv4, cancellationToken: token);
         await stream.SetOptionAsync(StreamOption.TimeToLive, 9, token);
+        await stream.SetOptionAsync(StreamOption.ReceiveLow, 2, token);
+        await FailsAsync(
+            ErrorKind.InvalidInput, () => stream.SetOptionAsync(NameOption.Congestion, "", token));
+        if (OperatingSystem.IsLinux())
+        {
+            await stream.SetOptionAsync(NameOption.Congestion, "cubic", token);
+        }
+        else
+        {
+            await FailsAsync(
+                ErrorKind.Unsupported, () => stream.SetOptionAsync(NameOption.TcpStack, "freebsd", token));
+        }
+
         await stream.SetOptionAsync(StreamOption.Linger, CharonSocket.LingerOff, token);
         await FailsAsync(
             ErrorKind.InvalidInput, () => stream.SetOptionAsync(StreamOption.TimeToLive, 256, token));

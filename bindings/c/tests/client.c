@@ -764,7 +764,8 @@ static void options_of_systems(const charon_engine *const engine, const uint64_t
         const uint32_t option = options[index].option;
         /* 0 stands for an option that takes every value. */
         const int checked = options[index].bad != 0 || option == CHARON_OPTION_RECEIVE_LOW ||
-            option == CHARON_OPTION_MAX_SEGMENT || option == CHARON_OPTION_ACK_FREQUENCY;
+                            option == CHARON_OPTION_MAX_SEGMENT ||
+                            option == CHARON_OPTION_ACK_FREQUENCY;
         if (checked != 0) {
             CHECK(
                 charon_set_option(engine, stream, option, options[index].bad, TAG, &operation)

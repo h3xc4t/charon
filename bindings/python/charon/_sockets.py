@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, final
 
@@ -42,7 +43,31 @@ type StreamOption = Literal[
     "hop limit",
     "type of service",
     "traffic class",
+    "not sent low",
+    "receive low",
+    "max segment",
+    "ack frequency",
+    "keep alive times",
+    "busy poll",
+    "prefer busy poll",
+    "busy poll budget",
+    "max pacing rate",
+    "mark",
+    "priority",
+    "quick ack",
+    "user timeout",
+    "thin linear timeouts",
+    "cork",
+    "no push",
+    "connect timeout",
+    "service type",
+    "user cookie",
+    "vsock buffer",
+    "vsock buffer min",
+    "vsock buffer max",
+    "vsock connect timeout",
 ]
+type NameOption = Literal["congestion", "tcp stack"]
 
 _FAMILIES = {"ipv4": 1, "ipv6": 2, "unix": 3, "unix abstract": 4, "vsock": 5}
 _KINDS = {"stream": 1, "datagram": 2, "sequenced": 3}
@@ -66,8 +91,57 @@ _STREAM_OPTIONS = {
     "hop limit": 7,
     "type of service": 8,
     "traffic class": 9,
+    "not sent low": 10,
+    "receive low": 11,
+    "max segment": 12,
+    "ack frequency": 13,
+    "keep alive times": 14,
+    "busy poll": 15,
+    "prefer busy poll": 16,
+    "busy poll budget": 17,
+    "max pacing rate": 18,
+    "mark": 19,
+    "priority": 20,
+    "quick ack": 21,
+    "user timeout": 22,
+    "thin linear timeouts": 23,
+    "cork": 24,
+    "no push": 25,
+    "connect timeout": 26,
+    "service type": 27,
+    "user cookie": 28,
+    "vsock buffer": 29,
+    "vsock buffer min": 30,
+    "vsock buffer max": 31,
+    "vsock connect timeout": 32,
 }
+_NAME_OPTIONS = {"congestion": 1, "tcp stack": 2}
 _U32 = 0xFFFF_FFFF
+
+
+class ServiceType(IntEnum):
+    """The values of the option `"service type"`."""
+
+    BEST_EFFORT = 0
+    """Ordinary traffic, the default."""
+    BACKGROUND = 1
+    """Transfers that nobody waits for."""
+    SIGNALING = 2
+    """Call signalling."""
+    INTERACTIVE_VIDEO = 3
+    """Video of a call."""
+    INTERACTIVE_VOICE = 4
+    """Voice of a call."""
+    RESPONSIVE_MEDIA = 5
+    """Audio and video that reacts to the user."""
+    STREAMING_MEDIA = 6
+    """Audio and video that is streamed ahead."""
+    MANAGEMENT = 7
+    """Operation and management of networks."""
+    RESPONSIVE_DATA = 8
+    """Data that a user waits for."""
+
+
 _LINGER_OFF = 0xFFFF_FFFF_FFFF_FFFF
 
 
@@ -475,11 +549,66 @@ class Socket:
             discard,
         )
 
+    def set_option_name(self, option: NameOption, name: str) -> Operation[None]:
+        """Set an option of an IPv4 or IPv6 stream socket to a name.
+
+        `"congestion"` is of Linux and FreeBSD, and `"tcp stack"` of FreeBSD.
+        """
+        flags = number_of(_NAME_OPTIONS, option)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "set_option_name",
+                tag,
+                file=self.file.number,
+                flags=flags,
+                path=name.encode(),
+            ),
+            lambda _: None,
+        )
+
     def set_option(self, option: StreamOption, value: int | None) -> Operation[None]:
-        """Set an option of an IPv4 or IPv6 stream socket.
+        """Set an option of a stream socket. A system refuses one that it does not have.
 
         `"no delay"` and `"keep alive"` are 0 or 1. `"linger"` with 0 makes closing reset the
         connection, and `None` undoes that.
+
+        - `"not sent low"`: The unsent bytes below which the socket is ready to write. Linux and
+          Apple systems.
+        - `"receive low"`: The bytes that make the socket ready to read, at least 1. Not on
+          Windows.
+        - `"max segment"`: The largest segment in bytes, at least 1. Not on Windows. Apple
+          systems want a connected socket.
+        - `"ack frequency"`: The segments received before an acknowledgement, at least 1.
+          Windows.
+        - `"keep alive times"`: Probe an idle connection: the milliseconds before the first
+          probe, shifted left by 32 bits, plus those between probes. Windows.
+        - `"busy poll"`: The nanoseconds for which a receive polls the queue of the device.
+          Linux.
+        - `"prefer busy poll"`: Prefer polling to interrupts: 0 or 1. Linux.
+        - `"busy poll budget"`: The packets of one poll. Linux.
+        - `"max pacing rate"`: The highest rate for sending in bytes per second, where
+          0xffffffff is no limit. Linux.
+        - `"mark"`: The mark for routing. Linux.
+        - `"priority"`: The priority in queues. Linux.
+        - `"quick ack"`: Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+        - `"user timeout"`: The nanoseconds for which sent data may stay unacknowledged. 0
+          restores the default. Linux.
+        - `"thin linear timeouts"`: Retransmit thin streams at a constant interval: 0 or 1.
+          Linux.
+        - `"cork"`: Hold back partial segments: 0 or 1. 0 sends them. Linux.
+        - `"no push"`: Hold back partial segments: 0 or 1. Apple systems.
+        - `"connect timeout"`: The nanoseconds after which connecting fails, in whole seconds. 0
+          restores the default. Apple systems.
+        - `"service type"`: What the traffic is for, a number of `ServiceType`. Apple systems.
+        - `"user cookie"`: A number that the firewall can match. FreeBSD.
+        - `"vsock buffer"`: The size of the buffer of a VM socket. Linux.
+        - `"vsock buffer min"`: The smallest buffer of a VM socket. Linux.
+        - `"vsock buffer max"`: The largest buffer of a VM socket. Linux.
+        - `"vsock connect timeout"`: The nanoseconds for which connecting a VM socket waits. 0
+          restores the default. Linux.
         """
         size = _LINGER_OFF if value is None else value
         if not 0 <= size <= _LINGER_OFF:

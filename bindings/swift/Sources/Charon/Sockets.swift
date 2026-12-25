@@ -213,25 +213,112 @@ public struct Socket: Sendable {
         /// Send small amounts at once: 0 or 1.
         case noDelay = 1
         /// Probe an idle connection: 0 or 1.
-        case keepAlive
+        case keepAlive = 2
         /// 0 makes closing reset the connection, and `lingerOff` undoes that. Other values are
         /// refused.
-        case linger
-        case receiveBuffer
-        case sendBuffer
+        case linger = 3
+        case receiveBuffer = 4
+        case sendBuffer = 5
         /// The time to live of IPv4 packets.
-        case ttl
+        case ttl = 6
         /// The hop limit of IPv6 packets.
-        case hopLimit
+        case hopLimit = 7
         /// Of IPv4 packets.
-        case typeOfService
+        case typeOfService = 8
         /// Of IPv6 packets.
-        case trafficClass
+        case trafficClass = 9
+        /// The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+        case notSentLow = 10
+        /// The bytes that make the socket ready to read, at least 1. Not on Windows.
+        case receiveLow = 11
+        /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
+        /// socket.
+        case maxSegment = 12
+        /// The segments received before an acknowledgement, at least 1. Windows.
+        case ackFrequency = 13
+        /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32
+        /// bits, plus those between probes. Windows.
+        case keepAliveTimes = 14
+        /// The nanoseconds for which a receive polls the queue of the device. Linux.
+        case busyPoll = 15
+        /// Prefer polling to interrupts: 0 or 1. Linux.
+        case preferBusyPoll = 16
+        /// The packets of one poll. Linux.
+        case busyPollBudget = 17
+        /// The highest rate for sending in bytes per second, where 0xffffffff is no limit. Linux.
+        case maxPacingRate = 18
+        /// The mark for routing. Linux.
+        case mark = 19
+        /// The priority in queues. Linux.
+        case priority = 20
+        /// Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+        case quickAck = 21
+        /// The nanoseconds for which sent data may stay unacknowledged. 0 restores the default.
+        /// Linux.
+        case userTimeout = 22
+        /// Retransmit thin streams at a constant interval: 0 or 1. Linux.
+        case thinLinearTimeouts = 23
+        /// Hold back partial segments: 0 or 1. 0 sends them. Linux.
+        case cork = 24
+        /// Hold back partial segments: 0 or 1. Apple systems.
+        case noPush = 25
+        /// The nanoseconds after which connecting fails, in whole seconds. 0 restores the default.
+        /// Apple systems.
+        case connectTimeout = 26
+        /// What the traffic is for, a number of `ServiceType`. Apple systems.
+        case serviceType = 27
+        /// A number that the firewall can match. FreeBSD.
+        case userCookie = 28
+        /// The size of the buffer of a VM socket. Linux.
+        case vsockBuffer = 29
+        /// The smallest buffer of a VM socket. Linux.
+        case vsockBufferMin = 30
+        /// The largest buffer of a VM socket. Linux.
+        case vsockBufferMax = 31
+        /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
+        case vsockConnectTimeout = 32
+    }
+
+    /// The values of `Option.serviceType`.
+    public enum ServiceType: UInt64, Sendable {
+        /// Ordinary traffic, the default.
+        case bestEffort = 0
+        /// Transfers that nobody waits for.
+        case background = 1
+        /// Call signalling.
+        case signaling = 2
+        /// Video of a call.
+        case interactiveVideo = 3
+        /// Voice of a call.
+        case interactiveVoice = 4
+        /// Audio and video that reacts to the user.
+        case responsiveMedia = 5
+        /// Audio and video that is streamed ahead.
+        case streamingMedia = 6
+        /// Operation and management of networks.
+        case management = 7
+        /// Data that a user waits for.
+        case responsiveData = 8
+    }
+
+    /// An option whose value is a name.
+    public enum NameOption: UInt32, Sendable {
+        /// The algorithm for congestion control. Linux and FreeBSD.
+        case congestion = 1
+        /// The TCP stack. FreeBSD.
+        case tcpStack = 2
     }
 
     /// The system sends what is left after closing.
     public static let lingerOff = UInt64.max
 
+    public func set(_ option: NameOption, to name: String) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.setOptionName(number, option.rawValue, name, tag: tag)
+        }
+    }
+
+    /// A system refuses an option that it does not have.
     public func set(_ option: Option, to value: UInt64) async throws(CharonError) {
         try await file.run { native, number, tag throws(CharonError) in
             try native.setOption(number, option.rawValue, value, tag: tag)

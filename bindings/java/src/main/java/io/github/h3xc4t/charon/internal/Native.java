@@ -175,6 +175,8 @@ public final class Native {
             start("charon_receive_from", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_OPTION =
             start("charon_set_option", JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle SET_OPTION_NAME =
+            start("charon_set_option_name", JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG);
     private static final MethodHandle ADDRESS_OF =
             call("charon_completion_address", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle SEND_FILES =
@@ -1578,6 +1580,23 @@ public final class Native {
                 (MemorySegment)
                         RECEIVE_FILES.invokeExact(
                                 (SegmentAllocator) arena, engine, socket, most, tag, operation));
+    }
+
+    /** Starts to set an option of a stream socket to a name. */
+    public long setOptionName(long socket, int option, String value, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment name = text(arena, value);
+            return (MemorySegment)
+                    SET_OPTION_NAME.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            option,
+                            name,
+                            name.byteSize(),
+                            tag,
+                            operation);
+        });
     }
 
     /** Starts to set an option of a stream socket. */

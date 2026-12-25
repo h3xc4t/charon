@@ -311,6 +311,12 @@ test "datagrams, names and options" {
 
     const stream = try (try Socket.open(&engine, io, .ipv4, .stream, .{})).get();
     try (try stream.setOption(io, .ttl, 9)).get();
+    try (try stream.setOption(io, .receive_low, 2)).get();
+    try testing.expectError(error.InvalidInput, (try stream.setOptionName(io, .congestion, "")).get());
+    if (@import("builtin").os.tag == .linux)
+        try (try stream.setOptionName(io, .congestion, "cubic")).get()
+    else
+        try testing.expectError(error.Unsupported, (try stream.setOptionName(io, .tcp_stack, "freebsd")).get());
     try (try stream.setOption(io, .linger, Socket.linger_off)).get();
     try testing.expectError(error.InvalidInput, (try stream.setOption(io, .ttl, 256)).get());
     try stream.close();

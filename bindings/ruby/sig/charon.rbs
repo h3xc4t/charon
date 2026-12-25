@@ -23,6 +23,13 @@ module Charon
                      | :ipv6_only | :dual_stack
   type stream_option = :no_delay | :keep_alive | :linger | :receive_buffer | :send_buffer | :ttl
                      | :hop_limit | :type_of_service | :traffic_class
+                     | :not_sent_low | :receive_low | :max_segment | :ack_frequency
+                     | :keep_alive_times | :busy_poll | :prefer_busy_poll | :busy_poll_budget
+                     | :max_pacing_rate | :mark | :priority | :quick_ack | :user_timeout
+                     | :thin_linear_timeouts | :cork | :no_push | :connect_timeout | :service_type
+                     | :user_cookie | :vsock_buffer | :vsock_buffer_min | :vsock_buffer_max
+                     | :vsock_connect_timeout
+  type name_option = :congestion | :tcp_stack
   type direction = :receive | :send | :both
   type address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
   type signal = :kill | :hangup | :interrupt | :quit | :terminate | :user1 | :user2 | :pipe | :alarm
@@ -287,6 +294,7 @@ module Charon
     def receive_from: (Integer size) -> Operation[Datagram]
     def send_files: (Array[File] files, ?Integer marker) -> Operation[nil]
     def receive_files: (?Integer most) -> Operation[ReceivedFiles?]
+    def set_option_name: (name_option option, String name) -> Operation[nil]
     def set_option: (stream_option option, Integer? value) -> Operation[nil]
     def shutdown: (direction direction) -> Operation[nil]
     def local_address: () -> address?
@@ -465,6 +473,18 @@ module Charon
   end
 
   # Private.
+  module ServiceType
+    BEST_EFFORT: Integer
+    BACKGROUND: Integer
+    SIGNALING: Integer
+    INTERACTIVE_VIDEO: Integer
+    INTERACTIVE_VOICE: Integer
+    RESPONSIVE_MEDIA: Integer
+    STREAMING_MEDIA: Integer
+    MANAGEMENT: Integer
+    RESPONSIVE_DATA: Integer
+  end
+
   module Numbers
     SIGNAL: Hash[Symbol, Integer]
     OPEN: Hash[Symbol, Integer]
@@ -485,6 +505,7 @@ module Charon
     SOCKET: Hash[Symbol, Integer]
     SOCKET_OPTION: Hash[Symbol, Integer]
     STREAM_OPTION: Hash[Symbol, Integer]
+    NAME_OPTION: Hash[Symbol, Integer]
     LINGER_OFF: Integer
     SHUTDOWN: Hash[Symbol, Integer]
 

@@ -43,8 +43,14 @@ module Charon
     }.freeze #: Hash[Symbol, Integer]
     STREAM_OPTION = {
       no_delay: 1, keep_alive: 2, linger: 3, receive_buffer: 4, send_buffer: 5, ttl: 6, hop_limit: 7,
-      type_of_service: 8, traffic_class: 9
+      type_of_service: 8, traffic_class: 9,
+      not_sent_low: 10, receive_low: 11, max_segment: 12, ack_frequency: 13, keep_alive_times: 14,
+      busy_poll: 15, prefer_busy_poll: 16, busy_poll_budget: 17, max_pacing_rate: 18, mark: 19,
+      priority: 20, quick_ack: 21, user_timeout: 22, thin_linear_timeouts: 23, cork: 24,
+      no_push: 25, connect_timeout: 26, service_type: 27, user_cookie: 28, vsock_buffer: 29,
+      vsock_buffer_min: 30, vsock_buffer_max: 31, vsock_connect_timeout: 32
     }.freeze #: Hash[Symbol, Integer]
+    NAME_OPTION = { congestion: 1, tcp_stack: 2 }.freeze #: Hash[Symbol, Integer]
     LINGER_OFF = 0xffff_ffff_ffff_ffff
     SHUTDOWN = { receive: 1, send: 2, both: 3 }.freeze #: Hash[Symbol, Integer]
 

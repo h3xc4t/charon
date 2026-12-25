@@ -212,6 +212,83 @@ enum class StreamOption : std::uint32_t {
     type_of_service = CHARON_OPTION_TYPE_OF_SERVICE,
     /// Of IPv6 packets.
     traffic_class = CHARON_OPTION_TRAFFIC_CLASS,
+    /// The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+    not_sent_low = CHARON_OPTION_NOT_SENT_LOW,
+    /// The bytes that make the socket ready to read, at least 1. Not on Windows.
+    receive_low = CHARON_OPTION_RECEIVE_LOW,
+    /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
+    /// socket.
+    max_segment = CHARON_OPTION_MAX_SEGMENT,
+    /// The segments received before an acknowledgement, at least 1. Windows.
+    ack_frequency = CHARON_OPTION_ACK_FREQUENCY,
+    /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32 bits,
+    /// plus those between probes. Windows.
+    keep_alive_times = CHARON_OPTION_KEEP_ALIVE_TIMES,
+    /// The nanoseconds for which a receive polls the queue of the device. Linux.
+    busy_poll = CHARON_OPTION_BUSY_POLL,
+    /// Prefer polling to interrupts: 0 or 1. Linux.
+    prefer_busy_poll = CHARON_OPTION_PREFER_BUSY_POLL,
+    /// The packets of one poll. Linux.
+    busy_poll_budget = CHARON_OPTION_BUSY_POLL_BUDGET,
+    /// The highest rate for sending in bytes per second, where 0xffffffff is no limit. Linux.
+    max_pacing_rate = CHARON_OPTION_MAX_PACING_RATE,
+    /// The mark for routing. Linux.
+    mark = CHARON_OPTION_MARK,
+    /// The priority in queues. Linux.
+    priority = CHARON_OPTION_PRIORITY,
+    /// Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+    quick_ack = CHARON_OPTION_QUICK_ACK,
+    /// The nanoseconds for which sent data may stay unacknowledged. 0 restores the default. Linux.
+    user_timeout = CHARON_OPTION_USER_TIMEOUT,
+    /// Retransmit thin streams at a constant interval: 0 or 1. Linux.
+    thin_linear_timeouts = CHARON_OPTION_THIN_LINEAR_TIMEOUTS,
+    /// Hold back partial segments: 0 or 1. 0 sends them. Linux.
+    cork = CHARON_OPTION_CORK,
+    /// Hold back partial segments: 0 or 1. Apple systems.
+    no_push = CHARON_OPTION_NO_PUSH,
+    /// The nanoseconds after which connecting fails, in whole seconds. 0 restores the default.
+    /// Apple systems.
+    connect_timeout = CHARON_OPTION_CONNECT_TIMEOUT,
+    /// What the traffic is for, a number of `ServiceType`. Apple systems.
+    service_type = CHARON_OPTION_SERVICE_TYPE,
+    /// A number that the firewall can match. FreeBSD.
+    user_cookie = CHARON_OPTION_USER_COOKIE,
+    /// The size of the buffer of a VM socket. Linux.
+    vsock_buffer = CHARON_OPTION_VSOCK_BUFFER,
+    /// The smallest buffer of a VM socket. Linux.
+    vsock_buffer_min = CHARON_OPTION_VSOCK_BUFFER_MIN,
+    /// The largest buffer of a VM socket. Linux.
+    vsock_buffer_max = CHARON_OPTION_VSOCK_BUFFER_MAX,
+    /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
+    vsock_connect_timeout = CHARON_OPTION_VSOCK_CONNECT_TIMEOUT,
+};
+/// The values of StreamOption::service_type.
+enum class ServiceType : std::uint64_t {
+    /// Ordinary traffic, the default.
+    best_effort = CHARON_SERVICE_BEST_EFFORT,
+    /// Transfers that nobody waits for.
+    background = CHARON_SERVICE_BACKGROUND,
+    /// Call signalling.
+    signaling = CHARON_SERVICE_SIGNALING,
+    /// Video of a call.
+    interactive_video = CHARON_SERVICE_INTERACTIVE_VIDEO,
+    /// Voice of a call.
+    interactive_voice = CHARON_SERVICE_INTERACTIVE_VOICE,
+    /// Audio and video that reacts to the user.
+    responsive_media = CHARON_SERVICE_RESPONSIVE_MEDIA,
+    /// Audio and video that is streamed ahead.
+    streaming_media = CHARON_SERVICE_STREAMING_MEDIA,
+    /// Operation and management of networks.
+    management = CHARON_SERVICE_MANAGEMENT,
+    /// Data that a user waits for.
+    responsive_data = CHARON_SERVICE_RESPONSIVE_DATA,
+};
+/// An option of a stream socket that has a name. Engine::set_option_name takes it.
+enum class NameOption : std::uint32_t {
+    /// The algorithm for congestion control. Linux and FreeBSD.
+    congestion = CHARON_NAME_CONGESTION,
+    /// The TCP stack. FreeBSD.
+    tcp_stack = CHARON_NAME_TCP_STACK,
 };
 enum class Shutdown : std::uint32_t {
     receive = CHARON_SHUTDOWN_RECEIVE,
@@ -1604,7 +1681,8 @@ class [[nodiscard]] Engine {
                 raw_.get(), std::to_underlying(socket), most, std::to_underlying(tag), operation);
         });
     }
-    /// Start to change an option of an IPv4 or IPv6 stream socket.
+    /// Start to change an option of a stream socket. One that this system does not have is
+    /// Unsupported.
     [[nodiscard]] Result<Operation> set_option(
         const File socket,
         const StreamOption option,
@@ -1616,6 +1694,23 @@ class [[nodiscard]] Engine {
                 std::to_underlying(socket),
                 std::to_underlying(option),
                 value,
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to change an option of an IPv4 or IPv6 stream socket whose value is a name.
+    [[nodiscard]] Result<Operation> set_option_name(
+        const File socket,
+        const NameOption option,
+        const std::string_view name,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_set_option_name(
+                raw_.get(),
+                std::to_underlying(socket),
+                std::to_underlying(option),
+                detail::octets(std::as_bytes(std::span{name})),
+                name.size(),
                 std::to_underlying(tag),
                 operation);
         });

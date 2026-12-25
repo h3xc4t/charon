@@ -511,6 +511,18 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_receive_files($0, socket, most, tag, $1) }
     }
 
+    func setOptionName(
+        _ socket: UInt64, _ option: UInt32, _ name: String, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let bytes = Array(name.utf8)
+        return try unsafe start { engine, operation in
+            bytes.withUnsafeBufferPointer {
+                unsafe charon_set_option_name(
+                    engine, socket, option, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
     func setOption(
         _ socket: UInt64, _ option: UInt32, _ value: UInt64, tag: UInt64
     ) throws(CharonError) -> UInt64 {

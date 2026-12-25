@@ -2195,7 +2195,7 @@ pub const Socket = struct {
         }
     }
 
-    /// An option of an IPv4 or IPv6 stream socket.
+    /// An option of a stream socket. A system refuses one that it does not have.
     pub const Option = enum(u32) {
         /// Send small amounts at once: 0 or 1.
         no_delay = 1,
@@ -2214,10 +2214,94 @@ pub const Socket = struct {
         type_of_service = 8,
         /// Of IPv6 packets.
         traffic_class = 9,
+        /// The unsent bytes below which the socket is ready to write. Linux and Apple systems.
+        not_sent_low = 10,
+        /// The bytes that make the socket ready to read, at least 1. Not on Windows.
+        receive_low = 11,
+        /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
+        /// socket.
+        max_segment = 12,
+        /// The segments received before an acknowledgement, at least 1. Windows.
+        ack_frequency = 13,
+        /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32
+        /// bits, plus those between probes. Windows.
+        keep_alive_times = 14,
+        /// The nanoseconds for which a receive polls the queue of the device. Linux.
+        busy_poll = 15,
+        /// Prefer polling to interrupts: 0 or 1. Linux.
+        prefer_busy_poll = 16,
+        /// The packets of one poll. Linux.
+        busy_poll_budget = 17,
+        /// The highest rate for sending in bytes per second, where 0xffffffff is no limit. Linux.
+        max_pacing_rate = 18,
+        /// The mark for routing. Linux.
+        mark = 19,
+        /// The priority in queues. Linux.
+        priority = 20,
+        /// Acknowledge at once: 0 or 1. The system may turn it off again. Linux.
+        quick_ack = 21,
+        /// The nanoseconds for which sent data may stay unacknowledged. 0 restores the default.
+        /// Linux.
+        user_timeout = 22,
+        /// Retransmit thin streams at a constant interval: 0 or 1. Linux.
+        thin_linear_timeouts = 23,
+        /// Hold back partial segments: 0 or 1. 0 sends them. Linux.
+        cork = 24,
+        /// Hold back partial segments: 0 or 1. Apple systems.
+        no_push = 25,
+        /// The nanoseconds after which connecting fails, in whole seconds. 0 restores the default.
+        /// Apple systems.
+        connect_timeout = 26,
+        /// What the traffic is for, a number of `ServiceType`. Apple systems.
+        service_type = 27,
+        /// A number that the firewall can match. FreeBSD.
+        user_cookie = 28,
+        /// The size of the buffer of a VM socket. Linux.
+        vsock_buffer = 29,
+        /// The smallest buffer of a VM socket. Linux.
+        vsock_buffer_min = 30,
+        /// The largest buffer of a VM socket. Linux.
+        vsock_buffer_max = 31,
+        /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
+        vsock_connect_timeout = 32,
+    };
+
+    /// The values of `Option.service_type`.
+    pub const ServiceType = enum(u64) {
+        /// Ordinary traffic, the default.
+        best_effort = 0,
+        /// Transfers that nobody waits for.
+        background = 1,
+        /// Call signalling.
+        signaling = 2,
+        /// Video of a call.
+        interactive_video = 3,
+        /// Voice of a call.
+        interactive_voice = 4,
+        /// Audio and video that reacts to the user.
+        responsive_media = 5,
+        /// Audio and video that is streamed ahead.
+        streaming_media = 6,
+        /// Operation and management of networks.
+        management = 7,
+        /// Data that a user waits for.
+        responsive_data = 8,
+    };
+
+    /// An option of an IPv4 or IPv6 stream socket whose value is a name.
+    pub const NameOption = enum(u32) {
+        /// The algorithm for congestion control. Linux and FreeBSD.
+        congestion = 1,
+        /// The TCP stack. FreeBSD.
+        tcp_stack = 2,
     };
 
     /// The system sends what is left after closing.
     pub const linger_off: u64 = std.math.maxInt(u64);
+
+    pub fn setOptionName(socket: Socket, io: Io, option: NameOption, name: []const u8) Io.Cancelable!Outcome(void) {
+        return socket.file.engine.do(io, "set_option_name", .{ socket.file.number, @backingInt(option), name.ptr, name.len });
+    }
 
     pub fn setOption(socket: Socket, io: Io, option: Option, value: u64) Io.Cancelable!Outcome(void) {
         return socket.file.engine.do(io, "set_option", .{ socket.file.number, @backingInt(option), value });

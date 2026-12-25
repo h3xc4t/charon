@@ -160,6 +160,11 @@ void suite("files", { timeout: 60_000 }, () => {
     assert.deepEqual(found, { family: "ipv4", address: "127.0.0.1", port: 0 });
     await using stream = await engine.socket("ipv4");
     await stream.setOption("ttl", 9);
+    await stream.setOption("receiveLow", 2n);
+    await fails("InvalidInput", stream.setOption("receiveLow", -1n));
+    await fails("InvalidInput", stream.setOptionName("congestion", ""));
+    if (process.platform === "linux") await stream.setOptionName("congestion", "cubic");
+    else await fails("Unsupported", stream.setOptionName("tcpStack", "freebsd"));
     await stream.setOption("linger", "off");
     await fails("InvalidInput", stream.setOption("ttl", 256));
 
