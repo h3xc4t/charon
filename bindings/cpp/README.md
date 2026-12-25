@@ -26,6 +26,10 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
 - `Loop::run` awaits any operation of `Engine`, such as `sync`, `rename` or `connect`. Await an open
   with `Loop::open`, a new socket with `Loop::socket` or `Loop::accept`, and a pipe with `Loop::pipe`,
   which close what they opened if the coroutine is gone.
+- `Loop::accept_stream`, `receive_stream` and `read_stream` give a `Stream`: one operation with many
+  completions, which `co_await stream.next()` takes until one has no `more()`. A slow coroutine stops
+  the stream for a while. Destroying the `Stream` ends the operation and closes the sockets that
+  nobody took.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
 

@@ -48,7 +48,9 @@ class [[nodiscard]] Task {
 charon::Loop make_loop() {
     const charon::Config config{.quirks = charon::Quirk::offload_may_block |
                                           charon::Quirk::dns_may_block |
-                                          charon::Quirk::open_may_modify_at_fd_limit};
+                                          charon::Quirk::open_may_modify_at_fd_limit,
+                                .stream_buffers = 8,
+                                .stream_buffer_size = 1024};
     return charon::Loop{charon::Engine::start(config).value()};
 }
 
@@ -326,6 +328,97 @@ Task sockets(const charon::Loop &loop) {
     CHECK(engine.close(client) && engine.close(server) && engine.close(listener));
 }
 
+Task streams(const charon::Loop &loop) {
+    using charon::Address, charon::Family, charon::SocketKind;
+    const auto &engine = loop.engine();
+    const auto listener =
+        (co_await loop.socket(Family::ipv4, SocketKind::stream)).value().file().value();
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.bind(listener, Address::ipv4({127, 0, 0, 1}, 0), tag);
+    })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.listen(listener, 64, tag); })));
+    const Address address = engine.address(listener).value();
+    const auto connect = [&](const charon::File socket) {
+        return loop.run([=](auto &e, auto tag) { return e.connect(socket, address, tag); });
+    };
+
+    // More than the engine gives without new credit.
+    constexpr std::size_t many = 40;
+    std::array<charon::File, many> clients{};
+    std::array<charon::File, many> servers{};
+    {
+        const auto connections = loop.accept_stream(listener).value();
+        for (std::size_t i = 0; i < many; ++i) {
+            clients.at(i) =
+                (co_await loop.socket(Family::ipv4, SocketKind::stream)).value().file().value();
+            CHECK(completed(co_await connect(clients.at(i))));
+            const auto accepted = co_await connections.next();
+            CHECK(accepted.value().more());
+            servers.at(i) = accepted.value().file().value();
+        }
+        connections.cancel();
+        const auto last = (co_await connections.next()).value();
+        CHECK(!last.more() && !last.file());
+        CHECK(std::holds_alternative<charon::Canceled>(last.outcome()));
+        CHECK((co_await connections.next()).error().kind == CHARON_ERROR_CLOSED);
+    }
+
+    const std::string text(50'000, 'x');
+    const auto data = std::as_bytes(std::span{text});
+    std::size_t received = 0;
+    {
+        const auto parts = loop.receive_stream(servers[0]).value();
+        const auto written = co_await loop.write(clients[0], std::nullopt, data);
+        const std::size_t sent =
+            std::get<charon::Completed>(written.value().outcome()).transferred;
+        CHECK(sent != 0 && engine.close(clients[0]));
+        while (true) {
+            const auto part = (co_await parts.next()).value();
+            if (!part.more()) {
+                CHECK(std::holds_alternative<charon::Completed>(part.outcome()));
+                break;
+            }
+            CHECK(std::ranges::equal(part.bytes(), data.subspan(received, part.bytes().size())));
+            received += part.bytes().size();
+        }
+        CHECK(received == sent);
+    }
+
+    const auto ends = (co_await loop.pipe()).value().pipe().value();
+    CHECK(completed(co_await loop.write(ends.writer, std::nullopt, data.first(4))));
+    {
+        const auto parts = loop.read_stream(ends.reader).value();
+        const auto part = (co_await parts.next()).value();
+        CHECK(part.more() && part.bytes().size() == 4);
+    }
+
+    // Nobody takes this connection, so the loop closes it.
+    const auto client =
+        (co_await loop.socket(Family::ipv4, SocketKind::stream)).value().file().value();
+    {
+        const auto connections = loop.accept_stream(listener).value();
+        CHECK(completed(co_await connect(client)));
+        CHECK(completed(co_await loop.sleep(20ms)));
+    }
+    const auto end =
+        co_await loop.run([=](auto &e, auto tag) { return e.receive(client, 1, tag); });
+    CHECK(end.value().bytes().empty());
+    CHECK(engine.close(client) && engine.close(servers[0]) && engine.close(ends.writer));
+    for (std::size_t i = 1; i < many; ++i) {
+        CHECK(engine.close(clients.at(i)) && engine.close(servers.at(i)));
+    }
+    // The engine closes `listener` and the reader, which a stream may still use.
+}
+
+/// Waits on a stream until its owner destroys it.
+Task read_long(const charon::Loop &loop) {
+    const auto ends = (co_await loop.pipe()).value().pipe().value();
+    const auto parts = loop.read_stream(ends.reader).value();
+    static_cast<void>(co_await parts.next());
+    CHECK(false);
+}
+
 void abandoned_opens() {
     charon::Loop loop{charon::Engine::start({.capacity = 1}).value()};
     for (int turn = 0; turn < 50; ++turn) {
@@ -390,6 +483,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, parts);
         const Task connections = sockets(loop);
         finish(loop, connections);
+        const Task several = streams(loop);
+        finish(loop, several);
         const Task datagrams = messages(loop);
         finish(loop, datagrams);
         const Task work = offloads(loop);
@@ -407,8 +502,10 @@ int main(const int count, char *const *const arguments) {
         // A loop may go before a coroutine that waits on it.
         std::optional<charon::Loop> brief{make_loop()};
         const Task task = sleep_long(*brief, resumed);
+        const Task stream = read_long(*brief);
+        CHECK(brief->run_once(20s).value());
         brief.reset();
-        CHECK(!task.done());
+        CHECK(!task.done() && !stream.done());
     }
     CHECK(!resumed);
     return 0;
