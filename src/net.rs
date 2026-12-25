@@ -558,6 +558,21 @@ impl SocketAddress<'_> {
     }
 }
 
+/// Who holds the other end of a Unix-domain socket, from
+/// [`Engine::peer_identity`](crate::engine::Engine::peer_identity). The system recorded it
+/// when the socket was connected. `None` marks what the system does not tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PeerIdentity {
+    /// The process, on Linux, Apple systems and Windows. The process may have ended, and
+    /// the system may have given its number to another one.
+    pub process: Option<core::num::NonZeroU32>,
+    /// The effective user, on Unix.
+    pub user: Option<u32>,
+    /// The effective group, on Unix.
+    pub group: Option<u32>,
+}
+
 /// A socket's own or its peer's address, as the system reports it:
 /// [`Engine::local_address`](crate::engine::Engine::local_address) and
 /// [`Engine::peer_address`](crate::engine::Engine::peer_address).

@@ -68,6 +68,14 @@ pub(crate) fn peer_pid(transport: BorrowedHandle<'_>) -> Result<u32, Error> {
     Ok(pid)
 }
 
+/// The process at the other end; Windows does not tell the user.
+pub(crate) fn peer_identity(
+    transport: BorrowedHandle<'_>,
+) -> Result<crate::net::PeerIdentity, Error> {
+    let process = core::num::NonZeroU32::new(peer_pid(transport)?);
+    Ok(crate::net::PeerIdentity { process, user: None, group: None })
+}
+
 /// Descriptor sources retained by the operation until the driver starts.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SendInput<'a> {

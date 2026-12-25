@@ -168,7 +168,7 @@ verified by the tests that come with each field.
 | Received traffic class (`SocketFlags::RECV_TRAFFIC_CLASS`) | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only | same as Linux | same as Linux | libc, windows-sys |
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
-| `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED`, `LOCAL_PEERPID` | `SIO_AF_UNIX_GETPEERPID` | libc, macOS SDK `sys/un.h`, windows-sys; *planned* |
+| `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED`, `LOCAL_PEERPID` | `SIO_AF_UNIX_GETPEERPID` | libc, macOS SDK `sys/un.h`, windows-sys; `Engine::peer_identity` |
 
 NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
 linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
@@ -235,7 +235,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_QDISC_BYPASS`, `PACKET_IGNORE_OUTGOING` | `SetOption` with `LinuxOption::Packet` |
-| `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PACKET_LOSS` is *planned* |
+| `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PacketTransmitRing::open_skipping` sets `PACKET_LOSS` |
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
@@ -346,8 +346,9 @@ operation it belongs to is built.
 
 A path restriction that the system lacks is `Unsupported` before the open.
 `open(2)` ignores a flag it does not know, so on Apple systems and FreeBSD
-each open with `BENEATH` first opens `/` with that flag. An older kernel
-that opens it gets `Unsupported` instead of an unconfined path.
+each such open first opens a path that the flag must refuse: `/` for
+`BENEATH`, the symbolic link `/etc` for `NO_SYMLINKS`. A kernel that opens
+it gets `Unsupported` instead of an unconfined path.
 
 Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
 implemented across `src/options.md`/options & `src/direct.rs`) uses
@@ -402,7 +403,7 @@ The file system checks alignment and keeps the file's logical length.
 | Prefetch hint | `MADV_WILLNEED` | `MADV_WILLNEED` | `MADV_WILLNEED` | `PrefetchVirtualMemory` | Default on whole pages | [Windows API](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) |
 | Populate now | `MAP_POPULATE`, `MADV_POPULATE_*` | `MAP_PREFAULT_READ` | — | — | 1 | libc |
 | Leave out of core dumps | `MADV_DONTDUMP` | `MAP_NOCORE` | — | — | 2 (Unix) | libc |
-| Free lazily | `MADV_FREE` | same | same | `MEM_RESET` *planned* | 1 | libc, windows-sys |
+| Free lazily | `MADV_FREE` | same | same | `MEM_RESET` | 1 | libc, windows-sys; not offered, as the memory may change at any later time (`Advice`) |
 | Executable JIT memory | — | — | `MAP_JIT` | — | 3 | libc |
 
 ### Engine and backends (`Config`)

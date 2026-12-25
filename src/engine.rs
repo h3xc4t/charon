@@ -4521,6 +4521,23 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         crate::sys::os::socket_name(target.descriptor, crate::sys::NameSide::Peer)
     }
 
+    /// Who holds the other end of the connected Unix-domain stream `target`
+    /// (`SO_PEERCRED`, `getpeereid`, `SIO_AF_UNIX_GETPEERPID`). On Linux a listener
+    /// reports its own process. Never waits, and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] for an id that is not registered (any more),
+    /// [`ErrorKind::NotConnected`] for a socket with no peer, [`ErrorKind::Unsupported`] on
+    /// illumos, Solaris and Redox, and the system's error for another kind of descriptor.
+    pub fn peer_identity<'fd>(
+        &self,
+        target: impl Into<TargetDescriptor<'env, 'fd>>,
+    ) -> Result<crate::net::PeerIdentity, Error> {
+        let target = resolve(&self.files, target.into())?;
+        crate::sys::os::peer_identity(target.descriptor)
+    }
+
     /// Takes a registered descriptor back.
     ///
     /// # Errors
