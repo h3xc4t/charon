@@ -1,0 +1,10 @@
+-Werror
+-Weverything
+-Wno-pre-c23-compat
+-Wno-pre-c11-compat
+-Wno-c++98-compat
+-Wno-declaration-after-statement
+-Wno-vla
+-Wno-unsafe-buffer-usage
+-Wno-nrvo
+-Wno-covered-switch-default

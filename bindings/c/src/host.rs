@@ -1,0 +1,657 @@
+//! An engine on a thread of its own.
+//!
+//! [`Engine::scope`] keeps an engine on the thread that made it. Runtimes such as a Python
+//! event loop, goroutines or the Node event loop cannot live inside such a call, so [`Host`]
+//! runs one on its own thread. Each call sends that thread a message.
+
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::fs::File;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use crate::fallible;
+use charon::buf::{Heap, IoBuf};
+use charon::cookie::CompletionCookie;
+use charon::engine::{Config, Engine, Remote, Wakeup};
+use charon::error::{Error, ErrorKind};
+use charon::offload::{OffloadPlaces, OffloadTicket};
+use charon::op::{Done, SyscallOp, SyscallOpKind, TerminalOutcome, Ticket};
+use charon::process::ProcessControlBlock;
+use charon::resource::ResourceId;
+use charon::state::{Canceling, Completed, Running, Unsubmitted};
+
+/// What the engines of this process share. Two copies of this library have two of them,
+/// which charon does not support.
+static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
+/// The most operations and files of one host.
+pub const MAX_CAPACITY: u32 = 1 << 16;
+
+/// Requests that wait for the engine thread before a caller has to wait to send one.
+const QUEUED: usize = 64;
+
+/// Why a host did not do what was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostError {
+    /// The engine refused it, or stopped with this error.
+    Engine(Error),
+    /// The host is shut down, and every completion was taken.
+    Closed,
+}
+
+impl From<Error> for HostError {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl From<ErrorKind> for HostError {
+    fn from(kind: ErrorKind) -> Self {
+        Self::Engine(Error::new(kind))
+    }
+}
+
+/// A file registered with one host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId(pub u64);
+
+/// One accepted operation of one host. It is never 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OperationId(pub u64);
+
+/// What to run.
+pub enum Operation {
+    /// Read up to `len` bytes, from `offset` or from the file's own position.
+    Read {
+        /// The file.
+        file: FileId,
+        /// Where, or `None` for the file's own position, which Windows refuses for a file
+        /// that has offsets.
+        offset: Option<u64>,
+        /// The most bytes to read.
+        len: usize,
+    },
+    /// Write `data`, at `offset` or at the file's own position.
+    Write {
+        /// The file.
+        file: FileId,
+        /// Where, or `None` for the file's own position, which Windows refuses for a file
+        /// that has offsets.
+        offset: Option<u64>,
+        /// The bytes.
+        data: IoBuf<Heap, Unsubmitted>,
+    },
+    /// Finish after this time.
+    Sleep(Duration),
+    /// Run a closure on a worker of the engine.
+    Offload(Box<dyn FnOnce() -> u64 + Send>),
+}
+
+impl core::fmt::Debug for Operation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Read { .. } => "Read",
+            Self::Write { .. } => "Write",
+            Self::Sleep(_) => "Sleep",
+            Self::Offload(_) => "Offload",
+        })
+    }
+}
+
+/// How one operation ended.
+#[derive(Debug)]
+pub struct Finished {
+    /// The operation.
+    pub id: OperationId,
+    /// What the caller passed to [`Host::submit`].
+    pub tag: u64,
+    /// How it ended, and what it did.
+    pub outcome: TerminalOutcome,
+    /// The bytes a read returned.
+    pub data: Option<IoBuf<Heap, Completed>>,
+    /// The result of an offloaded closure that returned.
+    pub value: Option<u64>,
+}
+
+enum Request {
+    Submit(Operation, u64, SyncSender<Result<OperationId, Error>>),
+    Cancel(OperationId, SyncSender<Result<(), Error>>),
+    /// Take a place for a file, before anything is opened.
+    Reserve(SyncSender<Result<FileId, Error>>),
+    /// Fill the place, or give it back.
+    Attach(FileId, Option<File>, SyncSender<Result<(), Error>>),
+    Detach(FileId, SyncSender<Result<(), Error>>),
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct Queue {
+    finished: VecDeque<Finished>,
+    /// Accepted operations whose completion nobody has taken.
+    untaken: usize,
+    /// The engine is gone, with the error that stopped it, if one did.
+    closed: bool,
+    failure: Option<Error>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl Shared {
+    /// No code panics while it holds the lock, so the queue is whole even if it is poisoned.
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reports the end of the engine thread, also when it panics.
+struct Gone(Arc<Shared>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.queue().closed = true;
+        self.0.ready.notify_all();
+    }
+}
+
+type Started = Result<(Remote, [bool; SyscallOpKind::COUNT]), Error>;
+
+/// The engine thread: run an engine until it is told to stop.
+fn own(config: &Config, shared: &Shared, inbox: &Receiver<Request>, started: &SyncSender<Started>) {
+    let ran = Engine::<Heap>::scope(&PCB, config, |engine| {
+        let supported = SyscallOpKind::ALL.map(|kind| engine.supports(kind));
+        let remote = engine.remote();
+        // A failed answer means that `Host::start` is gone.
+        match Owner::new(engine, shared, inbox) {
+            Ok(owner) if started.send(Ok((remote, supported))).is_ok() => owner.run(),
+            Ok(_) => {}
+            Err(error) => drop(started.send(Err(error))),
+        }
+    });
+    if let Err(error) = ran {
+        started.send(Err(error)).ok();
+    }
+}
+
+/// An engine on its own thread. Any thread may call it.
+///
+/// Dropping it cancels what runs, waits for that to end, and discards the completions.
+/// A closure that never returns therefore blocks the drop.
+#[derive(Debug)]
+pub struct Host {
+    requests: SyncSender<Request>,
+    remote: Remote,
+    shared: Arc<Shared>,
+    supported: [bool; SyscallOpKind::COUNT],
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Host {
+    /// Start an engine.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a capacity of 0 or above [`MAX_CAPACITY`], the errors of
+    /// [`Engine::scope`], or the error if no thread could start.
+    pub fn start(config: &Config) -> Result<Self, HostError> {
+        let slots = config.capacity;
+        if slots == 0 || slots > MAX_CAPACITY {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let capacity = usize::try_from(slots).map_err(|_| ErrorKind::InvalidInput)?;
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                finished: fallible::deque(capacity)?,
+                untaken: 0,
+                closed: false,
+                failure: None,
+            }),
+            ready: Condvar::new(),
+            capacity,
+        });
+        let (requests, inbox) = sync_channel(QUEUED);
+        let (started, start) = sync_channel(1);
+        let gone = Gone(Arc::clone(&shared));
+        let config = config.clone().with_registered_files(slots);
+        let run = move || own(&config, &gone.0, &inbox, &started);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the thread outlives this call; `Drop` joins it"
+        )]
+        let thread = std::thread::Builder::new()
+            .name("charon-engine".into())
+            .spawn(run)
+            .map_err(Error::from)?;
+        let (remote, supported) = start.recv().map_err(|_| HostError::Closed)??;
+        Ok(Self { requests, remote, shared, supported, thread: Some(thread) })
+    }
+
+    /// Whether this engine runs operations of this kind.
+    #[must_use]
+    pub fn supports(&self, kind: SyscallOpKind) -> bool {
+        SyscallOpKind::ALL.iter().zip(&self.supported).any(|(&one, &yes)| one == kind && yes)
+    }
+
+    fn ask<T>(
+        &self,
+        request: impl FnOnce(SyncSender<Result<T, Error>>) -> Request,
+    ) -> Result<T, HostError> {
+        let (reply, answer) = sync_channel(1);
+        self.requests.send(request(reply)).map_err(|_| HostError::Closed)?;
+        self.remote.wake();
+        Ok(answer.recv().map_err(|_| HostError::Closed)??)
+    }
+
+    /// Open a file and register it. The calling thread waits for the system to open it.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or that of [`attach`](Self::attach). A host that is full or shut
+    /// down refuses before the system does anything, so it creates and empties no file.
+    pub fn open(
+        &self,
+        path: &Path,
+        options: &mut std::fs::OpenOptions,
+    ) -> Result<FileId, HostError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `FILE_FLAG_OVERLAPPED` in `winbase.h`.
+            const OVERLAPPED: u32 = 0x4000_0000;
+            options.custom_flags(OVERLAPPED);
+        }
+        let place = self.ask(Request::Reserve)?;
+        match options.open(path) {
+            Ok(file) => self.fill(place, Some(file)).map(|()| place),
+            Err(error) => {
+                // It fails only if the engine is gone, and the place with it.
+                self.fill(place, None).ok();
+                Err(HostError::Engine(error.into()))
+            }
+        }
+    }
+
+    /// Register an open file, which the engine then owns. On Windows it must be open for
+    /// overlapped I/O.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` if every place is taken, or the error of [`Engine::register`]. The file is
+    /// then closed.
+    pub fn attach(&self, file: File) -> Result<FileId, HostError> {
+        let place = self.ask(Request::Reserve)?;
+        self.fill(place, Some(file)).map(|()| place)
+    }
+
+    fn fill(&self, place: FileId, file: Option<File>) -> Result<(), HostError> {
+        self.ask(|reply| Request::Attach(place, file, reply))
+    }
+
+    /// Close a file.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` while an operation uses it, and `BadDescriptor` for one already closed.
+    pub fn detach(&self, file: FileId) -> Result<(), HostError> {
+        self.ask(|reply| Request::Detach(file, reply))
+    }
+
+    /// Start an operation. An error means that it did not start and has no completion.
+    ///
+    /// The completion carries `tag`. Another thread may take it before this call returns the
+    /// id, so a caller that must find its own state then uses the tag.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` if as many operations as the capacity run or wait to be taken, or the
+    /// engine's refusal.
+    pub fn submit(&self, operation: Operation, tag: u64) -> Result<OperationId, HostError> {
+        self.ask(|reply| Request::Submit(operation, tag, reply))
+    }
+
+    /// Ask the engine to stop an operation. Its completion still arrives and tells what
+    /// happened. Asking again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` once the operation has ended.
+    pub fn cancel(&self, operation: OperationId) -> Result<(), HostError> {
+        self.ask(|reply| Request::Cancel(operation, reply))
+    }
+
+    /// Take the next completion, waiting up to `limit`, or without end for `None`.
+    /// Several threads may wait; each completion goes to one of them.
+    ///
+    /// # Errors
+    ///
+    /// `TimedOut` after `limit`, [`HostError::Closed`] after a shutdown once every
+    /// completion was taken, and the engine's error if one stopped it.
+    pub fn wait(&self, limit: Option<Duration>) -> Result<Finished, HostError> {
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        let mut queue = self.shared.queue();
+        loop {
+            if let Some(finished) = queue.finished.pop_front() {
+                queue.untaken = queue.untaken.saturating_sub(1);
+                return Ok(finished);
+            }
+            if queue.closed {
+                return Err(queue.failure.take().map_or(HostError::Closed, HostError::Engine));
+            }
+            let Some(deadline) = deadline else {
+                queue = self.shared.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let waited = self.shared.ready.wait_timeout(queue, left);
+            queue = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Accept nothing more and cancel what runs. [`wait`](Self::wait) still gives every
+    /// completion, then [`HostError::Closed`]. Calling it again changes nothing.
+    pub fn shutdown(&self) {
+        // A failure means that the engine is gone already.
+        if self.requests.send(Request::Shutdown).is_ok() {
+            self.remote.wake();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(thread) = self.thread.take() {
+            // A panic there has closed the queue, which is all that is left to report.
+            thread.join().ok();
+        }
+    }
+}
+
+enum Pending<'env> {
+    Running(Ticket<'env, Running>),
+    Offload(OffloadTicket<'env, u64>),
+    Canceling(Ticket<'env, Canceling>, Option<charon::offload::OffloadOutput<u64>>),
+}
+
+impl Pending<'_> {
+    const fn cookie(&self) -> CompletionCookie {
+        match self {
+            Self::Running(ticket) => ticket.cookie(),
+            Self::Offload(offload) => offload.ticket.cookie(),
+            Self::Canceling(ticket, _) => ticket.cookie(),
+        }
+    }
+}
+
+/// A place for a file. The generation keeps an old id from naming a later file.
+struct Place<'env> {
+    generation: u32,
+    state: PlaceState<'env>,
+}
+
+enum PlaceState<'env> {
+    Free,
+    /// The file is being opened.
+    Reserved,
+    Open(ResourceId<'env>),
+}
+
+impl Place<'_> {
+    fn free(&mut self) {
+        self.state = PlaceState::Free;
+        self.generation = self.generation.checked_add(1).unwrap_or(1);
+    }
+}
+
+/// The engine thread's side.
+struct Owner<'a, 'env> {
+    engine: &'a mut Engine<'env, Heap>,
+    shared: &'a Shared,
+    inbox: &'a Receiver<Request>,
+    /// By the slot of the operation's cookie.
+    pending: Vec<Option<(u64, Pending<'env>)>>,
+    files: Vec<Place<'env>>,
+    stopping: bool,
+}
+
+impl<'a, 'env> Owner<'a, 'env> {
+    fn new(
+        engine: &'a mut Engine<'env, Heap>,
+        shared: &'a Shared,
+        inbox: &'a Receiver<Request>,
+    ) -> Result<Self, Error> {
+        let pending = fallible::vec(engine.capacity(), || None)?;
+        let files =
+            fallible::vec(shared.capacity, || Place { generation: 1, state: PlaceState::Free })?;
+        Ok(Self { engine, shared, inbox, pending, files, stopping: false })
+    }
+
+    fn run(mut self) {
+        loop {
+            let more = self.requests();
+            if more {
+                self.collect();
+            }
+            if more && self.stopping && self.engine.in_flight() == 0 {
+                return;
+            }
+            if more {
+                continue;
+            }
+            match self.engine.wait_or_wake() {
+                Ok(Wakeup::Completion(completion)) => self.finish(completion),
+                Ok(Wakeup::Remote) => {}
+                Ok(Wakeup::Idle) if self.stopping => return,
+                // Nothing can finish, so only a request can bring work.
+                Ok(Wakeup::Idle) => match self.inbox.recv() {
+                    Ok(request) => self.handle(request),
+                    Err(_) => return,
+                },
+                Err(error) => {
+                    self.shared.queue().failure = Some(error);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn collect(&mut self) {
+        while let Some(completion) = self.engine.reap() {
+            self.finish(completion);
+        }
+    }
+
+    /// Handle what waits, up to a limit, and tell whether more may wait. Without the limit,
+    /// callers that retry on a full engine would keep it from the completions that make room.
+    fn requests(&mut self) -> bool {
+        for _ in 0..QUEUED {
+            let Ok(request) = self.inbox.try_recv() else { return false };
+            self.handle(request);
+        }
+        true
+    }
+
+    fn handle(&mut self, request: Request) {
+        // The caller waits for each answer, so nothing here can be undelivered.
+        match request {
+            Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
+            Request::Cancel(id, reply) => drop(reply.send(self.cancel(id))),
+            Request::Reserve(reply) => drop(reply.send(self.reserve())),
+            Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
+            Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
+            Request::Shutdown => self.stop(),
+        }
+    }
+
+    fn stop(&mut self) {
+        if core::mem::replace(&mut self.stopping, true) {
+            return;
+        }
+        for slot in 0..self.pending.len() {
+            self.cancel_slot(slot);
+        }
+    }
+
+    fn submit(&mut self, operation: Operation, tag: u64) -> Result<OperationId, Error> {
+        if self.stopping {
+            return Err(Error::new(ErrorKind::Canceled));
+        }
+        if self.shared.queue().untaken >= self.shared.capacity {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let op = match operation {
+            Operation::Read { file, offset, len } => {
+                let buf = IoBuf::try_heap(len)?;
+                SyscallOp::Read { target: self.file(file)?.into(), buf, offset }
+            }
+            Operation::Write { file, offset, data } => {
+                SyscallOp::Write { target: self.file(file)?.into(), buf: data, offset }
+            }
+            Operation::Sleep(duration) => SyscallOp::Timeout { duration },
+            Operation::Offload(closure) => {
+                let offload = self
+                    .engine
+                    .offload(OffloadPlaces::LOCAL, closure)
+                    .map_err(|rejected| rejected.error)?;
+                return Ok(self.admitted(tag, Pending::Offload(offload)));
+            }
+        };
+        let ticket = self.engine.submit(op).map_err(|rejected| rejected.error)?;
+        Ok(self.admitted(tag, Pending::Running(ticket)))
+    }
+
+    fn admitted(&mut self, tag: u64, pending: Pending<'env>) -> OperationId {
+        let cookie = pending.cookie();
+        // `submit` checked it against the capacity.
+        let mut queue = self.shared.queue();
+        queue.untaken = queue.untaken.saturating_add(1);
+        drop(queue);
+        // The engine gives out no slot at or above its capacity.
+        if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
+            *place = Some((tag, pending));
+        }
+        id(cookie)
+    }
+
+    fn cancel(&mut self, operation: OperationId) -> Result<(), Error> {
+        let slot = CompletionCookie::new_with_raw_value(operation.0.wrapping_sub(1)).slot_index();
+        let pending = self.pending.get(slot).and_then(Option::as_ref);
+        if pending.is_none_or(|(_, pending)| id(pending.cookie()) != operation) {
+            return Err(Error::new(ErrorKind::NotFound));
+        }
+        self.cancel_slot(slot);
+        Ok(())
+    }
+
+    fn cancel_slot(&mut self, slot: usize) {
+        let Some(place) = self.pending.get_mut(slot) else { return };
+        *place = place.take().map(|(tag, pending)| {
+            (
+                tag,
+                match pending {
+                    Pending::Running(ticket) => {
+                        Pending::Canceling(self.engine.cancel(ticket), None)
+                    }
+                    Pending::Offload(OffloadTicket { ticket, output }) => {
+                        Pending::Canceling(self.engine.cancel(ticket), Some(output))
+                    }
+                    canceling @ Pending::Canceling(..) => canceling,
+                },
+            )
+        });
+    }
+
+    fn finish(&mut self, completion: charon::op::Completion<Heap>) {
+        let pending = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
+        let (tag, pending) = pending.map_or((0, None), |(tag, pending)| (tag, Some(pending)));
+        let output = match pending {
+            Some(Pending::Offload(offload)) => Some(offload.output),
+            Some(Pending::Canceling(_, output)) => output,
+            Some(Pending::Running(_)) | None => None,
+        };
+        let value = output.and_then(|output| output.take().ok());
+        let data = if let Done::Read(data) = completion.done { Some(data) } else { None };
+        let id = id(completion.cookie);
+        let finished = Finished { id, tag, outcome: completion.outcome, data, value };
+        self.shared.queue().finished.push_back(finished);
+        self.shared.ready.notify_one();
+    }
+
+    fn reserve(&mut self) -> Result<FileId, Error> {
+        if self.stopping {
+            return Err(Error::new(ErrorKind::Canceled));
+        }
+        let (index, place) = (0_u32..)
+            .zip(&mut self.files)
+            .find(|(_, place)| matches!(place.state, PlaceState::Free))
+            .ok_or(Error::new(ErrorKind::Busy))?;
+        place.state = PlaceState::Reserved;
+        Ok(FileId(u64::from(place.generation) << 32 | u64::from(index)))
+    }
+
+    /// Fill a reserved place. Without a file, or if this fails, the place is free again.
+    fn attach(&mut self, reserved: FileId, file: Option<File>) -> Result<(), Error> {
+        let registered = file.map(|file| {
+            if self.stopping {
+                return Err(Error::new(ErrorKind::Canceled));
+            }
+            #[cfg(windows)]
+            let file = std::os::windows::io::OwnedHandle::from(file);
+            #[cfg(not(windows))]
+            let file = std::os::fd::OwnedFd::from(file);
+            Ok(self.engine.register(file).map_err(|(error, _)| error)?.id())
+        });
+        let place = self.place(reserved)?;
+        match registered.transpose() {
+            Ok(Some(id)) => place.state = PlaceState::Open(id),
+            Ok(None) => place.free(),
+            Err(error) => {
+                place.free();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, file: FileId) -> Result<&mut Place<'env>, Error> {
+        let index = usize::try_from(file.0 & u64::from(u32::MAX));
+        index
+            .ok()
+            .and_then(|index| self.files.get_mut(index))
+            .filter(|place| u64::from(place.generation) == file.0 >> 32)
+            .ok_or_else(|| Error::new(ErrorKind::BadDescriptor))
+    }
+
+    fn file(&mut self, file: FileId) -> Result<ResourceId<'env>, Error> {
+        match self.place(file)?.state {
+            PlaceState::Open(id) => Ok(id),
+            PlaceState::Free | PlaceState::Reserved => Err(Error::new(ErrorKind::BadDescriptor)),
+        }
+    }
+
+    fn detach(&mut self, file: FileId) -> Result<(), Error> {
+        let id = self.file(file)?;
+        let descriptor = self.engine.unregister(id)?;
+        self.place(file)?.free();
+        drop(descriptor);
+        Ok(())
+    }
+}
+
+/// The cookie's bits, moved up so that no operation is 0. No kind has the index 255, so
+/// this never wraps.
+const fn id(cookie: CompletionCookie) -> OperationId {
+    OperationId(cookie.raw_value().wrapping_add(1))
+}
