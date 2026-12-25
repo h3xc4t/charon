@@ -17,7 +17,8 @@ import {
   setAttribute,
 } from "./files.ts";
 import { NativeEngine, type Started } from "./native.ts";
-import { accepted, act, type OperationOptions, run, U32, whole } from "./run.ts";
+import { accepted, act, type OperationOptions, run } from "./run.ts";
+import { type EngineOptions, numbers } from "./settings.ts";
 
 export { CharonError, type Effect } from "./errors.ts";
 export {
@@ -39,13 +40,7 @@ export {
   type TransferOptions,
 } from "./files.ts";
 export type { OperationOptions } from "./run.ts";
-
-export interface EngineOptions {
-  /** The most operations that run at once, and the most open files. 256 by default. */
-  readonly capacity?: number;
-  /** The number of threads for calls that block. 4 by default. */
-  readonly workers?: number;
-}
+export type { Backend, EngineOptions, Quirk } from "./settings.ts";
 
 /**
  * An engine on a thread of its own.
@@ -56,10 +51,9 @@ export class Engine implements AsyncDisposable {
   readonly #native: NativeEngine;
 
   constructor(options: EngineOptions = {}) {
-    const capacity = whole(options.capacity ?? 256, U32);
-    const workers = whole(options.workers ?? 4, U32);
+    const settings = numbers(options);
     try {
-      this.#native = new NativeEngine(capacity, workers);
+      this.#native = new NativeEngine(settings);
     } catch (error) {
       const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
       throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, { cause: error });

@@ -22,15 +22,12 @@ fn outcome(status: c.charon_error, value: anytype) Outcome(@TypeOf(value)) {
 pub const Native = struct {
     raw: *c.charon_engine,
 
-    pub fn init(capacity: u32, workers: u32) Outcome(Native) {
+    /// Sets the size of the settings.
+    pub fn init(settings: c.charon_config) Outcome(Native) {
         if (c.charon_abi_version() != c.CHARON_ABI_VERSION)
             return .{ .failed = .{ .kind = .unsupported } };
-        var config: c.charon_config = .{
-            .size = @sizeOf(c.charon_config),
-            .capacity = capacity,
-            .workers = workers,
-            .flags = 0,
-        };
+        var config = settings;
+        config.size = @sizeOf(c.charon_config);
         var raw: ?*c.charon_engine = null;
         const status = c.charon_engine_new(&config, &raw);
         if (failed(status)) |refused| return .{ .failed = refused };

@@ -261,8 +261,22 @@ static void refusals(const charon_engine *const engine)
     charon_config config = {0};
     CHECK(charon_engine_new(&config, &other).kind == CHARON_ERROR_INVALID_INPUT);
     config.size = (uint32_t)sizeof config;
-    config.flags = 1U << 31;
+    config.quirks = 1U << 31;
     CHECK(charon_engine_new(&config, &other).kind == CHARON_ERROR_UNSUPPORTED);
+    config.quirks = 0;
+    config.backends = 1U << 31;
+    CHECK(charon_engine_new(&config, &other).kind == CHARON_ERROR_UNSUPPORTED);
+    config.ring_entries = 8;
+    config.elastic_workers = 2;
+    config.elastic_idle_ms = 1;
+    config.release_grace_ms = 1;
+    /* Without the workers nothing can open a file, except for io_uring. */
+    config.backends = ~(uint32_t)(CHARON_BACKEND_BLOCKING_POOL | CHARON_BACKEND_LINUX_IO_URING) &
+                      (CHARON_BACKEND_BLOCKING_POOL * 2U - 1U);
+    ok(charon_engine_new(&config, &other));
+    CHECK(charon_open(other, 0, "a", 1, CHARON_OPEN_READ, TAG, &number).kind ==
+          CHARON_ERROR_UNSUPPORTED);
+    charon_engine_free(&other);
     CHECK(other == NULL);
     /* A record of a later version works while its new fields are 0. */
     struct {
@@ -297,8 +311,8 @@ int main(const int count, char *const *const arguments)
     charon_engine_free(&engine);
 
     const charon_config config = {.size = (uint32_t)sizeof config,
-                                  .flags = CHARON_CONFIG_OFFLOAD_MAY_BLOCK |
-                                           CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT};
+                                  .quirks = CHARON_QUIRK_OFFLOAD_MAY_BLOCK |
+                                           CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&config, &engine));
     files(engine, arguments[1]);
     paths(engine, arguments[1]);

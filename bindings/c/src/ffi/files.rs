@@ -210,7 +210,7 @@ unsafe fn owner(
 /// its place now, so a full engine refuses with CHARON_ERROR_BUSY and creates nothing.
 ///
 /// On Windows, here and in the other functions on paths, a path that starts at an open directory
-/// is one name. FreeBSD creates and truncates files only with CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
+/// is one name. FreeBSD creates and truncates files only with CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT.
 ///
 /// An operation that was canceled can still have opened the file. If `value` is not 0, close it.
 ///

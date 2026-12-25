@@ -26,7 +26,7 @@ asyncio.run(main())
   buffers until it has ended.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
-- `Engine(offload_may_block=True)` allows `offload`. Closing the engine waits for its functions.
+- `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.
 - Any thread may use an engine, also on free-threaded Python.
 
 The native module links to the engine host of `../c` in Rust and has no unsafe code of its own.

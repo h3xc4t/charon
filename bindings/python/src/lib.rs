@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use charon::buf::{Heap, IoBuf};
-use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
-use charon::quirks::Quirks;
 use charon::state::Unsubmitted;
-use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output};
+use charon_c::host::{
+    self, FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings,
+};
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -148,16 +148,34 @@ impl Drop for Engine {
 #[pymethods]
 impl Engine {
     #[new]
+    #[pyo3(signature = (*, capacity, workers, quirks, backends, ring_entries, elastic_workers,
+        elastic_idle_ms, release_grace_ms))]
+    #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
     fn new(
         py: Python<'_>,
         capacity: u32,
-        workers: usize,
-        offload_may_block: bool,
+        workers: u32,
+        quirks: Vec<String>,
+        backends: Vec<String>,
+        ring_entries: u32,
+        elastic_workers: u32,
+        elastic_idle_ms: u32,
+        release_grace_ms: u32,
     ) -> PyResult<Self> {
-        let mut config = Config::default().with_capacity(capacity).with_workers(workers);
-        if offload_may_block {
-            config = config.with_quirks(Quirks::OFFLOAD_MAY_BLOCK);
-        }
+        let settings = || {
+            let settings = Settings {
+                capacity,
+                workers,
+                quirks: host::quirks(quirks)?,
+                backends: host::backends(backends)?,
+                ring_entries,
+                elastic_workers,
+                elastic_idle_ms,
+                release_grace_ms,
+            };
+            settings.config()
+        };
+        let config = settings().map_err(|error| failure(py, error))?;
         let host = py.detach(|| Host::start(&config)).map_err(|error| failure(py, error))?;
         Ok(Self { host: Some(host) })
     }

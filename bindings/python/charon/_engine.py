@@ -7,13 +7,14 @@ import threading
 import weakref
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, final
+from typing import TYPE_CHECKING, Self, Unpack, final
 
 import charon._native as native
 from charon._files import File, attribute_mode, metadata, opened, place
 from charon._files import modes as mode_flags
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
+from charon._settings import milliseconds, positive
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
@@ -21,20 +22,28 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from charon._files import AttributeMode, Metadata, Mode, OpenMode, Place
+    from charon._settings import Settings
 
 
 @final
 class Engine:
     """An engine on a thread of its own. Any thread may use it.
 
-    `offload_may_block` allows `offload`, whose functions nothing bounds: one that does not return
-    holds a worker, and `close` waits for it.
+    The quirk `offload_may_block` allows `offload`, whose functions nothing bounds: one that does
+    not return holds a worker, and `close` waits for it.
     """
 
-    def __init__(
-        self, *, capacity: int = 256, workers: int = 4, offload_may_block: bool = False
-    ) -> None:
-        self._inner = Native(capacity, workers, offload_may_block)
+    def __init__(self, **settings: Unpack[Settings]) -> None:
+        self._inner = Native(
+            capacity=positive(settings.get("capacity", 256)),
+            workers=positive(settings.get("workers", 4)),
+            quirks=list(settings.get("quirks", ())),
+            backends=list(settings.get("backends", ())),
+            ring_entries=positive(settings.get("ring_entries", 256)),
+            elastic_workers=settings.get("elastic_workers", 0),
+            elastic_idle_ms=milliseconds(settings.get("elastic_idle")),
+            release_grace_ms=milliseconds(settings.get("release_grace")),
+        )
         self._pending = Pending()
         thread = threading.Thread(
             target=deliver, args=(self._inner, self._pending), name="charon-python", daemon=True

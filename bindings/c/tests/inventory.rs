@@ -1,7 +1,9 @@
 //! Every operation of charon is in `inventory.txt`, with its C function or `-`. Each binding has
 //! every C function, or is listed here with the reason.
 
+use charon::backend::BackendMask;
 use charon::op::SyscallOpKind;
+use charon::quirks::Quirks;
 
 #[test]
 fn every_operation_is_listed_and_every_function_exists() {
@@ -64,7 +66,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
 /// What a binding leaves out: its name, the C function, and the reason.
 const LEFT_OUT: &[(&str, &str, &str)] = &[
     ("csharp", "charon_offload", "not decided how its code runs on the workers of an engine"),
-    ("go", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("go", "charon_offload", "a `go` statement does the same"),
     ("java", "charon_offload", "not decided how its code runs on the workers of an engine"),
     ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
     ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
@@ -97,6 +99,75 @@ fn every_binding_has_every_function_or_a_reason() {
             let left_out =
                 LEFT_OUT.iter().any(|&(of, what, _)| (of, what) == (*binding, &function));
             assert!(found != left_out, "{binding}: {function}: found {found}, left out {left_out}");
+        }
+    }
+}
+
+/// A binding, its source, and its way to write a name.
+type Names = (&'static str, &'static str, fn(&str) -> String);
+
+/// Where each binding names the quirks and the backends, and how it writes `DNS_MAY_BLOCK`.
+const SETTINGS: &[Names] = &[
+    ("cpp", include_str!("../../cpp/include/charon/charon.hpp"), str::to_lowercase),
+    ("csharp", include_str!("../../csharp/src/Charon/EngineOptions.cs"), pascal),
+    ("go", include_str!("../../go/config.go"), go),
+    (
+        "java",
+        concat!(
+            include_str!("../../java/src/main/java/io/github/h3xc4t/charon/Quirk.java"),
+            include_str!("../../java/src/main/java/io/github/h3xc4t/charon/Backend.java")
+        ),
+        str::to_owned,
+    ),
+    ("node", include_str!("../../node/lib/settings.ts"), camel),
+    ("python", include_str!("../../python/charon/_settings.py"), str::to_lowercase),
+    ("ruby", include_str!("../../ruby/sig/charon.rbs"), str::to_lowercase),
+    ("swift", include_str!("../../swift/Sources/Charon/Config.swift"), camel),
+    ("zig", include_str!("../../zig/src/charon.zig"), str::to_lowercase),
+];
+
+fn pascal(name: &str) -> String {
+    let words = name.split('_').map(|word| {
+        let (first, rest) = word.split_at(1);
+        format!("{first}{}", rest.to_lowercase())
+    });
+    words.collect()
+}
+
+/// Go keeps the letters of an abbreviation in one case.
+fn go(name: &str) -> String {
+    pascal(name).replace("Dns", "DNS").replace("Cpu", "CPU")
+}
+
+fn camel(name: &str) -> String {
+    let (first, rest) = name.split_once('_').unwrap_or((name, ""));
+    first.to_lowercase() + &if rest.is_empty() { String::new() } else { pascal(rest) }
+}
+
+/// Bindings with numbers of their own list the names in the order of the bits.
+#[test]
+fn every_quirk_and_backend_is_in_every_binding() {
+    let header = include_str!("../include/charon.h");
+    let quirks = Quirks::all().iter_names().map(|(name, one)| ("QUIRK", name, one.bits()));
+    let backends = BackendMask::all().iter_names().map(|(name, one)| ("BACKEND", name, one.bits()));
+    let mut after: Vec<_> = SETTINGS.iter().map(|_| ("", 0)).collect();
+    for (kind, name, bits) in quirks.chain(backends) {
+        let define = format!("#define CHARON_{kind}_{name} (1 << {})\n", bits.trailing_zeros());
+        assert!(header.contains(&define), "{define}");
+        for ((binding, source, spell), last) in SETTINGS.iter().zip(&mut after) {
+            let name = spell(name);
+            let from = if last.0 == kind || *binding == "java" { last.1 } else { 0 };
+            let rest = source.get(from..).unwrap_or_default();
+            // Comments name some too, so look for the forms of a declaration.
+            let forms =
+                ["(1 <<", " =", ": bool", "\"", ",", ";", "\n", " |", " Quirks", " Backends"];
+            let mut places = rest.match_indices(&name);
+            let place = places.find(|(at, found)| {
+                let tail = rest.get(at.saturating_add(found.len())..).unwrap_or_default();
+                forms.iter().any(|form| tail.starts_with(form)) || tail.starts_with("_ =")
+            });
+            let (at, _) = place.unwrap_or_else(|| panic!("{binding}: {name} after {last:?}"));
+            *last = (kind, from.saturating_add(at));
         }
     }
 }

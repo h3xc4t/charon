@@ -1,6 +1,5 @@
 package io.github.h3xc4t.charon;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -9,22 +8,26 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
-import org.jspecify.annotations.Nullable;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.function.Executable;
-import org.junit.jupiter.api.io.TempDir;
 
 @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 final class EngineTest {
@@ -51,7 +54,11 @@ final class EngineTest {
             assertNotEquals(0, missing.osCode());
             OpenFile file =
                     engine.open(
-                            path, OpenMode.READ, OpenMode.WRITE, OpenMode.CREATE, OpenMode.EXCLUSIVE);
+                            path,
+                            OpenMode.READ,
+                            OpenMode.WRITE,
+                            OpenMode.CREATE,
+                            OpenMode.EXCLUSIVE);
             assertEquals(14, file.write("carried across".getBytes(UTF_8), 0).join());
             assertArrayEquals("across".getBytes(UTF_8), file.read(100, 8).join());
             assertEquals(0, file.read(100, 1000).join().length);
@@ -60,6 +67,30 @@ final class EngineTest {
             refused(ErrorKind.INVALID_INPUT, () -> file.read(-1, 0));
             file.close();
             refused(ErrorKind.BAD_DESCRIPTOR, () -> file.read(1, 0));
+        }
+    }
+
+    @Test
+    void settings() {
+        Engine.Config config =
+                new Engine.Config(
+                        8,
+                        1,
+                        Set.of(Quirk.DNS_MAY_BLOCK, Quirk.POOL_MAY_WAIT),
+                        Set.of(
+                                Backend.LINUX_EPOLL,
+                                Backend.DARWIN_KQUEUE,
+                                Backend.BSD_KQUEUE,
+                                Backend.WIN_IOCP),
+                        8,
+                        2,
+                        Duration.ofNanos(1),
+                        Duration.ofSeconds(1));
+        try (Engine engine = new Engine(config)) {
+            // Only the workers and io_uring can open a file.
+            refused(
+                    ErrorKind.UNSUPPORTED,
+                    () -> engine.openAt(Location.of(Path.of(".")), OpenMode.READ));
         }
     }
 

@@ -75,8 +75,57 @@ enum class Lock : std::uint32_t {
     /// Fail with CHARON_ERROR_WOULD_BLOCK if another holds the lock.
     no_wait = CHARON_LOCK_NO_WAIT,
 };
+/// What an engine may do that it refuses by default. See CHARON_QUIRK_*. Combine them with `|`.
+enum class Quirk : std::uint32_t {
+    leak_unreleased_zero_copy = CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY,
+    signal_wait_may_block = CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK,
+    console_end_notify_only = CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY,
+    console_interrupt_may_never_come = CHARON_QUIRK_CONSOLE_INTERRUPT_MAY_NEVER_COME,
+    dns_may_block = CHARON_QUIRK_DNS_MAY_BLOCK,
+    lazy_commit = CHARON_QUIRK_LAZY_COMMIT,
+    map_may_lose_granules = CHARON_QUIRK_MAP_MAY_LOSE_GRANULES,
+    open_may_modify_at_fd_limit = CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT,
+    reserve_may_allocate_at_size_limit = CHARON_QUIRK_RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT,
+    raw_control_may_block = CHARON_QUIRK_RAW_CONTROL_MAY_BLOCK,
+    unix_path_connect_may_block = CHARON_QUIRK_UNIX_PATH_CONNECT_MAY_BLOCK,
+    recv_handles_late_cloexec = CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC,
+    windows_socket_transfer_may_leak = CHARON_QUIRK_WINDOWS_SOCKET_TRANSFER_MAY_LEAK,
+    decommit_may_lose_granules = CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES,
+    clamp_ring_entries = CHARON_QUIRK_CLAMP_RING_ENTRIES,
+    copy_zero_copy_send = CHARON_QUIRK_COPY_ZERO_COPY_SEND,
+    copy_across_filesystems = CHARON_QUIRK_COPY_ACROSS_FILESYSTEMS,
+    pool_may_wait = CHARON_QUIRK_POOL_MAY_WAIT,
+    mem_advise_rounds_out = CHARON_QUIRK_MEM_ADVISE_ROUNDS_OUT,
+    windows_discard_may_keep_bytes = CHARON_QUIRK_WINDOWS_DISCARD_MAY_KEEP_BYTES,
+    windows_populate_may_fault_later = CHARON_QUIRK_WINDOWS_POPULATE_MAY_FAULT_LATER,
+    watch_misses_truncation = CHARON_QUIRK_WATCH_MISSES_TRUNCATION,
+    alertable_waits = CHARON_QUIRK_ALERTABLE_WAITS,
+    offload_may_block = CHARON_QUIRK_OFFLOAD_MAY_BLOCK,
+};
+/// What an engine may use of what the system has. See CHARON_BACKEND_*. Combine them with `|`.
+enum class Backend : std::uint32_t {
+    inline_ = CHARON_BACKEND_INLINE,
+    linux_io_uring = CHARON_BACKEND_LINUX_IO_URING,
+    linux_epoll = CHARON_BACKEND_LINUX_EPOLL,
+    linux_libaio = CHARON_BACKEND_LINUX_LIBAIO,
+    win_ioring = CHARON_BACKEND_WIN_IORING,
+    win_rio = CHARON_BACKEND_WIN_RIO,
+    win_iocp = CHARON_BACKEND_WIN_IOCP,
+    win_apc = CHARON_BACKEND_WIN_APC,
+    darwin_kqueue = CHARON_BACKEND_DARWIN_KQUEUE,
+    darwin_posix_aio = CHARON_BACKEND_DARWIN_POSIX_AIO,
+    bsd_kqueue = CHARON_BACKEND_BSD_KQUEUE,
+    bsd_kernel_aio = CHARON_BACKEND_BSD_KERNEL_AIO,
+    solaris_event_ports = CHARON_BACKEND_SOLARIS_EVENT_PORTS,
+    solaris_devpoll = CHARON_BACKEND_SOLARIS_DEVPOLL,
+    redox_event = CHARON_BACKEND_REDOX_EVENT,
+    posix_poll = CHARON_BACKEND_POSIX_POLL,
+    cpu_bound = CHARON_BACKEND_CPU_BOUND,
+    blocking_pool = CHARON_BACKEND_BLOCKING_POOL,
+};
 template <class T>
-concept Flags = std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock>;
+concept Flags = std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
+                std::same_as<T, Quirk> || std::same_as<T, Backend>;
 template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noexcept {
     return static_cast<T>(std::to_underlying(a) | std::to_underlying(b));
 }
@@ -245,10 +294,18 @@ struct Config {
     std::uint32_t capacity = 0;
     /// Threads for calls that block. 0 means 4.
     std::uint32_t workers = 0;
-    /// Allow offload, whose functions nothing bounds: CHARON_CONFIG_OFFLOAD_MAY_BLOCK.
-    bool offload_may_block = false;
-    /// Allow opens that create or truncate on FreeBSD: CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
-    bool open_may_modify_at_fd_limit = false;
+    /// None by default.
+    Quirk quirks{};
+    /// All by default.
+    Backend backends{};
+    /// Submission entries of Linux io_uring. 0 means 256.
+    std::uint32_t ring_entries = 0;
+    /// Threads that the engine may add to its workers under load.
+    std::uint32_t elastic_workers = 0;
+    /// How long such a thread waits for work before it ends. 0 means 10 seconds.
+    std::chrono::duration<std::uint32_t, std::milli> elastic_idle{};
+    /// The longest wait at the end under Quirk::leak_unreleased_zero_copy. 0 means 5 seconds.
+    std::chrono::duration<std::uint32_t, std::milli> release_grace{};
 };
 
 namespace detail {
@@ -289,13 +346,17 @@ class [[nodiscard]] Engine {
         if (charon_abi_version() != CHARON_ABI_VERSION) {
             return std::unexpected{Error{CHARON_ERROR_UNSUPPORTED, 0}};
         }
-        const std::uint32_t flags =
-            (config.offload_may_block ? std::uint32_t{CHARON_CONFIG_OFFLOAD_MAY_BLOCK} : 0U) |
-            (config.open_may_modify_at_fd_limit
-                 ? std::uint32_t{CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT}
-                 : 0U);
-        const charon_config raw{std::uint32_t{sizeof(charon_config)}, config.capacity,
-                                config.workers, flags};
+        const charon_config raw{
+            .size = std::uint32_t{sizeof(charon_config)},
+            .capacity = config.capacity,
+            .workers = config.workers,
+            .quirks = std::to_underlying(config.quirks),
+            .backends = std::to_underlying(config.backends),
+            .ring_entries = config.ring_entries,
+            .elastic_workers = config.elastic_workers,
+            .elastic_idle_ms = config.elastic_idle.count(),
+            .release_grace_ms = config.release_grace.count(),
+        };
         charon_engine *engine = nullptr;
         return detail::check(charon_engine_new(&raw, &engine)).transform([&] {
             return Engine{engine};

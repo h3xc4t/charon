@@ -202,3 +202,23 @@ test "a canceled open gives its place back" {
     const file = try (try engine.open(io, .of("."), .{ .read = true })).get();
     try file.close();
 }
+
+test "settings" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{
+        .quirks = .{ .dns_may_block = true, .pool_may_wait = true },
+        .backends = .{
+            .linux_epoll = true,
+            .darwin_kqueue = true,
+            .bsd_kqueue = true,
+            .win_iocp = true,
+        },
+        .ring_entries = 8,
+        .elastic_workers = 2,
+        .elastic_idle_ms = 1,
+    });
+    defer engine.deinit(io);
+    // Only the workers and io_uring can open a file.
+    const refused = try engine.open(io, .of("."), .{ .read = true });
+    try testing.expectError(error.Unsupported, refused.get());
+}

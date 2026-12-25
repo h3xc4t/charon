@@ -8,6 +8,7 @@ import java.lang.foreign.Arena;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -24,11 +25,80 @@ public final class Engine implements AutoCloseable {
      *
      * @param capacity the most operations that run at once, and the most open files
      * @param workers the number of threads for calls that block
+     * @param quirks what the engine may do that it refuses by default
+     * @param backends what the engine may use, or none for all
+     * @param ringEntries the submission entries of Linux io_uring
+     * @param elasticWorkers the number of threads that the engine may add under load
+     * @param elasticIdle how long such a thread waits for work before it ends
+     * @param releaseGrace the longest wait of {@link #close} under {@link
+     *     Quirk#LEAK_UNRELEASED_ZERO_COPY}
      */
-    public record Config(int capacity, int workers) {
+    public record Config(
+            int capacity,
+            int workers,
+            Set<Quirk> quirks,
+            Set<Backend> backends,
+            int ringEntries,
+            int elasticWorkers,
+            Duration elasticIdle,
+            Duration releaseGrace) {
+        /** Copies the sets. */
+        public Config {
+            quirks = Set.copyOf(quirks);
+            backends = Set.copyOf(backends);
+        }
+
+        /** The defaults with other limits. */
+        public Config(int capacity, int workers) {
+            this(
+                    capacity,
+                    workers,
+                    Set.of(),
+                    Set.of(),
+                    256,
+                    0,
+                    Duration.ofSeconds(10),
+                    Duration.ofSeconds(5));
+        }
+
         /** The defaults. */
         public Config() {
             this(256, 4);
+        }
+
+        /** The same settings with these quirks. */
+        public Config with(Quirk... some) {
+            return new Config(
+                    capacity,
+                    workers,
+                    Set.of(some),
+                    backends,
+                    ringEntries,
+                    elasticWorkers,
+                    elasticIdle,
+                    releaseGrace);
+        }
+
+        /** The numbers of {@code charon_config} after its size. */
+        int[] numbers() {
+            return new int[] {
+                capacity,
+                workers,
+                Quirk.number(quirks),
+                Backend.number(backends),
+                ringEntries,
+                elasticWorkers,
+                milliseconds(elasticIdle),
+                milliseconds(releaseGrace)
+            };
+        }
+
+        // At least one, because 0 takes the default.
+        private static int milliseconds(Duration time) {
+            if (time.isNegative()) {
+                throw new IllegalArgumentException("negative time");
+            }
+            return Math.max(1, Math.toIntExact(time.toMillis()));
         }
     }
 
@@ -60,7 +130,7 @@ public final class Engine implements AutoCloseable {
     /** Starts an engine. */
     public Engine(Config config) {
         try {
-            engine = Native.start(config.capacity(), config.workers());
+            engine = Native.start(config.numbers());
         } catch (Native.Refused refused) {
             throw failure(refused);
         }

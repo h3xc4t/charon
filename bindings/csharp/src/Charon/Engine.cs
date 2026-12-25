@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Charon.Interop;
 
@@ -22,9 +23,16 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     /// </param>
     /// <param name="workers">The number of threads for calls that block.</param>
     public Engine(int capacity = 256, int workers = 4)
+        : this(new EngineOptions { Capacity = capacity, Workers = workers }) { }
+
+    /// <summary>Starts an engine.</summary>
+    public Engine(EngineOptions options)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workers);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Capacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Workers);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.RingEntries);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.ElasticWorkers);
         if (Native.LibraryAbiVersion() != Native.AbiVersion)
         {
             throw new CharonException(ErrorKind.Unsupported);
@@ -32,12 +40,25 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
         Config config = new()
         {
-            Size = 4 * sizeof(uint),
-            Capacity = (uint)capacity,
-            Workers = (uint)workers,
+            Size = (uint)Unsafe.SizeOf<Config>(),
+            Capacity = (uint)options.Capacity,
+            Workers = (uint)options.Workers,
+            Quirks = (uint)options.Quirks,
+            Backends = (uint)options.Backends,
+            RingEntries = (uint)options.RingEntries,
+            ElasticWorkers = (uint)options.ElasticWorkers,
+            ElasticIdleMs = Milliseconds(options.ElasticIdle),
+            ReleaseGraceMs = Milliseconds(options.ReleaseGrace),
         };
         CharonException.ThrowIfRefused(Native.EngineNew(config, out _handle));
         new Thread(Deliver) { IsBackground = true, Name = "charon-dotnet" }.Start();
+    }
+
+    // At least one, because 0 takes the default.
+    private static uint Milliseconds(TimeSpan time)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(time, TimeSpan.Zero);
+        return Math.Max(1, checked((uint)time.TotalMilliseconds));
     }
 
     /// <summary>Whether this engine can run an operation of charon, such as "Read".</summary>

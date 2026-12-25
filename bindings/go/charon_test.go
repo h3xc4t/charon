@@ -176,3 +176,27 @@ func TestErrorText(t *testing.T) {
 		t.Fatal("a negative code became an errno")
 	}
 }
+
+func TestSettings(t *testing.T) {
+	engine, err := charon.New(charon.Config{
+		Quirks:         charon.QuirkDNSMayBlock | charon.QuirkPoolMayWait,
+		Backends:       charon.BackendLinuxEpoll | charon.BackendDarwinKqueue | charon.BackendBsdKqueue | charon.BackendWinIocp,
+		RingEntries:    8,
+		ElasticWorkers: 2,
+		ElasticIdle:    time.Microsecond,
+		ReleaseGrace:   time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { want(t, engine.Close(), nil) }()
+	// Only the workers and io_uring can open a file.
+	if _, err := engine.OpenAt(t.Context(), charon.Path{Name: "."}, charon.ForReading); !errors.Is(err, charon.Unsupported) {
+		t.Fatal(err)
+	}
+	for _, config := range []charon.Config{{ElasticIdle: -1}, {Quirks: 1 << 31}} {
+		if _, err := charon.New(config); err == nil {
+			t.Fatal("accepted", config)
+		}
+	}
+}

@@ -45,7 +45,12 @@ public final class Native {
                     JAVA_INT.withName("size"),
                     JAVA_INT.withName("capacity"),
                     JAVA_INT.withName("workers"),
-                    JAVA_INT.withName("flags"));
+                    JAVA_INT.withName("quirks"),
+                    JAVA_INT.withName("backends"),
+                    JAVA_INT.withName("ring_entries"),
+                    JAVA_INT.withName("elastic_workers"),
+                    JAVA_INT.withName("elastic_idle_ms"),
+                    JAVA_INT.withName("release_grace_ms"));
     private static final StructLayout COMPLETION =
             MemoryLayout.structLayout(
                     JAVA_LONG.withName("operation"),
@@ -345,14 +350,15 @@ public final class Native {
         }
     }
 
-    /** Starts an engine. */
-    public static Native start(int capacity, int workers) throws Refused {
+    /** Starts an engine with the members of {@code charon_config} after its size. */
+    public static Native start(int[] settings) throws Refused {
         try (Arena arena = Arena.ofConfined()) {
             if ((int) ABI.invokeExact() != ABI_VERSION) {
                 throw new Refused(KIND_UNSUPPORTED, 0);
             }
-            MemorySegment config =
-                    arena.allocateFrom(JAVA_INT, (int) CONFIG.byteSize(), capacity, workers, 0);
+            MemorySegment config = arena.allocate(CONFIG);
+            config.set(JAVA_INT, 0, (int) CONFIG.byteSize());
+            MemorySegment.copy(settings, 0, config, JAVA_INT, JAVA_INT.byteSize(), settings.length);
             MemorySegment made = arena.allocate(ADDRESS);
             check((MemorySegment) ENGINE_NEW.invokeExact((SegmentAllocator) arena, config, made));
             return new Native(made.get(ADDRESS, 0));

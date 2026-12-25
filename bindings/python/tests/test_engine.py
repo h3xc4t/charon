@@ -47,6 +47,24 @@ def test_every_error_kind_has_a_class() -> None:
     assert [kind for kind in kinds if not hasattr(errors, f"{kind}Error")] == []
 
 
+def test_settings() -> None:
+    engine = charon.Engine(
+        quirks=["dns_may_block", "pool_may_wait"],
+        backends=["linux_epoll", "darwin_kqueue", "bsd_kqueue", "win_iocp"],
+        ring_entries=8,
+        elastic_workers=2,
+        elastic_idle=timedelta(milliseconds=1),
+        release_grace=timedelta(seconds=1),
+    )
+    # Only the workers and io_uring can open a file.
+    with engine, pytest.raises(errors.UnsupportedError):
+        _ = engine.open_at(".").result()
+    with pytest.raises(errors.InvalidInputError):
+        _ = charon.Engine(quirks=["none"])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
+    with pytest.raises(errors.InvalidInputError):
+        _ = charon.Engine(capacity=0)
+
+
 def test_cancel_and_limits() -> None:
     with charon.Engine(capacity=1) as engine:
         long = engine.sleep(LONG)
@@ -68,7 +86,7 @@ def test_offload() -> None:
     def fail() -> None:
         raise ValueError("no")
 
-    with charon.Engine(offload_may_block=True) as engine:
+    with charon.Engine(quirks=["offload_may_block"]) as engine:
         assert engine.offload(lambda: {"answer": 42}).result(LIMIT) == {"answer": 42}
         with pytest.raises(ValueError, match="no"):
             engine.offload(fail).result(LIMIT)
@@ -85,7 +103,7 @@ def test_close_waits_for_a_function_that_needs_the_interpreter() -> None:
         time.sleep(0.05)
         ended.append(True)
 
-    engine = charon.Engine(offload_may_block=True)
+    engine = charon.Engine(quirks=["offload_may_block"])
     operation = engine.offload(slow)
     assert started.wait(LIMIT)
     engine.close()
@@ -122,7 +140,7 @@ def test_threads() -> None:
 
 def test_asyncio(tmp_path: Path) -> None:
     async def copy() -> bytes:
-        async with charon.Engine(offload_may_block=True) as engine:
+        async with charon.Engine(quirks=["offload_may_block"]) as engine:
             with engine.open(tmp_path / "file", "read", "write", "create") as file:
                 assert await file.write(b"one", offset=0) == 3
                 pieces = await asyncio.gather(*(file.read(1, offset=at) for at in range(3)))
