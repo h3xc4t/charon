@@ -37,6 +37,10 @@ type Completion struct {
 	Tag uint64
 	// Value is what the operation gave: the number of an opened file, or 0.
 	Value uint64
+	// Second is the end of a pipe to write.
+	Second uint64
+	// Addresses are those that Resolve found, or the sender of a datagram.
+	Addresses []Address
 	// Metadata is set for Stat.
 	Metadata *Metadata
 	Data     []byte
@@ -183,7 +187,8 @@ func (e Engine) DirectAlignment(file uint64) (Alignment, Status) {
 }
 
 func parts(raw *C.charon_completion) [][]byte {
-	if raw.second == 0 {
+	// With a value, second is the end of a pipe.
+	if raw.value != 0 || raw.second == 0 {
 		return nil
 	}
 	list := make([][]byte, raw.second)
@@ -223,6 +228,8 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 	return Completion{
 		Tag:         uint64(raw.tag),
 		Value:       uint64(raw.value),
+		Second:      uint64(raw.second),
+		Addresses:   addresses(&raw),
 		Metadata:    metadata(&raw),
 		Data:        data,
 		Parts:       parts(&raw),

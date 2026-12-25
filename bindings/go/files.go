@@ -206,19 +206,29 @@ func (f *File) WriteVectored(ctx context.Context, parts [][]byte, offset int64) 
 // CopyRange copies up to size bytes from another file of the same engine inside the system, and
 // returns how many. 0 is the end of that file. Linux and FreeBSD only.
 func (f *File) CopyRange(ctx context.Context, offset int64, from *File, fromOffset int64, size uint32) (int, error) {
+	return f.move(ctx, offset, from, fromOffset, func(native ffi.Engine, to, start, tag uint64) (uint64, ffi.Status) {
+		return native.CopyRange(from.number, start, f.number, to, size, tag)
+	})
+}
+
+// move runs an operation between two files. submit gets the native offsets of both and the tag.
+func (f *File) move(
+	ctx context.Context, offset int64, from *File, fromOffset int64,
+	submit func(native ffi.Engine, to, start, tag uint64) (uint64, ffi.Status),
+) (int, error) {
 	if from.engine != f.engine {
 		return 0, &Error{Kind: InvalidInput}
 	}
-	start, err := position(offset)
+	to, err := position(offset)
 	if err != nil {
 		return 0, err
 	}
-	fromStart, err := position(fromOffset)
+	start, err := position(fromOffset)
 	if err != nil {
 		return 0, err
 	}
 	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
-		return native.CopyRange(from.number, fromStart, f.number, start, size, tag)
+		return submit(native, to, start, tag)
 	})
 	return int(done.Transferred), err
 }
