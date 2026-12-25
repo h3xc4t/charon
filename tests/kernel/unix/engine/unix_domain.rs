@@ -389,10 +389,34 @@ fn local_and_peer_addresses_name_each_end() {
         );
         let error = engine.peer_address(listener.as_fd()).expect_err("no peer");
         assert_eq!(error.kind(), ErrorKind::NotConnected);
+        for end in [client.as_fd(), server.as_fd()] {
+            let peer = engine.peer_identity(end);
+            if !cfg!(any(target_os = "linux", kqueue)) {
+                assert_eq!(peer.expect_err("no query").kind(), ErrorKind::Unsupported);
+                continue;
+            }
+            let peer = peer.expect("peer");
+            let process = core::num::NonZeroU32::new(std::process::id())
+                .filter(|_| cfg!(any(target_os = "linux", target_vendor = "apple")));
+            assert_eq!(peer.process, process);
+            // SAFETY: takes no arguments and cannot fail.
+            assert_eq!(peer.user, Some(unsafe { libc::geteuid() }));
+            // SAFETY: as above.
+            assert_eq!(peer.group, Some(unsafe { libc::getegid() }));
+        }
+        let fresh = unix_socket(engine, SocketType::Stream);
+        assert!(engine.peer_identity(fresh.as_fd()).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            engine.peer_identity(fresh.as_fd()).expect_err("no peer").kind(),
+            ErrorKind::NotConnected
+        );
         let id = engine.register(OwnedFd::from(server)).expect("register").id();
         assert_eq!(engine.local_address(id).expect("registered"), named);
         drop(engine.unregister(id).expect("unregister"));
         let error = engine.local_address(id).expect_err("stale");
+        assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+        let error = engine.peer_identity(id).expect_err("stale");
         assert_eq!(error.kind(), ErrorKind::BadDescriptor);
     });
 }

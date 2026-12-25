@@ -77,6 +77,7 @@ impl Ring {
         option: i32,
         request: &libc::tpacket_req3,
         (size, count): (u32, u32),
+        skip: bool,
         prepare: impl FnOnce(&OwnedFd) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
@@ -88,6 +89,10 @@ impl Ring {
             .checked_mul(usize_from(request.tp_block_nr))
             .ok_or_else(invalid)?;
         set(&socket, libc::SOL_PACKET, libc::PACKET_VERSION, &libc::tpacket_versions::TPACKET_V3)?;
+        if skip {
+            // Refused once the ring exists.
+            set(&socket, libc::SOL_PACKET, libc::PACKET_LOSS, &1_i32)?;
+        }
         set(&socket, libc::SOL_PACKET, option, request)?;
         // SAFETY: a new mapping of the whole ring, at an address the kernel picks.
         let base = unsafe {
@@ -255,7 +260,8 @@ impl PacketReceiveRing {
             tp_feature_req_word: 0,
         };
         let size = (block_size.get(), blocks.get());
-        Ring::open(interface, protocol, libc::PACKET_RX_RING, &request, size, prepare).map(Self)
+        Ring::open(interface, protocol, libc::PACKET_RX_RING, &request, size, false, prepare)
+            .map(Self)
     }
 
     /// Share the interface's frames with the other rings of `group`: each frame
@@ -491,6 +497,28 @@ impl PacketTransmitRing {
     /// `InvalidInput` for no capacity or one above [`Self::FRAME_LIMIT`]. Otherwise
     /// as [`PacketReceiveRing::open`].
     pub fn open(interface: &str, frames: NonZeroU32, capacity: NonZeroU32) -> Result<Self, Error> {
+        Self::create(interface, frames, capacity, false)
+    }
+
+    /// As [`Self::open`], but the kernel drops a frame it cannot send, such as one above
+    /// the interface's limit, without an error, and goes on with the next (`PACKET_LOSS`).
+    ///
+    /// # Errors
+    /// As for [`Self::open`].
+    pub fn open_skipping(
+        interface: &str,
+        frames: NonZeroU32,
+        capacity: NonZeroU32,
+    ) -> Result<Self, Error> {
+        Self::create(interface, frames, capacity, true)
+    }
+
+    fn create(
+        interface: &str,
+        frames: NonZeroU32,
+        capacity: NonZeroU32,
+        skip: bool,
+    ) -> Result<Self, Error> {
         /// A multiple of every page size up to 64 KiB, and of every frame size.
         const BLOCK: u32 = 65536;
         if usize_from(capacity.get()) > Self::FRAME_LIMIT {
@@ -513,7 +541,8 @@ impl PacketTransmitRing {
         // A protocol would make the socket receive.
         let none = PacketProtocol::Unspecified;
         let size = (size, count);
-        Ring::open(interface, none, libc::PACKET_TX_RING, &request, size, |_| Ok(())).map(Self)
+        Ring::open(interface, none, libc::PACKET_TX_RING, &request, size, skip, |_| Ok(()))
+            .map(Self)
     }
 
     /// Number of frames in the ring.
@@ -540,7 +569,7 @@ impl PacketTransmitRing {
     /// `WouldBlock` and `ENOBUFS` mean a full queue: call again on a timer.
     /// `ENETDOWN` lasts while the interface is down. After any other error a frame
     /// blocks the ring, such as `EMSGSIZE` for one above the interface's limit:
-    /// drop the ring.
+    /// drop the ring, or open it with [`Self::open_skipping`].
     pub fn send(&mut self) -> Result<(), Error> {
         net::send(&self.0.socket, &[], SendFlags::DONTWAIT)?;
         Ok(())

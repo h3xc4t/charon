@@ -27,6 +27,7 @@ use crate::num::usize_from;
 use crate::resource::ResourceKind;
 pub(crate) mod files;
 pub(crate) mod handles;
+pub(crate) use handles::peer_identity;
 pub(crate) mod links;
 pub(crate) mod message;
 pub(crate) mod readiness;

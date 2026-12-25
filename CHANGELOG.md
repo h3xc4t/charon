@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `Engine::peer_identity` tells which process, user and group hold the other end of a
+  Unix-domain stream.
+- Linux: `PacketTransmitRing::open_skipping` makes a ring that drops a frame the interface
+  cannot send and goes on with the next.
 - Apple systems and FreeBSD: `OpenResolve::BENEATH` keeps an open inside its directory, and
   on Apple systems `NO_SYMLINKS` refuses every symbolic link.
 - Apple systems: `AppleOption::ConnectTimeout`, `AppleOption::ServiceType` and the

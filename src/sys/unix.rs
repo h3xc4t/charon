@@ -1829,30 +1829,35 @@ pub(crate) fn open_at(
 
 /// The open flags that restrict how a path resolves.
 ///
-/// `open` ignores flags it does not know, so an older kernel would follow the path out of the
-/// directory. An absolute path always leaves it: opening one proves whether the flag works.
+/// `open` ignores flags it does not know, so an older kernel would follow the path anyway.
+/// Opening a path that each flag must refuse proves that the flag works: an absolute path
+/// leaves every directory, and `/etc` is a symbolic link on Apple systems.
 #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 fn confinement(resolve: crate::options::OpenResolve) -> Result<rustix::fs::OFlags, Error> {
     use crate::options::OpenResolve;
     use rustix::fs::{Mode, OFlags};
 
+    let proven = |flag: libc::c_int, refused: &CStr, code: libc::c_int| {
+        let flag = OFlags::from_bits_retain(flag.cast_unsigned());
+        let probe = flag | OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        match rustix::fs::openat(rustix::fs::CWD, refused, probe, Mode::empty()) {
+            Err(error) if error.raw_os_error() == code => Ok(flag),
+            Err(error) => Err(Error::from(error)),
+            Ok(_) => Err(Error::new(ErrorKind::Unsupported)),
+        }
+    };
     let mut flags = OFlags::empty();
     #[cfg(target_vendor = "apple")]
     if resolve.contains(OpenResolve::NO_SYMLINKS) {
-        flags |= OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY.cast_unsigned());
+        flags |= proven(libc::O_NOFOLLOW_ANY, c"/etc", libc::ELOOP)?;
     }
     if resolve.contains(OpenResolve::BENEATH) {
         // `O_RESOLVE_BENEATH` in Apple's `sys/fcntl.h`, absent from libc.
         #[cfg(target_vendor = "apple")]
-        const BENEATH: OFlags = OFlags::from_bits_retain(0x1000);
+        const BENEATH: libc::c_int = 0x1000;
         #[cfg(target_os = "freebsd")]
-        const BENEATH: OFlags = OFlags::from_bits_retain(libc::O_RESOLVE_BENEATH.cast_unsigned());
-        let probe = BENEATH | OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        match rustix::fs::openat(rustix::fs::CWD, c"/", probe, Mode::empty()) {
-            Err(error) if error.raw_os_error() == libc::ENOTCAPABLE => flags |= BENEATH,
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(Error::new(ErrorKind::Unsupported)),
-        }
+        const BENEATH: libc::c_int = libc::O_RESOLVE_BENEATH;
+        flags |= proven(BENEATH, c"/", libc::ENOTCAPABLE)?;
     }
     Ok(flags)
 }
@@ -4906,9 +4911,65 @@ fn bluetooth_socket_protocol(fd: BorrowedFd<'_>) -> Result<crate::net::Bluetooth
     Ok(protocol)
 }
 
+/// `struct ucred` in `include/linux/socket.h`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PeerRecord {
+    process: u32,
+    user: u32,
+    group: u32,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(size_of::<PeerRecord>() == size_of::<libc::ucred>());
+
+/// Who holds the other end of a Unix-domain socket.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(clippy::missing_const_for_fn, reason = "reads the socket on the other systems")
+)]
+pub(crate) fn peer_identity(fd: BorrowedFd<'_>) -> Result<crate::net::PeerIdentity, Error> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    use core::num::NonZeroU32;
+
+    core::cfg_select! {
+        target_os = "linux" => {
+            let peer: PeerRecord = socket_option(fd, libc::SOL_SOCKET, libc::SO_PEERCRED)?;
+            let process = NonZeroU32::new(peer.process);
+            // No process alone may also mean one in another PID namespace.
+            if process.is_none() && peer.user == u32::MAX {
+                return Err(Error::new(ErrorKind::NotConnected));
+            }
+            Ok(crate::net::PeerIdentity { process, user: Some(peer.user), group: Some(peer.group) })
+        }
+        kqueue => {
+            use std::os::fd::AsRawFd as _;
+
+            let (mut user, mut group) = (0, 0);
+            // SAFETY: the descriptor is open for the borrow, and both outputs are writable.
+            if unsafe { libc::getpeereid(fd.as_raw_fd(), &raw mut user, &raw mut group) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let process = core::cfg_select! {
+                target_vendor = "apple" => {
+                    NonZeroU32::new(socket_option(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID)?)
+                }
+                _ => None,
+            };
+            Ok(crate::net::PeerIdentity { process, user: Some(user), group: Some(group) })
+        }
+        _ => {
+            let _ = fd;
+            Err(Error::new(ErrorKind::Unsupported))
+        }
+    }
+}
+
 /// Reads one fixed-size option of a socket.
 #[cfg(any(
     target_os = "linux",
+    target_vendor = "apple",
     all(
         feature = "quic",
         any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly")

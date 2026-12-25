@@ -193,7 +193,6 @@ fn limits_and_outages_are_reported() {
     });
 }
 
-/// A frame above the interface's limit blocks the ring with an error.
 /// The tags in every block that is ready now.
 fn drain(ring: &mut PacketReceiveRing) -> Vec<u32> {
     let mut tags = Vec::new();
@@ -272,6 +271,7 @@ fn a_fanout_group_shares_the_frames() {
     });
 }
 
+/// A frame above the interface's limit blocks the ring with an error.
 #[test]
 #[ignore = "requires root"]
 fn an_overlong_frame_is_an_error() {
@@ -280,6 +280,27 @@ fn an_overlong_frame_is_an_error() {
             PacketTransmitRing::open("chring0", nonzero(8), nonzero(9000)).expect("ring");
         assert!(queue(&mut transmit, 0, 9000));
         assert_eq!(transmit.send().expect_err("too long").os_code(), libc::EMSGSIZE);
+    });
+}
+
+/// Such a frame is dropped, and the frames around it arrive.
+#[test]
+#[ignore = "requires root"]
+fn a_skipping_ring_sends_what_follows_an_overlong_frame() {
+    isolated(|| {
+        let mut receive = receiver("chring1", 4, 10);
+        let mut transmit =
+            PacketTransmitRing::open_skipping("chring0", nonzero(8), nonzero(9000)).expect("ring");
+        for (tag, len) in [(1, 1460), (2, 9000), (3, 1460)] {
+            assert!(queue(&mut transmit, tag, len));
+        }
+        transmit.send().expect("skip the overlong frame");
+        let mut tags = Vec::new();
+        while tags.len() < 2 {
+            assert!(ready(&receive), "a frame is missing");
+            tags.extend(drain(&mut receive));
+        }
+        assert_eq!(tags, [1, 3]);
     });
 }
 

@@ -76,6 +76,11 @@ fn a_unix_stream_binds_a_path_and_connects() {
         assert_eq!(engine.local_address(server).expect("server"), named);
         assert_eq!(engine.peer_address(server).expect("server's peer"), SocketName::Unnamed);
         assert_eq!(engine.local_address(client).expect("client"), SocketName::Unnamed);
+        for end in [client, server] {
+            let peer = engine.peer_identity(end).expect("peer");
+            assert_eq!(peer.process.map(core::num::NonZeroU32::get), Some(std::process::id()));
+            assert_eq!((peer.user, peer.group), (None, None));
+        }
         // A Unix-domain socket neither bound nor connected has no name.
         let fresh = unix_socket(engine);
         let error = engine.local_address(fresh).expect_err("never bound");

@@ -185,6 +185,12 @@ services the host registers under `GuestCommunicationServices`. On FreeBSD
 `HyperVId::from_port` gives the service GUID that Linux and FreeBSD guests
 address by that port. See [names and limits](quirks.md#socket-families-and-privileges).
 
+`Engine::peer_identity` tells who holds the other end of a connected
+Unix-domain stream: process, user and group on Linux and Apple systems, user
+and group on the BSDs, the process on Windows, and `Unsupported` on illumos,
+Solaris and Redox. The system records it at connect time. A process number
+can belong to another process later, so do not grant rights by it alone.
+
 `Engine::local_address` and `Engine::peer_address` read a socket's own
 and its peer's name (`getsockname`, `getpeername`) as a
 `net::SocketName`: an IP address and port, a `UnixAddress`,

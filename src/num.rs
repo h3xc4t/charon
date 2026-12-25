@@ -20,7 +20,8 @@ pub(crate) const fn usize_from(value: u32) -> usize {
     target_os = "linux",
     target_os = "freebsd",
     target_os = "netbsd",
-    target_os = "dragonfly"
+    target_os = "dragonfly",
+    target_vendor = "apple"
 ))]
 #[expect(
     clippy::as_conversions,
