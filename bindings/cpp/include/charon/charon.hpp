@@ -1026,6 +1026,44 @@ numbers(const std::span<const Signal> signals) noexcept {
     return detail::check(charon_block_signals(detail::numbers(signals).data(), signals.size()));
 }
 
+/// A number of 32 bits that operations wait on. It belongs to no engine: any thread may use it. A
+/// moved-from word must not be used.
+class Word {
+  public:
+    [[nodiscard]] static Result<Word> create(const std::uint32_t value) noexcept {
+        charon_word *word = nullptr;
+        return detail::check(charon_word_new(value, &word)).transform([&] { return Word{word}; });
+    }
+
+    /// The number. The caller sees all that another thread did before it stored that number.
+    [[nodiscard]] std::uint32_t load() const noexcept {
+        std::uint32_t value = 0;
+        static_cast<void>(charon_word_load(raw_.get(), &value));
+        return value;
+    }
+    /// Change the number. This wakes nobody: call Engine::wake_word() after it.
+    void store(const std::uint32_t value) const noexcept {
+        static_cast<void>(charon_word_store(raw_.get(), value));
+    }
+    /// Add in one step, and return what the number was before. After the largest one comes 0.
+    std::uint32_t add(const std::uint32_t number) const noexcept {
+        std::uint32_t before = 0;
+        static_cast<void>(charon_word_add(raw_.get(), number, &before));
+        return before;
+    }
+
+  private:
+    friend class Engine;
+    struct Free {
+        void operator()(charon_word *word) const noexcept {
+            charon_word_free(&word);
+        }
+    };
+    explicit Word(charon_word *const raw) noexcept : raw_{raw} {}
+
+    std::unique_ptr<charon_word, Free> raw_;
+};
+
 /// An engine on a thread of its own. Any thread may use it, but not while it is moved or destroyed.
 ///
 /// Destroying it cancels what runs, waits for that, and closes its files.
@@ -1066,6 +1104,17 @@ class [[nodiscard]] Engine {
         std::uint64_t file = 0;
         const auto error =
             charon_file_open(raw_.get(), path.data(), path.size(), std::to_underlying(how), &file);
+        return detail::check(error).transform([&] { return File{file}; });
+    }
+    /// Create a server end of the named pipe `name`, such as "\\\\.\\pipe\\name". `how` has
+    /// Open::read, Open::write or both, and Open::exclusive to fail if the pipe exists. Each server
+    /// end serves one client at a time. Clients of other computers are refused, but every user of
+    /// this one can read. Windows only.
+    [[nodiscard]] Result<File>
+    pipe_server(const std::string_view name, const Open how) const noexcept {
+        std::uint64_t file = 0;
+        const auto error = charon_pipe_server(
+            raw_.get(), name.data(), name.size(), std::to_underlying(how), &file);
         return detail::check(error).transform([&] { return File{file}; });
     }
     /// Close a file. CHARON_ERROR_BUSY means that an operation still uses it.
@@ -1604,6 +1653,45 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_fence_wait(
                 raw_.get(), std::to_underlying(file), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait until a client opens the pipe of a server end. A client that came before ends
+    /// the wait at once. Windows only.
+    [[nodiscard]] Result<Operation> connect_pipe(const File server, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_pipe_connect(
+                raw_.get(), std::to_underlying(server), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to disconnect the client of a server end, which can then wait for another. What the
+    /// client did not read is lost. Windows only.
+    [[nodiscard]] Result<Operation>
+    disconnect_pipe(const File server, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_pipe_disconnect(
+                raw_.get(), std::to_underlying(server), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait until wake_word() wakes the operation. It fails with
+    /// CHARON_ERROR_WOULD_BLOCK if the word is not `expected`, so a change just before is not
+    /// missed. Load the word again afterwards.
+    ///
+    /// Without io_uring this needs Quirk::pool_may_wait. Then each wait occupies a worker, a
+    /// cancellation cannot end it once it runs, and the end of the engine waits until it is woken.
+    [[nodiscard]] Result<Operation>
+    wait_word(const Word &word, const std::uint32_t expected, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_word_wait(
+                raw_.get(), word.raw_.get(), expected, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wake up to `most` waits for the word, the oldest first. Completion::value() is how
+    /// many it woke.
+    [[nodiscard]] Result<Operation>
+    wake_word(const Word &word, const std::uint32_t most, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_word_wake(
+                raw_.get(), word.raw_.get(), most, std::to_underlying(tag), operation);
         });
     }
     /// Start to put a serial line in raw mode with these settings. If the system does not take

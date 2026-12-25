@@ -30,6 +30,42 @@ struct Completion: Sendable {
     let signal: ReceivedSignal?
 }
 
+/// Owns a word of the library, and frees it with the last reference.
+///
+/// Unchecked, because the pointer never changes and the library allows any thread to call each
+/// function but `charon_word_free`. That one runs in `deinit`, when no call can run.
+@safe final class NativeWord: @unchecked Sendable {
+    fileprivate let raw: OpaquePointer
+
+    init(_ value: UInt32) throws(CharonError) {
+        var made: OpaquePointer?
+        try check(unsafe charon_word_new(value, &made))
+        guard let made = unsafe made else { throw CharonError(.other) }
+        unsafe raw = made
+    }
+
+    deinit {
+        var raw: OpaquePointer? = unsafe raw
+        unsafe charon_word_free(&raw)
+    }
+
+    func load() -> UInt32 {
+        var value: UInt32 = 0
+        _ = unsafe charon_word_load(raw, &value)
+        return value
+    }
+
+    func store(_ value: UInt32) {
+        _ = unsafe charon_word_store(raw, value)
+    }
+
+    func add(_ number: UInt32) -> UInt32 {
+        var before: UInt32 = 0
+        _ = unsafe charon_word_add(raw, number, &before)
+        return before
+    }
+}
+
 /// Owns an engine of the library, and frees it with the last reference.
 ///
 /// Unchecked, because the pointer never changes and the library allows any thread to call each
@@ -256,6 +292,31 @@ struct Completion: Sendable {
 
     func signalChild(_ child: UInt64, _ signal: UInt32) throws(CharonError) {
         try check(unsafe charon_child_signal(raw, child, signal))
+    }
+
+    func pipeServer(_ name: String, _ flags: UInt32) throws(CharonError) -> UInt64 {
+        var file: UInt64 = 0
+        try check(
+            unsafe withText(name) { unsafe charon_pipe_server(raw, $0, $1, flags, &file) })
+        return file
+    }
+
+    func pipeConnect(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_pipe_connect($0, file, tag, $1) }
+    }
+
+    func pipeDisconnect(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_pipe_disconnect($0, file, tag, $1) }
+    }
+
+    func wordWait(
+        _ word: NativeWord, _ expected: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_word_wait($0, word.raw, expected, tag, $1) }
+    }
+
+    func wordWake(_ word: NativeWord, _ most: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_word_wake($0, word.raw, most, tag, $1) }
     }
 
     func reserve(_ granule: Int, _ count: UInt32, _ kind: Int32) throws(CharonError) -> UInt64 {

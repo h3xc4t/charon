@@ -16,6 +16,16 @@ module Charon
       run('fence_wait')
     end
 
+    # Waits until a client opens the pipe of this server end. Windows only.
+    def connect_pipe
+      run('pipe_connect')
+    end
+
+    # Disconnects the client of this server end. What it did not read is lost. Windows only.
+    def disconnect_pipe
+      run('pipe_disconnect')
+    end
+
     # Puts a serial line in raw mode with these settings. The parity is :none, :even or :odd, and the
     # flow control :none, :hardware or :software. If the system does not take all of them, it gets the
     # old ones back.

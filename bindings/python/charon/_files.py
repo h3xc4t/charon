@@ -432,6 +432,14 @@ class File:
         """Wait for the work behind a `sync_file` of Linux, such as that of a GPU."""
         return self._do("fence_wait")
 
+    def connect_pipe(self) -> Operation[None]:
+        """Wait until a client opens the pipe of this server end. Windows only."""
+        return self._do("pipe_connect")
+
+    def disconnect_pipe(self) -> Operation[None]:
+        """Disconnect the client of this server end, and lose what it did not read. Windows only."""
+        return self._do("pipe_disconnect")
+
     def configure_serial(
         self,
         baud: int,

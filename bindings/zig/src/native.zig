@@ -171,6 +171,12 @@ pub const Native = struct {
         return outcome(status, reservation);
     }
 
+    pub fn pipeServer(native: Native, name: []const u8, flags: u32) Outcome(u64) {
+        var file: u64 = 0;
+        const status = c.charon_pipe_server(native.raw, name.ptr, name.len, flags, &file);
+        return outcome(status, file);
+    }
+
     pub fn releaseChild(native: Native, child: u64) ?Failure {
         return failed(c.charon_child_release(native.raw, child));
     }
@@ -204,6 +210,39 @@ pub fn signalOf(completion: *const Completion) ?c.charon_signal {
     const status = c.charon_completion_signal(completion, &found);
     return if (failed(status) == null) found else null;
 }
+
+/// A number that operations wait on. Only the lack of memory can refuse one, and nothing its use.
+pub const Word = struct {
+    raw: *c.charon_word,
+
+    pub fn init(value: u32) Outcome(Word) {
+        var raw: ?*c.charon_word = null;
+        const status = c.charon_word_new(value, &raw);
+        if (failed(status)) |refused| return .{ .failed = refused };
+        return .{ .completed = .{ .raw = raw.? } };
+    }
+
+    pub fn deinit(word: Word) void {
+        var raw: ?*c.charon_word = word.raw;
+        c.charon_word_free(&raw);
+    }
+
+    pub fn load(word: Word) u32 {
+        var value: u32 = 0;
+        _ = c.charon_word_load(word.raw, &value);
+        return value;
+    }
+
+    pub fn store(word: Word, value: u32) void {
+        _ = c.charon_word_store(word.raw, value);
+    }
+
+    pub fn add(word: Word, number: u32) u32 {
+        var before: u32 = 0;
+        _ = c.charon_word_add(word.raw, number, &before);
+        return before;
+    }
+};
 
 pub fn release(completion: *Completion) void {
     c.charon_completion_free(completion);

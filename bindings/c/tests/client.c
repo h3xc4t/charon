@@ -1170,6 +1170,106 @@ static void devices(const charon_engine *const engine, const char *const base) {
     ok(charon_file_close(engine, file));
 }
 
+static void words(const charon_engine *const engine) {
+    charon_word *word = NULL;
+    uint32_t number = 0;
+    uint64_t operation = 0;
+    CHECK(charon_word_new(0, NULL).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_word_load(NULL, &number).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_word_wake(engine, NULL, 1, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_word_new(UINT32_MAX, &word));
+    CHECK(charon_word_load(word, NULL).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_word_add(word, 8, &number));
+    CHECK(number == UINT32_MAX);
+    ok(charon_word_add(word, 1, NULL));
+    ok(charon_word_load(word, &number));
+    CHECK(number == 8);
+
+    /* Another value than the expected one ends the wait. */
+    ok(charon_word_wait(engine, word, 7, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_FAILED && done.error.kind == CHARON_ERROR_WOULD_BLOCK);
+    charon_completion_free(&done);
+    /* Nobody waits. */
+    ok(charon_word_wake(engine, word, 5, TAG, &operation));
+    CHECK(value(engine, operation) == 0);
+
+    uint64_t wait = 0;
+    ok(charon_word_wait(engine, word, 8, TAG, &wait));
+    ok(charon_word_store(word, 9));
+    /* The wait begins at some time. It sees the new value, or a wake finds it. */
+    for (;;) {
+        charon_completion next = {0};
+        ok(charon_word_wake(engine, word, 5, TAG, &operation));
+        ok(charon_wait(engine, LIMIT, &next));
+        const int ended = next.operation == wait;
+        const int found = next.operation == operation && next.value == 1;
+        CHECK(
+            !ended || next.outcome == CHARON_COMPLETED ||
+            next.error.kind == CHARON_ERROR_WOULD_BLOCK);
+        charon_completion_free(&next);
+        if (ended || found) {
+            ok(charon_wait(engine, LIMIT, &next));
+            CHECK(next.operation == (ended ? operation : wait));
+            charon_completion_free(&next);
+            break;
+        }
+    }
+    charon_word_free(&word);
+    CHECK(word == NULL);
+    charon_word_free(&word);
+    charon_word_free(NULL);
+}
+
+static void named_pipes(const charon_engine *const engine) {
+    enum { BOTH = CHARON_OPEN_READ | CHARON_OPEN_WRITE };
+    static const char name[] = "\\\\.\\pipe\\charon-c-client";
+    const size_t len = strlen(name);
+    uint64_t server = 0;
+    uint64_t operation = 0;
+    CHECK(charon_pipe_server(engine, name, len, 0, &server).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_pipe_server(engine, name, len, BOTH, NULL).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_pipe_server(engine, name, len, BOTH | CHARON_OPEN_CREATE, &server).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+#ifdef _WIN32
+    ok(charon_pipe_server(engine, name, len, BOTH | CHARON_OPEN_EXCLUSIVE, &server));
+    uint64_t second = 0;
+    CHECK(
+        charon_pipe_server(engine, name, len, BOTH | CHARON_OPEN_EXCLUSIVE, &second).kind !=
+        CHARON_ERROR_NONE);
+    /* A canceled wait leaves the server as it was. */
+    ok(charon_pipe_connect(engine, server, TAG, &operation));
+    ok(charon_cancel(engine, operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_CANCELED);
+    charon_completion_free(&done);
+    for (int turn = 0; turn < 2; turn++) {
+        uint64_t client = 0;
+        ok(charon_pipe_connect(engine, server, TAG, &operation));
+        ok(charon_file_open(engine, name, len, BOTH, &client));
+        CHECK(value(engine, operation) == 0);
+        ok(charon_write(
+            engine, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5, TAG, &operation));
+        done = take(engine, operation);
+        CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 5);
+        charon_completion_free(&done);
+        ok(charon_read(engine, server, CHARON_CURRENT_POSITION, 16, TAG, &operation));
+        done = take(engine, operation);
+        CHECK(done.data_len == 5 && memcmp(done.data, "hello", 5) == 0);
+        charon_completion_free(&done);
+        ok(charon_pipe_disconnect(engine, server, TAG, &operation));
+        CHECK(value(engine, operation) == 0);
+        ok(charon_file_close(engine, client));
+    }
+    ok(charon_file_close(engine, server));
+#else
+    CHECK(charon_pipe_server(engine, name, len, BOTH, &server).kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(charon_pipe_connect(engine, 1, TAG, &operation).kind != CHARON_ERROR_NONE);
+    CHECK(charon_pipe_disconnect(engine, 1, TAG, &operation).kind != CHARON_ERROR_NONE);
+#endif
+}
+
 int main(const int count, char *const *const arguments) {
     if (count == 3 && strcmp(arguments[1], "child") == 0) {
         const char *const code = getenv("CHARON_CODE");
@@ -1205,6 +1305,8 @@ int main(const int count, char *const *const arguments) {
         .size = (uint32_t)sizeof waiting, .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
     ok(charon_engine_new(&waiting, &engine));
     pipes(engine);
+    named_pipes(engine);
+    words(engine);
     directory_changes(engine, arguments[1]);
     devices(engine, arguments[1]);
     charon_engine_free(&engine);

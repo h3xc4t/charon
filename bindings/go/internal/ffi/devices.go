@@ -16,6 +16,8 @@ const (
 	SerialWait
 	I2CFunctions
 	I2CSelect
+	PipeConnect
+	PipeDisconnect
 )
 
 // Serial has the members of charon_serial.
@@ -45,6 +47,10 @@ func (e Engine) Device(function DeviceFunction, file uint64, input uint32, tag u
 		started = C.charon_i2c_functions(e.raw, number, mark, &operation)
 	case I2CSelect:
 		started = C.charon_i2c_select(e.raw, number, C.uint8_t(input), mark, &operation)
+	case PipeConnect:
+		started = C.charon_pipe_connect(e.raw, number, mark, &operation)
+	case PipeDisconnect:
+		started = C.charon_pipe_disconnect(e.raw, number, mark, &operation)
 	}
 	return uint64(operation), status(started)
 }

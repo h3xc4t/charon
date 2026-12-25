@@ -162,6 +162,18 @@ internal sealed class EngineHandle() : SafeHandle(nint.Zero, ownsHandle: true)
     }
 }
 
+/// <summary>A word of the library.</summary>
+internal sealed class WordHandle() : SafeHandle(nint.Zero, ownsHandle: true)
+{
+    public override bool IsInvalid => handle == nint.Zero;
+
+    protected override bool ReleaseHandle()
+    {
+        Native.WordFree(ref handle);
+        return true;
+    }
+}
+
 /// <summary>The functions of <c>charon.h</c>.</summary>
 internal static partial class Native
 {
@@ -195,6 +207,41 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_file_open")]
     internal static partial Status FileOpen(
         EngineHandle engine, ReadOnlySpan<byte> path, nuint length, uint flags, out ulong file);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_new")]
+    internal static partial Status WordNew(uint value, out WordHandle word);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_free")]
+    internal static partial void WordFree(ref nint word);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_load")]
+    internal static partial Status WordLoad(WordHandle word, out uint value);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_store")]
+    internal static partial Status WordStore(WordHandle word, uint value);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_add")]
+    internal static partial Status WordAdd(WordHandle word, uint number, out uint before);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_wait")]
+    internal static partial Status WordWait(
+        EngineHandle engine, WordHandle word, uint expected, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_word_wake")]
+    internal static partial Status WordWake(
+        EngineHandle engine, WordHandle word, uint most, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_pipe_server")]
+    internal static partial Status PipeServer(
+        EngineHandle engine, ReadOnlySpan<byte> name, nuint length, uint flags, out ulong file);
+
+    [LibraryImport(Library, EntryPoint = "charon_pipe_connect")]
+    internal static partial Status PipeConnect(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_pipe_disconnect")]
+    internal static partial Status PipeDisconnect(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
 
     [LibraryImport(Library, EntryPoint = "charon_file_close")]
     internal static partial Status FileClose(EngineHandle engine, ulong file);

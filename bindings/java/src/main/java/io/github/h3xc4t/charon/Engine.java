@@ -176,7 +176,7 @@ public final class Engine implements AutoCloseable {
         delivery.start();
     }
 
-    private static CharonException failure(Native.Refused refused) {
+    static CharonException failure(Native.Refused refused) {
         return new CharonException(ErrorKind.of(refused.kind), refused.osCode);
     }
 
@@ -479,6 +479,39 @@ public final class Engine implements AutoCloseable {
     public OpenFile open(Path path, OpenMode first, OpenMode... more) {
         int flags = OpenMode.flags(first, more);
         return new OpenFile(this, use(api -> api.open(path.toString(), flags)));
+    }
+
+    /**
+     * Creates a server end of a named pipe, whose name starts with {@code \\.\pipe\}. The modes are
+     * {@link OpenMode#READ}, {@link OpenMode#WRITE} or both, and {@link OpenMode#EXCLUSIVE} to fail
+     * if the pipe exists. Each server end serves one client at a time: {@link OpenFile#connectPipe}
+     * waits for one, and {@link OpenFile#disconnectPipe} ends it. Clients of other computers are
+     * refused, but every user of this one can read. Windows only.
+     */
+    public OpenFile pipeServer(String name, OpenMode first, OpenMode... more) {
+        int flags = OpenMode.flags(first, more);
+        return new OpenFile(this, use(api -> api.pipeServer(name, flags)));
+    }
+
+    /**
+     * Waits until {@link #wakeWord} wakes the operation. Look at the word again afterwards. It
+     * fails with {@link ErrorKind#WOULD_BLOCK} if the word is not {@code expected}, so a change
+     * just before is not missed.
+     *
+     * <p>Without io_uring this needs {@link Quirk#POOL_MAY_WAIT}. Then each wait occupies a worker,
+     * a cancellation cannot end it once it runs, and {@link #close} waits until it is woken.
+     */
+    public Operation<@Nullable Void> waitWord(Word word, int expected) {
+        return act((api, tag) -> api.waitWord(word.word, expected, tag));
+    }
+
+    /**
+     * Wakes up to {@code most} waits for the word, the oldest first, and gives how many it woke.
+     */
+    public Operation<Integer> wakeWord(Word word, int most) {
+        return run(
+                (api, tag) -> api.wakeWord(word.word, most, tag),
+                completion -> (int) completion.value());
     }
 
     /** Opens a file on the engine. If the operation is canceled, no file stays open. */

@@ -122,6 +122,9 @@ export interface NativeEngine {
   reserve(granule: bigint, count: number, kind: number): bigint | Refusal;
   address(socket: bigint, peer: boolean): NativeAddress | Refusal;
   sleep(milliseconds: number): Started;
+  pipeServer(name: string, read: boolean, write: boolean, first: boolean): bigint | Refusal;
+  wordWait(word: NativeWord, expected: number): Started;
+  wordWake(word: NativeWord, most: number): Started;
   stream(name: string, file: bigint, credit: number): StartedStream | Refusal;
   next(tag: bigint): Promise<Completion>;
   streamCredit(operation: bigint, items: number): void;
@@ -133,7 +136,14 @@ export interface NativeEngine {
   close(): Promise<bigint | Refusal>;
 }
 
+export interface NativeWord {
+  load(): number;
+  store(value: number): void;
+  add(number: number): number;
+}
+
 interface Module {
+  readonly NativeWord: new (value: number) => NativeWord;
   readonly NativeEngine: new (settings: NativeSettings) => NativeEngine;
 }
 
@@ -141,4 +151,4 @@ interface Module {
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- no type can come with it
 const native: Module = createRequire(import.meta.url)("../charon.node");
 
-export const { NativeEngine } = native;
+export const { NativeEngine, NativeWord } = native;

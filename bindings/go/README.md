@@ -37,6 +37,9 @@ n, err := file.ReadAt(ctx, buffer, 0)
 - A file can also be a device: `file.ConfigureSerial` and `DrainSerial` are for serial lines, `TransferSMBus` for the
   I2C adapters of Linux, and `WaitFence` for the fences of a GPU. `Watch` tells of changes to a
   file or directory.
+- A `Word` is a number that operations wait on: `WaitWord` waits until `WakeWord` wakes it. Without
+  io_uring a wait occupies a worker, and only a wake ends it. `PipeServer` creates a server end of a
+  named pipe of Windows.
 - `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Go.
 - Reads and writes copy: the library never keeps a pointer to Go memory.

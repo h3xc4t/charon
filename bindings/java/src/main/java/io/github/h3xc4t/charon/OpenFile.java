@@ -400,6 +400,16 @@ public final class OpenFile implements AutoCloseable {
         }
     }
 
+    /** Waits until a client opens the pipe of this server end. Windows only. */
+    public Operation<@Nullable Void> connectPipe() {
+        return engine.act((api, tag) -> api.device(Native.Device.PIPE_CONNECT, number, tag));
+    }
+
+    /** Disconnects the client of this server end. What it did not read is lost. Windows only. */
+    public Operation<@Nullable Void> disconnectPipe() {
+        return engine.act((api, tag) -> api.device(Native.Device.PIPE_DISCONNECT, number, tag));
+    }
+
     /** Closes the file on the engine, and tells what the system reports only then. */
     public Operation<@Nullable Void> closeAsync() {
         return engine.act((api, tag) -> api.closeAsync(number, tag));

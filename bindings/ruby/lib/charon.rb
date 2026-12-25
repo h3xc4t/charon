@@ -14,6 +14,7 @@ require_relative 'charon/process'
 require_relative 'charon/settings'
 require_relative 'charon/socket'
 require_relative 'charon/stream'
+require_relative 'charon/words'
 
 # Completion-based system calls. This binding is provisional.
 module Charon

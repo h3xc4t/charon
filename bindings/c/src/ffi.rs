@@ -26,21 +26,25 @@ pub(crate) mod compute;
 mod devices;
 mod files;
 mod memory;
+mod pipes;
 mod processes;
 mod settings;
 mod signals;
 mod sockets;
 mod transfer;
+mod words;
 
 pub use compute::*;
 pub use devices::*;
 pub use files::*;
 pub use memory::*;
+pub use pipes::*;
 pub use processes::*;
 pub use settings::*;
 pub use signals::*;
 pub use sockets::*;
 pub use transfer::*;
+pub use words::*;
 
 /// Version of this interface. A library with another number is not compatible.
 pub const CHARON_ABI_VERSION: u32 = 3;
