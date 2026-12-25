@@ -243,6 +243,11 @@ export class File implements AsyncDisposable {
     this.#number = number;
   }
 
+  /** @internal */
+  static number(file: File): bigint {
+    return file.#number;
+  }
+
   /** Reads up to `size` bytes. No bytes mean the end of the file. */
   async read(size: number, options: TransferOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
     whole(size, U32);

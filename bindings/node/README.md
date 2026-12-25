@@ -22,6 +22,8 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
 - Reads and writes copy, so a buffer may be used again at once.
 - A path is a string, or `directory.at("name")` for one that starts at an open directory. An aborted
   `open` leaves no file open.
+- `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain
+  socket. `engine.asSocket` makes a socket of such a file.
 - Files are closed on Node's pool. The event loop never waits for the disk.
 - A running operation keeps the process alive, an idle engine does not. A worker thread may end
   with operations in flight.

@@ -26,7 +26,7 @@ import {
   type Family,
   lookUp,
   type ResolveOptions,
-  type Socket,
+  Socket,
   type SocketOptions,
 } from "./sockets.ts";
 
@@ -60,6 +60,7 @@ export type {
   Datagram,
   Direction,
   Family,
+  ReceivedFiles,
   ResolveOptions,
   Socket,
   SocketKind,
@@ -110,6 +111,11 @@ export class Engine implements AsyncDisposable {
   /** Creates a socket. An aborted call leaves no socket open. */
   async socket(family: Family, options: SocketOptions = {}): Promise<Socket> {
     return createSocket(this.#native, family, options);
+  }
+
+  /** Uses a file that is a socket, such as one that `receiveFiles` gave. Close one of them. */
+  asSocket(file: File): Socket {
+    return new Socket(this.#native, File.number(file));
   }
 
   /** Creates a pipe. An aborted call leaves no end open. */
