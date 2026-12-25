@@ -1651,6 +1651,99 @@ pub const File = struct {
         };
     }
 
+    /// The argument of a command. Memory that the command writes changes only if it completes.
+    pub const RawArgument = union(enum) {
+        none,
+        integer: i32,
+        /// The command reads a copy.
+        read: []const u8,
+        write: []u8,
+        read_write: []u8,
+
+        fn kind(argument: RawArgument) u32 {
+            return switch (argument) {
+                .none => 0,
+                .integer => 1,
+                .read => 2,
+                .write => 3,
+                .read_write => 4,
+            };
+        }
+
+        fn number(argument: RawArgument) i32 {
+            return switch (argument) {
+                .integer => |value| value,
+                else => 0,
+            };
+        }
+
+        fn memory(argument: RawArgument) []const u8 {
+            return switch (argument) {
+                .none, .integer => "",
+                inline else => |bytes| bytes,
+            };
+        }
+
+        fn written(argument: RawArgument) []u8 {
+            return switch (argument) {
+                .none, .integer, .read => &.{},
+                .write, .read_write => |bytes| bytes,
+            };
+        }
+    };
+
+    /// The result of a command, whose memory goes to the start of `written`.
+    fn returned(result: Outcome(Completion), written: []u8) Outcome(i32) {
+        switch (result) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                const data = native_api.bytes(&completion);
+                const len = @min(data.len, written.len);
+                @memcpy(written[0..len], data[0..len]);
+                return .{ .completed = @bitCast(completion.transferred) };
+            },
+        }
+    }
+
+    /// Runs an `fcntl(2)` command that charon knows, with a number or nothing, and returns its result.
+    /// A command that may wait needs the quirk `raw_control_may_block`. Windows has none.
+    pub fn fcntl(file: File, io: Io, command: i32, value: ?i32) Io.Cancelable!Outcome(i32) {
+        const pointer: ?*const i32 = if (value) |*number| number else null;
+        const args = .{ file.number, command, pointer };
+        return returned(try file.engine.run(io, Native.start, .{ file.engine.native, "fcntl", args }), &.{});
+    }
+
+    /// Runs any `fcntl(2)` command, and returns its result.
+    ///
+    /// The caller vouches that the command uses only the memory of its argument, keeps no pointer, and
+    /// changes nothing that the engine relies on: `O_NONBLOCK`, close-on-exec, duplicates of the
+    /// descriptor, and signals to the process. One that charon does not know needs a library built with
+    /// `charon_hazmat`, and the quirk `raw_control_may_block`.
+    pub fn unsafeFcntl(file: File, io: Io, command: i32, argument: RawArgument) Io.Cancelable!Outcome(i32) {
+        const memory = argument.memory();
+        const args = .{ file.number, command, argument.kind(), argument.number(), memory.ptr, memory.len };
+        return returned(try file.engine.run(io, Native.start, .{ file.engine.native, "unsafe_fcntl", args }), argument.written());
+    }
+
+    /// Runs an `ioctl(2)` request, or a control code of Windows, and returns its result. The caller
+    /// vouches for it as for `unsafeFcntl`. It needs a library built with `charon_hazmat`, and the quirk
+    /// `raw_control_may_block`.
+    pub fn unsafeIoctl(file: File, io: Io, request: u64, argument: RawArgument) Io.Cancelable!Outcome(i32) {
+        const memory = argument.memory();
+        const args = .{ file.number, request, argument.kind(), argument.number(), memory.ptr, memory.len };
+        return returned(try file.engine.run(io, Native.start, .{ file.engine.native, "unsafe_ioctl", args }), argument.written());
+    }
+
+    /// Gives a command of io_uring to the driver of the file, and returns its result. `payload` has 16 or
+    /// 80 bytes. The driver gets a copy of `data`, which changes if the command completes. The caller
+    /// vouches for it as for `unsafeFcntl`. It needs a library built with `charon_hazmat`.
+    pub fn unsafeUringCommand(file: File, io: Io, command: u32, payload: []const u8, data: []u8) Io.Cancelable!Outcome(i32) {
+        const args = .{ file.number, command, payload.ptr, payload.len, data.ptr, data.len };
+        return returned(try file.engine.run(io, Native.start, .{ file.engine.native, "unsafe_uring_command", args }), data);
+    }
+
     fn transferred(result: Outcome(Completion)) Outcome(usize) {
         switch (result) {
             .failed => |failed| return .{ .failed = failed },

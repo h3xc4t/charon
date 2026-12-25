@@ -767,6 +767,48 @@ test "a file is no device" {
     try file.close();
 }
 
+// The library is built without `charon_hazmat`.
+test "commands run by their numbers" {
+    const get_flags = 3;
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var buffer: [200]u8 = undefined;
+    const file = try openNew(&engine, &buffer, &scratch);
+    if (@import("builtin").os.tag == .windows) {
+        try testing.expectError(error.Unsupported, (try file.fcntl(io, get_flags, null)).get());
+    } else {
+        const flags = try (try file.fcntl(io, get_flags, null)).get();
+        try testing.expectEqual(2, flags & 3);
+        try testing.expectEqual(flags, try (try file.unsafeFcntl(io, get_flags, .none)).get());
+        try testing.expectError(error.InvalidInput, (try file.fcntl(io, get_flags, 1)).get());
+    }
+    // F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+    const known: ?struct { command: i32, kind: usize, shared: u8 } = switch (@import("builtin").os.tag) {
+        .linux => .{ .command = 5, .kind = 0, .shared = 0 },
+        .macos => .{ .command = 7, .kind = 20, .shared = 1 },
+        else => null,
+    };
+    if (known) |lock| {
+        var record: [32]u8 = @splat(0);
+        record[lock.kind] = lock.shared;
+        _ = try (try file.unsafeFcntl(io, lock.command, .{ .read_write = &record })).get();
+        try testing.expectEqual(2, record[lock.kind]);
+    }
+    var memory: [4]u8 = @splat(0);
+    for ([_]charon.File.RawArgument{
+        .none, .{ .integer = 1 }, .{ .read = "new" }, .{ .write = &memory }, .{ .read_write = &memory },
+    }) |argument| {
+        try testing.expectError(error.Unsupported, (try file.unsafeIoctl(io, 0, argument)).get());
+    }
+    const payload: [16]u8 = @splat(0);
+    try testing.expectError(error.Unsupported, (try file.unsafeUringCommand(io, 0, &payload, &memory)).get());
+    try testing.expectError(error.InvalidInput, (try file.unsafeUringCommand(io, 0, payload[1..], &.{})).get());
+    try file.close();
+}
+
 test "a terminal is configured" {
     // Other systems refuse the controlling end.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
