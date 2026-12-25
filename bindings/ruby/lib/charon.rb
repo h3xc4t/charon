@@ -8,6 +8,7 @@ require_relative 'charon/operation'
 require_relative 'charon/paths'
 require_relative 'charon/pending'
 require_relative 'charon/settings'
+require_relative 'charon/socket'
 
 # Completion-based system calls. This binding is provisional.
 module Charon
@@ -63,6 +64,13 @@ module Charon
     # @api private
     def direct_alignment(file)
       found, kind, os_code = @native.direct_alignment(file)
+      found || raise(Error.new(Error.kind(kind || 'Other'), os_code: os_code))
+    end
+
+    # The numbers of the address of a socket.
+    # @api private
+    def address(socket, peer)
+      found, kind, os_code = @native.address(socket, peer)
       found || raise(Error.new(Error.kind(kind || 'Other'), os_code: os_code))
     end
 
