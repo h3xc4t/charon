@@ -11,7 +11,6 @@ use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
-use charon::buf::IoBuf;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
@@ -430,10 +429,10 @@ impl NativeEngine {
         data: Uint8Array,
     ) -> napi::Result<Started<'env>> {
         let offset = offset.as_ref().map(number);
-        let copied = IoBuf::try_heap_zeroed(data.len()).map(|mut copy| {
-            copy.set_len(data.len());
-            copy.as_mut_slice().copy_from_slice(&data);
-            Operation::Write { file: FileId(number(&file)), offset, data: copy }
+        let copied = host::copy(&data).map(|data| Operation::Write {
+            file: FileId(number(&file)),
+            offset,
+            data,
         });
         self.start(env, copied.map_err(Into::into))
     }

@@ -12,7 +12,8 @@ use charon::state::Unsubmitted;
 use super::{FileId, Operation, Owner};
 use crate::fallible;
 
-/// Memory aligned to a page suits most direct writes, so that they need no second copy.
+/// Windows takes only whole pages for vectored direct I/O, whatever the file needs. Pages suit most
+/// other direct writes too, so that they need no second copy.
 const PAGE: usize = 4096;
 /// The smallest length that a direct write can have.
 const SECTOR: usize = 512;
@@ -35,9 +36,13 @@ fn aligned_copy(data: &[u8], align: usize) -> Result<Buffer, Error> {
     Ok(copy)
 }
 
+fn memory_align(align: DirectAlign) -> usize {
+    align.mem_align().get().max(PAGE)
+}
+
 /// `data`, copied once more if a direct write cannot use its address.
 fn realigned(data: Buffer, align: DirectAlign) -> Result<Buffer, Error> {
-    let align = align.mem_align().get();
+    let align = memory_align(align);
     let fits = data.as_slice().as_ptr().addr().is_multiple_of(align);
     if fits { Ok(data) } else { aligned_copy(data.as_slice(), align) }
 }
@@ -99,7 +104,7 @@ impl<'env> Owner<'_, 'env> {
         Ok(match self.direct_align(file)? {
             None => SyscallOp::Read { target, buf: IoBuf::try_heap(len)?, offset },
             Some(align) => {
-                let buf = IoBuf::try_heap_aligned(len, align.mem_align().get())?;
+                let buf = IoBuf::try_heap_aligned(len, memory_align(align))?;
                 SyscallOp::ReadDirect { target, buf, offset: direct_offset(offset)? }
             }
         })
@@ -130,7 +135,7 @@ impl<'env> Owner<'_, 'env> {
         check_count(lens.len())?;
         let target = self.target(file)?;
         let align = self.direct_align(file)?;
-        let memory = align.map_or(1, |align| align.mem_align().get());
+        let memory = align.map_or(1, memory_align);
         let bufs = lens.iter().map(|&len| IoBuf::try_heap_aligned(len, memory));
         let bufs = bufs.collect::<Result<_, _>>()?;
         Ok(match align {

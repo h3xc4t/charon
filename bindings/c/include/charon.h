@@ -880,7 +880,8 @@ typedef struct {
      */
     uint64_t offset;
     /**
-     * The length of each part is a multiple of this, or 0 as above.
+     * The length of each part is a multiple of this, or 0 as above. On Windows the parts of a
+     * vectored read or write are also whole pages of 4096 bytes.
      */
     uint64_t len;
     /**

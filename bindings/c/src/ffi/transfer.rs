@@ -32,7 +32,8 @@ pub struct charon_part {
 pub struct charon_alignment {
     /// Offsets are multiples of this. 0 if the file is not open for direct I/O.
     pub offset: u64,
-    /// The length of each part is a multiple of this, or 0 as above.
+    /// The length of each part is a multiple of this, or 0 as above. On Windows the parts of a
+    /// vectored read or write are also whole pages of 4096 bytes.
     pub len: u64,
     /// The most bytes of one operation, or 0 for no limit.
     pub max_len: u64,

@@ -17,7 +17,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
-use charon::buf::IoBuf;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
@@ -249,14 +248,10 @@ impl Native {
     }
 
     fn write(&self, file: u64, offset: Option<u64>, data: RString, tag: u64) -> Answer {
-        let bytes = data.to_bytes();
-        let mut copy = match IoBuf::try_heap_zeroed(bytes.len()) {
-            Ok(copy) => copy,
-            Err(error) => return answer(Err(error)),
-        };
-        copy.set_len(bytes.len());
-        copy.as_mut_slice().copy_from_slice(&bytes);
-        self.submit(Operation::Write { file: FileId(file), offset, data: copy }, tag)
+        match host::copy(&data.to_bytes()) {
+            Ok(data) => self.submit(Operation::Write { file: FileId(file), offset, data }, tag),
+            Err(error) => answer(Err(error)),
+        }
     }
 
     #[expect(clippy::needless_pass_by_value, reason = "magnus converts an array by value")]
