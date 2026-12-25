@@ -849,3 +849,6 @@ mod tipc;
 #[cfg(all(unix, not(target_os = "redox")))]
 #[path = "../unix/quic/tunnel.rs"]
 mod tunnel;
+#[cfg(target_os = "linux")]
+#[path = "../linux/quic/usb.rs"]
+mod usb;

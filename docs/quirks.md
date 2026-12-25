@@ -1338,6 +1338,7 @@ Its descriptor becomes *writable* when a transfer has finished, which the engine
 
 The `usb` kernel tests need QEMU's `usb-storage` and `usb-serial` devices without their kernel
 drivers. Never run them on a disk in use.
+`quic_over_usb_bulk_endpoints` needs the gadget of `tests/kernel/linux/usb_gadget.py` instead.
 
 ### Socket families and privileges
 
