@@ -10,7 +10,10 @@ package ffi
 */
 import "C"
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 // Forever waits without a limit.
 const Forever = uint64(C.CHARON_FOREVER)
@@ -35,8 +38,10 @@ type Completion struct {
 	// Value is what the operation gave: the number of an opened file, or 0.
 	Value uint64
 	// Metadata is set for Stat.
-	Metadata    *Metadata
-	Data        []byte
+	Metadata *Metadata
+	Data     []byte
+	// Parts is set for ReadVectored.
+	Parts       [][]byte
 	Outcome     uint32
 	Effect      uint32
 	Transferred uint32
@@ -126,6 +131,72 @@ func (e Engine) Write(file, offset uint64, data []byte, tag uint64) (uint64, Sta
 	return uint64(operation), status(started)
 }
 
+// MaxParts is the most parts of one vectored operation.
+const MaxParts = C.CHARON_MAX_PARTS
+
+// ReadVectored starts to read into parts of these sizes.
+func (e Engine) ReadVectored(file, offset uint64, sizes []int, tag uint64) (uint64, Status) {
+	lens := make([]C.size_t, len(sizes))
+	for i, size := range sizes {
+		lens[i] = C.size_t(size)
+	}
+	var operation C.uint64_t
+	started := C.charon_read_vectored(e.raw, C.uint64_t(file), C.uint64_t(offset),
+		unsafe.SliceData(lens), C.size_t(len(lens)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// WriteVectored starts to write. The library copies the data before this returns.
+func (e Engine) WriteVectored(file, offset uint64, data [][]byte, tag uint64) (uint64, Status) {
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	list := make([]C.charon_part, len(data))
+	for i, part := range data {
+		if len(part) != 0 {
+			pinner.Pin(unsafe.SliceData(part))
+			list[i].data = (*C.uint8_t)(unsafe.SliceData(part))
+		}
+		list[i].len = C.size_t(len(part))
+	}
+	var operation C.uint64_t
+	started := C.charon_write_vectored(e.raw, C.uint64_t(file), C.uint64_t(offset),
+		unsafe.SliceData(list), C.size_t(len(list)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// CopyRange starts to copy between two files.
+func (e Engine) CopyRange(from, fromOffset, to, toOffset uint64, size uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_copy_range(e.raw, C.uint64_t(from), C.uint64_t(fromOffset), C.uint64_t(to),
+		C.uint64_t(toOffset), C.uint32_t(size), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// Alignment is what direct I/O on a file needs, or zero.
+type Alignment struct{ Offset, Len, MaxLen uint64 }
+
+// DirectAlignment tells what direct I/O on a file needs.
+func (e Engine) DirectAlignment(file uint64) (Alignment, Status) {
+	var raw C.charon_alignment
+	asked := status(C.charon_direct_alignment(e.raw, C.uint64_t(file), &raw))
+	return Alignment{uint64(raw.offset), uint64(raw.len), uint64(raw.max_len)}, asked
+}
+
+func parts(raw *C.charon_completion) [][]byte {
+	if raw.second == 0 {
+		return nil
+	}
+	list := make([][]byte, raw.second)
+	for i := range list {
+		var size C.size_t
+		data := C.charon_completion_part(raw, C.size_t(i), &size)
+		if size != 0 {
+			list[i] = append(list[i], unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))...)
+		}
+	}
+	return list
+}
+
 // Sleep starts a timer.
 func (e Engine) Sleep(nanoseconds, tag uint64) (uint64, Status) {
 	var operation C.uint64_t
@@ -154,6 +225,7 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 		Value:       uint64(raw.value),
 		Metadata:    metadata(&raw),
 		Data:        data,
+		Parts:       parts(&raw),
 		Outcome:     uint32(raw.outcome),
 		Effect:      uint32(raw.effect),
 		Transferred: uint32(raw.transferred),

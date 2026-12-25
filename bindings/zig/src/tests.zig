@@ -222,3 +222,34 @@ test "settings" {
     const refused = try engine.open(io, .of("."), .{ .read = true });
     try testing.expectError(error.Unsupported, refused.get());
 }
+
+test "vectored" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/file", .{&tmp.sub_path});
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const file = try (try engine.open(io, .of(path), .{ .read = true, .write = true, .create = true })).get();
+
+    try testing.expectEqual(6, try (try file.writeVectored(io, &.{ "one", "two" }, 0)).get());
+    var first: [4]u8 = undefined;
+    var second: [9]u8 = undefined;
+    try testing.expectEqual(6, try (try file.readVectored(io, &.{ &first, &second }, 0)).get());
+    try testing.expectEqualStrings("onet", &first);
+    try testing.expectEqualStrings("wo", second[0..2]);
+    const many: [charon.File.max_parts + 1][]const u8 = @splat("x");
+    try testing.expectError(error.InvalidInput, (try file.writeVectored(io, &many, 0)).get());
+    try testing.expectError(error.InvalidInput, (try file.writeVectored(io, &.{}, 0)).get());
+
+    try testing.expectEqual(null, try file.directAlignment().get());
+    const copied = try file.copyRange(io, 10, file, 0, 3);
+    if (try engine.supports("CopyFileRange")) {
+        try testing.expectEqual(3, try copied.get());
+    } else {
+        try testing.expectError(error.Unsupported, copied.get());
+    }
+    try file.close();
+    try testing.expectError(error.BadDescriptor, file.directAlignment().get());
+}

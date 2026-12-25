@@ -21,6 +21,26 @@ class FilesTest < Minitest::Test
     false
   end
 
+  def test_vectored
+    Dir.mktmpdir do |base|
+      Charon::Engine.open do |engine|
+        file = engine.open("#{base}/file", :read, :write, :create)
+        assert_equal 6, file.write_vectored('one', 'two', offset: 0).value
+        assert_equal ['onet', 'wo', ''], file.read_vectored(4, 9, 1, offset: 0).value
+        assert_kind(:invalid_input) { file.write_vectored(*(['x'] * 17), offset: 0).value }
+        assert_kind(:invalid_input) { file.read_vectored(offset: 0).value }
+
+        assert_nil file.direct_alignment
+        copied = optional do
+          file.copy_range(file, 3, source_offset: 0, offset: 10).tap { |copy| assert_equal 3, copy.value }
+        end
+        assert_equal engine.supports?('CopyFileRange'), copied
+        file.close
+        assert_kind(:bad_descriptor) { file.direct_alignment }
+      end
+    end
+  end
+
   def test_paths_start_at_an_open_directory
     Dir.mktmpdir do |base|
       Charon::Engine.open do |engine|

@@ -17,6 +17,9 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * An engine of the library.
@@ -89,6 +92,20 @@ public final class Native {
     private static final MethodHandle READ = start("charon_read", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle WRITE =
             start("charon_write", JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final StructLayout PART =
+            MemoryLayout.structLayout(ADDRESS.withName("data"), JAVA_LONG.withName("len"));
+    private static final MethodHandle READ_VECTORED =
+            start("charon_read_vectored", JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle WRITE_VECTORED =
+            start("charon_write_vectored", JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle COPY_RANGE =
+            start("charon_copy_range", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle DIRECT_ALIGNMENT =
+            call("charon_direct_alignment", ADDRESS, JAVA_LONG, ADDRESS);
+    private static final MethodHandle PART_OF =
+            handle(
+                    "charon_completion_part",
+                    FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
     private static final MethodHandle SLEEP = start("charon_sleep", JAVA_LONG);
     private static final MethodHandle OPEN_AT =
             start("charon_open", JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_INT);
@@ -271,6 +288,30 @@ public final class Native {
                             ADDRESS,
                             COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("data")));
             return length == 0 ? new byte[0] : data.reinterpret(length).toArray(JAVA_BYTE);
+        }
+
+        /** A copy of the parts of a vectored read. */
+        public List<byte[]> parts() {
+            long count =
+                    raw.get(
+                            JAVA_LONG,
+                            COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("second")));
+            List<byte[]> parts = new ArrayList<>();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment length = arena.allocate(JAVA_LONG);
+                for (long index = 0; index < count; index++) {
+                    MemorySegment data = (MemorySegment) PART_OF.invokeExact(raw, index, length);
+                    long size = length.get(JAVA_LONG, 0);
+                    var _ =
+                            parts.add(
+                                    size == 0
+                                            ? new byte[0]
+                                            : data.reinterpret(size).toArray(JAVA_BYTE));
+                }
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
+            return parts;
         }
 
         /** The number of the file that was opened, or 0. */
@@ -491,6 +532,78 @@ public final class Native {
                                 (long) data.length,
                                 tag,
                                 operation));
+    }
+
+    /** Starts to read into parts of these sizes. */
+    public long readVectored(long file, long offset, int[] sizes, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        READ_VECTORED.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                arena.allocateFrom(
+                                        JAVA_LONG, Arrays.stream(sizes).asLongStream().toArray()),
+                                (long) sizes.length,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to write a copy of the parts. */
+    public long writeVectored(long file, long offset, List<byte[]> parts, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment list = arena.allocate(PART, parts.size());
+            for (int index = 0; index < parts.size(); index++) {
+                byte[] part = parts.get(index);
+                MemorySegment record = list.asSlice(index * PART.byteSize(), PART);
+                record.set(ADDRESS, 0, arena.allocateFrom(JAVA_BYTE, part));
+                record.set(JAVA_LONG, ADDRESS.byteSize(), part.length);
+            }
+            return (MemorySegment)
+                    WRITE_VECTORED.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            file,
+                            offset,
+                            list,
+                            (long) parts.size(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to copy between two files. */
+    public long copyRange(long from, long fromOffset, long to, long toOffset, int length, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        COPY_RANGE.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                from,
+                                fromOffset,
+                                to,
+                                toOffset,
+                                length,
+                                tag,
+                                operation));
+    }
+
+    /** What divides offsets, what divides lengths, and the limit of direct I/O, or zeros. */
+    public long[] directAlignment(long file) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment found = arena.allocate(JAVA_LONG, 3);
+            check(
+                    (MemorySegment)
+                            DIRECT_ALIGNMENT.invokeExact(
+                                    (SegmentAllocator) arena, engine, file, found));
+            return found.toArray(JAVA_LONG);
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
     }
 
     /** Starts a timer. */

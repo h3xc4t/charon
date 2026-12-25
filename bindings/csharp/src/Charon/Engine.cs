@@ -126,6 +126,13 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
     internal bool IsDisposed => _handle.IsClosed;
 
+    internal RawAlignment DirectAlignment(ulong file)
+    {
+        CharonException.ThrowIfRefused(
+            Native.DirectAlignment(_handle, file, out RawAlignment alignment));
+        return alignment;
+    }
+
     internal async Task<Ended> RunAsync(Start start, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -223,7 +230,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
     /// <summary>How one operation ended.</summary>
     internal sealed record Ended(
-        CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null)
+        CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -235,7 +242,8 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
                 Found? found =
                     Native.CompletionMetadata(completion, out Found told).Kind == 0 ? told : null;
                 return new Ended(
-                    failure, completion.Transferred, Native.Data(completion), completion.Value, found);
+                    failure, completion.Transferred, Native.Data(completion), completion.Value, found,
+                    Native.Parts(completion));
             }
             catch (OutOfMemoryException)
             {

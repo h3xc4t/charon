@@ -114,6 +114,118 @@ public sealed class CharonFile : IDisposable
         return (int)ended.Transferred;
     }
 
+    /// <summary>The most parts of one vectored operation.</summary>
+    public const int MaxParts = 16;
+
+    /// <summary>Reads into several buffers, filled from first to last.</summary>
+    /// <param name="buffers">
+    /// Where the bytes go: 1 to <see cref="MaxParts"/> buffers, none of them empty.
+    /// </param>
+    /// <param name="offset">
+    /// Where to read, or null for the file's own position. Windows refuses that for a file that
+    /// has offsets.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes. 0 is the end of the file.</returns>
+    public async Task<int> ReadVectoredAsync(
+        IReadOnlyList<Memory<byte>> buffers,
+        long? offset,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(buffers);
+        ulong position = Position(offset);
+        Memory<byte>[] into = [.. buffers];
+        nuint[] lengths = Array.ConvertAll(into, buffer => (nuint)buffer.Length);
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.ReadVectored(
+                engine, Number, position, lengths, (nuint)lengths.Length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        foreach ((byte[] part, Memory<byte> buffer) in (ended.Parts ?? []).Zip(into))
+        {
+            part.CopyTo(buffer);
+        }
+
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>
+    /// Writes a copy of several parts, from first to last. They may change once this returns.
+    /// </summary>
+    /// <param name="parts">
+    /// What to write: 1 to <see cref="MaxParts"/> parts, none of them empty.
+    /// </param>
+    /// <param name="offset">
+    /// Where to write, or null for the file's own position. Windows refuses that for a file that
+    /// has offsets.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes written, maybe fewer.</returns>
+    public async Task<int> WriteVectoredAsync(
+        IReadOnlyList<ReadOnlyMemory<byte>> parts,
+        long? offset,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parts);
+        ulong position = Position(offset);
+        ReadOnlyMemory<byte>[] data = [.. parts];
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.WriteVectored(
+                engine, Number, position, data, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>
+    /// Copies bytes from another file of the same engine inside the system. Linux and FreeBSD only.
+    /// </summary>
+    /// <param name="offset">Where to write, or null for the file's own position.</param>
+    /// <param name="source">The file to read.</param>
+    /// <param name="sourceOffset">Where to read, or null for that file's own position.</param>
+    /// <param name="length">The most bytes to copy.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes copied. 0 is the end of the source.</returns>
+    public async Task<int> CopyRangeAsync(
+        long? offset,
+        CharonFile source,
+        long? sourceOffset,
+        int length,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (source._engine != _engine)
+        {
+            throw new CharonException(ErrorKind.InvalidInput);
+        }
+
+        ulong to = Position(offset);
+        ulong from = Position(sourceOffset);
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.CopyRange(
+                engine, source.Number, from, Number, to, (uint)length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>What direct I/O on this file needs.</summary>
+    /// <returns>Null if the file was opened without <see cref="OpenModes.Direct"/>.</returns>
+    public Alignment? DirectAlignment()
+    {
+        RawAlignment found = _engine.DirectAlignment(Number);
+        return found.Offset == 0
+            ? null
+            : new Alignment(
+                (long)found.Offset,
+                (long)found.Length,
+                found.MaxLength == 0 ? null : (long)found.MaxLength);
+    }
+
     /// <summary>Writes the file through to storage.</summary>
     /// <param name="dataOnly">Whether metadata that reading the data does not need may stay behind.</param>
     /// <param name="cancellationToken">

@@ -584,8 +584,73 @@ pub const File = struct {
     /// Writes a copy of `data`, and returns the number of bytes written, maybe fewer.
     pub fn write(file: File, io: Io, data: []const u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
         const start = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
+        return transferred(try file.engine.run(io, Native.write, .{ file.engine.native, file.number, start, data }));
+    }
+
+    /// The most buffers of `readVectored` and `writeVectored`.
+    pub const max_parts = native_api.max_parts;
+
+    /// Reads into buffers, filled from first to last, and returns the number of bytes. There are 1
+    /// to `max_parts` of them, none of them empty.
+    pub fn readVectored(file: File, io: Io, buffers: []const []u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
+        const start = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
         const native = file.engine.native;
-        switch (try file.engine.run(io, Native.write, .{ native, file.number, start, data })) {
+        switch (try file.engine.run(io, Native.readVectored, .{ native, file.number, start, buffers })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                for (buffers, 0..) |buffer, index| {
+                    const data = native_api.part(&completion, index);
+                    @memcpy(buffer[0..data.len], data);
+                }
+                return .{ .completed = completion.transferred };
+            },
+        }
+    }
+
+    /// Writes a copy of the data, from first to last, and returns the number of bytes written, maybe
+    /// fewer. There are 1 to `max_parts` parts, none of them empty.
+    pub fn writeVectored(file: File, io: Io, data: []const []const u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
+        const start = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
+        return transferred(try file.engine.run(io, Native.writeVectored, .{ file.engine.native, file.number, start, data }));
+    }
+
+    /// Copies up to `len` bytes from another file of the same engine inside the system, and returns
+    /// how many. 0 is the end of that file. Linux and FreeBSD only.
+    pub fn copyRange(file: File, io: Io, offset: ?u64, from: File, from_offset: ?u64, len: u32) Io.Cancelable!Outcome(usize) {
+        const refused: Outcome(usize) = .{ .failed = .{ .kind = .invalid_input } };
+        if (from.engine != file.engine) return refused;
+        const to_start = position(offset) orelse return refused;
+        const from_start = position(from_offset) orelse return refused;
+        const args = .{ from.number, from_start, file.number, to_start, len };
+        return transferred(try file.engine.run(io, Native.start, .{ file.engine.native, "copy_range", args }));
+    }
+
+    /// What a file that was opened with `direct` needs. The library aligns the memory itself.
+    pub const Alignment = struct {
+        /// Divides each offset.
+        offset: u64,
+        /// Divides the length of each buffer.
+        len: u64,
+        /// The most bytes of one operation, or null for no limit.
+        max_len: ?u64,
+    };
+
+    /// What direct I/O on the file needs, or null if it was opened without `direct`.
+    pub fn directAlignment(file: File) Outcome(?Alignment) {
+        switch (file.engine.native.directAlignment(file.number)) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |raw| return .{ .completed = if (raw.offset == 0) null else .{
+                .offset = raw.offset,
+                .len = raw.len,
+                .max_len = if (raw.max_len == 0) null else raw.max_len,
+            } },
+        }
+    }
+
+    fn transferred(result: Outcome(Completion)) Outcome(usize) {
+        switch (result) {
             .failed => |failed| return .{ .failed = failed },
             .completed => |ended| {
                 var completion = ended;

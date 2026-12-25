@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -28,6 +29,14 @@ internal struct Config
     public uint ElasticIdleMs;
     public uint ReleaseGraceMs;
 }
+
+/// <summary>The structure <c>charon_part</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct Part(nint Data, nuint Length);
+
+/// <summary>The structure <c>charon_alignment</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct RawAlignment(ulong Offset, ulong Length, ulong MaxLength);
 
 /// <summary>The structure <c>charon_completion</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -145,6 +154,56 @@ internal static partial class Native
     internal static partial Status Sync(
         EngineHandle engine, ulong file, uint dataOnly, ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_read_vectored")]
+    internal static partial Status ReadVectored(
+        EngineHandle engine, ulong file, ulong offset, ReadOnlySpan<nuint> lengths, nuint count,
+        ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_write_vectored")]
+    private static partial Status WriteVectored(
+        EngineHandle engine, ulong file, ulong offset, ReadOnlySpan<Part> parts, nuint count,
+        ulong tag, out ulong operation);
+
+    /// <summary>The library copies the data before this returns.</summary>
+    internal static unsafe Status WriteVectored(
+        EngineHandle engine, ulong file, ulong offset, ReadOnlySpan<ReadOnlyMemory<byte>> data,
+        ulong tag, out ulong operation)
+    {
+        MemoryHandle[] pins = new MemoryHandle[data.Length];
+        Part[] parts = new Part[data.Length];
+        try
+        {
+            for (int index = 0; index < data.Length; index++)
+            {
+                pins[index] = data[index].Pin();
+                parts[index] = new Part((nint)pins[index].Pointer, (nuint)data[index].Length);
+            }
+
+            return WriteVectored(
+                engine, file, offset, parts, (nuint)parts.Length, tag, out operation);
+        }
+        finally
+        {
+            foreach (MemoryHandle pin in pins)
+            {
+                pin.Dispose();
+            }
+        }
+    }
+
+    [LibraryImport(Library, EntryPoint = "charon_copy_range")]
+    internal static partial Status CopyRange(
+        EngineHandle engine, ulong from, ulong fromOffset, ulong to, ulong toOffset, uint length,
+        ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_direct_alignment")]
+    internal static partial Status DirectAlignment(
+        EngineHandle engine, ulong file, out RawAlignment alignment);
+
+    [LibraryImport(Library, EntryPoint = "charon_completion_part")]
+    private static partial nint CompletionPart(
+        in Completion completion, nuint index, out nuint length);
+
     [LibraryImport(Library, EntryPoint = "charon_sync_range")]
     internal static partial Status SyncRange(
         EngineHandle engine, ulong file, ulong offset, ulong size, uint steps, ulong tag, out ulong operation);
@@ -221,15 +280,31 @@ internal static partial class Native
     internal static partial void CompletionFree(ref Completion completion);
 
     /// <summary>A copy of the bytes that were read.</summary>
-    internal static byte[] Data(in Completion completion)
+    internal static byte[] Data(in Completion completion) =>
+        Copy(completion.Data, completion.DataLength);
+
+    /// <summary>A copy of the parts of a vectored read.</summary>
+    internal static byte[][] Parts(in Completion completion)
     {
-        if (completion.DataLength == 0)
+        byte[][] parts = new byte[checked((int)completion.Second)][];
+        for (int index = 0; index < parts.Length; index++)
+        {
+            nint data = CompletionPart(completion, (nuint)index, out nuint length);
+            parts[index] = Copy(data, length);
+        }
+
+        return parts;
+    }
+
+    private static byte[] Copy(nint from, nuint length)
+    {
+        if (length == 0)
         {
             return [];
         }
 
-        byte[] data = new byte[checked((int)completion.DataLength)];
-        Marshal.Copy(completion.Data, data, 0, data.Length);
+        byte[] data = new byte[checked((int)length)];
+        Marshal.Copy(from, data, 0, data.Length);
         return data;
     }
 }

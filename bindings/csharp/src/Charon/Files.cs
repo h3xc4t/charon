@@ -181,3 +181,12 @@ public enum AttributeMode
     /// <summary>It must exist.</summary>
     Replace = 2,
 }
+
+/// <summary>
+/// What a file that was opened with <see cref="OpenModes.Direct"/> needs. The library aligns the
+/// memory itself.
+/// </summary>
+/// <param name="Offset">Divides each offset.</param>
+/// <param name="Length">Divides the length of each part.</param>
+/// <param name="MaxLength">The most bytes of one operation, or null for no limit.</param>
+public sealed record Alignment(long Offset, long Length, long? MaxLength);

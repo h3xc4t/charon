@@ -93,6 +93,34 @@ void suite("files", { timeout: 60_000 }, () => {
     });
   });
 
+  void test("vectored", async () => {
+    await scratch(async (directory) => {
+      await using engine = new Engine();
+      const file = await engine.open(join(directory, "file"), {
+        read: true,
+        write: true,
+        create: true,
+      });
+      const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+      assert.equal(await file.writeVectored([bytes("one"), bytes("two")], { offset: 0 }), 6);
+      const parts = await file.readVectored([4, 9, 1], { offset: 0 });
+      assert.deepEqual(
+        parts.map((part) => new TextDecoder().decode(part)),
+        ["onet", "wo", ""],
+      );
+      const many = Array.from({ length: 17 }, () => bytes("x"));
+      await fails("InvalidInput", file.writeVectored(many, { offset: 0 }));
+      await fails("InvalidInput", file.readVectored([], { offset: 0 }));
+
+      assert.equal(file.directAlignment(), undefined);
+      const copy = file.copyRange(file, 3, { sourceOffset: 0, offset: 10 });
+      if (engine.supports("CopyFileRange")) assert.equal(await copy, 3);
+      else await fails("Unsupported", copy);
+      await file.close();
+      assert.throws(() => file.directAlignment(), { code: "BadDescriptor" });
+    });
+  });
+
   void test("an aborted open gives its place back", async () => {
     await using engine = new Engine({ capacity: 1 });
     for (let turn = 0; turn < 200; turn++) {

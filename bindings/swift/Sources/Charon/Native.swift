@@ -14,6 +14,8 @@ struct Completion: Sendable {
     /// The number of an opened file, or 0.
     let value: UInt64
     let data: [UInt8]
+    /// The parts of a vectored read.
+    let parts: [[UInt8]]
     let metadata: Metadata?
 }
 
@@ -131,6 +133,46 @@ struct Completion: Sendable {
         _ file: UInt64, _ range: ByteRange, _ mode: UInt32, tag: UInt64
     ) throws(CharonError) -> UInt64 {
         try unsafe start { unsafe charon_allocate($0, file, range.offset, range.count, mode, tag, $1) }
+    }
+
+    func readVectored(
+        _ file: UInt64, _ offset: UInt64, _ counts: [Int], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_read_vectored($0, file, offset, counts, counts.count, tag, $1) }
+    }
+
+    /// The library copies `parts` before this returns.
+    func writeVectored(
+        _ file: UInt64, _ offset: UInt64, _ parts: [[UInt8]], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        // One allocation has the bytes of all parts, so that their addresses stay valid.
+        let bytes = Array(parts.joined())
+        return try unsafe start { engine, operation in
+            bytes.withUnsafeBufferPointer { bytes in
+                var start = 0
+                let list = unsafe parts.map { part in
+                    defer { start += part.count }
+                    return unsafe charon_part(
+                        data: unsafe bytes.baseAddress.map { unsafe $0 + start }, len: part.count)
+                }
+                return unsafe charon_write_vectored(
+                    engine, file, offset, list, list.count, tag, operation)
+            }
+        }
+    }
+
+    func copyRange(
+        _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_copy_range($0, from, fromOffset, to, toOffset, count, tag, $1) }
+    }
+
+    /// All 0 for a file that is not open for direct I/O.
+    func directAlignment(_ file: UInt64) throws(CharonError) -> charon_alignment {
+        var alignment = charon_alignment()
+        try check(unsafe charon_direct_alignment(raw, file, &alignment))
+        return alignment
     }
 
     func truncate(_ file: UInt64, _ count: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
@@ -251,7 +293,7 @@ struct Completion: Sendable {
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
             osCode: taken.error.os_code, value: taken.value,
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
-            metadata: metadata(of: &taken))
+            parts: parts(of: &taken), metadata: metadata(of: &taken))
     }
 }
 
@@ -260,6 +302,15 @@ let currentPosition = UInt64.max
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))
+}
+
+private func parts(of completion: inout charon_completion) -> [[UInt8]] {
+    let count = unsafe Int(completion.second)
+    return (0..<count).map { index in
+        var size = 0
+        let data = unsafe charon_completion_part(&completion, index, &size)
+        return unsafe Array(UnsafeBufferPointer(start: data, count: size))
+    }
 }
 
 private func metadata(of completion: inout charon_completion) -> Metadata? {

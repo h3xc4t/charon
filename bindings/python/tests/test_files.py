@@ -102,3 +102,24 @@ def test_an_abandoned_open_gives_its_place_back(tmp_path: Path) -> None:
         return await engine.open_at(tmp_path)
 
     asyncio.run(main())
+
+
+def test_vectored(tmp_path: Path) -> None:
+    with charon.Engine() as engine:
+        file = engine.open_at(tmp_path / "file", "read", "write", "create").result(LIMIT)
+        assert file.write_vectored(b"one", bytearray(b"two"), offset=0).result(LIMIT) == 6
+        assert file.read_vectored(4, 9, 1, offset=0).result(LIMIT) == [b"onet", b"wo", b""]
+        with pytest.raises(errors.InvalidInputError):
+            _ = file.write_vectored(*[b"x"] * 17, offset=0)
+        with pytest.raises(errors.InvalidInputError):
+            _ = file.read_vectored(offset=0)
+
+        assert file.direct_alignment() is None
+        if engine.supports("CopyFileRange"):
+            assert file.copy_range(file, 3, source_offset=0, offset=10).result(LIMIT) == 3
+        else:
+            with pytest.raises(errors.UnsupportedError):
+                _ = file.copy_range(file, 3, source_offset=0, offset=10)
+        file.close()
+        with pytest.raises(errors.BadDescriptorError):
+            _ = file.direct_alignment()

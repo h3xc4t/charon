@@ -144,6 +144,64 @@ public final class File: Sendable {
         return Int(ended.transferred)
     }
 
+    /// Reads into parts of these sizes, filled from first to last. There are 1 to 16 of them, none
+    /// of them 0. The parts after the end of the file are empty.
+    public func readVectored(
+        _ counts: [Int], at offset: UInt64? = nil
+    ) async throws(CharonError) -> [[UInt8]] {
+        guard counts.allSatisfy({ $0 >= 0 }), offset != currentPosition else {
+            throw CharonError(.invalidInput)
+        }
+        return try await engine.run { [engine, number] tag throws(CharonError) in
+            try engine.native.readVectored(number, offset ?? currentPosition, counts, tag: tag)
+        }.parts
+    }
+
+    /// Writes a copy of 1 to 16 parts, none of them empty, from first to last. Returns the number of
+    /// bytes written, maybe fewer.
+    public func writeVectored(
+        _ parts: [[UInt8]], at offset: UInt64? = nil
+    ) async throws(CharonError) -> Int {
+        guard offset != currentPosition else { throw CharonError(.invalidInput) }
+        let ended = try await engine.run { [engine, number] tag throws(CharonError) in
+            try engine.native.writeVectored(number, offset ?? currentPosition, parts, tag: tag)
+        }
+        return Int(ended.transferred)
+    }
+
+    /// Copies up to `count` bytes from another file of the same engine inside the system. Returns
+    /// how many; 0 is the end of that file. Linux and FreeBSD only.
+    public func copyRange(
+        _ count: UInt32, from source: File, at sourceOffset: UInt64? = nil, to offset: UInt64? = nil
+    ) async throws(CharonError) -> Int {
+        guard source.engine === engine, offset != currentPosition, sourceOffset != currentPosition
+        else { throw CharonError(.invalidInput) }
+        let ended = try await engine.run { [engine, number] tag throws(CharonError) in
+            try engine.native.copyRange(
+                source.number, sourceOffset ?? currentPosition, to: number,
+                offset ?? currentPosition, count, tag: tag)
+        }
+        return Int(ended.transferred)
+    }
+
+    /// What a file that was opened with `direct` needs. The library aligns the memory itself.
+    public struct Alignment: Sendable, Hashable {
+        /// Divides each offset.
+        public let offset: UInt64
+        /// Divides the size of each part.
+        public let count: UInt64
+        /// The most bytes of one operation, or nil for no limit.
+        public let maxCount: UInt64?
+    }
+
+    /// What direct I/O on the file needs, or nil if it was opened without `direct`.
+    public func directAlignment() throws(CharonError) -> Alignment? {
+        let found = try engine.native.directAlignment(number)
+        guard found.offset != 0 else { return nil }
+        return Alignment(
+            offset: found.offset, count: found.len, maxCount: found.max_len == 0 ? nil : found.max_len)
+    }
+
     /// Writes the file through to storage. With `dataOnly`, metadata that reading the data does not
     /// need may stay behind.
     public func sync(dataOnly: Bool = false) async throws(CharonError) {

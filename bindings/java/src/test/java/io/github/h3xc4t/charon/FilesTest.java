@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -16,6 +18,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -120,6 +124,33 @@ final class FilesTest {
                         failure(() ->
                                 engine.setAttribute(
                                         path, "user.charon", value, AttributeMode.CREATE)));
+            }
+        }
+    }
+
+    @Test
+    void vectored(@TempDir Path directory) {
+        try (Engine engine = new Engine()) {
+            Location place = Location.of(directory.resolve("file"));
+            OpenFile file =
+                    engine.openAt(place, OpenMode.READ, OpenMode.WRITE, OpenMode.CREATE).join();
+            assertEquals(
+                    6, file.writeVectored(0, "one".getBytes(UTF_8), "two".getBytes(UTF_8)).join());
+            List<byte[]> parts = file.readVectored(0, 4, 9, 1).join();
+            assertEquals(
+                    List.of("onet", "wo", ""),
+                    parts.stream().map(part -> new String(part, UTF_8)).toList());
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> file.readVectored(0, new int[OpenFile.MAX_PARTS + 1])));
+            assertEquals(ErrorKind.INVALID_INPUT, failure(() -> file.writeVectored(0)));
+            assertEquals(ErrorKind.INVALID_INPUT, failure(() -> file.readVectored(0, 1, -1)));
+
+            assertEquals(Optional.empty(), file.directAlignment());
+            if (engine.supports("CopyFileRange")) {
+                assertEquals(3, file.copyRange(10, file, 0, 3).join());
+            } else {
+                assertEquals(ErrorKind.UNSUPPORTED, failure(() -> file.copyRange(10, file, 0, 3)));
             }
         }
     }

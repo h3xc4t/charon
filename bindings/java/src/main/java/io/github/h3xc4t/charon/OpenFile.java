@@ -5,6 +5,8 @@ import io.github.h3xc4t.charon.internal.Native;
 import org.jspecify.annotations.Nullable;
 
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
 
 /** An open file or directory of an engine, which closes it at the latest. */
 public final class OpenFile implements AutoCloseable {
@@ -57,6 +59,79 @@ public final class OpenFile implements AutoCloseable {
     private Operation<Integer> start(byte[] data, long offset) {
         return engine.run(
                 (api, tag) -> api.write(number, offset, data, tag), Native.Completion::transferred);
+    }
+
+    /**
+     * The file's own position, as an offset of the methods below. Windows refuses it for a file
+     * that has offsets.
+     */
+    public static final long CURRENT_POSITION = Native.CURRENT_POSITION;
+
+    /** The most parts of one vectored operation. */
+    public static final int MAX_PARTS = 16;
+
+    private static long position(long offset) {
+        return offset == CURRENT_POSITION ? offset : checked(offset);
+    }
+
+    /**
+     * Reads at an offset into parts of these sizes, filled from first to last. There are 1 to
+     * {@link #MAX_PARTS} of them, none of them 0. The parts after the end of the file are empty.
+     */
+    public Operation<List<byte[]>> readVectored(long offset, int... sizes) {
+        long start = position(offset);
+        int[] copy = sizes.clone();
+        for (int size : copy) {
+            var _ = checked(size);
+        }
+        return engine.run(
+                (api, tag) -> api.readVectored(number, start, copy, tag), Native.Completion::parts);
+    }
+
+    /**
+     * Writes a copy of 1 to {@link #MAX_PARTS} parts at an offset, none of them empty, from first
+     * to last. The result is the number of bytes, maybe fewer.
+     */
+    public Operation<Integer> writeVectored(long offset, byte[]... parts) {
+        long start = position(offset);
+        List<byte[]> list = List.of(parts);
+        return engine.run(
+                (api, tag) -> api.writeVectored(number, start, list, tag),
+                Native.Completion::transferred);
+    }
+
+    /**
+     * Copies up to {@code length} bytes from another file of the same engine inside the system. The
+     * result is how many; 0 is the end of that file. Linux and FreeBSD only.
+     */
+    public Operation<Integer> copyRange(long offset, OpenFile from, long fromOffset, int length) {
+        if (from.engine != engine) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        long start = position(offset);
+        long fromStart = position(fromOffset);
+        int most = Math.toIntExact(checked(length));
+        return engine.run(
+                (api, tag) -> api.copyRange(from.number, fromStart, number, start, most, tag),
+                Native.Completion::transferred);
+    }
+
+    /**
+     * What a file that was opened with {@link OpenMode#DIRECT} needs. The library aligns the memory
+     * itself.
+     *
+     * @param offset divides each offset
+     * @param length divides the length of each part
+     * @param maxLength the most bytes of one operation, or 0 for no limit
+     */
+    public record Alignment(long offset, long length, long maxLength) {}
+
+    /** What direct I/O on the file needs, or empty if it was opened without it. */
+    public Optional<Alignment> directAlignment() {
+        long[] found = engine.use(api -> api.directAlignment(number));
+        return found[0] == 0
+                ? Optional.empty()
+                : Optional.of(new Alignment(found[0], found[1], found[2]));
     }
 
     /** A path that starts at this directory. */

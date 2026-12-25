@@ -45,6 +45,7 @@ export interface Completion {
   readonly transferred: number;
   readonly lost: number;
   readonly data?: Uint8Array<ArrayBuffer>;
+  readonly parts?: Uint8Array<ArrayBuffer>[];
   readonly file?: bigint;
   readonly metadata?: Metadata;
 }
@@ -58,6 +59,16 @@ export interface NativeEngine {
   supports(name: string): boolean | null;
   read(file: bigint, offset: bigint | undefined, size: number): Started;
   write(file: bigint, offset: bigint | undefined, data: Uint8Array): Started;
+  readVectored(file: bigint, offset: bigint | undefined, sizes: number[]): Started;
+  writeVectored(file: bigint, offset: bigint | undefined, parts: Uint8Array[]): Started;
+  copyRange(
+    from: bigint,
+    fromOffset: bigint | undefined,
+    to: bigint,
+    toOffset: bigint | undefined,
+    size: number,
+  ): Started;
+  directAlignment(file: bigint): [bigint, bigint, bigint] | Refusal;
   sleep(milliseconds: number): Started;
   cancel(operation: bigint): void;
   file(name: string, options: FileArguments): Started;

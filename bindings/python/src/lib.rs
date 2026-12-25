@@ -64,6 +64,8 @@ struct Completion {
     error: Option<(String, i32)>,
     /// The bytes that a read returned.
     data: Option<Py<PyBytes>>,
+    /// The parts that a vectored read returned.
+    parts: Option<Vec<Py<PyBytes>>>,
     /// The number of a file that was opened.
     file: Option<u64>,
     metadata: Option<Py<Metadata>>,
@@ -107,10 +109,17 @@ impl Completion {
         let file = if let Output::File(FileId(file)) = finished.output { Some(file) } else { None };
         let metadata = match &finished.output {
             Output::Metadata(found) => Some(Py::new(py, Metadata::from(found))?),
-            Output::None | Output::Bytes(_) | Output::Value(_) | Output::File(_) => None,
+            Output::None
+            | Output::Bytes(_)
+            | Output::Parts(_)
+            | Output::Value(_)
+            | Output::File(_) => None,
         };
+        let parts = finished.output.parts();
+        let parts = (!parts.is_empty())
+            .then(|| parts.iter().map(|part| PyBytes::new(py, part.as_slice()).unbind()).collect());
         let tag = finished.tag;
-        Ok(Self { tag, outcome, effect, transferred, lost, error, data, file, metadata })
+        Ok(Self { tag, outcome, effect, transferred, lost, error, data, parts, file, metadata })
     }
 }
 
@@ -236,6 +245,60 @@ impl Engine {
         let file = FileId(file);
         let write = Operation::Write { file, offset, data: bytes };
         self.ask(py, |host| host.submit(write, tag)).map(|id| id.0)
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
+    fn read_vectored(
+        &self,
+        py: Python<'_>,
+        file: u64,
+        offset: Option<u64>,
+        sizes: Vec<usize>,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let read = host::read_vectored(FileId(file), offset, &sizes);
+        let read = read.map_err(|error| failure(py, error.into()))?;
+        self.ask(py, |host| host.submit(read, tag)).map(|id| id.0)
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
+    fn write_vectored(
+        &self,
+        py: Python<'_>,
+        file: u64,
+        offset: Option<u64>,
+        parts: Vec<PyBuffer<u8>>,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let data = parts.iter().map(|part| copied(py, part)).collect::<PyResult<_>>()?;
+        let write = Operation::WriteVectored { file: FileId(file), offset, data };
+        self.ask(py, |host| host.submit(write, tag)).map(|id| id.0)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+    fn copy_range(
+        &self,
+        py: Python<'_>,
+        source: u64,
+        source_offset: Option<u64>,
+        file: u64,
+        offset: Option<u64>,
+        size: u32,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let copy = Operation::CopyRange {
+            from: FileId(source),
+            from_offset: source_offset,
+            to: FileId(file),
+            to_offset: offset,
+            len: size,
+        };
+        self.ask(py, |host| host.submit(copy, tag)).map(|id| id.0)
+    }
+
+    /// What divides offsets, what divides sizes, and the limit, or zeros.
+    fn direct_alignment(&self, py: Python<'_>, file: u64) -> PyResult<[u64; 3]> {
+        self.ask(py, |host| host.alignment(FileId(file)))
     }
 
     fn sleep(&self, py: Python<'_>, time: Duration, tag: u64) -> PyResult<u64> {
