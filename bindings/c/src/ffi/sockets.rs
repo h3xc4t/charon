@@ -112,7 +112,7 @@ pub const CHARON_OPTION_NOT_SENT_LOW: u32 = 10;
 pub const CHARON_OPTION_RECEIVE_LOW: u32 = 11;
 /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected socket.
 pub const CHARON_OPTION_MAX_SEGMENT: u32 = 12;
-/// The segments received before an acknowledgement, at least 1. Windows.
+/// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
 pub const CHARON_OPTION_ACK_FREQUENCY: u32 = 13;
 /// Probe an idle connection, with these times in milliseconds: the time before the first probe,
 /// shifted left by 32 bits, plus the time between probes. CHARON_OPTION_KEEP_ALIVE turns it off.

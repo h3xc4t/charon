@@ -410,13 +410,17 @@ static uint64_t opened(const charon_engine *const engine, const uint64_t operati
     return file;
 }
 
-static uint64_t value(const charon_engine *const engine, const uint64_t operation) {
+static uint64_t
+value_at(const charon_engine *const engine, const uint64_t operation, const int line) {
     charon_completion done = take(engine, operation);
+    ok_at(done.error, line);
     CHECK(done.outcome == CHARON_COMPLETED);
     const uint64_t result = done.value;
     charon_completion_free(&done);
     return result;
 }
+
+#define value(engine, operation) value_at((engine), (operation), __LINE__)
 
 #if defined(__linux__)
 #define SYSTEM ON_LINUX
@@ -443,7 +447,7 @@ static void options_of_systems(const charon_engine *const engine, const uint64_t
         {CHARON_OPTION_NOT_SENT_LOW, ON_LINUX | ON_APPLE, 4096, UINT64_MAX},
         {CHARON_OPTION_RECEIVE_LOW, ON_LINUX | ON_APPLE | ON_FREEBSD, 2, 0},
         {CHARON_OPTION_MAX_SEGMENT, ON_LINUX | ON_APPLE | ON_FREEBSD, 1000, 0},
-        {CHARON_OPTION_ACK_FREQUENCY, ON_WINDOWS, 2, 0},
+        {CHARON_OPTION_ACK_FREQUENCY, ON_WINDOWS, 1, 0},
         {CHARON_OPTION_KEEP_ALIVE_TIMES, ON_WINDOWS, UINT64_C(60000) << 32 | 1000, 0},
         {CHARON_OPTION_BUSY_POLL, ON_LINUX | MAY_FAIL, 50000, 0},
         {CHARON_OPTION_PREFER_BUSY_POLL, ON_LINUX | MAY_FAIL, 1, 2},

@@ -1596,7 +1596,7 @@
 #define CHARON_OPTION_MAX_SEGMENT 12
 
 /**
- * The segments received before an acknowledgement, at least 1. Windows.
+ * The segments received before an acknowledgement. Windows, where version 11 takes only 1.
  */
 #define CHARON_OPTION_ACK_FREQUENCY 13
 

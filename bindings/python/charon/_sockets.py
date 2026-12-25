@@ -581,8 +581,8 @@ class Socket:
           Windows.
         - `"max segment"`: The largest segment in bytes, at least 1. Not on Windows. Apple
           systems want a connected socket.
-        - `"ack frequency"`: The segments received before an acknowledgement, at least 1.
-          Windows.
+        - `"ack frequency"`: The segments received before an acknowledgement.
+          Windows, where version 11 takes only 1.
         - `"keep alive times"`: Probe an idle connection: the milliseconds before the first
           probe, shifted left by 32 bits, plus those between probes. Windows.
         - `"busy poll"`: The nanoseconds for which a receive polls the queue of the device.

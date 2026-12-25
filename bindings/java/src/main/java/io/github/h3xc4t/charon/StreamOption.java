@@ -32,7 +32,7 @@ public enum StreamOption {
      * socket.
      */
     MAX_SEGMENT(12),
-    /** The segments received before an acknowledgement, at least 1. Windows. */
+    /** The segments received before an acknowledgement. Windows, where version 11 takes only 1. */
     ACK_FREQUENCY(13),
     /**
      * Probe an idle connection: the milliseconds before the first probe, shifted left by 32 bits,

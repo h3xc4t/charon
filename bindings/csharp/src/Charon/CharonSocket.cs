@@ -142,7 +142,7 @@ public enum StreamOption
     MaxSegment = 12,
 
     /// <summary>
-    /// The segments received before an acknowledgement, at least 1. Windows.
+    /// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
     /// </summary>
     AckFrequency = 13,
 

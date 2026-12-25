@@ -234,7 +234,7 @@ public struct Socket: Sendable {
         /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
         /// socket.
         case maxSegment = 12
-        /// The segments received before an acknowledgement, at least 1. Windows.
+        /// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
         case ackFrequency = 13
         /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32
         /// bits, plus those between probes. Windows.

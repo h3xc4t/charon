@@ -213,7 +213,7 @@ module Charon
     # - :receive_low is the bytes that make the socket ready to read, at least 1. Not on Windows.
     # - :max_segment is the largest segment in bytes, at least 1. Not on Windows. Apple systems
     #   want a connected socket.
-    # - :ack_frequency is the segments received before an acknowledgement, at least 1. Windows.
+    # - :ack_frequency is the segments received before an acknowledgement. Windows, where version 11 takes only 1.
     # - :keep_alive_times is probe an idle connection: the milliseconds before the first probe,
     #   shifted left by 32 bits, plus those between probes. Windows.
     # - :busy_poll is the nanoseconds for which a receive polls the queue of the device. Linux.

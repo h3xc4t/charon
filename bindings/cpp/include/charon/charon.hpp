@@ -219,7 +219,7 @@ enum class StreamOption : std::uint32_t {
     /// The largest segment in bytes, at least 1. Not on Windows. Apple systems want a connected
     /// socket.
     max_segment = CHARON_OPTION_MAX_SEGMENT,
-    /// The segments received before an acknowledgement, at least 1. Windows.
+    /// The segments received before an acknowledgement. Windows, where version 11 takes only 1.
     ack_frequency = CHARON_OPTION_ACK_FREQUENCY,
     /// Probe an idle connection: the milliseconds before the first probe, shifted left by 32 bits,
     /// plus those between probes. Windows.

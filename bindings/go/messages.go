@@ -42,7 +42,7 @@ const (
 	// OptionMaxSegment: the largest segment in bytes, at least 1. Not on Windows. Apple systems
 	// want a connected socket.
 	OptionMaxSegment StreamOption = 12
-	// OptionAckFrequency: the segments received before an acknowledgement, at least 1. Windows.
+	// OptionAckFrequency: the segments received before an acknowledgement. Windows, where version 11 takes only 1.
 	OptionAckFrequency StreamOption = 13
 	// OptionKeepAliveTimes: probe an idle connection: the milliseconds before the first probe,
 	// shifted left by 32 bits, plus those between probes. Windows.
