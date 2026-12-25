@@ -1,0 +1,18 @@
+version: "2"
+linters:
+  default: none
+  enable: [bodyclose, copyloopvar, depguard, errcheck, errorlint, exhaustive, forbidigo, gochecksumtype, gosec, govet, ineffassign, nilerr, nolintlint, revive, staticcheck, unconvert, unused, wrapcheck]
+  settings:
+    errcheck: { check-type-assertions: true, check-blank: true }
+    exhaustive: { default-signifies-exhaustive: false }
+    gochecksumtype: { default-signifies-exhaustive: false }
+    govet: { enable-all: true, disable: [fieldalignment] }
+    nolintlint: { require-explanation: true, require-specific: true }
+    forbidigo: { forbid: [{ pattern: '^panic$', msg: return an error }] }
+    depguard:
+      rules:
+        ffi:
+          files: ["!**/internal/ffi/**"]
+          deny:
+            - { pkg: C, desc: cgo stays in internal/ffi }
+            - { pkg: unsafe, desc: unsafe stays in internal/ffi }

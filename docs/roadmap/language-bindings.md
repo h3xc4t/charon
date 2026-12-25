@@ -12,6 +12,7 @@ and target matrix against the shipped code.
 | C | [`bindings/c`](../../bindings/c/README.md): the first step below. `inventory.txt` there lists each operation with its C function, or `-` |
 | C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
 | Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
+| Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI
