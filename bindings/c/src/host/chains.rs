@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
 use super::memory::Buffers;
-use super::{Host, HostError, Operation, OperationId, Owner, Pending, Request};
+use super::{Host, HostError, Operation, OperationId, Owner, Pending, Request, SocketOperation};
 use crate::fallible;
 
 /// An operation of a chain, with its tag.
@@ -57,9 +57,26 @@ impl Host {
         let Some((_, steps)) = threads.iter_mut().find(|&&mut (thread, _)| thread == this) else {
             return Ok(Some(operation));
         };
+        // Whoever takes its items would wait for a stream that never starts.
+        if matches!(operation, Operation::Socket(SocketOperation::Stream { .. })) {
+            return Err(ErrorKind::Unsupported.into());
+        }
         steps.try_reserve(1).map_err(|_| fallible::NO_MEMORY)?;
         steps.push((operation, tag));
         Ok(None)
+    }
+
+    /// Stop collecting, and start what this thread submitted as a chain, or with `false` forget it.
+    /// Gives the tags too, whose operations never end unless this succeeds with `true`.
+    pub fn end_collection(&self, start: bool) -> (Vec<u64>, Result<(), HostError>) {
+        let steps = self.collection();
+        let mut tags = Vec::new();
+        if tags.try_reserve_exact(steps.len()).is_err() {
+            return (tags, Err(fallible::NO_MEMORY.into()));
+        }
+        tags.extend(steps.iter().map(|&(_, tag)| tag));
+        let started = if start { self.submit_chain(steps).map(drop) } else { Ok(()) };
+        (tags, started)
     }
 
     /// Ask the engine to stop every operation with this tag, such as one of a chain, whose number

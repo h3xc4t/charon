@@ -507,6 +507,28 @@ impl Native {
         self.0.host.cancel(OperationId(operation)).ok();
     }
 
+    fn cancel_tag(&self, tag: u64) {
+        self.0.host.cancel_tag(tag).ok();
+    }
+
+    /// Bound the operation before it in a chain.
+    fn deadline(&self, seconds: f64, tag: u64) -> Answer {
+        let time = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
+        self.submit(Operation::Deadline(time), tag)
+    }
+
+    /// Collect what this thread submits from now on, until `end_chain`.
+    fn begin_chain(&self) -> Answer {
+        answer(self.0.host.collect().map(|()| 0))
+    }
+
+    /// Start what this thread submitted, or forget it. Give the tags, and what went wrong.
+    fn end_chain(&self, start: bool) -> (Vec<u64>, Option<String>, i32) {
+        let (tags, started) = self.0.host.end_collection(start);
+        let (_, kind, os_code) = answer(started.map(|()| 0));
+        (tags, kind, os_code)
+    }
+
     /// Let a stream give more items. It may have ended already.
     fn credit(&self, operation: u64, items: u32) {
         self.0.host.credit(OperationId(operation), items).ok();
@@ -663,6 +685,10 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;
     class.define_method("sleep", method!(Native::sleep, 2))?;
     class.define_method("cancel", method!(Native::cancel, 1))?;
+    class.define_method("cancel_tag", method!(Native::cancel_tag, 1))?;
+    class.define_method("deadline", method!(Native::deadline, 2))?;
+    class.define_method("begin_chain", method!(Native::begin_chain, 0))?;
+    class.define_method("end_chain", method!(Native::end_chain, 1))?;
     class.define_method("credit", method!(Native::credit, 2))?;
     class.define_method("shutdown", method!(Native::shutdown, 0))?;
     class.define_method("take", method!(Native::take, 0))?;

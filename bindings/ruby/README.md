@@ -54,6 +54,8 @@ bundle exec ruby -w test/processes_test.rb
 bundle exec ruby -w test/memory_test.rb
 bundle exec ruby -w test/compute_test.rb
 bundle exec ruby -w test/devices_test.rb
+bundle exec ruby -w test/words_test.rb
+bundle exec ruby -w test/chains_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

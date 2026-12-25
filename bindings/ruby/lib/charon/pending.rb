@@ -21,6 +21,11 @@ module Charon
       @lock.synchronize { @operations.delete(tag) }
     end
 
+    # Ends operations of a chain that did not start.
+    def refuse(tags, kind, os_code)
+      tags.each { |tag| remove(tag)&.finish([tag, nil, kind, os_code, 'none', 0, 0, nil, false]) }
+    end
+
     # Whose completion it is. After the last one it is forgotten.
     def owner(completion)
       tag = completion[0]

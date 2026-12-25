@@ -13,11 +13,12 @@ module Charon
       # Nothing goes into it. Its end wakes everyone who waits.
       @ended = Thread::Queue.new
       # Before the start, because the completion may come before it returns.
-      tag = pending.add(self)
-      @number, kind, os_code = start.call(tag)
+      @tag = pending.add(self)
+      # The number is 0 in a chain, whose operations get theirs later.
+      @number, kind, os_code = start.call(@tag)
       return unless kind
 
-      pending.remove(tag)
+      pending.remove(@tag)
       raise Error.new(Error.kind(kind), os_code: os_code)
     end
 
@@ -28,7 +29,9 @@ module Charon
     # Asks the engine to stop it. The value then tells what happened, because it may have ended
     # first.
     def cancel
-      @native.cancel(@number) unless done?
+      return if done?
+
+      @number == 0 ? @native.cancel_tag(@tag) : @native.cancel(@number) # rubocop:disable Style/NumericPredicate -- or nil
     end
 
     # Waits up to `timeout` seconds, or without end. Returns whether it has ended.

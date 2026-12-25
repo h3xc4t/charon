@@ -482,6 +482,26 @@ impl Engine {
         self.ask(py, |host| host.cancel(OperationId(operation)))
     }
 
+    fn cancel_tag(&self, py: Python<'_>, tag: u64) -> PyResult<()> {
+        self.ask(py, |host| host.cancel_tag(tag))
+    }
+
+    /// Bound the operation before it in a chain.
+    fn deadline(&self, py: Python<'_>, time: Duration, tag: u64) -> PyResult<u64> {
+        self.ask(py, |host| host.submit(Operation::Deadline(time), tag)).map(|id| id.0)
+    }
+
+    /// Collect what this thread submits from now on, until `end_chain`.
+    fn begin_chain(&self, py: Python<'_>) -> PyResult<()> {
+        self.ask(py, Host::collect)
+    }
+
+    /// Start what this thread submitted, or forget it. Give the tags, and what went wrong.
+    fn end_chain(&self, py: Python<'_>, start: bool) -> PyResult<(Vec<u64>, Option<PyErr>)> {
+        let (tags, started) = self.ask(py, |host| Ok(host.end_collection(start)))?;
+        Ok((tags, started.err().map(|error| failure(py, error))))
+    }
+
     /// Let a stream give more items.
     fn stream_credit(&self, py: Python<'_>, operation: u64, items: u32) -> PyResult<()> {
         self.ask(py, |host| host.credit(OperationId(operation), items))

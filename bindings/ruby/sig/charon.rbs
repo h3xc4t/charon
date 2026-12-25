@@ -70,6 +70,7 @@ module Charon
     @result: ^(Integer?, Integer, untyped) -> T
     @ended: Thread::Queue
     @number: Integer?
+    @tag: Integer
     @completion: completion
     @abandoned: bool
 
@@ -417,6 +418,17 @@ module Charon
     def add: (Integer number) -> Integer
   end
 
+  # Chains, in lib/charon/chains.rb.
+  class Engine
+    def chain: [T] () { () -> T } -> T
+    def deadline: (Integer | Float | Rational seconds) -> Operation[nil]
+
+    private
+
+    def collect: [T] () { () -> T } -> T
+    def submit_chain: () -> void
+  end
+
   # The operations on words and named pipes, in lib/charon/words.rb.
   class Engine
     def wait_word: (Word word, Integer expected) -> Operation[nil]
@@ -510,6 +522,7 @@ module Charon
     def initialize: () -> void
     def add: (Operation[untyped] | Stream operation) -> Integer
     def remove: (Integer tag) -> (Operation[untyped] | Stream)?
+    def refuse: (Array[Integer] tags, String kind, Integer os_code) -> void
     def owner: (completion completion) -> (Operation[untyped] | Stream)?
     def deliver: (Native native, IO pipe) -> void
   end
@@ -541,6 +554,10 @@ module Charon
     def direct_alignment: (Integer file) -> [ [ Integer, Integer, Integer ]?, String?, Integer ]
     def sleep: (Float seconds, Integer tag) -> answer
     def cancel: (Integer? operation) -> void
+    def cancel_tag: (Integer tag) -> void
+    def deadline: (Float seconds, Integer tag) -> answer
+    def begin_chain: () -> answer
+    def end_chain: (bool start) -> [ Array[Integer], String?, Integer ]
     def credit: (Integer? operation, Integer items) -> void
     def shutdown: () -> void
     def take: () -> completion?

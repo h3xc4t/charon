@@ -471,8 +471,10 @@ fn join(delivery: &Delivery) {
 /// An operation. One that was refused has no number, and `ended` tells why.
 #[napi(object, object_from_js = false)]
 pub struct Started<'env> {
-    /// Its number, for `cancel`.
+    /// Its number, for `cancel`, or 0 in a chain, whose operations get theirs later.
     pub operation: Option<BigInt>,
+    /// Its tag, for `cancel_tag`.
+    pub tag: BigInt,
     /// Resolves when it has ended, and never rejects.
     #[napi(ts_type = "Promise<Completion>")]
     pub ended: Object<'env>,
@@ -573,7 +575,7 @@ impl NativeEngine {
                 None
             }
         };
-        Ok(Started { operation, ended })
+        Ok(Started { operation, tag: tag.into(), ended })
     }
 
     /// Start an operation with several completions, by the name of its C function without `charon_`.
@@ -910,6 +912,52 @@ impl NativeEngine {
     #[napi]
     pub fn cancel(&self, operation: BigInt) {
         self.handle.0.cancel(OperationId(number(&operation))).ok();
+    }
+
+    /// Ask to stop the operation with a tag. It may have ended already.
+    #[napi]
+    pub fn cancel_tag(&self, tag: BigInt) {
+        self.handle.0.cancel_tag(number(&tag)).ok();
+    }
+
+    /// Bound the operation before it in a chain.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn deadline<'env>(&self, env: &'env Env, milliseconds: f64) -> napi::Result<Started<'env>> {
+        let time = Duration::try_from_secs_f64(milliseconds / 1000.0).unwrap_or(Duration::MAX);
+        self.start(env, Ok(Operation::Deadline(time)))
+    }
+
+    /// Collect the operations that start from now on, until `end_chain`.
+    #[napi]
+    pub fn begin_chain(&self) -> Option<Refusal> {
+        self.handle.0.collect().err().map(Into::into)
+    }
+
+    /// Start what was collected as one chain, if it is this many operations. Otherwise, or if the
+    /// engine refuses the chain, each of them ends with the refusal.
+    #[napi]
+    pub fn end_chain(&self, count: Option<u32>) {
+        let steps = self.handle.0.collection();
+        let tags: Vec<u64> = steps.iter().map(|&(_, tag)| tag).collect();
+        let whole = count.is_some_and(|count| usize::try_from(count) == Ok(tags.len()));
+        let started = match count {
+            _ if whole => self.handle.0.submit_chain(steps).map(drop),
+            Some(_) => Err(ErrorKind::InvalidInput.into()),
+            None => Err(ErrorKind::Canceled.into()),
+        };
+        let Err(error) = started else { return };
+        let refusal = Refusal::from(error);
+        for tag in tags {
+            let waiting = lock(&self.pending).operations.remove(&tag);
+            if let Some((deferred, _)) = waiting {
+                let refusal = Refusal { kind: refusal.kind.clone(), os_code: refusal.os_code };
+                resolve(deferred, move || Completion::refused(refusal, "none"));
+            }
+        }
     }
 
     /// Start an operation on files or paths. The binding copies its arguments.
