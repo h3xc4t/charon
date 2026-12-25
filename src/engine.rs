@@ -4553,6 +4553,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         crate::sys::os::peer_identity(target.descriptor)
     }
 
+    /// A new descriptor for the same open file as a registered one, such as to send it with
+    /// [`SyscallOp::SendHandles`]. It is closed on exec, and shares the position and the blocking
+    /// mode, which registration may have changed until [`unregister`](Self::unregister)
+    /// (`docs/quirks.md`, Q8).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more), and the system's error,
+    /// such as [`ErrorKind::LimitReached`] for a process with too many descriptors.
+    #[cfg(unix)]
+    pub fn duplicate(&self, id: impl Into<ResourceId<'env>>) -> Result<OwnedDescriptor, Error> {
+        let target = resolve(&self.files, TargetDescriptor::Registered(id.into()))?;
+        Ok(target.descriptor.try_clone_to_owned()?)
+    }
+
     /// Takes a registered descriptor back.
     ///
     /// # Errors

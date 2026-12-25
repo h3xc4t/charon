@@ -2745,7 +2745,7 @@ pub(crate) fn ready_check<'m>(
             darwin_msg_nosignal,
             event_ports
         ))]
-        Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
+        Attempt::RecvHandles(_) => rights::check_receive(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         Attempt::TlsSend { .. } => Ok(if allows(fd, Direction::Write)? {
             Readiness::Ready(None)
