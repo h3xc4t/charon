@@ -15,13 +15,11 @@ namespace {
 
 using namespace std::chrono_literals;
 
-void require(const bool condition, const int line) {
-    if (!condition) {
-        static_cast<void>(std::fprintf(stderr, "client.cpp:%d failed\n", line));
-        std::exit(1);
-    }
+[[noreturn]] void fail(const int line) {
+    static_cast<void>(std::fprintf(stderr, "client.cpp:%d failed\n", line));
+    std::exit(1);
 }
-#define CHECK(...) require(static_cast<bool>(__VA_ARGS__), __LINE__)
+#define CHECK(...) ((__VA_ARGS__) ? static_cast<void>(0) : fail(__LINE__))
 
 /// The smallest coroutine that starts at once and is destroyed by its owner.
 class [[nodiscard]] Task {

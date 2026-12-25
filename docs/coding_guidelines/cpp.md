@@ -29,7 +29,7 @@ Build with GCC and with Clang. GCC:
 -Wduplicated-cond -Wflex-array-member-not-at-end -Wfloat-equal -Winvalid-utf8
 -Wformat-overflow=2 -Wformat-signedness -Wformat-truncation=2 -Wformat=2
 -Wimplicit-fallthrough=5 -Wlogical-op -Wmissing-declarations -Wmultichar
--Wnull-dereference -Wnormalized=nfc -Wpacked -Wpadded -Wpointer-arith -Wredundant-decls
+-Wnull-dereference -Wnormalized=nfc -Wpacked -Wpointer-arith -Wredundant-decls
 -Wshadow -Wshift-negative-value -Wshift-overflow=2 -Wstrict-aliasing=3 -Wstring-compare
 -Wswitch-default -Wswitch-enum -Wtrampolines -Wundef -Wuninitialized
 -Wunused-const-variable=2 -Wunused-macros -Wuse-after-free=3 -Wvla-larger-than=0

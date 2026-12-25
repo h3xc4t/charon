@@ -2279,6 +2279,11 @@ static_assert(std::is_nothrow_move_constructible_v<Engine>);
 class Loop;
 
 namespace detail {
+
+/// The address in a tag. A template, because the cast does nothing where both have 64 bits.
+template <class T> [[nodiscard]] constexpr std::uintptr_t address(const T tag) noexcept {
+    return static_cast<std::uintptr_t>(tag);
+}
 /// What a stream gave and its coroutine has not taken.
 struct Items {
     std::deque<Completion> waiting;
@@ -2728,7 +2733,7 @@ class [[nodiscard]] Loop {
     /// The state that a completion's tag owns. The last completion gives up the tag's reference.
     [[nodiscard]] static std::shared_ptr<detail::State> claim(const Completion &completion) {
         using Reference = std::shared_ptr<detail::State>;
-        const auto address = static_cast<std::uintptr_t>(std::to_underlying(completion.tag()));
+        const auto address = detail::address(std::to_underlying(completion.tag()));
         std::unique_ptr<Reference> reference{std::bit_cast<Reference *>(address)};
         auto state = *reference;
         if (completion.more()) {
