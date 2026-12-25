@@ -36,7 +36,7 @@ fn refused(host: &Host, operation: RawOperation) -> ErrorKind {
 }
 
 fn file(host: &Host) -> FileId {
-    host.attach(std::fs::File::open(std::env::current_exe().unwrap()).unwrap()).unwrap()
+    host.open(&std::env::current_exe().unwrap(), std::fs::File::options().read(true)).unwrap()
 }
 
 /// A request to write memory needs a file, also when the memory was lent already.
