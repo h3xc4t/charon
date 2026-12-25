@@ -1,10 +1,24 @@
 module Charon
   type kind = Symbol
   type effect = Symbol
-  type mode = :read | :write | :create | :truncate | :exclusive
+  type mode = :read | :write | :create | :truncate | :exclusive | :direct | :sequential | :random
+            | :same_file_system | :no_magic_links | :no_symlinks | :beneath | :in_root
+  type sync_step = :wait_before | :write | :wait_after
+  type allocation = :reserve | :reserve_keep_size | :punch_hole | :zero
+  type advice = :normal | :random | :sequential | :will_need | :dont_need | :no_reuse
+  type attribute_mode = :set | :create | :replace
+  type file_kind = :file | :directory | :symlink | :fifo | :socket | :character_device
+                 | :block_device | :other
+  type location = _ToS | At
 
-  # Tag, number of the file, kind of error, system's code, effect, transferred, lost, data
-  type completion = [ Integer, Integer?, String?, Integer, String, Integer, Integer, String? ]
+  # Private.
+  type place = [ Integer, String ]
+  type numbers = [ Integer, Integer, Integer ]
+  type described = [ String?, Integer?, Integer?, Integer?, Integer?, [ Integer, Integer ]? ]
+
+  # Tag, number of the file, kind of error, system's code, effect, transferred, lost, and
+  # data or metadata
+  type completion = [ Integer, Integer?, String?, Integer, String, Integer, Integer, untyped ]
   type answer = [ Integer?, String?, Integer ]
 
   class Error < StandardError
@@ -20,31 +34,112 @@ module Charon
 
   class Operation[T]
     @native: Native
-    @result: ^(Integer?, Integer, String?) -> T
+    @result: ^(Integer?, Integer, untyped) -> T
     @ended: Thread::Queue
     @number: Integer?
     @completion: completion
+    @abandoned: bool
 
-    def initialize: (Native native, Pending pending, ^(Integer?, Integer, String?) -> T result) { (Integer tag) -> answer } -> void
+    def initialize: (Native native, Pending pending, ^(Integer?, Integer, untyped) -> T result) { (Integer tag) -> answer } -> void
     def done?: () -> bool
     def cancel: () -> void
     def wait: (?_ToF? timeout) -> bool
     def value: () -> T
     def finish: (completion completion) -> void
+
+    private
+
+    def abandon: () -> void
+    def discard: () -> void
+  end
+
+  class At < Data
+    attr_reader directory: File
+    attr_reader path: _ToS
+
+    def self.new: (directory: File, path: _ToS) -> instance
+  end
+
+  class Metadata < Data
+    attr_reader kind: file_kind?
+    attr_reader permissions: Integer?
+    attr_reader size: Integer?
+    attr_reader links: Integer?
+    attr_reader inode: Integer?
+    attr_reader modified: Time?
+
+    def self.new: (kind: Symbol?, permissions: Integer?, size: Integer?, links: Integer?, inode: Integer?, modified: Time?) -> instance
+    # Private.
+    def self.from: (described described) -> Metadata
   end
 
   class File
     @engine: Engine
     @number: Integer
 
+    # Private.
+    attr_reader number: Integer
+
     def initialize: (Engine engine, Integer number) -> void
+    def at: (_ToS path) -> At
     def read: (Integer size, ?offset: Integer?) -> Operation[String]
     def write: (String data, ?offset: Integer?) -> Operation[Integer]
+    def sync: (?data_only: bool) -> Operation[nil]
+    def sync_range: (*sync_step steps, ?offset: Integer, ?size: Integer) -> Operation[nil]
+    def allocate: (Integer offset, Integer size, ?allocation how) -> Operation[nil]
+    def truncate: (Integer size) -> Operation[nil]
+    def advise: (advice advice, ?offset: Integer, ?size: Integer) -> Operation[nil]
+    def lock: (?offset: Integer, ?size: Integer, ?shared: bool, ?wait: bool) -> Operation[nil]
+    def unlock: (?offset: Integer, ?size: Integer) -> Operation[nil]
+    def attribute: (String name, Integer size) -> Operation[String]
+    def set_attribute: (String name, String value, ?mode: attribute_mode) -> Operation[nil]
     def close: () -> void
+
+    private
+
+    def run: (String name, ?Integer offset, ?Integer size, ?flags: Integer) -> Operation[nil]
+  end
+
+  # The operations on paths, in lib/charon/paths.rb.
+  class Engine
+    def open: (location path, *mode modes) -> File
+            | [T] (location path, *mode modes) { (File file) -> T } -> T
+    def metadata: (location path, ?follow: bool) -> Operation[Metadata]
+    def create_directory: (location path) -> Operation[nil]
+    def remove_file: (location path) -> Operation[nil]
+    def remove_directory: (location path) -> Operation[nil]
+    def rename: (location from, location to) -> Operation[nil]
+    def symlink: (_ToS target, location path) -> Operation[nil]
+    def link: (location from, location to, ?follow: bool) -> Operation[nil]
+    def attribute: (_ToS path, String name, Integer size) -> Operation[String]
+    def set_attribute: (_ToS path, String name, String value, ?mode: attribute_mode) -> Operation[nil]
+    # Private.
+    def attribute_of: (place owner, String name, Integer size) -> Operation[String]
+    # Private.
+    def set_attribute_of: (place owner, String name, String value, attribute_mode mode) -> Operation[nil]
+    # Private.
+    def run: (String name, place first, ?place second, ?numbers: numbers, ?data: String) -> Operation[nil]
+           | [T] (String name, place first, ?place second, ?numbers: numbers, ?data: String) { (Integer?, Integer, untyped) -> T } -> Operation[T]
+
+    private
+
+    def opened: (location path, Integer flags) -> File
+    def place: (location path) -> place
+  end
+
+  # Private.
+  module Numbers
+    OPEN: Hash[Symbol, Integer]
+    SYNC: Hash[Symbol, Integer]
+    ALLOCATE: Hash[Symbol, Integer]
+    ADVICE: Hash[Symbol, Integer]
+    ATTRIBUTE: Hash[Symbol, Integer]
+
+    def self.of: (Hash[Symbol, Integer] numbers, Symbol name) -> Integer
+    def self.flags: (Hash[Symbol, Integer] numbers, Array[Symbol] names) -> Integer
   end
 
   class Engine
-    MODES: Hash[mode, Integer]
 
     @native: Native
     @pending: Pending
@@ -54,15 +149,8 @@ module Charon
     def initialize: (?capacity: Integer, ?workers: Integer) -> void
     def supports?: (String operation) -> bool
     def sleep: (Integer | Float | Rational seconds) -> Operation[nil]
-    def open: (_ToS path, *mode modes) -> File
-            | [T] (_ToS path, *mode modes) { (File file) -> T } -> T
     def close: () -> void
-    def start: [T] (^(Integer?, Integer, String?) -> T result) { (Native native, Integer tag) -> answer } -> Operation[T]
-
-    private
-
-    def flags: (Array[mode] modes) -> Integer
-    def closing: [T] (File file) { (File file) -> T } -> T
+    def start: [T] (^(Integer?, Integer, untyped) -> T result) { (Native native, Integer tag) -> answer } -> Operation[T]
   end
 
   # Private.
@@ -82,7 +170,7 @@ module Charon
     def self.start: (Integer capacity, Integer workers) -> [ Native?, String?, Integer ]
     def take_pipe: () -> Integer
     def supports: (String name) -> bool?
-    def open: (String path, Integer flags, Integer tag) -> answer
+    def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer
     def close_file: (Integer file, Integer tag) -> answer
     def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
     def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
