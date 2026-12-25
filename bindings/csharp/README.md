@@ -31,6 +31,9 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
 - A file can also be a device: `file.ConfigureSerialAsync` and `DrainSerialAsync` are for serial lines, `TransferSmbusAsync` for the
   I2C adapters of Linux, and `WaitFenceAsync` for the fences of a GPU. `WatchAsync` tells of changes to a
   file or directory.
+- `file.FcntlAsync` runs the `fcntl` commands that charon knows. `UnsafeFcntlAsync`, `UnsafeIoctlAsync` and
+  `UnsafeUringCommandAsync` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a library built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `WaitWordAsync` waits until `WakeWordAsync` wakes
   it. Without io_uring a wait occupies a worker, and only a wake ends it. `CreatePipeServer` creates
   a server end of a named pipe of Windows.

@@ -3,7 +3,6 @@ import gc
 import subprocess
 import sys
 import threading
-import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -78,37 +77,6 @@ def test_cancel_and_limits() -> None:
             long.result(LIMIT)
         assert canceled.value.effect == "none"
         long.cancel()
-        with pytest.raises(errors.UnsupportedError):
-            _ = engine.offload(lambda: 1)
-
-
-def test_offload() -> None:
-    def fail() -> None:
-        raise ValueError("no")
-
-    with charon.Engine(quirks=["offload_may_block"]) as engine:
-        assert engine.offload(lambda: {"answer": 42}).result(LIMIT) == {"answer": 42}
-        with pytest.raises(ValueError, match="no"):
-            engine.offload(fail).result(LIMIT)
-        names = engine.offload(lambda: threading.current_thread() is threading.main_thread())
-        assert names.result(LIMIT) is False
-
-
-def test_close_waits_for_a_function_that_needs_the_interpreter() -> None:
-    ended: list[bool] = []
-    started = threading.Event()
-
-    def slow() -> None:
-        started.set()
-        time.sleep(0.05)
-        ended.append(True)
-
-    engine = charon.Engine(quirks=["offload_may_block"])
-    operation = engine.offload(slow)
-    assert started.wait(LIMIT)
-    engine.close()
-    assert ended == [True]
-    assert operation.done
 
 
 def test_closing_cancels_what_runs() -> None:
@@ -140,11 +108,10 @@ def test_threads() -> None:
 
 def test_asyncio(tmp_path: Path) -> None:
     async def copy() -> bytes:
-        async with charon.Engine(quirks=["offload_may_block"]) as engine:
+        async with charon.Engine() as engine:
             with engine.open(tmp_path / "file", "read", "write", "create") as file:
                 assert await file.write(b"one", offset=0) == 3
                 pieces = await asyncio.gather(*(file.read(1, offset=at) for at in range(3)))
-                assert await engine.offload(lambda: 7) == 7
                 return b"".join(pieces)
 
     assert asyncio.run(copy()) == b"one"

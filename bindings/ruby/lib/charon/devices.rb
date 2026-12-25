@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 module Charon
+  # What a command gave: the `value` that it returned, and its `memory` afterwards.
+  RawResult = Data.define(:value, :memory)
+
   # What a file has if it is a device, and changes of a file.
   class File
     # Waits for :delete, :write, :extend, :attributes, :link or :rename of the file or directory.
@@ -78,7 +81,71 @@ module Charon
       @engine.run('i2c_transfer', [@number, ''], numbers: numbers) { |_, _, answer| answer }
     end
 
+    # Runs an `fcntl(2)` command that charon knows, with a number or nothing. The value is what it
+    # returned. A command that may wait needs the quirk :raw_control_may_block. Windows has none.
+    def fcntl(command, value = nil)
+      raw('fcntl', bits(command), value, :read_write, &:value)
+    end
+
+    # Runs any `fcntl(2)` command with a number, a copy of the bytes of a string, or nothing. The value
+    # is a `RawResult`.
+    #
+    # The caller vouches that the command uses only that memory and only to :read, :write or
+    # :read_write it, keeps no pointer, and changes nothing that the engine relies on: `O_NONBLOCK`,
+    # close-on-exec, duplicates of the descriptor, and signals to the process. Else the process may
+    # break. A command that charon does not know needs a module built with `charon_hazmat`, and the
+    # quirk :raw_control_may_block.
+    def unsafe_fcntl(command, argument = nil, use: :read_write)
+      raw('unsafe_fcntl', bits(command), argument, use) { |result| result }
+    end
+
+    # Runs an `ioctl(2)` request, or a control code of Windows, which wants the use :write. The caller
+    # vouches for it as for `unsafe_fcntl`. It needs a module built with `charon_hazmat`, and the quirk
+    # :raw_control_may_block.
+    def unsafe_ioctl(request, argument = nil, use: :read_write)
+      raw('unsafe_ioctl', request, argument, use) { |result| result }
+    end
+
+    # Gives a command of io_uring to the driver of the file. The payload has 16 or 80 bytes, and the
+    # driver gets a copy of the data. The caller vouches for it as for `unsafe_fcntl`. It needs a module
+    # built with `charon_hazmat`.
+    def unsafe_uring_command(command, payload, data = '')
+      raise Error, :invalid_input if command.negative?
+
+      numbers = [command, 0, 0] #: [Integer, Integer, Integer]
+      @engine.run('unsafe_uring_command', [@number, ''], [0, payload], numbers: numbers, data: data) do |_, *ended|
+        transferred, memory = ended
+        returned(transferred, memory)
+      end
+    end
+
     private
+
+    def raw(name, number, argument, use)
+      raise Error, :invalid_input if number.negative?
+
+      size, flags, data =
+        case argument
+        when nil then [0, 0, '']
+        when Integer then [bits(argument), 1, '']
+        else [0, Numbers.of(Numbers::MEMORY_USE, use), argument]
+        end
+      @engine.run(name, [@number, ''], numbers: [number, size, flags], data: data) do |_, transferred, memory|
+        yield returned(transferred, memory)
+      end
+    end
+
+    def returned(transferred, memory)
+      value = [transferred].pack('L').unpack1('l') #: Integer
+      RawResult.new(value: value, memory: memory || ''.b)
+    end
+
+    # The bits of a number of 32 bits.
+    def bits(number)
+      raise Error, :invalid_input unless (-0x8000_0000..0x7fff_ffff).cover?(number)
+
+      number & 0xffff_ffff
+    end
 
     def wait(name, numbers, wanted)
       flags = Numbers.flags(numbers, wanted)

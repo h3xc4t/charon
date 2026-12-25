@@ -452,6 +452,11 @@ fn wipe(op: SyscallOp<'_, '_, Buffers<'_>>) {
 
 /// The output of a computation. Other operations give nothing.
 pub(super) fn computed(done: Done<Buffers<'_>>) -> Output {
+    // Not in the match of `finish`, where an arm of one system would hide a lint.
+    #[cfg(all(windows, charon_hazmat))]
+    if let Done::DeviceIoControl(bytes) = done {
+        return super::own_bytes(bytes);
+    }
     let secret = |src, dst| {
         drop(Secret::completed(src));
         Output::Secret(Secret::completed(dst))

@@ -68,7 +68,16 @@ pub(crate) fn start(
         files,
         environment,
     };
-    let submit = |host: &Host| host.submit(request.operation(name)?, tag);
+    #[expect(unsafe_code, reason = "Python has no word for a function that needs a promise")]
+    let submit = |host: &Host| {
+        let operation = if name.starts_with("unsafe_") {
+            // SAFETY: the method of Python has this name too, and its caller vouches for the command.
+            unsafe { request.vouched(name) }
+        } else {
+            request.operation(name)
+        };
+        host.submit(operation?, tag)
+    };
     engine.get().ask(py, submit).map(|id| id.0)
 }
 

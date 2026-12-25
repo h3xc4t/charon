@@ -32,6 +32,9 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
 - A file can also be a device: `file.configureSerial` and `drainSerial` are for serial lines, `transferSmbus` for the
   I2C adapters of Linux, and `waitFence` for the fences of a GPU. `watch` tells of changes to a
   file or directory.
+- `file.fcntl` runs the `fcntl` commands that charon knows. `unsafeFcntl`, `unsafeIoctl` and
+  `unsafeUringCommand` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a module built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `waitWord` waits until `wakeWord` wakes it. Without
   io_uring a wait occupies a worker, and only a wake ends it. `pipeServer` creates a server end of a
   named pipe of Windows.
@@ -45,7 +48,8 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   with operations in flight.
 - There is no `offload`, because JavaScript functions cannot run on the engine's workers.
 
-The native module links to the engine host of `../c` in Rust and has no unsafe code of its own.
+The native module links to the engine host of `../c` in Rust. Its only unsafe code
+starts the commands for which the caller vouches.
 
 ```sh
 npm ci --ignore-scripts

@@ -37,6 +37,59 @@ public sealed class DevicesTests
         Assert.AreEqual(FileChanges.Write, await watch);
     }
 
+    /// <summary>The library is built without <c>charon_hazmat</c>.</summary>
+    [TestMethod]
+    [Timeout(20_000, CooperativeCancellation = true)]
+    public async Task CommandsRunByNumber()
+    {
+        const int GetFlags = 3;
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        using CharonFile file = Open(engine);
+        List<(ErrorKind Kind, Func<Task> Start)> wrong =
+        [
+            (ErrorKind.Unsupported, () => file.UnsafeIoctlAsync(0, default, token)),
+            (ErrorKind.Unsupported, () => file.UnsafeIoctlAsync(0, RawArgument.Number(1), token)),
+            (ErrorKind.Unsupported, () => file.UnsafeIoctlAsync(0, RawArgument.Read("new"u8), token)),
+            (ErrorKind.Unsupported, () => file.UnsafeIoctlAsync(0, RawArgument.Write(4), token)),
+            (ErrorKind.Unsupported, () => file.UnsafeIoctlAsync(0, RawArgument.ReadWrite("new"u8), token)),
+            (ErrorKind.Unsupported, () => file.UnsafeUringCommandAsync(0, new byte[16], new byte[1], token)),
+            (ErrorKind.InvalidInput, () => file.UnsafeUringCommandAsync(0, new byte[1], default, token)),
+        ];
+        if (OperatingSystem.IsWindows())
+        {
+            wrong.Add((ErrorKind.Unsupported, () => file.FcntlAsync(GetFlags, null, token)));
+        }
+        else
+        {
+            int flags = await file.FcntlAsync(GetFlags, null, token);
+            Assert.AreEqual(2, flags & 3);
+            RawResult again = await file.UnsafeFcntlAsync(GetFlags, default, token);
+            Assert.AreEqual(flags, again.Value);
+            Assert.IsTrue(again.Memory.IsEmpty);
+            wrong.Add((ErrorKind.InvalidInput, () => file.FcntlAsync(GetFlags, 1, token)));
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            // F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+            (int getLock, int place, byte shared) =
+                OperatingSystem.IsLinux() ? (5, 0, (byte)0) : (7, 20, (byte)1);
+            byte[] flock = new byte[32];
+            flock[place] = shared;
+            RawResult unlocked =
+                await file.UnsafeFcntlAsync(getLock, RawArgument.ReadWrite(flock), token);
+            Assert.AreEqual(flock.Length, unlocked.Memory.Length);
+            Assert.AreEqual(2, unlocked.Memory.Span[place]);
+        }
+
+        foreach ((ErrorKind kind, Func<Task> start) in wrong)
+        {
+            CharonException failure = await Assert.ThrowsExactlyAsync<CharonException>(start);
+            Assert.AreEqual(kind, failure.Kind);
+        }
+    }
+
     [TestMethod]
     [Timeout(20_000, CooperativeCancellation = true)]
     public async Task AFileIsNoDevice()

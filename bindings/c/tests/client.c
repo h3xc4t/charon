@@ -1084,6 +1084,48 @@ static void directory_changes(const charon_engine *const engine, const char *con
     (void)value(engine, operation);
 }
 
+/* Commands by their numbers. This library is built without charon_hazmat. */
+static void raw(const charon_engine *const engine, const char *const base) {
+    enum { GET_FLAGS = 3 };
+    uint64_t file = 0;
+    uint64_t operation = 0;
+    const uint8_t payload[16] = {0};
+    uint8_t bytes[4] = {0};
+    ok(charon_file_open(engine, base, strlen(base), CHARON_OPEN_WRITE | CHARON_OPEN_CREATE, &file));
+    const charon_error started = charon_fcntl(engine, file, GET_FLAGS, NULL, TAG, &operation);
+#ifdef _WIN32
+    CHECK(started.kind == CHARON_ERROR_UNSUPPORTED);
+#else
+    ok(started);
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && (done.transferred & 3) == 1);
+    charon_completion_free(&done);
+    ok(charon_unsafe_fcntl(
+        engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, NULL, 0, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 0);
+    charon_completion_free(&done);
+#endif
+    CHECK(
+        charon_unsafe_fcntl(
+            engine, file, GET_FLAGS, CHARON_ARGUMENT_READ_WRITE + 1, 0, NULL, 0, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_unsafe_fcntl(
+            engine, file, GET_FLAGS, CHARON_ARGUMENT_NONE, 0, bytes, 4, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_unsafe_ioctl(engine, file, 0, CHARON_ARGUMENT_WRITE, 0, bytes, 4, TAG, &operation)
+            .kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_unsafe_uring_command(engine, file, 0, payload, 16, bytes, 4, TAG, &operation).kind ==
+        CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        charon_unsafe_uring_command(engine, file, 0, payload, 15, NULL, 0, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    ok(charon_file_close(engine, file));
+}
+
 /* A change of a file, and what every system refuses. */
 static void devices(const charon_engine *const engine, const char *const base) {
     enum { INVALID = CHARON_ERROR_INVALID_INPUT };
@@ -1372,6 +1414,7 @@ int main(const int count, char *const *const arguments) {
     words(engine);
     directory_changes(engine, arguments[1]);
     devices(engine, arguments[1]);
+    raw(engine, arguments[1]);
     charon_engine_free(&engine);
 
     const charon_config config = {

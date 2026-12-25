@@ -278,6 +278,19 @@ enum class SmbusTransfer : std::uint32_t {
     read_word = CHARON_SMBUS_READ_WORD,
     write_word = CHARON_SMBUS_WRITE_WORD,
 };
+/// What a command does with memory.
+enum class MemoryUse : std::uint32_t {
+    read = CHARON_ARGUMENT_READ,
+    write = CHARON_ARGUMENT_WRITE,
+    read_write = CHARON_ARGUMENT_READ_WRITE,
+};
+/// Memory for a command. It gets a copy, which Completion::bytes() has after the command.
+struct RawMemory {
+    std::span<const std::byte> bytes;
+    MemoryUse use;
+};
+/// The argument of a command: none, a number, or the address of memory.
+using RawArgument = std::variant<std::monostate, std::int32_t, RawMemory>;
 /// How a serial line sends and receives.
 struct SerialSettings {
     std::uint32_t baud;
@@ -971,6 +984,23 @@ namespace detail {
 [[nodiscard]] inline charon_part part(const std::span<const std::byte> data) noexcept {
     return {.data = octets(data), .len = data.size()};
 }
+
+/// The argument of a command, as the C functions take it.
+struct Argument {
+    std::uint32_t kind = CHARON_ARGUMENT_NONE;
+    std::int32_t value = 0;
+    std::span<const std::byte> bytes{};
+
+    explicit Argument(const RawArgument &argument) noexcept {
+        if (const auto *const number = std::get_if<std::int32_t>(&argument)) {
+            kind = CHARON_ARGUMENT_INTEGER;
+            value = *number;
+        } else if (const auto *const memory = std::get_if<RawMemory>(&argument)) {
+            kind = std::to_underlying(memory->use);
+            bytes = memory->bytes;
+        }
+    }
+};
 
 /// `charon_input`, whose parts are empty unless they are named.
 struct Input {
@@ -1785,6 +1815,87 @@ class [[nodiscard]] Engine {
                 std::to_underlying(transfer),
                 command,
                 value,
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start an `fcntl(2)` command that charon knows, with a number or nothing. Completed has what
+    /// it returned, as the bits of an `std::int32_t`. A command that may wait needs
+    /// Quirk::raw_control_may_block. Windows has none.
+    [[nodiscard]] Result<Operation> fcntl(
+        const File file,
+        const int command,
+        const std::optional<std::int32_t> value,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_fcntl(
+                raw_.get(),
+                std::to_underlying(file),
+                command,
+                value ? &*value : nullptr,
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start any `fcntl(2)` command, for which the caller vouches: it uses only its memory, keeps
+    /// no pointer, and changes nothing that the engine relies on, as charon_unsafe_fcntl() tells.
+    /// One that charon does not know needs a library built with `charon_hazmat`.
+    [[nodiscard]] Result<Operation>
+    unsafe_fcntl(const File file, const int command, const RawArgument &argument, const Tag tag)
+        const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            const detail::Argument raw{argument};
+            return charon_unsafe_fcntl(
+                raw_.get(),
+                std::to_underlying(file),
+                command,
+                raw.kind,
+                raw.value,
+                detail::octets(raw.bytes),
+                raw.bytes.size(),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start an `ioctl(2)` request, for which the caller vouches as for unsafe_fcntl(). It needs a
+    /// library built with `charon_hazmat`, and Quirk::raw_control_may_block.
+    [[nodiscard]] Result<Operation> unsafe_ioctl(
+        const File file,
+        const std::uint64_t request,
+        const RawArgument &argument,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            const detail::Argument raw{argument};
+            return charon_unsafe_ioctl(
+                raw_.get(),
+                std::to_underlying(file),
+                request,
+                raw.kind,
+                raw.value,
+                detail::octets(raw.bytes),
+                raw.bytes.size(),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start a command of io_uring to the driver of a file, for which the caller vouches as for
+    /// unsafe_fcntl(). `payload` has 16 or 80 bytes, and the driver gets a copy of `data`. It needs
+    /// a library built with `charon_hazmat`.
+    [[nodiscard]] Result<Operation> unsafe_uring_command(
+        const File file,
+        const std::uint32_t command,
+        const std::span<const std::byte> payload,
+        const std::span<const std::byte> data,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_unsafe_uring_command(
+                raw_.get(),
+                std::to_underlying(file),
+                command,
+                detail::octets(payload),
+                payload.size(),
+                detail::octets(data),
+                data.size(),
                 std::to_underlying(tag),
                 operation);
         });

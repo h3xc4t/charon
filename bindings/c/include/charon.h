@@ -1172,6 +1172,31 @@
 #define CHARON_SIGNAL_CPU_LIMIT 20
 
 /**
+ * The command has no argument.
+ */
+#define CHARON_ARGUMENT_NONE 0
+
+/**
+ * The argument is a number.
+ */
+#define CHARON_ARGUMENT_INTEGER 1
+
+/**
+ * The argument points to memory that the system reads.
+ */
+#define CHARON_ARGUMENT_READ 2
+
+/**
+ * The argument points to memory that the system writes.
+ */
+#define CHARON_ARGUMENT_WRITE 3
+
+/**
+ * The argument points to memory that the system reads and writes.
+ */
+#define CHARON_ARGUMENT_READ_WRITE 4
+
+/**
  * Linux: closing the engine waits at most the release grace for zero-copy sends, then leaks their
  * buffers.
  */
@@ -3200,6 +3225,105 @@ charon_error charon_child_signal(const charon_engine *engine,
  * `engine` is null or an engine that no thread releases during the call.
  */
 CHARON_NODISCARD charon_error charon_child_release(const charon_engine *engine, uint64_t child);
+
+/**
+ * Start an `fcntl(2)` command whose argument is a number, or null for none. The completion's
+ * `transferred` is what the command returned, as the bits of an `int32_t`.
+ *
+ * It takes the commands that charon knows. CHARON_ERROR_UNSUPPORTED for others, and
+ * CHARON_ERROR_INVALID_INPUT for those that take memory or change what the engine relies on, such as
+ * F_SETFD and F_DUPFD. A command that may wait needs CHARON_QUIRK_RAW_CONTROL_MAY_BLOCK, and once it
+ * runs a cancellation cannot end it. Windows has no such commands.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `value` is null or readable.
+ */
+CHARON_NODISCARD
+charon_error charon_fcntl(const charon_engine *engine,
+                          uint64_t file,
+                          int32_t command,
+                          const int32_t *value,
+                          uint64_t tag,
+                          uint64_t *operation);
+
+/**
+ * Start any `fcntl(2)` command. `argument` is one of CHARON_ARGUMENT_*, and tells whether the command
+ * gets nothing, `value`, or the address of a copy of `data`, which has at least the size of the
+ * command's structure. The completion has what the command returned, as for charon_fcntl(), and the
+ * memory after the command as `data`.
+ *
+ * A command that charon does not know needs a library built with `--cfg charon_hazmat` and
+ * CHARON_QUIRK_RAW_CONTROL_MAY_BLOCK. Else the error is CHARON_ERROR_UNSUPPORTED. A chain refuses
+ * a command with memory.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `data` is null or readable for `len` bytes. The command uses the memory as
+ * `argument` tells, and pointers in it are valid until the completion. A command that charon does
+ * not know uses no other memory, keeps no pointer, and changes nothing that the engine relies on:
+ * O_NONBLOCK, close-on-exec, duplicates of the descriptor, and signals to the process.
+ */
+CHARON_NODISCARD
+charon_error charon_unsafe_fcntl(const charon_engine *engine,
+                                 uint64_t file,
+                                 int32_t command,
+                                 uint32_t argument,
+                                 int32_t value,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start an `ioctl(2)` request. The arguments and the completion are as for charon_unsafe_fcntl().
+ *
+ * It needs a library built with `--cfg charon_hazmat` and CHARON_QUIRK_RAW_CONTROL_MAY_BLOCK. Else
+ * the error is CHARON_ERROR_UNSUPPORTED. On Windows `request` is a control code, of which only
+ * FSCTL_GET_COMPRESSION with CHARON_ARGUMENT_WRITE is possible.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `data` is null or readable for `len` bytes. The request uses only the memory
+ * that `argument` tells, keeps no pointer, and changes nothing that the engine relies on, such as
+ * FIONBIO, FIOCLEX and FIOASYNC do. Pointers in the memory are valid until the completion.
+ */
+CHARON_NODISCARD
+charon_error charon_unsafe_ioctl(const charon_engine *engine,
+                                 uint64_t file,
+                                 uint64_t request,
+                                 uint32_t argument,
+                                 int32_t value,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start a command of io_uring to the driver of a file, `IORING_OP_URING_CMD`. `payload` has the 16
+ * bytes of the command, or the 80 bytes of `IORING_OP_URING_CMD128`. The driver gets the address and
+ * the length of a copy of `data`, if that is not empty. The completion's `transferred` is the result
+ * of the command, and its `data` the memory after it.
+ *
+ * It needs a library built with `--cfg charon_hazmat`, and an engine with io_uring. Else the error is
+ * CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `payload` and `data` are readable for their lengths. The driver uses only the
+ * memory that the command names, none after the completion, and changes nothing that the engine
+ * relies on. Pointers in the payload are valid until the completion.
+ */
+CHARON_NODISCARD
+charon_error charon_unsafe_uring_command(const charon_engine *engine,
+                                         uint64_t file,
+                                         uint32_t command,
+                                         const uint8_t *payload,
+                                         size_t payload_len,
+                                         const uint8_t *data,
+                                         size_t len,
+                                         uint64_t tag,
+                                         uint64_t *operation);
 
 /**
  * Keep `count` signals for charon_wait_signal(), so that they no longer do what they usually do.

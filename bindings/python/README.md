@@ -1,7 +1,7 @@
 # Python binding
 
 A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
-It covers files, paths, sockets, pipes, streams, processes, timers, offloaded functions and cancellation, like the
+It covers files, paths, sockets, pipes, streams, processes, timers and cancellation, like the
 [C API](../c/README.md).
 
 ```python
@@ -35,6 +35,9 @@ asyncio.run(main())
 - A file can also be a device: `file.configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
   I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a
   file or directory.
+- `file.fcntl` runs the `fcntl` commands that charon knows. `unsafe_fcntl`, `unsafe_ioctl` and
+  `unsafe_uring_command` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a module built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
   Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
   end of a named pipe of Windows.
@@ -47,10 +50,11 @@ asyncio.run(main())
   workers of the engine. The library wipes its copies of keys and plain text, but not Python's.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
-- `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.
+- There is no `offload`, because `asyncio.to_thread` and `ThreadPoolExecutor` do the same.
 - Any thread may use an engine, also on free-threaded Python.
 
-The native module links to the engine host of `../c` in Rust and has no unsafe code of its own.
+The native module links to the engine host of `../c` in Rust. Its only unsafe code
+starts the commands for which the caller vouches.
 
 ```sh
 python3 check.py          # with uv: tests on 3.12, 3.15 and free-threaded 3.15, then the checkers

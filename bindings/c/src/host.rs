@@ -41,6 +41,7 @@ mod files;
 mod memory;
 mod pipes;
 mod processes;
+mod raw;
 pub(crate) mod request;
 mod settings;
 mod sockets;
@@ -57,6 +58,7 @@ pub use memory::{Backing, Granule, Granules, MAX_RESERVATIONS, MemoryOperation, 
 use memory::{Buffers, Regions, Registered};
 pub use pipes::PipeServer;
 pub use processes::{ChildId, ProcessOperation, command};
+pub use raw::{RawArgument, RawOperation, RawPayload};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
 pub use sockets::SocketOperation;
@@ -213,6 +215,8 @@ pub enum Operation {
     Memory(MemoryOperation),
     /// Work with devices.
     Device(DeviceOperation),
+    /// Run a command by its number.
+    Raw(RawOperation),
     /// Compute.
     Compute(Box<ComputeOperation>),
     /// Wait for a wake of `word`, which fails with `WouldBlock` if it is not `expected`.
@@ -280,6 +284,7 @@ impl core::fmt::Debug for Operation {
             Self::Sleep(_) => "Sleep",
             Self::Deadline(_) => "LinkTimeout",
             Self::Offload(_) => "Offload",
+            Self::Raw(_) => "Raw",
         })
     }
 }
@@ -888,11 +893,13 @@ struct Entry<'env> {
     parts: Vec<IoBuf<Heap, Completed>>,
     /// Reserved for the files that a message brings.
     files: Vec<FileId>,
+    /// The memory whose address the operation has.
+    lent: Option<raw::Lent>,
 }
 
 impl<'env> Entry<'env> {
     const fn new(tag: u64, pending: Pending<'env>, place: Option<FileId>) -> Self {
-        Self { tag, pending, place, writer: None, parts: Vec::new(), files: Vec::new() }
+        Self { tag, pending, place, writer: None, parts: Vec::new(), files: Vec::new(), lent: None }
     }
 }
 
@@ -1076,6 +1083,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
                     .map_err(|rejected| rejected.error)?;
                 return Ok(self.admitted(tag, Pending::Offload(offload), None));
             }
+            Operation::Raw(operation) => return self.submit_raw(operation, tag),
             // It bounds the operation before it in a chain, and here is none.
             Operation::Deadline(_) => return Err(Error::new(ErrorKind::InvalidInput)),
             operation @ (Operation::Read { .. }
@@ -1135,9 +1143,13 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Socket(operation) => self.socket_op(operation)?,
             Operation::Memory(operation) => self.memory_op(operation)?,
             Operation::Device(operation) => self.device_op(operation)?,
+            Operation::Raw(operation) if !operation.has_memory() => {
+                self.raw_op(operation, &mut None)?
+            }
             Operation::Deadline(duration) => SyscallOp::LinkTimeout { duration },
             Operation::ReadVectored { .. }
             | Operation::Pipe
+            | Operation::Raw(_)
             | Operation::Process(_)
             | Operation::Compute(_)
             | Operation::Offload(_) => return Err(Error::new(ErrorKind::Unsupported)),
@@ -1231,17 +1243,18 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
 
     fn finish(&mut self, completion: charon::op::Completion<Buffers<'r>>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
-        let (tag, pending, place, writer, mut parts, files) = match entry {
-            Some(Entry { tag, pending, place, writer, parts, files }) => {
-                (tag, Some(pending), place, writer, parts, files)
+        let (tag, pending, place, writer, mut parts, files, lent) = match entry {
+            Some(Entry { tag, pending, place, writer, parts, files, lent }) => {
+                (tag, Some(pending), place, writer, parts, files, lent)
             }
-            None => (0, None, None, None, Vec::new(), Vec::new()),
+            None => (0, None, None, None, Vec::new(), Vec::new(), None),
         };
         let offloaded = match pending {
             Some(Pending::Offload(offload)) => Some(offload.output),
             Some(Pending::Canceling(_, output)) => output,
             Some(Pending::Running(_)) | None => None,
         };
+        let memory = lent.map(raw::Lent::end);
         let mut outcome = completion.outcome;
         #[expect(
             clippy::wildcard_enum_match_arm,
@@ -1254,6 +1267,11 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             | Done::GetXattr { buf: bytes, .. }
             | Done::FGetXattr { buf: bytes, .. } => own_bytes(bytes),
             Done::TransferBuffers { to, .. } => own_bytes(to),
+            Done::RawFcntl | Done::RawIoctl => match outcome {
+                TerminalOutcome::Completed(_) => memory.map_or(Output::None, Output::Item),
+                TerminalOutcome::Failed { .. } | TerminalOutcome::Canceled { .. } => Output::None,
+            },
+            Done::RawUringCmd(bytes) => bytes.map_or(Output::None, own_bytes),
             Done::Readv(read) | Done::ReadvDirect(read) => {
                 // `submit` made room for them.
                 parts.extend(read.into_iter().filter_map(|part| part.narrow::<Heap, _>().ok()));

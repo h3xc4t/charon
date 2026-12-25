@@ -33,7 +33,7 @@ private_interfaces = "deny"
 unused_qualifications = "warn"
 trivial_numeric_casts = "warn"
 missing_copy_implementations = "warn"
-unexpected_cfgs = { level = "warn" }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(charon_hazmat)"] }
 
 [lints.cargo]
 unused_dependencies = "deny"

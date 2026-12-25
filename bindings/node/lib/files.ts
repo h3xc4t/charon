@@ -154,6 +154,30 @@ const CHANGES = {
   rename: 1 << 5,
   revoke: 1 << 6,
 } as const;
+/** The argument of a command: a number, or memory that it gets a copy of. */
+export type RawArgument = number | Uint8Array;
+
+/** What a command gave. */
+export interface RawResult {
+  /** What it returned. */
+  readonly value: number;
+  /** Its memory afterwards, or nothing if it had none. */
+  readonly memory: Uint8Array;
+}
+
+export interface RawOptions extends OperationOptions {
+  /** What the command does with its memory, "readWrite" by default. */
+  readonly use?: "read" | "write" | "readWrite";
+}
+
+const MEMORY_USE = { read: 2, write: 3, readWrite: 4 } as const;
+
+/** The bits of a number of 32 bits. */
+function bits(value: number): bigint {
+  if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) throw invalid();
+  return BigInt(value >>> 0);
+}
+
 const SMBUS = {
   quickRead: 0,
   quickWrite: 1,
@@ -556,6 +580,85 @@ export class File implements AsyncDisposable {
     };
     const start = (): Started => this.#native.file("i2c_transfer", request);
     return (await run(this.#native, options.signal, start)).ready ?? 0;
+  }
+
+  /**
+   * Runs an `fcntl(2)` command that charon knows, with a number or nothing, and gives its result. A
+   * command that may wait needs the quirk "rawControlMayBlock". Windows has none.
+   */
+  async fcntl(command: number, value?: number, options: OperationOptions = {}): Promise<number> {
+    return (await this.#raw("fcntl", bits(command), value, options)).value;
+  }
+
+  /**
+   * Runs any `fcntl(2)` command with a number, a copy of memory, or nothing.
+   *
+   * The caller vouches that the command uses only that memory and as `use` tells, keeps no pointer,
+   * and changes nothing that the engine relies on: `O_NONBLOCK`, close-on-exec, duplicates of the
+   * descriptor, and signals to the process. Else the process may break. A command that charon does not
+   * know needs a module built with `charon_hazmat`, and the quirk "rawControlMayBlock".
+   */
+  async unsafeFcntl(
+    command: number,
+    argument?: RawArgument,
+    options: RawOptions = {},
+  ): Promise<RawResult> {
+    return this.#raw("unsafe_fcntl", bits(command), argument, options);
+  }
+
+  /**
+   * Runs an `ioctl(2)` request, or a control code of Windows, which wants the use "write". The caller
+   * vouches for it as for `unsafeFcntl`. It needs a module built with `charon_hazmat`, and the quirk
+   * "rawControlMayBlock".
+   */
+  async unsafeIoctl(
+    request: number,
+    argument?: RawArgument,
+    options: RawOptions = {},
+  ): Promise<RawResult> {
+    const number = BigInt(whole(request, Number.MAX_SAFE_INTEGER));
+    return this.#raw("unsafe_ioctl", number, argument, options);
+  }
+
+  /**
+   * Gives a command of io_uring to the driver of the file. `payload` has 16 or 80 bytes, and the driver
+   * gets a copy of `data`. The caller vouches for it as for `unsafeFcntl`. It needs a module built with
+   * `charon_hazmat`.
+   */
+  async unsafeUringCommand(
+    command: number,
+    payload: Uint8Array,
+    data: Uint8Array = new Uint8Array(),
+    options: OperationOptions = {},
+  ): Promise<RawResult> {
+    const offset = BigInt(whole(command, U32));
+    const request = { file: this.#number, offset, payload, data };
+    return this.#returned("unsafe_uring_command", request, options);
+  }
+
+  async #raw(
+    name: string,
+    offset: bigint,
+    argument: RawArgument | undefined,
+    options: RawOptions,
+  ): Promise<RawResult> {
+    let given: FileArguments = {};
+    if (typeof argument === "number") {
+      given = { flags: 1, size: bits(argument) };
+    } else if (argument !== undefined) {
+      given = { flags: numbered(MEMORY_USE, options.use ?? "readWrite"), data: argument };
+    }
+    return this.#returned(name, { file: this.#number, offset, ...given }, options);
+  }
+
+  async #returned(
+    name: string,
+    request: FileArguments,
+    options: OperationOptions,
+  ): Promise<RawResult> {
+    const start = (): Started => this.#native.file(name, request);
+    const { transferred, data } = await run(this.#native, options.signal, start);
+    return { value: transferred | 0, memory: data ?? new Uint8Array() };
   }
 
   /** What direct I/O on the file needs. Undefined if it was opened without "direct". */

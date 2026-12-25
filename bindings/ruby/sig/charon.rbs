@@ -15,6 +15,8 @@ module Charon
   type line_event = :input | :output_empty | :cts | :dsr | :carrier | :break | :error | :ring
   type smbus_transfer = :quick_read | :quick_write | :receive_byte | :send_byte | :read_byte
                       | :write_byte | :read_word | :write_word
+  type memory_use = :read | :write | :read_write
+  type raw_argument = Integer | String | nil
   type family = :ipv4 | :ipv6 | :unix | :unix_abstract | :vsock
   type socket_kind = :stream | :datagram | :sequenced
   type socket_option = :no_delay | :keep_alive | :broadcast | :reuse_address | :share_port
@@ -171,8 +173,16 @@ module Charon
     def select_i2c: (Integer address) -> Operation[nil]
     def transfer_smbus: (smbus_transfer transfer, ?Integer command, ?Integer value) -> Operation[Integer]
 
+    def fcntl: (Integer command, ?Integer? value) -> Operation[Integer]
+    def unsafe_fcntl: (Integer command, ?raw_argument argument, ?use: memory_use) -> Operation[RawResult]
+    def unsafe_ioctl: (Integer request, ?raw_argument argument, ?use: memory_use) -> Operation[RawResult]
+    def unsafe_uring_command: (Integer command, String payload, ?String data) -> Operation[RawResult]
+
     private
 
+    def raw: [T] (String name, Integer number, raw_argument argument, memory_use use) { (RawResult) -> T } -> Operation[T]
+    def returned: (Integer transferred, String? memory) -> RawResult
+    def bits: (Integer number) -> Integer
     def wait: (String name, Hash[Symbol, Integer] numbers, Array[Symbol] wanted) -> Operation[Array[untyped]]
   end
 
@@ -226,6 +236,13 @@ module Charon
                 | (Integer cid, Integer port) -> instance
     # Private.
     def numbers: () -> address_numbers
+  end
+
+  class RawResult < Data
+    attr_reader value: Integer
+    attr_reader memory: String
+
+    def self.new: (value: Integer, memory: String) -> instance
   end
 
   class Datagram < Data
@@ -462,6 +479,7 @@ module Charon
     SERIAL_QUEUE: Hash[Symbol, Integer]
     LINE_EVENT: Hash[Symbol, Integer]
     CHANGE: Hash[Symbol, Integer]
+    MEMORY_USE: Hash[Symbol, Integer]
     SMBUS: Hash[Symbol, Integer]
     FAMILY: Hash[Symbol, Integer]
     SOCKET: Hash[Symbol, Integer]

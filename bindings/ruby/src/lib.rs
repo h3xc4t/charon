@@ -264,7 +264,14 @@ impl Native {
             data: &data.to_bytes(),
             ..FileRequest::default()
         };
-        match request.operation(&name) {
+        #[expect(unsafe_code, reason = "Ruby has no word for a method that needs a promise")]
+        let operation = if name.starts_with("unsafe_") {
+            // SAFETY: the method of Ruby has this name too, and its caller vouches for the command.
+            unsafe { request.vouched(&name) }
+        } else {
+            request.operation(&name)
+        };
+        match operation {
             Ok(operation) => self.submit(operation, tag),
             Err(error) => answer(Err(error)),
         }

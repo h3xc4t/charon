@@ -726,6 +726,25 @@ internal static partial class Native
     internal static partial Status I2cTransfer(
         EngineHandle engine, ulong file, uint transfer, byte command, ushort value, ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_fcntl")]
+    internal static partial Status Fcntl(
+        EngineHandle engine, ulong file, int command, ReadOnlySpan<int> value, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unsafe_fcntl")]
+    internal static partial Status UnsafeFcntl(
+        EngineHandle engine, ulong file, int command, uint argument, int value,
+        ReadOnlySpan<byte> data, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unsafe_ioctl")]
+    internal static partial Status UnsafeIoctl(
+        EngineHandle engine, ulong file, ulong request, uint argument, int value,
+        ReadOnlySpan<byte> data, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unsafe_uring_command")]
+    internal static partial Status UnsafeUringCommand(
+        EngineHandle engine, ulong file, uint command, ReadOnlySpan<byte> payload, nuint payloadLength,
+        ReadOnlySpan<byte> data, nuint length, ulong tag, out ulong operation);
+
     [LibraryImport(Library, EntryPoint = "charon_socket_address")]
     internal static partial Status SocketAddress(
         EngineHandle engine, ulong socket, uint peer, out RawAddress address);

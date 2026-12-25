@@ -732,6 +732,56 @@ struct Completion: Sendable {
         }
     }
 
+    func fcntl(
+        _ file: UInt64, _ command: Int32, _ value: Int32?, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            guard var value else {
+                return unsafe charon_fcntl(raw, file, command, nil, tag, operation)
+            }
+            return unsafe charon_fcntl(raw, file, command, &value, tag, operation)
+        }
+    }
+
+    /// The library copies the memory before this returns, as the next two do.
+    func unsafeFcntl(
+        _ file: UInt64, _ command: Int32, _ argument: RawArgument, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let (kind, value, memory) = argument.parts
+        return try unsafe start { raw, operation in
+            memory.withUnsafeBufferPointer {
+                unsafe charon_unsafe_fcntl(
+                    raw, file, command, kind, value, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func unsafeIoctl(
+        _ file: UInt64, _ request: UInt64, _ argument: RawArgument, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let (kind, value, memory) = argument.parts
+        return try unsafe start { raw, operation in
+            memory.withUnsafeBufferPointer {
+                unsafe charon_unsafe_ioctl(
+                    raw, file, request, kind, value, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func unsafeUringCommand(
+        _ file: UInt64, _ command: UInt32, _ payload: [UInt8], _ data: [UInt8], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { raw, operation in
+            payload.withUnsafeBufferPointer { payload in
+                data.withUnsafeBufferPointer {
+                    unsafe charon_unsafe_uring_command(
+                        raw, file, command, payload.baseAddress, payload.count, $0.baseAddress,
+                        $0.count, tag, operation)
+                }
+            }
+        }
+    }
+
     func serialConfigure(
         _ file: UInt64, _ settings: SerialSettings, tag: UInt64
     ) throws(CharonError) -> UInt64 {

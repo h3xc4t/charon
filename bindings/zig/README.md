@@ -35,6 +35,9 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
 - A file can also be a device: `file.configureSerial` and `drainSerial` are for serial lines, `transferSmbus` for the
   I2C adapters of Linux, and `waitFence` for the fences of a GPU. `watch` tells of changes to a
   file or directory.
+- `file.fcntl` runs the `fcntl` commands that charon knows. `unsafeFcntl`, `unsafeIoctl` and
+  `unsafeUringCommand` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a library built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `waitWord` waits until `wakeWord` wakes it. Without
   io_uring a wait occupies a worker, and only a wake ends it. `pipeServer` creates a server end of a
   named pipe of Windows.

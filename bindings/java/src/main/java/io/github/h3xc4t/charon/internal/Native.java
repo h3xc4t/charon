@@ -226,6 +226,34 @@ public final class Native {
     private static final MethodHandle SERIAL_CONFIGURE =
             start("charon_serial_configure", JAVA_LONG, ADDRESS);
     private static final MethodHandle I2C_SELECT = start("charon_i2c_select", JAVA_LONG, JAVA_BYTE);
+    private static final MethodHandle FCNTL = start("charon_fcntl", JAVA_LONG, JAVA_INT, ADDRESS);
+    private static final MethodHandle UNSAFE_FCNTL =
+            start(
+                    "charon_unsafe_fcntl",
+                    JAVA_LONG,
+                    JAVA_INT,
+                    JAVA_INT,
+                    JAVA_INT,
+                    ADDRESS,
+                    JAVA_LONG);
+    private static final MethodHandle UNSAFE_IOCTL =
+            start(
+                    "charon_unsafe_ioctl",
+                    JAVA_LONG,
+                    JAVA_LONG,
+                    JAVA_INT,
+                    JAVA_INT,
+                    ADDRESS,
+                    JAVA_LONG);
+    private static final MethodHandle UNSAFE_URING_COMMAND =
+            start(
+                    "charon_unsafe_uring_command",
+                    JAVA_LONG,
+                    JAVA_INT,
+                    ADDRESS,
+                    JAVA_LONG,
+                    ADDRESS,
+                    JAVA_LONG);
     private static final MethodHandle I2C_TRANSFER =
             start("charon_i2c_transfer", JAVA_LONG, JAVA_INT, JAVA_BYTE, JAVA_SHORT);
     private static final MethodHandle POLL = start("charon_poll", JAVA_LONG, JAVA_INT);
@@ -1073,6 +1101,79 @@ public final class Native {
                     SERIAL_CONFIGURE.invokeExact(
                             (SegmentAllocator) arena, engine, file, raw, tag, operation);
         });
+    }
+
+    /** Starts a command that charon knows, without a number if {@code value} is null. */
+    public long fcntl(long file, int command, @Nullable Integer value, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment number =
+                    value == null ? MemorySegment.NULL : arena.allocateFrom(JAVA_INT, value);
+            return (MemorySegment)
+                    FCNTL.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            file,
+                            command,
+                            number,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts any command. The library copies the memory. */
+    public long unsafeFcntl(
+            long file, int command, int argument, int value, byte[] memory, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        UNSAFE_FCNTL.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                command,
+                                argument,
+                                value,
+                                arena.allocateFrom(JAVA_BYTE, memory),
+                                (long) memory.length,
+                                tag,
+                                operation));
+    }
+
+    /** Starts a request. The library copies the memory. */
+    public long unsafeIoctl(
+            long file, long request, int argument, int value, byte[] memory, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        UNSAFE_IOCTL.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                request,
+                                argument,
+                                value,
+                                arena.allocateFrom(JAVA_BYTE, memory),
+                                (long) memory.length,
+                                tag,
+                                operation));
+    }
+
+    /** Starts a command to a driver. The library copies the payload and the data. */
+    public long unsafeUringCommand(long file, int command, byte[] payload, byte[] data, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        UNSAFE_URING_COMMAND.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                command,
+                                arena.allocateFrom(JAVA_BYTE, payload),
+                                (long) payload.length,
+                                arena.allocateFrom(JAVA_BYTE, data),
+                                (long) data.length,
+                                tag,
+                                operation));
     }
 
     /** Starts to select a device of an I2C adapter. */

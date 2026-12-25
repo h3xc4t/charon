@@ -37,6 +37,9 @@ n, err := file.ReadAt(ctx, buffer, 0)
 - A file can also be a device: `file.ConfigureSerial` and `DrainSerial` are for serial lines, `TransferSMBus` for the
   I2C adapters of Linux, and `WaitFence` for the fences of a GPU. `Watch` tells of changes to a
   file or directory.
+- `file.Fcntl` runs the `fcntl` commands that charon knows. `UnsafeFcntl`, `UnsafeIoctl` and
+  `UnsafeUringCommand` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a library built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `WaitWord` waits until `WakeWord` wakes it. Without
   io_uring a wait occupies a worker, and only a wake ends it. `PipeServer` creates a server end of a
   named pipe of Windows.

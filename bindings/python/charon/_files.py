@@ -51,6 +51,8 @@ type SmbusTransfer = Literal[
     "read word",
     "write word",
 ]
+type MemoryUse = Literal["read", "write", "read and write"]
+"""What a command does with its memory."""
 type FileKind = Literal[
     "file", "directory", "symlink", "fifo", "socket", "character device", "block device", "other"
 ]
@@ -84,6 +86,7 @@ _CHANGES: dict[Change, int] = {
     "rename": 1 << 5,
     "revoke": 1 << 6,
 }
+_USES: dict[MemoryUse, int] = {"read": 2, "write": 3, "read and write": 4}
 _SMBUS: dict[SmbusTransfer, int] = {
     "quick read": 0,
     "quick write": 1,
@@ -145,6 +148,24 @@ def attribute_mode(name: str) -> int:
 
 
 @final
+class RawResult(NamedTuple):
+    """What a command gave."""
+
+    value: int
+    """What it returned."""
+    memory: bytes
+    """Its memory afterwards, or nothing if it had none."""
+
+
+def _bits(number: int) -> int:
+    """The bits of a 32-bit number. The library refuses 2**32, which stands for all others."""
+    return number & 0xFFFF_FFFF if -(2**31) <= number < 2**31 else 2**32
+
+
+def _signed(completion: native.Completion) -> int:
+    return (completion.transferred ^ 2**31) - 2**31
+
+
 @dataclass(frozen=True, slots=True)
 class At:
     """A path that starts at an open directory."""
@@ -519,6 +540,108 @@ class File:
         """
         flags = number_of(_SMBUS, transfer)
         return self._i2c("i2c_transfer", offset=command, size=value, flags=flags)
+
+    def fcntl(self, command: int, value: int | None = None) -> Operation[int]:
+        """Run an `fcntl(2)` command that charon knows, with a number or nothing.
+
+        The result is what it returned. A command that may wait needs the quirk
+        "raw_control_may_block". Windows has none.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "fcntl",
+                tag,
+                file=self.number,
+                offset=_bits(command),
+                size=_bits(value or 0),
+                flags=int(value is not None),
+            ),
+            _signed,
+        )
+
+    def _raw(
+        self, name: str, number: int, argument: int | Buffer | None, use: MemoryUse
+    ) -> Operation[RawResult]:
+        size, data = 0, b""
+        if argument is None:
+            flags = 0
+        elif isinstance(argument, int):
+            flags, size = 1, _bits(argument)
+        else:
+            flags, data = number_of(_USES, use), bytes(argument)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                name,
+                tag,
+                file=self.number,
+                offset=number,
+                size=size,
+                flags=flags,
+                data=data,
+            ),
+            lambda completion: RawResult(_signed(completion), completion.data or b""),
+        )
+
+    def unsafe_fcntl(
+        self,
+        command: int,
+        argument: int | Buffer | None = None,
+        *,
+        use: MemoryUse = "read and write",
+    ) -> Operation[RawResult]:
+        """Run any `fcntl(2)` command with a number, a copy of memory, or nothing.
+
+        The caller vouches that the command uses only that memory and as `use` tells, keeps no
+        pointer, and changes nothing that the engine relies on: `O_NONBLOCK`, close-on-exec,
+        duplicates of the descriptor, and signals to the process. Else the process may break. A
+        command that charon does not know needs a module built with `charon_hazmat`, and the quirk
+        "raw_control_may_block".
+        """
+        return self._raw("unsafe_fcntl", _bits(command), argument, use)
+
+    def unsafe_ioctl(
+        self,
+        request: int,
+        argument: int | Buffer | None = None,
+        *,
+        use: MemoryUse = "read and write",
+    ) -> Operation[RawResult]:
+        """Run an `ioctl(2)` request, or a control code of Windows.
+
+        The caller vouches for it as for `unsafe_fcntl`. It needs a module built with
+        `charon_hazmat`, and the quirk "raw_control_may_block". Windows wants the use "write".
+        """
+        return self._raw("unsafe_ioctl", request, argument, use)
+
+    def unsafe_uring_command(
+        self, command: int, payload: Buffer, data: Buffer = b""
+    ) -> Operation[RawResult]:
+        """Give a command of io_uring to the driver of the file.
+
+        `payload` has 16 or 80 bytes, and the driver gets a copy of `data`. The caller vouches for
+        it as for `unsafe_fcntl`. It needs a module built with `charon_hazmat`.
+        """
+        block, memory = bytes(payload), bytes(data)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "unsafe_uring_command",
+                tag,
+                file=self.number,
+                offset=command,
+                second=block,
+                data=memory,
+            ),
+            lambda completion: RawResult(_signed(completion), completion.data or b""),
+        )
 
     def sync(self, *, data_only: bool = False) -> Operation[None]:
         """Write the file through to storage.

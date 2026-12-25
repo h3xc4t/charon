@@ -30,6 +30,7 @@ module Charon
       delete: 1 << 0, write: 1 << 1, extend: 1 << 2, attributes: 1 << 3, link: 1 << 4,
       rename: 1 << 5, revoke: 1 << 6
     }.freeze #: Hash[Symbol, Integer]
+    MEMORY_USE = { read: 2, write: 3, read_write: 4 }.freeze #: Hash[Symbol, Integer]
     SMBUS = {
       quick_read: 0, quick_write: 1, receive_byte: 2, send_byte: 3, read_byte: 4, write_byte: 5,
       read_word: 6, write_word: 7

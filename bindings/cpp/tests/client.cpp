@@ -859,6 +859,53 @@ void devices(const std::string &path) {
     CHECK(std::remove(path.c_str()) == 0);
 }
 
+// The library is built without charon_hazmat.
+void raw(const std::string &path) {
+    using charon::MemoryUse, charon::Open, charon::RawArgument;
+    constexpr int get_flags = 3;
+    const auto engine = charon::Engine::start({}).value();
+    const auto file = engine.open(path, Open::write | Open::create).value();
+    const charon::Tag tag{1};
+    const auto known = engine.fcntl(file, get_flags, std::nullopt, tag);
+#ifdef _WIN32
+    CHECK(known.error().kind == CHARON_ERROR_UNSUPPORTED);
+#else
+    CHECK(known);
+    const auto done = engine.wait(10s);
+    CHECK((std::get<charon::Completed>(done->outcome()).transferred & 3) == 1);
+    CHECK(engine.unsafe_fcntl(file, get_flags, {}, tag));
+    CHECK(completed(engine.wait(10s)));
+    CHECK(engine.fcntl(file, get_flags, 1, tag).error().kind == CHARON_ERROR_INVALID_INPUT);
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+    // F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+#ifdef __linux__
+    constexpr int get_lock = 5;
+    constexpr std::size_t kind = 0;
+    constexpr std::byte shared{0};
+#else
+    constexpr int get_lock = 7;
+    constexpr std::size_t kind = 20;
+    constexpr std::byte shared{1};
+#endif
+    std::array<std::byte, 32> lock{};
+    lock.at(kind) = shared;
+    CHECK(engine.unsafe_fcntl(file, get_lock, charon::RawMemory{lock, MemoryUse::read_write}, tag));
+    const auto unlocked = engine.wait(10s);
+    CHECK(completed(unlocked) && unlocked->bytes().size() == lock.size());
+    CHECK(unlocked->bytes()[kind] == std::byte{2});
+#endif
+    const std::array<std::byte, 16> bytes{};
+    const RawArgument memory = charon::RawMemory{bytes, MemoryUse::read_write};
+    CHECK(engine.unsafe_ioctl(file, 0, memory, tag).error().kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(engine.unsafe_ioctl(file, 0, 1, tag).error().kind == CHARON_ERROR_UNSUPPORTED);
+    CHECK(
+        engine.unsafe_uring_command(file, 0, bytes, {}, tag).error().kind ==
+        CHARON_ERROR_UNSUPPORTED);
+    CHECK(engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+}
+
 void blocking() {
     const charon::Config config{
         .capacity = 1, .quirks = charon::Quirk::open_may_modify_at_fd_limit};
@@ -887,6 +934,7 @@ int main(const int count, char *const *const arguments) {
 #endif
     blocking();
     devices(std::string{arguments[1]} + ".devices");
+    raw(std::string{arguments[1]} + ".raw");
     words_and_pipes();
     abandoned_opens();
     auto loop = make_loop();

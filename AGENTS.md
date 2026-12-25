@@ -117,7 +117,8 @@ wakeup in [executor readiness](docs/verification.md#executor-readiness).
 With `--config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"`,
 run `clippy --all-targets`, `check-targets` and
 `test --lib -- raw_fcntl hazmat` once more: `charon::hazmat` (T3) is
-compiled only with that cfg; CI does.
+compiled only with that cfg; CI does. Put the option after `clippy` or
+`check-targets`: Cargo hands an earlier one to no external subcommand.
 
 After changing `bindings/c`, `bindings/cpp`, or `SyscallOpKind`, run `cargo clippy --all-targets` and
 `cargo test` in `bindings/c` ([C API](bindings/c/README.md)). The bindings are packages of their own,

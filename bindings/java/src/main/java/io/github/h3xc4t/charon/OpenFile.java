@@ -394,6 +394,73 @@ public final class OpenFile implements AutoCloseable {
                 completion -> (int) completion.value());
     }
 
+    /**
+     * Runs an {@code fcntl(2)} command that charon knows and that has no argument, and gives its
+     * result. A command that may wait needs {@link Quirk#RAW_CONTROL_MAY_BLOCK}. Windows has none.
+     */
+    public Operation<Integer> fcntl(int command) {
+        return engine.run(
+                (api, tag) -> api.fcntl(number, command, null, tag),
+                Native.Completion::transferred);
+    }
+
+    /** Runs a command as {@link #fcntl(int)} does, with a number. */
+    public Operation<Integer> fcntl(int command, int value) {
+        return engine.run(
+                (api, tag) -> api.fcntl(number, command, value, tag),
+                Native.Completion::transferred);
+    }
+
+    /**
+     * Runs any {@code fcntl(2)} command.
+     *
+     * <p>The caller vouches that the command uses only the memory of its argument, keeps no
+     * pointer, and changes nothing that the engine relies on: {@code O_NONBLOCK}, close-on-exec,
+     * duplicates of the descriptor, and signals to the process. One that charon does not know needs
+     * a library built with {@code charon_hazmat}, and {@link Quirk#RAW_CONTROL_MAY_BLOCK}.
+     */
+    public Operation<RawResult> unsafeFcntl(int command, RawArgument argument) {
+        return engine.run(
+                (api, tag) ->
+                        api.unsafeFcntl(
+                                number,
+                                command,
+                                argument.kind,
+                                argument.value,
+                                argument.memory,
+                                tag),
+                RawResult::of);
+    }
+
+    /**
+     * Runs an {@code ioctl(2)} request, or a control code of Windows. The caller vouches for it as
+     * for {@link #unsafeFcntl}. It needs a library built with {@code charon_hazmat}, and {@link
+     * Quirk#RAW_CONTROL_MAY_BLOCK}.
+     */
+    public Operation<RawResult> unsafeIoctl(long request, RawArgument argument) {
+        return engine.run(
+                (api, tag) ->
+                        api.unsafeIoctl(
+                                number,
+                                request,
+                                argument.kind,
+                                argument.value,
+                                argument.memory,
+                                tag),
+                RawResult::of);
+    }
+
+    /**
+     * Gives a command of io_uring to the driver of the file. {@code payload} has 16 or 80 bytes,
+     * and the driver gets a copy of {@code data}. The caller vouches for it as for {@link
+     * #unsafeFcntl}. It needs a library built with {@code charon_hazmat}.
+     */
+    public Operation<RawResult> unsafeUringCommand(int command, byte[] payload, byte[] data) {
+        return engine.run(
+                (api, tag) -> api.unsafeUringCommand(number, command, payload, data, tag),
+                RawResult::of);
+    }
+
     private static void within(int value, int most) {
         if (value < 0 || value > most) {
             throw new CharonException(ErrorKind.INVALID_INPUT, 0);

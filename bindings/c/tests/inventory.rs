@@ -97,17 +97,18 @@ const RUNTIME: &str = "its runtime starts threads before the program, and takes 
 /// What a binding leaves out: its name, the C function, and the reason.
 const LEFT_OUT: &[(&str, &str, &str)] = &[
     ("csharp", "charon_wait_signal", RUNTIME),
-    ("csharp", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("csharp", "charon_offload", "`Task.Run` does the same"),
     ("go", "charon_wait_signal", RUNTIME),
     ("go", "charon_offload", "a `go` statement does the same"),
     ("java", "charon_wait_signal", RUNTIME),
-    ("java", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("java", "charon_offload", "an executor does the same"),
     ("node", "charon_wait_signal", RUNTIME),
     ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
+    ("python", "charon_offload", "`asyncio.to_thread` and `ThreadPoolExecutor` do the same"),
     ("ruby", "charon_wait_signal", RUNTIME),
     ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
-    ("swift", "charon_offload", "not decided how its code runs on the workers of an engine"),
-    ("zig", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("swift", "charon_offload", "tasks and threads do the same"),
+    ("zig", "charon_offload", "`io.concurrent` does the same"),
 ];
 
 /// Whether a source has the word, and not only as a part of a longer name.

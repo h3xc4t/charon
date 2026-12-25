@@ -53,6 +53,33 @@ class DevicesTest < Minitest::Test
     end
   end
 
+  # F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+  def test_a_command_changes_its_memory
+    skip 'other systems have other numbers' unless RUBY_PLATFORM.match?(/linux|darwin/)
+    get_lock, kind, shared = RUBY_PLATFORM.include?('linux') ? [5, 0, 0] : [7, 20, 1]
+    lock = "\0".b * 32
+    lock.setbyte(kind, shared)
+    with_file do |_, file|
+      memory = file.unsafe_fcntl(get_lock, lock).value.memory
+      assert_equal [32, 2], [memory.bytesize, memory.getbyte(kind)]
+    end
+  end
+
+  # The module is built without `charon_hazmat`.
+  def test_commands_run_by_number
+    get_flags = 3
+    with_file do |_, file|
+      flags = file.fcntl(get_flags).value
+      assert_equal 2, flags & 3
+      assert_equal Charon::RawResult.new(value: flags, memory: ''), file.unsafe_fcntl(get_flags).value
+      assert_refused(:invalid_input) { file.fcntl(get_flags, 1).value }
+      assert_refused(:invalid_input) { file.fcntl(0x8000_0000).value }
+      [nil, -1, 'new'].each { |argument| assert_refused(:unsupported) { file.unsafe_ioctl(0, argument).value } }
+      assert_refused(:unsupported) { file.unsafe_uring_command(0, "\0" * 16, 'new').value }
+      assert_refused(:invalid_input) { file.unsafe_uring_command(0, 'short').value }
+    end
+  end
+
   def test_a_terminal_is_configured
     skip 'other systems refuse the controlling end' unless RUBY_PLATFORM.include?('linux')
     Charon::Engine.open(quirks: [:pool_may_wait]) do |engine|

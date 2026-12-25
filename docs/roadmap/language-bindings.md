@@ -11,7 +11,7 @@ and target matrix against the shipped code.
 | --- | --- |
 | C | [`bindings/c`](../../bindings/c/README.md): the first step below, the operations on files, paths, sockets, pipes, child processes, signals, serial lines, I2C, named pipes, futexes and reserved memory, chains of them, changes of files, cryptography, compression and checksums, and the streams that accept, receive and read. `inventory.txt` there lists each operation with its C function, or `-` |
 | C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
-| Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
+| Python | [`bindings/python`](../../bindings/python/README.md): the same operations without offload, blocking and with `asyncio` |
 | Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |
 | Swift | [`bindings/swift`](../../bindings/swift/README.md): the same operations without offload, as `async` functions |
 | Zig | [`bindings/zig`](../../bindings/zig/README.md): the same operations without offload, through `std.Io` |
@@ -74,6 +74,10 @@ Follow the [coding guidelines](../coding_guidelines/README.md) of the binding's 
 Every operation has a synchronous form, and an asynchronous one where the language
 supports it.
 
+An operation that calls the program's own code runs it on the threads of the language's
+runtime where possible. A binding leaves out an operation that has no sensible form in its
+runtime, and `bindings/c/tests/inventory.rs` gives the reason.
+
 ### Choice of interop
 
 Use the established Rust crate for each language. Write interop by hand only where no
@@ -85,8 +89,8 @@ crate meets the needs below, and record what was missing. A candidate must:
 - run on every advertised target;
 - be maintained and pass [`deny.toml`](../../deny.toml).
 
-These are candidates, not decisions. Test each on a file read, a cancellation and an
-offload before adopting it.
+These are candidates, not decisions. Test each on a file read and a cancellation
+before adopting it.
 
 | API | Candidate crate | Asynchronous form | First checks |
 |---|---|---|---|
@@ -104,19 +108,15 @@ offload before adopting it.
 
 ### Offload
 
-`offload` is an asynchronous function in every language that has them. Its closure is a
-callback in that language, which runs on a charon worker:
+Only C and C++ have `offload`, which runs a function of the program on a charon worker. The
+other languages run code on the threads of their own runtime, with `asyncio.to_thread`,
+`Task.Run`, an executor and their like, and an engine adds nothing to that.
 
-- Attach the worker to the runtime where one is needed (Python, JVM), and detach it.
-- Node runs JavaScript only on its own threads, and Ruby calls need a thread the VM created.
-  Settle whether `offload` there accepts only native callbacks, or runs the closure on a
-  thread of the runtime.
-- Report an exception, panic or thrown error as the result. Never unwind across the ABI.
-- Keep the callback and its captures alive until it returns, even after cancellation.
+- Report an exception as the result. Never unwind across the ABI.
+- Keep the function and what it uses alive until it returns, even after cancellation.
 
-`scoped_offload` is a blocking call. Only Rust checks its borrows, so the other languages
-state the rule in their documentation. Both forms take the
-place flags, as a flag set where the language has one.
+`scoped_offload` and the place flags are planned for both. `scoped_offload` is a blocking
+call. Only Rust checks its borrows, so C and C++ state the rule in their documentation.
 
 Choose minimum runtime versions and supported OS/architecture pairs after
 the native verification phase. Publish that matrix per binding. A working C
