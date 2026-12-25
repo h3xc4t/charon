@@ -1,7 +1,7 @@
 # Ruby binding
 
 A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is not published, and
-it may change. It covers files, timers and cancellation, like the [C API](../c/README.md).
+it may change. It covers files, paths, timers and cancellation, like the [C API](../c/README.md).
 
 ```ruby
 Charon::Engine.open do |engine|
@@ -27,6 +27,7 @@ build needs libclang. There is no gem yet, and Windows is not supported.
 bundle install
 ruby build.rb
 bundle exec ruby -w test/engine_test.rb
+bundle exec ruby -w test/files_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

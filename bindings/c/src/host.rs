@@ -20,10 +20,19 @@ use charon::cookie::CompletionCookie;
 use charon::engine::{Config, Engine, Remote, Wakeup};
 use charon::error::{Error, ErrorKind};
 use charon::offload::{OffloadPlaces, OffloadTicket};
-use charon::op::{Done, SyscallOp, SyscallOpKind, TerminalOutcome, Ticket};
+use charon::op::{
+    Done, FailureEffect, Metadata, OwnedDescriptor, SyscallOp, SyscallOpKind, TerminalOutcome,
+    Ticket,
+};
 use charon::process::ProcessControlBlock;
-use charon::resource::ResourceId;
+use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
+
+mod files;
+pub(crate) mod request;
+
+pub use files::{AttributeOwner, FileOperation, PathAt};
+pub use request::{FileRequest, file_kind_name};
 
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.
@@ -86,6 +95,8 @@ pub enum Operation {
         /// The bytes.
         data: IoBuf<Heap, Unsubmitted>,
     },
+    /// Work with files and paths.
+    File(FileOperation),
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -108,6 +119,7 @@ impl core::fmt::Debug for Operation {
         f.write_str(match self {
             Self::Read { .. } => "Read",
             Self::Write { .. } => "Write",
+            Self::File(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -123,10 +135,37 @@ pub struct Finished {
     pub tag: u64,
     /// How it ended, and what it did.
     pub outcome: TerminalOutcome,
-    /// The bytes a read returned.
-    pub data: Option<IoBuf<Heap, Completed>>,
+    /// What it gave.
+    pub output: Output,
+}
+
+/// What an operation gives besides its outcome.
+#[derive(Debug)]
+pub enum Output {
+    /// Nothing.
+    None,
+    /// The bytes that were read.
+    Bytes(IoBuf<Heap, Completed>),
     /// The result of an offloaded closure that returned.
-    pub value: Option<u64>,
+    Value(u64),
+    /// A file that was opened, which the host now owns.
+    File(FileId),
+    /// The metadata of a file.
+    Metadata(Metadata),
+}
+
+impl Output {
+    /// The bytes that were read, or none.
+    #[must_use]
+    pub fn bytes(&self) -> Option<&[u8]> {
+        if let Self::Bytes(bytes) = self { Some(bytes.as_slice()) } else { None }
+    }
+
+    /// The number that an offloaded closure returned.
+    #[must_use]
+    pub const fn value(&self) -> Option<u64> {
+        if let Self::Value(value) = self { Some(*value) } else { None }
+    }
 }
 
 enum Request {
@@ -278,7 +317,9 @@ impl Host {
             use std::os::windows::fs::OpenOptionsExt as _;
             /// `FILE_FLAG_OVERLAPPED` in `winbase.h`.
             const OVERLAPPED: u32 = 0x4000_0000;
-            options.custom_flags(OVERLAPPED);
+            /// `FILE_FLAG_BACKUP_SEMANTICS` there: open directories too.
+            const BACKUP: u32 = 0x0200_0000;
+            options.custom_flags(OVERLAPPED | BACKUP);
         }
         let place = self.ask(Request::Reserve)?;
         match options.open(path) {
@@ -326,6 +367,14 @@ impl Host {
     /// `Busy` if as many operations as the capacity run or wait to be taken, or the
     /// engine's refusal.
     pub fn submit(&self, operation: Operation, tag: u64) -> Result<OperationId, HostError> {
+        #[cfg(windows)]
+        let operation = {
+            let mut operation = operation;
+            if let Operation::File(operation) = &mut operation {
+                operation.anchor()?;
+            }
+            operation
+        };
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
@@ -406,6 +455,14 @@ impl Pending<'_> {
     }
 }
 
+/// What the host keeps of an operation until its completion.
+struct Entry<'env> {
+    tag: u64,
+    pending: Pending<'env>,
+    /// Reserved for the file that the operation opens.
+    place: Option<FileId>,
+}
+
 /// A place for a file. The generation keeps an old id from naming a later file.
 struct Place<'env> {
     generation: u32,
@@ -416,7 +473,7 @@ enum PlaceState<'env> {
     Free,
     /// The file is being opened.
     Reserved,
-    Open(ResourceId<'env>),
+    Open(Resource<'env>),
 }
 
 impl Place<'_> {
@@ -432,7 +489,7 @@ struct Owner<'a, 'env> {
     shared: &'a Shared,
     inbox: &'a Receiver<Request>,
     /// By the slot of the operation's cookie.
-    pending: Vec<Option<(u64, Pending<'env>)>>,
+    pending: Vec<Option<Entry<'env>>>,
     files: Vec<Place<'env>>,
     stopping: bool,
 }
@@ -525,25 +582,35 @@ impl<'a, 'env> Owner<'a, 'env> {
         let op = match operation {
             Operation::Read { file, offset, len } => {
                 let buf = IoBuf::try_heap(len)?;
-                SyscallOp::Read { target: self.file(file)?.into(), buf, offset }
+                SyscallOp::Read { target: self.file(file)?.id().into(), buf, offset }
             }
             Operation::Write { file, offset, data } => {
-                SyscallOp::Write { target: self.file(file)?.into(), buf: data, offset }
+                SyscallOp::Write { target: self.file(file)?.id().into(), buf: data, offset }
             }
+            Operation::File(operation) => return self.submit_file(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
                     .engine
                     .offload(OffloadPlaces::LOCAL, closure)
                     .map_err(|rejected| rejected.error)?;
-                return Ok(self.admitted(tag, Pending::Offload(offload)));
+                return Ok(self.admitted(tag, Pending::Offload(offload), None));
             }
         };
-        let ticket = self.engine.submit(op).map_err(|rejected| rejected.error)?;
-        Ok(self.admitted(tag, Pending::Running(ticket)))
+        self.start(op, tag)
     }
 
-    fn admitted(&mut self, tag: u64, pending: Pending<'env>) -> OperationId {
+    fn start(&mut self, op: SyscallOp<'env, '_, Heap>, tag: u64) -> Result<OperationId, Error> {
+        let ticket = self.engine.submit(op).map_err(|rejected| rejected.error)?;
+        Ok(self.admitted(tag, Pending::Running(ticket), None))
+    }
+
+    fn admitted(
+        &mut self,
+        tag: u64,
+        pending: Pending<'env>,
+        opened: Option<FileId>,
+    ) -> OperationId {
         let cookie = pending.cookie();
         // `submit` checked it against the capacity.
         let mut queue = self.shared.queue();
@@ -551,7 +618,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         drop(queue);
         // The engine gives out no slot at or above its capacity.
         if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
-            *place = Some((tag, pending));
+            *place = Some(Entry { tag, pending, place: opened });
         }
         id(cookie)
     }
@@ -559,7 +626,7 @@ impl<'a, 'env> Owner<'a, 'env> {
     fn cancel(&mut self, operation: OperationId) -> Result<(), Error> {
         let slot = CompletionCookie::new_with_raw_value(operation.0.wrapping_sub(1)).slot_index();
         let pending = self.pending.get(slot).and_then(Option::as_ref);
-        if pending.is_none_or(|(_, pending)| id(pending.cookie()) != operation) {
+        if pending.is_none_or(|entry| id(entry.pending.cookie()) != operation) {
             return Err(Error::new(ErrorKind::NotFound));
         }
         self.cancel_slot(slot);
@@ -568,36 +635,73 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     fn cancel_slot(&mut self, slot: usize) {
         let Some(place) = self.pending.get_mut(slot) else { return };
-        *place = place.take().map(|(tag, pending)| {
-            (
-                tag,
-                match pending {
-                    Pending::Running(ticket) => {
-                        Pending::Canceling(self.engine.cancel(ticket), None)
-                    }
-                    Pending::Offload(OffloadTicket { ticket, output }) => {
-                        Pending::Canceling(self.engine.cancel(ticket), Some(output))
-                    }
-                    canceling @ Pending::Canceling(..) => canceling,
-                },
-            )
+        *place = place.take().map(|entry| {
+            let pending = match entry.pending {
+                Pending::Running(ticket) => Pending::Canceling(self.engine.cancel(ticket), None),
+                Pending::Offload(OffloadTicket { ticket, output }) => {
+                    Pending::Canceling(self.engine.cancel(ticket), Some(output))
+                }
+                canceling @ Pending::Canceling(..) => canceling,
+            };
+            Entry { pending, ..entry }
         });
     }
 
     fn finish(&mut self, completion: charon::op::Completion<Heap>) {
-        let pending = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
-        let (tag, pending) = pending.map_or((0, None), |(tag, pending)| (tag, Some(pending)));
-        let output = match pending {
+        let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
+        let (tag, pending, place) = match entry {
+            Some(Entry { tag, pending, place }) => (tag, Some(pending), place),
+            None => (0, None, None),
+        };
+        let offloaded = match pending {
             Some(Pending::Offload(offload)) => Some(offload.output),
             Some(Pending::Canceling(_, output)) => output,
             Some(Pending::Running(_)) | None => None,
         };
-        let value = output.and_then(|output| output.take().ok());
-        let data = if let Done::Read(data) = completion.done { Some(data) } else { None };
-        let id = id(completion.cookie);
-        let finished = Finished { id, tag, outcome: completion.outcome, data, value };
+        let mut outcome = completion.outcome;
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "most operations give nothing but their outcome"
+        )]
+        let output = match completion.done {
+            Done::Read(bytes)
+            | Done::GetXattr { buf: bytes, .. }
+            | Done::FGetXattr { buf: bytes, .. } => Output::Bytes(bytes),
+            Done::Statx { metadata: Some(metadata), .. } => Output::Metadata(metadata),
+            Done::OpenAt { file, .. } => self.opened(place, file, &mut outcome),
+            Done::Offload => {
+                offloaded.and_then(|output| output.take().ok()).map_or(Output::None, Output::Value)
+            }
+            _ => Output::None,
+        };
+        let finished = Finished { id: id(completion.cookie), tag, outcome, output };
         self.shared.queue().finished.push_back(finished);
         self.shared.ready.notify_one();
+    }
+
+    /// Put the file that an operation opened into its reserved place, or free the place. A
+    /// file that the engine cannot register is closed, and the operation failed.
+    fn opened(
+        &mut self,
+        place: Option<FileId>,
+        file: Option<OwnedDescriptor>,
+        outcome: &mut TerminalOutcome,
+    ) -> Output {
+        let registered = file.map(|file| self.engine.register(file).map_err(|(error, _)| error));
+        let Some(id) = place else { return Output::None };
+        let Ok(place) = self.place(id) else { return Output::None };
+        match registered {
+            Some(Ok(resource)) => {
+                place.state = PlaceState::Open(resource);
+                return Output::File(id);
+            }
+            Some(Err(error)) => {
+                *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+            }
+            None => {}
+        }
+        place.free();
+        Output::None
     }
 
     fn reserve(&mut self) -> Result<FileId, Error> {
@@ -622,7 +726,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             let file = std::os::windows::io::OwnedHandle::from(file);
             #[cfg(not(windows))]
             let file = std::os::fd::OwnedFd::from(file);
-            Ok(self.engine.register(file).map_err(|(error, _)| error)?.id())
+            self.engine.register(file).map_err(|(error, _)| error)
         });
         let place = self.place(reserved)?;
         match registered.transpose() {
@@ -645,7 +749,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             .ok_or_else(|| Error::new(ErrorKind::BadDescriptor))
     }
 
-    fn file(&mut self, file: FileId) -> Result<ResourceId<'env>, Error> {
+    fn file(&mut self, file: FileId) -> Result<Resource<'env>, Error> {
         match self.place(file)?.state {
             PlaceState::Open(id) => Ok(id),
             PlaceState::Free | PlaceState::Reserved => Err(Error::new(ErrorKind::BadDescriptor)),

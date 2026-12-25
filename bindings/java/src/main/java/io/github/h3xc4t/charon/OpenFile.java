@@ -2,10 +2,14 @@ package io.github.h3xc4t.charon;
 
 import io.github.h3xc4t.charon.internal.Native;
 
-/** An open file of an engine, which closes it at the latest. */
+import org.jspecify.annotations.Nullable;
+
+import java.nio.file.Path;
+
+/** An open file or directory of an engine, which closes it at the latest. */
 public final class OpenFile implements AutoCloseable {
     private final Engine engine;
-    private final long number;
+    final long number;
 
     OpenFile(Engine engine, long number) {
         this.engine = engine;
@@ -55,6 +59,83 @@ public final class OpenFile implements AutoCloseable {
                 (api, tag) -> api.write(number, offset, data, tag), Native.Completion::transferred);
     }
 
+    /** A path that starts at this directory. */
+    public Location at(String path) {
+        return new Location(this, Path.of(path));
+    }
+
+    /** Writes the file through to storage. */
+    public Operation<@Nullable Void> sync() {
+        return engine.act((api, tag) -> api.sync(number, 0, tag));
+    }
+
+    /** As {@link #sync}, but metadata that reading the data does not need may stay behind. */
+    public Operation<@Nullable Void> syncData() {
+        return engine.act((api, tag) -> api.sync(number, 1, tag));
+    }
+
+    /**
+     * Writes a range to storage. It covers no metadata, so the data may not survive a power
+     * failure.
+     */
+    public Operation<@Nullable Void> syncRange(ByteRange range, SyncStep first, SyncStep... more) {
+        int steps = first.number;
+        for (SyncStep step : more) {
+            steps |= step.number;
+        }
+        int all = steps;
+        return engine.act(
+                (api, tag) -> api.syncRange(number, range.offset(), range.length(), all, tag));
+    }
+
+    /** Reserves, releases or zeroes the space of a range, whose length must not be 0. */
+    public Operation<@Nullable Void> allocate(ByteRange range, Allocation how) {
+        return engine.act((api, tag) ->
+                api.allocate(number, range.offset(), range.length(), how.number, tag));
+    }
+
+    /** Sets the length. What is added reads as zeros. */
+    public Operation<@Nullable Void> truncate(long length) {
+        return engine.act((api, tag) -> api.truncate(number, checked(length), tag));
+    }
+
+    /** Tells the system how a range will be used. */
+    public Operation<@Nullable Void> advise(ByteRange range, Advice advice) {
+        return engine.act((api, tag) ->
+                api.advise(number, range.offset(), range.length(), advice.number, tag));
+    }
+
+    /** Locks a range until {@link #unlock} or until the file is closed, by default for one. */
+    public Operation<@Nullable Void> lock(ByteRange range, LockMode... modes) {
+        int flags = 0;
+        for (LockMode mode : modes) {
+            flags |= mode.number;
+        }
+        int all = flags;
+        return engine.act((api, tag) -> api.lock(number, range.offset(), range.length(), all, tag));
+    }
+
+    /** Releases a lock, given as for {@link #lock}. */
+    public Operation<@Nullable Void> unlock(ByteRange range) {
+        return engine.act((api, tag) -> api.unlock(number, range.offset(), range.length(), tag));
+    }
+
+    /** Reads an extended attribute of up to {@code size} bytes. */
+    public Operation<byte[]> attribute(String name, int size) {
+        return engine.attribute(new Native.At(number, ""), name, size);
+    }
+
+    /** Writes an extended attribute. */
+    public Operation<@Nullable Void> setAttribute(String name, byte[] value, AttributeMode mode) {
+        Native.At owner = new Native.At(number, "");
+        return engine.act((api, tag) -> api.setAttribute(owner, name, value, mode.number, tag));
+    }
+
+    /** Closes the file on the engine, and tells what the system reports only then. */
+    public Operation<@Nullable Void> closeAsync() {
+        return engine.act((api, tag) -> api.closeAsync(number, tag));
+    }
+
     /**
      * Closes the file. After the engine was closed this does nothing.
      *
@@ -63,7 +144,7 @@ public final class OpenFile implements AutoCloseable {
     @Override
     public void close() {
         try {
-            engine.act(api -> api.close(number));
+            engine.call(api -> api.close(number));
         } catch (CharonException refused) {
             if (refused.kind() != ErrorKind.CLOSED) {
                 throw refused;

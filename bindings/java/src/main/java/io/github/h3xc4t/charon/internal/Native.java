@@ -35,7 +35,7 @@ public final class Native {
     public static final int CANCELED = 2;
 
     private static final long FOREVER = -1;
-    private static final int ABI_VERSION = 1;
+    private static final int ABI_VERSION = 2;
     private static final int KIND_UNSUPPORTED = 10;
 
     private static final StructLayout STATUS =
@@ -51,6 +51,7 @@ public final class Native {
                     JAVA_LONG.withName("operation"),
                     JAVA_LONG.withName("tag"),
                     JAVA_LONG.withName("value"),
+                    JAVA_LONG.withName("second"),
                     ADDRESS.withName("data"),
                     JAVA_LONG.withName("data_len"),
                     ADDRESS.withName("buffer"),
@@ -60,6 +61,18 @@ public final class Native {
                     JAVA_INT.withName("lost"),
                     STATUS.withName("error"));
 
+    private static final StructLayout METADATA =
+            MemoryLayout.structLayout(
+                    JAVA_INT.withName("known"),
+                    JAVA_INT.withName("kind"),
+                    JAVA_INT.withName("permissions"),
+                    JAVA_INT.withName("links"),
+                    JAVA_LONG.withName("size"),
+                    JAVA_LONG.withName("inode"),
+                    JAVA_LONG.withName("modified_seconds"),
+                    JAVA_INT.withName("modified_nanoseconds"),
+                    JAVA_INT.withName("reserved"));
+
     private static final SymbolLookup LIBRARY = library();
     private static final MethodHandle ENGINE_NEW = call("charon_engine_new", ADDRESS, ADDRESS);
     private static final MethodHandle SHUTDOWN = call("charon_engine_shutdown", ADDRESS);
@@ -68,27 +81,77 @@ public final class Native {
     private static final MethodHandle OPEN =
             call("charon_file_open", ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS);
     private static final MethodHandle CLOSE = call("charon_file_close", ADDRESS, JAVA_LONG);
-    private static final MethodHandle READ =
-            call("charon_read", ADDRESS, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, ADDRESS);
+    private static final MethodHandle READ = start("charon_read", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle WRITE =
-            call(
-                    "charon_write",
+            start("charon_write", JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle SLEEP = start("charon_sleep", JAVA_LONG);
+    private static final MethodHandle OPEN_AT =
+            start("charon_open", JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CLOSE_ASYNC = start("charon_close", JAVA_LONG);
+    private static final MethodHandle STAT =
+            start("charon_stat", JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SYNC = start("charon_sync", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SYNC_RANGE =
+            start("charon_sync_range", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle ALLOCATE =
+            start("charon_allocate", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle TRUNCATE = start("charon_truncate", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle ADVISE =
+            start("charon_advise", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_DIRECTORY =
+            start("charon_create_directory", JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle REMOVE_FILE =
+            start("charon_remove_file", JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle REMOVE_DIRECTORY =
+            start("charon_remove_directory", JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle RENAME =
+            start("charon_rename", JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle SYMLINK =
+            start("charon_symlink", ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle LINK =
+            start(
+                    "charon_link",
+                    JAVA_LONG,
                     ADDRESS,
                     JAVA_LONG,
                     JAVA_LONG,
                     ADDRESS,
                     JAVA_LONG,
+                    JAVA_INT);
+    private static final MethodHandle GET_ATTRIBUTE =
+            start(
+                    "charon_get_attribute",
                     JAVA_LONG,
-                    ADDRESS);
-    private static final MethodHandle SLEEP =
-            call("charon_sleep", ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS);
+                    ADDRESS,
+                    JAVA_LONG,
+                    ADDRESS,
+                    JAVA_LONG,
+                    JAVA_LONG);
+    private static final MethodHandle SET_ATTRIBUTE =
+            start(
+                    "charon_set_attribute",
+                    JAVA_LONG,
+                    ADDRESS,
+                    JAVA_LONG,
+                    ADDRESS,
+                    JAVA_LONG,
+                    ADDRESS,
+                    JAVA_LONG,
+                    JAVA_INT);
+    private static final MethodHandle LOCK =
+            start("charon_lock", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle UNLOCK =
+            start("charon_unlock", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle METADATA_OF =
+            call("charon_completion_metadata", ADDRESS, ADDRESS);
     private static final MethodHandle CANCEL = call("charon_cancel", ADDRESS, JAVA_LONG);
     private static final MethodHandle WAIT = call("charon_wait", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle ENGINE_FREE =
             handle("charon_engine_free", FunctionDescriptor.ofVoid(ADDRESS));
     private static final MethodHandle COMPLETION_FREE =
             handle("charon_completion_free", FunctionDescriptor.ofVoid(ADDRESS));
-    private static final MethodHandle ABI = handle("charon_abi_version", FunctionDescriptor.of(JAVA_INT));
+    private static final MethodHandle ABI =
+            handle("charon_abi_version", FunctionDescriptor.of(JAVA_INT));
 
     private final MemorySegment engine;
 
@@ -113,6 +176,33 @@ public final class Native {
         }
     }
 
+    /**
+     * The fields of the C record.
+     *
+     * @param known which fields the system told, by bit
+     * @param kind the kind of file
+     * @param permissions the permission bits
+     * @param links the number of names
+     * @param size the size in bytes
+     * @param inode the number of the file
+     * @param seconds the time of the last change
+     * @param nanoseconds the rest of that time
+     */
+    public record Found(
+            int known,
+            int kind,
+            int permissions,
+            int links,
+            long size,
+            long inode,
+            long seconds,
+            int nanoseconds) {
+        /** Whether the system told the field with this bit. */
+        public boolean has(int bit) {
+            return (known & bit) != 0;
+        }
+    }
+
     /** The place for one completion after the other. For one thread. */
     public static final class Completion {
         private final MemorySegment raw;
@@ -123,12 +213,14 @@ public final class Native {
         }
 
         private int number(String name) {
-            return raw.get(JAVA_INT, COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement(name)));
+            return raw.get(
+                    JAVA_INT, COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement(name)));
         }
 
         /** The tag of the operation. */
         public long tag() {
-            return raw.get(JAVA_LONG, COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("tag")));
+            return raw.get(
+                    JAVA_LONG, COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("tag")));
         }
 
         /** How it ended. */
@@ -167,10 +259,41 @@ public final class Native {
             long length =
                     raw.get(
                             JAVA_LONG,
-                            COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("data_len")));
+                            COMPLETION.byteOffset(
+                                    MemoryLayout.PathElement.groupElement("data_len")));
             MemorySegment data =
-                    raw.get(ADDRESS, COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("data")));
+                    raw.get(
+                            ADDRESS,
+                            COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("data")));
             return length == 0 ? new byte[0] : data.reinterpret(length).toArray(JAVA_BYTE);
+        }
+
+        /** The number of the file that was opened, or 0. */
+        public long value() {
+            return raw.get(
+                    JAVA_LONG,
+                    COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("value")));
+        }
+
+        /** What {@link Native#stat} found. */
+        public Found metadata() {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment found = arena.allocate(METADATA);
+                check(
+                        (MemorySegment)
+                                METADATA_OF.invokeExact((SegmentAllocator) arena, raw, found));
+                return new Found(
+                        found.get(JAVA_INT, 0),
+                        found.get(JAVA_INT, 4),
+                        found.get(JAVA_INT, 8),
+                        found.get(JAVA_INT, 12),
+                        found.get(JAVA_LONG, 16),
+                        found.get(JAVA_LONG, 24),
+                        found.get(JAVA_LONG, 32),
+                        found.get(JAVA_INT, 40));
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
         }
 
         /** Gives the memory of the completion back. */
@@ -198,6 +321,16 @@ public final class Native {
 
     private static MethodHandle call(String name, ValueLayout... arguments) {
         return handle(name, FunctionDescriptor.of(STATUS, arguments));
+    }
+
+    /** A function that takes the engine, the arguments, a tag, and the place for the operation. */
+    private static MethodHandle start(String name, ValueLayout... arguments) {
+        ValueLayout[] all = new ValueLayout[arguments.length + 3];
+        all[0] = ADDRESS;
+        System.arraycopy(arguments, 0, all, 1, arguments.length);
+        all[arguments.length + 1] = JAVA_LONG;
+        all[arguments.length + 2] = ADDRESS;
+        return call(name, all);
     }
 
     /** The handles throw nothing themselves, so this is a mistake in this class. */
@@ -300,65 +433,349 @@ public final class Native {
         }
     }
 
-    /** Starts to read and returns the number of the operation. */
+    private interface Start {
+        MemorySegment on(Arena arena, MemorySegment operation) throws Throwable;
+    }
+
+    /** Starts an operation and returns its number. */
+    private static long start(Start call) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment operation = arena.allocate(JAVA_LONG);
+            check(call.on(arena, operation));
+            return operation.get(JAVA_LONG, 0);
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /**
+     * A path.
+     *
+     * @param directory the number of the open directory where it starts, or 0
+     * @param path the path
+     */
+    public record At(long directory, String path) {}
+
+    /** Starts to read. */
     public long read(long file, long offset, int size, long tag) throws Refused {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment operation = arena.allocate(JAVA_LONG);
-            check(
-                    (MemorySegment)
-                            READ.invokeExact(
-                                    (SegmentAllocator) arena,
-                                    engine,
-                                    file,
-                                    offset,
-                                    (long) size,
-                                    tag,
-                                    operation));
-            return operation.get(JAVA_LONG, 0);
-        } catch (Refused refused) {
-            throw refused;
-        } catch (Throwable error) {
-            throw unexpected(error);
-        }
+        return start((arena, operation) ->
+                (MemorySegment)
+                        READ.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                (long) size,
+                                tag,
+                                operation));
     }
 
-    /** Starts to write a copy of the data and returns the number of the operation. */
+    /** Starts to write a copy of the data. */
     public long write(long file, long offset, byte[] data, long tag) throws Refused {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment operation = arena.allocate(JAVA_LONG);
-            check(
-                    (MemorySegment)
-                            WRITE.invokeExact(
-                                    (SegmentAllocator) arena,
-                                    engine,
-                                    file,
-                                    offset,
-                                    arena.allocateFrom(JAVA_BYTE, data),
-                                    (long) data.length,
-                                    tag,
-                                    operation));
-            return operation.get(JAVA_LONG, 0);
-        } catch (Refused refused) {
-            throw refused;
-        } catch (Throwable error) {
-            throw unexpected(error);
-        }
+        return start((arena, operation) ->
+                (MemorySegment)
+                        WRITE.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                arena.allocateFrom(JAVA_BYTE, data),
+                                (long) data.length,
+                                tag,
+                                operation));
     }
 
-    /** Starts a timer and returns the number of the operation. */
+    /** Starts a timer. */
     public long sleep(long nanoseconds, long tag) throws Refused {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment operation = arena.allocate(JAVA_LONG);
-            check(
-                    (MemorySegment)
-                            SLEEP.invokeExact(
-                                    (SegmentAllocator) arena, engine, nanoseconds, tag, operation));
-            return operation.get(JAVA_LONG, 0);
-        } catch (Refused refused) {
-            throw refused;
-        } catch (Throwable error) {
-            throw unexpected(error);
-        }
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SLEEP.invokeExact(
+                                (SegmentAllocator) arena, engine, nanoseconds, tag, operation));
+    }
+
+    /** Starts to open a file. */
+    public long openAt(At at, int flags, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    OPEN_AT.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            flags,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to close a file. */
+    public long closeAsync(long file, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        CLOSE_ASYNC.invokeExact(
+                                (SegmentAllocator) arena, engine, file, tag, operation));
+    }
+
+    /** Starts to read metadata. */
+    public long stat(At at, int flags, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    STAT.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            flags,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to write a file to storage. */
+    public long sync(long file, int dataOnly, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SYNC.invokeExact(
+                                (SegmentAllocator) arena, engine, file, dataOnly, tag, operation));
+    }
+
+    /** Starts to write a range to storage. */
+    public long syncRange(long file, long offset, long length, int steps, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SYNC_RANGE.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                length,
+                                steps,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to change the space of a range. */
+    public long allocate(long file, long offset, long length, int mode, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        ALLOCATE.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                length,
+                                mode,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to set the length. */
+    public long truncate(long file, long length, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        TRUNCATE.invokeExact(
+                                (SegmentAllocator) arena, engine, file, length, tag, operation));
+    }
+
+    /** Starts to tell how a range will be used. */
+    public long advise(long file, long offset, long length, int advice, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        ADVISE.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                length,
+                                advice,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to create a directory. */
+    public long createDirectory(At at, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    CREATE_DIRECTORY.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to remove a file. */
+    public long removeFile(At at, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    REMOVE_FILE.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to remove a directory. */
+    public long removeDirectory(At at, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    REMOVE_DIRECTORY.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to rename a file. */
+    public long rename(At old, At made, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment from = text(arena, old.path());
+            MemorySegment to = text(arena, made.path());
+            return (MemorySegment)
+                    RENAME.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            old.directory(),
+                            from,
+                            from.byteSize(),
+                            made.directory(),
+                            to,
+                            to.byteSize(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to create a symbolic link. */
+    public long symlink(String target, At at, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment says = text(arena, target);
+            MemorySegment path = text(arena, at.path());
+            return (MemorySegment)
+                    SYMLINK.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            says,
+                            says.byteSize(),
+                            at.directory(),
+                            path,
+                            path.byteSize(),
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to give a file another name. */
+    public long link(At old, At made, int flags, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment from = text(arena, old.path());
+            MemorySegment to = text(arena, made.path());
+            return (MemorySegment)
+                    LINK.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            old.directory(),
+                            from,
+                            from.byteSize(),
+                            made.directory(),
+                            to,
+                            to.byteSize(),
+                            flags,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to read an attribute of the open file, or of the path if that is 0. */
+    public long getAttribute(At owner, String name, int size, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, owner.path());
+            MemorySegment key = text(arena, name);
+            return (MemorySegment)
+                    GET_ATTRIBUTE.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            owner.directory(),
+                            path,
+                            path.byteSize(),
+                            key,
+                            key.byteSize(),
+                            (long) size,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to write an attribute of the open file, or of the path if that is 0. */
+    public long setAttribute(At owner, String name, byte[] value, int mode, long tag)
+            throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment path = text(arena, owner.path());
+            MemorySegment key = text(arena, name);
+            return (MemorySegment)
+                    SET_ATTRIBUTE.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            owner.directory(),
+                            path,
+                            path.byteSize(),
+                            key,
+                            key.byteSize(),
+                            arena.allocateFrom(JAVA_BYTE, value),
+                            (long) value.length,
+                            mode,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to lock a range. */
+    public long lock(long file, long offset, long length, int flags, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        LOCK.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                length,
+                                flags,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to release a lock. */
+    public long unlock(long file, long offset, long length, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        UNLOCK.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                length,
+                                tag,
+                                operation));
     }
 
     /** Asks to stop an operation. */

@@ -56,6 +56,15 @@ public final class Engine: Sendable {
     func run(
         _ submit: @Sendable (UInt64) throws(CharonError) -> UInt64
     ) async throws(CharonError) -> Completion {
+        let ended = try await end(submit)
+        guard ended.outcome == Outcome.completed else { throw CharonError(ended) }
+        return ended
+    }
+
+    /// Runs an operation and returns its completion, whatever its outcome.
+    func end(
+        _ submit: @Sendable (UInt64) throws(CharonError) -> UInt64
+    ) async throws(CharonError) -> Completion {
         let tag = pending.add()
         let completion = await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
@@ -75,9 +84,7 @@ public final class Engine: Sendable {
                 try? native.cancel(operation)
             }
         }
-        let ended = try completion.get()
-        guard ended.outcome == Outcome.completed else { throw CharonError(ended) }
-        return ended
+        return try completion.get()
     }
 }
 

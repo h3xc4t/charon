@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { suite, test } from "node:test";
+
+import { CharonError, Engine } from "../lib/index.ts";
+
+const fails = async (kind: string, operation: Promise<unknown>): Promise<void> => {
+  await assert.rejects(operation, (error) => error instanceof CharonError && error.code === kind);
+};
+
+/** Not every system and file system has each operation. */
+const optional = async (operation: Promise<void>): Promise<boolean> => {
+  try {
+    await operation;
+    return true;
+  } catch (error) {
+    assert.ok(error instanceof CharonError && error.code === "Unsupported", String(error));
+    return false;
+  }
+};
+
+const scratch = async (body: (directory: string) => Promise<void>): Promise<void> => {
+  const directory = mkdtempSync(join(tmpdir(), "charon-node-"));
+  try {
+    await body(directory);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+};
+
+void suite("files", { timeout: 60_000 }, () => {
+  void test("paths start at an open directory", async () => {
+    await scratch(async (base) => {
+      await using engine = new Engine();
+      await using top = await engine.open(base);
+      await engine.createDirectory(top.at("d"));
+      const fresh = { write: true, create: true, exclusive: true };
+      const file = await engine.open(top.at("a"), fresh);
+      await fails("AlreadyExists", engine.open(top.at("a"), fresh));
+      await fails("NotADirectory", engine.createDirectory(file.at("b")));
+      await file.truncate(12);
+      await fails("InvalidInput", file.truncate(-1));
+      await file.sync({ dataOnly: true });
+      await file.sync();
+      const found = await engine.stat(top.at("a"));
+      assert.equal(found.size, 12);
+      assert.equal(found.kind, "file");
+      assert.ok(found.modifiedNs !== undefined && found.modifiedNs > 0n);
+      await file.close();
+
+      await engine.rename(top.at("a"), top.at("b"));
+      await engine.link(top.at("b"), top.at("c"));
+      if (process.platform !== "win32") {
+        await engine.symlink("b", top.at("s"));
+        const link = await engine.stat(top.at("s"), { followSymlinks: false });
+        assert.equal(link.kind, "symlink");
+        await engine.removeFile(top.at("s"));
+      }
+      await engine.removeFile(top.at("b"));
+      await engine.removeFile(top.at("c"));
+      await engine.removeDirectory(top.at("d"));
+      await fails("NotFound", engine.stat(top.at("b")));
+      assert.deepEqual(readdirSync(base), []);
+    });
+  });
+
+  void test("locks, attributes and space", async () => {
+    await scratch(async (base) => {
+      const path = join(base, "file");
+      await using engine = new Engine();
+      await using one = await engine.open(path, { read: true, write: true, create: true });
+      await using two = await engine.open(path, { read: true, write: true });
+      await one.lock({ wait: false });
+      await fails("WouldBlock", two.lock({ shared: true, wait: false }));
+      await one.unlock();
+      await two.lock({ shared: true, wait: false });
+
+      await optional(one.syncRange({}, ["write"]));
+      await optional(one.advise("random"));
+      await optional(one.allocate({ size: 4096 }, "reserveKeepSize"));
+      // @ts-expect-error -- JavaScript can pass any name
+      await fails("InvalidInput", one.allocate({ size: 4096 }, "wrong"));
+      const value = Uint8Array.of(1, 2, 3);
+      const name = "user.charon";
+      if (await optional(one.setAttribute(name, value))) {
+        assert.deepEqual([...(await one.getAttribute(name, 16))], [1, 2, 3]);
+        assert.deepEqual([...(await engine.getAttribute(path, name, 16))], [1, 2, 3]);
+        const again = engine.setAttribute(path, name, value, { mode: "create" });
+        await fails("AlreadyExists", again);
+      }
+    });
+  });
+
+  void test("an aborted open gives its place back", async () => {
+    await using engine = new Engine({ capacity: 1 });
+    for (let turn = 0; turn < 200; turn++) {
+      const controller = new AbortController();
+      const opening = engine.open(tmpdir(), controller);
+      if (turn % 2 === 0) await new Promise(setImmediate);
+      controller.abort();
+      try {
+        await (await opening).close();
+      } catch (error) {
+        assert.ok(error instanceof CharonError && error.code === "Canceled", String(error));
+      }
+    }
+    await (await engine.open(tmpdir())).close();
+  });
+});

@@ -9,6 +9,7 @@ module Charon
     def initialize(native, pending, result, &start)
       @native = native
       @result = result
+      @abandoned = false
       # Nothing goes into it. Its end wakes everyone who waits.
       @ended = Thread::Queue.new
       # Before the start, because the completion may come before it returns.
@@ -39,11 +40,11 @@ module Charon
     # Waits for the end and returns the result, or raises what went wrong. If something else ends
     # the wait, such as Thread#kill or the stop of a fiber, that cancels the operation.
     def value
+      waited = false
       begin
-        wait
+        waited = wait
       ensure
-        # This does nothing unless the wait was cut short.
-        cancel
+        abandon unless waited
       end
       _, file, kind, os_code, effect, transferred, lost, data = @completion
       return @result.call(file, transferred, data) unless kind
@@ -56,6 +57,23 @@ module Charon
     def finish(completion)
       @completion = completion
       @ended.close
+      discard if completion[2] || @abandoned
+    end
+
+    private
+
+    # Nobody takes the value.
+    def abandon
+      @abandoned = true
+      cancel
+      # It may have ended just now.
+      discard if done?
+    end
+
+    # Closes the file that was opened, if there is one. A second time does nothing.
+    def discard
+      file = @completion[1]
+      @native.close_file(file, 0) if file
     end
   end
 end

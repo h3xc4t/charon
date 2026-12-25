@@ -1,7 +1,7 @@
 # C API
 
 A provisional C interface to charon. It is not published, and it may change. It covers files,
-timers, offloaded functions, cancellation and capability queries.
+paths, timers, offloaded functions, cancellation and capability queries.
 [`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.
 
 ```sh

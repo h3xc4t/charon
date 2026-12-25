@@ -2,23 +2,22 @@
 
 #![expect(missing_debug_implementations, reason = "only JavaScript sees these types")]
 #![expect(clippy::must_use_candidate, reason = "only JavaScript calls these methods")]
-#![expect(clippy::fn_params_excessive_bools, reason = "lib/index.ts names them")]
 
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::time::Duration;
-use std::fs::OpenOptions;
-use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
 use charon::buf::IoBuf;
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
-use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
-use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
+use charon_c::host::{
+    FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, file_kind_name,
+};
 use napi::bindgen_prelude::{AsyncTask, BigInt, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
 use napi_derive::napi;
@@ -47,6 +46,62 @@ impl From<Error> for Refusal {
     }
 }
 
+/// The metadata of a file. What the system did not tell is absent.
+#[napi(object, object_from_js = false)]
+pub struct Metadata {
+    /// What it is.
+    pub kind: Option<String>,
+    /// The permission bits.
+    pub permissions: Option<u32>,
+    /// The size in bytes.
+    pub size: Option<BigInt>,
+    /// The number of names.
+    pub links: Option<u32>,
+    /// Its number in the file system.
+    pub inode: Option<BigInt>,
+    /// The last change of the content, in seconds since 1970.
+    pub modified_seconds: Option<i64>,
+    /// The rest of that time.
+    pub modified_nanoseconds: Option<u32>,
+}
+
+impl From<&Found> for Metadata {
+    fn from(found: &Found) -> Self {
+        Self {
+            kind: found.kind.map(|kind| file_kind_name(kind).into()),
+            permissions: found.permissions.map(u32::from),
+            size: found.size.map(Into::into),
+            links: found.links,
+            inode: found.inode.map(Into::into),
+            modified_seconds: found.modified.map(|time| time.seconds),
+            modified_nanoseconds: found.modified.map(|time| time.nanoseconds),
+        }
+    }
+}
+
+/// The arguments of any file operation. Each operation has the name of its C function without
+/// `charon_`, and takes the same numbers.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct FileArguments {
+    /// The file, or the open directory where `path` starts.
+    pub file: Option<BigInt>,
+    /// The open directory where the second path starts.
+    pub directory: Option<BigInt>,
+    /// The path.
+    pub path: Option<String>,
+    /// The new path, what a symbolic link says, or the name of an attribute.
+    pub second: Option<String>,
+    /// The start of a range.
+    pub offset: Option<BigInt>,
+    /// A length.
+    pub size: Option<BigInt>,
+    /// The flags or the mode.
+    pub flags: Option<u32>,
+    /// The value of an attribute.
+    pub data: Option<Uint8Array>,
+}
+
 /// How one operation ended.
 #[napi(object, object_from_js = false)]
 pub struct Completion {
@@ -61,6 +116,10 @@ pub struct Completion {
     pub lost: u32,
     /// The bytes that a read returned.
     pub data: Option<Uint8Array>,
+    /// The file that was opened, maybe although the operation was canceled.
+    pub file: Option<BigInt>,
+    /// What `stat` found.
+    pub metadata: Option<Metadata>,
 }
 
 fn canceled() -> Refusal {
@@ -70,7 +129,8 @@ fn canceled() -> Refusal {
 impl Completion {
     fn refused(refusal: Refusal, effect: &str) -> Self {
         let refusal = Some(refusal);
-        Self { refusal, effect: effect.into(), transferred: 0, lost: 0, data: None }
+        let effect = effect.into();
+        Self { refusal, effect, transferred: 0, lost: 0, data: None, file: None, metadata: None }
     }
 
     fn new(finished: &Finished) -> Self {
@@ -100,10 +160,16 @@ impl Completion {
                 (Some(error.into()), effect)
             }
         };
-        let done = Self { refusal, effect: effect.into(), transferred, lost, data: None };
-        let Some(read) = finished.data.as_ref() else { return done };
+        let (file, metadata) = match &finished.output {
+            Output::File(file) => (Some(file.0.into()), None),
+            Output::Metadata(found) => (None, Some(found.into())),
+            Output::None | Output::Bytes(_) | Output::Value(_) => (None, None),
+        };
+        let effect = effect.into();
+        let done = Self { refusal, effect, transferred, lost, data: None, file, metadata };
+        let Some(read) = finished.output.bytes() else { return done };
         let mut data = Vec::new();
-        if data.try_reserve_exact(read.as_slice().len()).is_err() {
+        if data.try_reserve_exact(read.len()).is_err() {
             let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
             return Self {
                 refusal,
@@ -112,7 +178,7 @@ impl Completion {
                 ..done
             };
         }
-        data.extend_from_slice(read.as_slice());
+        data.extend_from_slice(read);
         Self { data: Some(data.into()), ..done }
     }
 }
@@ -256,7 +322,7 @@ impl NativeEngine {
     fn start<'env>(
         &self,
         env: &'env Env,
-        operation: Result<Operation, Error>,
+        operation: Result<Operation, HostError>,
     ) -> napi::Result<Started<'env>> {
         let (deferred, ended) = env.create_deferred::<Completion, Resolver>()?;
         // Before the submission, because the completion may come before it returns.
@@ -267,9 +333,7 @@ impl NativeEngine {
             waiting.operations.insert(tag, (deferred, Arc::clone(&self.handle)));
             tag
         };
-        let submitted = operation
-            .map_err(HostError::from)
-            .and_then(|operation| self.handle.0.submit(operation, tag));
+        let submitted = operation.and_then(|operation| self.handle.0.submit(operation, tag));
         let operation = match submitted {
             Ok(id) => Some(id.0.into()),
             Err(error) => {
@@ -320,7 +384,7 @@ impl NativeEngine {
             copy.as_mut_slice().copy_from_slice(&data);
             Operation::Write { file: FileId(number(&file)), offset, data: copy }
         });
-        self.start(env, copied)
+        self.start(env, copied.map_err(Into::into))
     }
 
     /// Start a timer.
@@ -341,20 +405,30 @@ impl NativeEngine {
         self.handle.0.cancel(OperationId(number(&operation))).ok();
     }
 
-    /// Open a file on a thread of Node's pool.
-    #[napi(ts_return_type = "Promise<bigint | Refusal>")]
-    pub fn open(
+    /// Start an operation on files or paths. The binding copies its arguments.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn file<'env>(
         &self,
-        path: String,
-        read: bool,
-        write: bool,
-        create: bool,
-        truncate: bool,
-        exclusive: bool,
-    ) -> AsyncTask<Work> {
-        let mut options = OpenOptions::new();
-        options.read(read).write(write).create(create).truncate(truncate).create_new(exclusive);
-        AsyncTask::new(Work::Open(Arc::clone(&self.handle), path.into(), options))
+        env: &'env Env,
+        name: String,
+        arguments: FileArguments,
+    ) -> napi::Result<Started<'env>> {
+        let long = |value: &Option<BigInt>| value.as_ref().map_or(0, number);
+        let request = FileRequest {
+            file: long(&arguments.file),
+            directory: long(&arguments.directory),
+            path: arguments.path.as_deref().unwrap_or_default().as_bytes(),
+            second: arguments.second.as_deref().unwrap_or_default().as_bytes(),
+            offset: long(&arguments.offset),
+            len: long(&arguments.size),
+            flags: arguments.flags.unwrap_or(0),
+            data: arguments.data.as_deref().unwrap_or_default(),
+        };
+        self.start(env, request.operation(&name).map(Operation::File))
     }
 
     /// Close a file on a thread of Node's pool.
@@ -372,8 +446,6 @@ impl NativeEngine {
 
 /// What may wait for the system, and so must not run on the event loop.
 pub enum Work {
-    /// Open a file.
-    Open(Arc<Handle>, PathBuf, OpenOptions),
     /// Close a file.
     Close(Arc<Handle>, FileId),
     /// End the engine.
@@ -386,7 +458,6 @@ impl Task for Work {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(match self {
-            Self::Open(handle, path, options) => handle.0.open(path, options).map(|file| file.0),
             Self::Close(handle, file) => handle.0.detach(*file).map(|()| 0),
             Self::End(handle, delivery) => {
                 handle.0.shutdown();

@@ -9,9 +9,15 @@ const NO_MEMORY: Error = Error::new(ErrorKind::OutOfMemory);
 
 /// A list of `len` values.
 pub(crate) fn vec<T>(len: usize, make: impl FnMut() -> T) -> Result<Vec<T>, Error> {
-    let mut list = Vec::new();
-    list.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+    let mut list = list(len)?;
     list.extend(core::iter::repeat_with(make).take(len));
+    Ok(list)
+}
+
+/// An empty list with room for `capacity` values.
+pub(crate) fn list<T>(capacity: usize) -> Result<Vec<T>, Error> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(capacity).map_err(|_| NO_MEMORY)?;
     Ok(list)
 }
 

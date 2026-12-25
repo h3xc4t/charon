@@ -3,6 +3,7 @@ package io.github.h3xc4t.charon.kotlin
 import io.github.h3xc4t.charon.CharonException
 import io.github.h3xc4t.charon.Engine
 import io.github.h3xc4t.charon.ErrorKind
+import io.github.h3xc4t.charon.Location
 import io.github.h3xc4t.charon.OpenMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -69,6 +70,28 @@ class AwaitTest {
                     if (turn % 3 == 2) delay(1)
                     job.cancelAndJoin()
                     engine.sleep(Duration.ZERO).await()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aCancelledOpenGivesItsPlaceBack(
+        @TempDir directory: Path,
+    ) {
+        val place = Location.of(directory)
+        Engine(Engine.Config(1, 1)).use { engine ->
+            runBlocking(Dispatchers.Default) {
+                repeat(300) { turn ->
+                    val job =
+                        launch {
+                            val file = engine.openAt(place, OpenMode.READ).await()
+                            file.close()
+                        }
+                    if (turn % 3 == 1) yield()
+                    if (turn % 3 == 2) delay(1)
+                    job.cancelAndJoin()
+                    engine.openAt(place, OpenMode.READ).await().close()
                 }
             }
         }

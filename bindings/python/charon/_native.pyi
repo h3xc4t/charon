@@ -3,7 +3,36 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal, final
 
-__all__ = ["Completion", "Engine"]
+__all__ = ["Completion", "Engine", "Metadata", "start"]
+
+@final
+class Metadata:
+    @property
+    def kind(
+        self,
+    ) -> (
+        Literal[
+            "file",
+            "directory",
+            "symlink",
+            "fifo",
+            "socket",
+            "character device",
+            "block device",
+            "other",
+        ]
+        | None
+    ): ...
+    @property
+    def permissions(self) -> int | None: ...
+    @property
+    def size(self) -> int | None: ...
+    @property
+    def links(self) -> int | None: ...
+    @property
+    def inode(self) -> int | None: ...
+    @property
+    def modified(self) -> tuple[int, int] | None: ...
 
 @final
 class Completion:
@@ -21,6 +50,10 @@ class Completion:
     def error(self) -> tuple[str, int] | None: ...
     @property
     def data(self) -> bytes | None: ...
+    @property
+    def file(self) -> int | None: ...
+    @property
+    def metadata(self) -> Metadata | None: ...
 
 @final
 class Engine:
@@ -43,3 +76,18 @@ class Engine:
     def cancel(self, operation: int) -> None: ...
     def wait(self, limit: timedelta | None) -> Completion | None: ...
     def shutdown(self) -> None: ...
+
+def start(
+    engine: Engine,
+    name: str,
+    tag: int,
+    *,
+    file: int = 0,
+    directory: int = 0,
+    path: bytes = ...,
+    second: bytes = ...,
+    offset: int = 0,
+    size: int = 0,
+    flags: int = 0,
+    data: bytes = ...,
+) -> int: ...

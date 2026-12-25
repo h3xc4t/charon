@@ -11,10 +11,8 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::time::Duration;
-use std::fs::OpenOptions;
 use std::io::{PipeReader, PipeWriter, Write as _};
 use std::os::fd::IntoRawFd;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
@@ -22,8 +20,10 @@ use std::thread::{Builder, JoinHandle};
 use charon::buf::IoBuf;
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
-use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
-use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
+use charon_c::host::{
+    FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, file_kind_name,
+};
 use magnus::{Class as _, Module as _, Object as _, RArray, RString, Ruby, function, method};
 
 /// The name of a kind of error, and the system's code.
@@ -57,8 +57,8 @@ fn answer(result: Result<u64, impl Into<Failure>>) -> Answer {
 /// What the Ruby thread takes.
 enum Done {
     Operation(Finished),
-    /// A file was opened or closed for this tag.
-    File(u64, Result<u64, HostError>),
+    /// A file was closed for this tag.
+    Closed(u64, Result<(), HostError>),
 }
 
 #[derive(Default)]
@@ -82,21 +82,10 @@ impl Queue {
     }
 }
 
-/// Files are opened and closed on a thread of their own.
-enum FileWork {
-    Open(PathBuf, OpenOptions, u64),
-    Close(FileId, u64),
-}
-
-fn work_on_files(host: &Host, work: &Receiver<FileWork>, queue: &Queue, wake: &PipeWriter) {
-    while let Ok(next) = work.recv() {
-        let done = match next {
-            FileWork::Open(path, mut options, tag) => {
-                Done::File(tag, host.open(&path, &mut options).map(|file| file.0))
-            }
-            FileWork::Close(file, tag) => Done::File(tag, host.detach(file).map(|()| 0)),
-        };
-        queue.push(done, wake);
+/// Close files, on a thread of its own.
+fn close_files(host: &Host, work: &Receiver<(FileId, u64)>, queue: &Queue, wake: &PipeWriter) {
+    while let Ok((file, tag)) = work.recv() {
+        queue.push(Done::Closed(tag, host.detach(file)), wake);
     }
 }
 
@@ -109,8 +98,8 @@ fn deliver(host: &Host, queue: &Queue, wake: &PipeWriter) {
 struct Running {
     host: Arc<Host>,
     queue: Arc<Queue>,
-    /// Gone after `shutdown`, which ends the thread that opens files.
-    files: Mutex<Option<Sender<FileWork>>>,
+    /// Gone after `shutdown`, which ends the thread that closes files.
+    files: Mutex<Option<Sender<(FileId, u64)>>>,
     /// Ruby takes it once.
     wakes: Mutex<Option<PipeReader>>,
     threads: Vec<JoinHandle<()>>,
@@ -150,7 +139,7 @@ impl Running {
         running.threads.try_reserve_exact(2).map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
         let (files_host, files_queue) = (Arc::clone(&host), Arc::clone(&queue));
         running.spawn("charon-files", move || {
-            work_on_files(&files_host, &work, &files_queue, &wake_for_files);
+            close_files(&files_host, &work, &files_queue, &wake_for_files);
         })?;
         running.spawn("charon-ruby", move || deliver(&host, &queue, &wake))?;
         Ok(running)
@@ -168,12 +157,15 @@ impl Running {
         drop(self.files.lock().unwrap_or_else(PoisonError::into_inner).take());
     }
 
-    fn file_work(&self, work: FileWork) -> Answer {
+    fn close_file(&self, file: FileId, tag: u64) -> Answer {
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let sent = files.as_ref().is_some_and(|files| files.send(work).is_ok());
+        let sent = files.as_ref().is_some_and(|files| files.send((file, tag)).is_ok());
         answer(if sent { Ok(0) } else { Err(HostError::Closed) })
     }
 }
+
+/// The directory where a path starts, or 0, and the path.
+type Place = (u64, RString);
 
 impl Native {
     fn start(capacity: u32, workers: usize) -> (Option<Self>, Option<String>, i32) {
@@ -197,15 +189,36 @@ impl Native {
         Some(self.0.host.supports(kind))
     }
 
-    fn open(&self, path: PathBuf, flags: u32, tag: u64) -> Answer {
-        let has = |flag: u32| flags & flag != 0;
-        let mut options = OpenOptions::new();
-        options.read(has(1)).write(has(2)).create(has(4)).truncate(has(8)).create_new(has(16));
-        self.0.file_work(FileWork::Open(path, options, tag))
+    fn close_file(&self, file: u64, tag: u64) -> Answer {
+        self.0.close_file(FileId(file), tag)
     }
 
-    fn close_file(&self, file: u64, tag: u64) -> Answer {
-        self.0.file_work(FileWork::Close(FileId(file), tag))
+    /// Start the operation with the C function's name, which takes the same numbers: offset,
+    /// length and flags. An open file is a place without a path.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn file(
+        &self,
+        name: String,
+        first: Place,
+        second: Place,
+        (offset, len, flags): (u64, u64, u32),
+        data: RString,
+        tag: u64,
+    ) -> Answer {
+        let request = FileRequest {
+            file: first.0,
+            directory: second.0,
+            path: &first.1.to_bytes(),
+            second: &second.1.to_bytes(),
+            offset,
+            len,
+            flags,
+            data: &data.to_bytes(),
+        };
+        match request.operation(&name) {
+            Ok(operation) => self.submit(Operation::File(operation), tag),
+            Err(error) => answer(Err(error)),
+        }
     }
 
     fn submit(&self, operation: Operation, tag: u64) -> Answer {
@@ -243,16 +256,16 @@ impl Native {
     }
 
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
-    /// transferred, lost and data.
+    /// transferred, lost and data, or metadata in its place.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
         let array = ruby.ary_new_capa(8);
         let finished = match done {
             Done::Operation(finished) => finished,
-            Done::File(tag, result) => {
-                let (file, kind, os_code) = answer(result);
+            Done::Closed(tag, result) => {
+                let (_, kind, os_code) = answer(result.map(|()| 0));
                 array.push(tag)?;
-                array.push(file)?;
+                array.push(ruby.qnil())?;
                 array.push(kind)?;
                 array.push(os_code)?;
                 array.push("none")?;
@@ -290,15 +303,31 @@ impl Native {
         };
         let Failure(kind, os_code) = failure.unwrap_or(Failure(String::new(), 0));
         array.push(finished.tag)?;
-        array.push(ruby.qnil())?;
+        array.push(if let Output::File(file) = finished.output { Some(file.0) } else { None })?;
         array.push((!kind.is_empty()).then_some(kind))?;
         array.push(os_code)?;
         array.push(effect)?;
         array.push(transferred)?;
         array.push(lost)?;
-        array.push(finished.data.map(|data| ruby.str_from_slice(data.as_slice())))?;
+        if let Output::Metadata(found) = &finished.output {
+            array.push(described(ruby, found)?)?;
+        } else {
+            array.push(finished.output.bytes().map(|data| ruby.str_from_slice(data)))?;
+        }
         Ok(Some(array))
     }
+}
+
+/// The members of `Charon::Metadata`, and the time as seconds and nanoseconds.
+fn described(ruby: &Ruby, found: &Metadata) -> Result<RArray, magnus::Error> {
+    let array = ruby.ary_new_capa(6);
+    array.push(found.kind.map(file_kind_name))?;
+    array.push(found.permissions)?;
+    array.push(found.size)?;
+    array.push(found.links)?;
+    array.push(found.inode)?;
+    array.push(found.modified.map(|time| (time.seconds, time.nanoseconds)))?;
+    Ok(array)
 }
 
 /// Ruby calls this when it loads the module.
@@ -309,7 +338,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_singleton_method("start", function!(Native::start, 2))?;
     class.define_method("take_pipe", method!(Native::take_pipe, 0))?;
     class.define_method("supports", method!(Native::supports, 1))?;
-    class.define_method("open", method!(Native::open, 3))?;
+    class.define_method("file", method!(Native::file, 6))?;
     class.define_method("close_file", method!(Native::close_file, 2))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;

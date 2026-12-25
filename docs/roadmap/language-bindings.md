@@ -9,7 +9,7 @@ and target matrix against the shipped code.
 
 | Language | State |
 | --- | --- |
-| C | [`bindings/c`](../../bindings/c/README.md): the first step below. `inventory.txt` there lists each operation with its C function, or `-` |
+| C | [`bindings/c`](../../bindings/c/README.md): the first step below, and the operations on files and paths. `inventory.txt` there lists each operation with its C function, or `-` |
 | C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
 | Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
 | Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |

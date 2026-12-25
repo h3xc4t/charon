@@ -2798,8 +2798,35 @@ fn windows_open_stat_unlink_rename_and_fallocate_routes() {
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-        drop(done.done);
+        let Done::OpenAt { file: Some(file), .. } = done.done else { panic!("a file") };
+        let registered = engine.register(file).expect("a write-only handle can be registered");
+        core::assert_matches!(registered, Resource::Seekable(_));
+        drop(engine.unregister(registered.id()).expect("unregister"));
         assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 0);
+
+        // OpenAt opens a directory to read, and not to write.
+        std::fs::create_dir(dir_a_path.join("inner")).expect("a directory");
+        for access in [FileAccess::Read, FileAccess::Write] {
+            let ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(dir_a.as_handle().into()),
+                    path: kpath("inner"),
+                    access,
+                    disposition: Disposition::OpenExisting,
+                    setup: OpenSetup::default(),
+                })
+                .expect("submit the open of a directory");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            let Done::OpenAt { file, .. } = done.done else { panic!("an open") };
+            assert_eq!(file.is_some(), matches!(access, FileAccess::Read));
+            if let Some(file) = file {
+                let registered = engine.register(file).expect("register the directory");
+                core::assert_matches!(registered, Resource::Directory(_));
+                drop(engine.unregister(registered.id()).expect("unregister"));
+            }
+        }
+        std::fs::remove_dir(dir_a_path.join("inner")).expect("no handle keeps it");
 
         // Statx on empty path describes dir_a; on child describes alpha.bin.
         let ticket = engine
@@ -2846,33 +2873,34 @@ fn windows_open_stat_unlink_rename_and_fallocate_routes() {
                 from_dir: Some(dir_a.as_handle().into()),
                 from: kpath("alpha.bin"),
                 to_dir: Some(dir_b.as_handle().into()),
-                to: kpath("beta.bin"),
+                // A name of one letter is shorter than the padding of the native record.
+                to: kpath("b"),
             })
             .expect("submit RenameAt");
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         assert!(!dir_a_path.join("alpha.bin").exists());
-        assert!(dir_b_path.join("beta.bin").is_file());
+        assert!(dir_b_path.join("b").is_file());
 
         // UnlinkAt removes beta.bin even while another handle is open (POSIX semantics).
         let mut held = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(dir_b_path.join("beta.bin"))
+            .open(dir_b_path.join("b"))
             .expect("open held");
         held.write_all(b"still-alive").expect("write held");
         let ticket = engine
             .submit(SyscallOp::UnlinkAt {
                 dir: Some(dir_b.as_handle().into()),
-                path: kpath("beta.bin"),
+                path: kpath("b"),
                 kind: UnlinkKind::File,
             })
             .expect("submit UnlinkAt open file");
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-        assert!(!dir_b_path.join("beta.bin").exists());
+        assert!(!dir_b_path.join("b").exists());
         drop(held);
 
         // UnlinkAt on a nonempty directory fails with DirectoryNotEmpty and leaves it intact.

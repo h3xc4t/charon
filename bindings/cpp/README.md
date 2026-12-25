@@ -23,6 +23,8 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
 - Use a `Loop`, and destroy the coroutines that wait on it, on one thread. Destroying a suspended
   coroutine cancels its operation, whose buffers stay with the engine until it has ended.
 - A coroutine that still waits when its `Loop` is destroyed is never resumed.
+- `Loop::run` awaits any operation of `Engine`, such as `sync`, `rename` or `lock`. Await an open with
+  `Loop::open`, which closes the file if its coroutine is gone.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
 

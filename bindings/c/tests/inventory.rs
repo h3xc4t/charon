@@ -1,4 +1,5 @@
-//! Every operation of charon is in `inventory.txt`, with its C function or `-`.
+//! Every operation of charon is in `inventory.txt`, with its C function or `-`. Each binding has
+//! every C function, or is listed here with the reason.
 
 use charon::op::SyscallOpKind;
 
@@ -17,8 +18,91 @@ fn every_operation_is_listed_and_every_function_exists() {
     }
 }
 
-#[expect(unsafe_code, reason = "reads the C strings that the library returns")]
+/// The sources of each binding that name its operations. Kotlin adds only a way to wait to Java.
+const BINDINGS: &[(&str, &[&str])] = &[
+    ("cpp", &[include_str!("../../cpp/include/charon/charon.hpp")]),
+    ("csharp", &[include_str!("../../csharp/src/Charon.Interop/Native.cs")]),
+    (
+        "go",
+        &[
+            include_str!("../../go/internal/ffi/ffi.go"),
+            include_str!("../../go/internal/ffi/files.go"),
+        ],
+    ),
+    (
+        "java",
+        &[include_str!("../../java/src/main/java/io/github/h3xc4t/charon/internal/Native.java")],
+    ),
+    (
+        "node",
+        &[
+            include_str!("../../node/src/lib.rs"),
+            include_str!("../../node/lib/files.ts"),
+            include_str!("../../node/lib/index.ts"),
+        ],
+    ),
+    (
+        "python",
+        &[
+            include_str!("../../python/src/lib.rs"),
+            include_str!("../../python/charon/_engine.py"),
+            include_str!("../../python/charon/_files.py"),
+        ],
+    ),
+    (
+        "ruby",
+        &[
+            include_str!("../../ruby/src/lib.rs"),
+            include_str!("../../ruby/lib/charon/file.rb"),
+            include_str!("../../ruby/lib/charon/paths.rb"),
+        ],
+    ),
+    ("swift", &[include_str!("../../swift/Sources/Charon/Native.swift")]),
+    ("zig", &[include_str!("../../zig/src/charon.zig"), include_str!("../../zig/src/native.zig")]),
+];
+
+/// What a binding leaves out: its name, the C function, and the reason.
+const LEFT_OUT: &[(&str, &str, &str)] = &[
+    ("csharp", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("go", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("java", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
+    ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
+    ("swift", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("zig", "charon_offload", "not decided how its code runs on the workers of an engine"),
+];
+
+/// Whether a source has the word, and not only as a part of a longer name.
+fn has_word(source: &str, word: &str) -> bool {
+    source.match_indices(word).any(|(at, _)| {
+        let rest = source.get(at.saturating_add(word.len())..).unwrap_or_default();
+        !rest.starts_with(|next: char| next == '_' || next.is_ascii_alphanumeric())
+    })
+}
+
+/// Bindings call the C function, give its name to the shared decoder, or have a native method.
+#[test]
+fn every_binding_has_every_function_or_a_reason() {
+    let list = include_str!("../inventory.txt");
+    let functions = list.lines().filter_map(|line| line.split_once(" charon_"));
+    for (_, name) in functions {
+        let function = format!("charon_{name}");
+        for (binding, sources) in BINDINGS {
+            let forms = [format!("\"{name}\""), format!("'{name}'"), format!("fn {name}_file(")];
+            let method = [format!("fn {name}("), format!("fn {name}<")];
+            let found = sources.iter().any(|source| {
+                has_word(source, &function)
+                    || forms.iter().chain(&method).any(|form| source.contains(form))
+            });
+            let left_out =
+                LEFT_OUT.iter().any(|&(of, what, _)| (of, what) == (*binding, &function));
+            assert!(found != left_out, "{binding}: {function}: found {found}, left out {left_out}");
+        }
+    }
+}
+
 /// `ErrorKind` is not exhaustive, so the compiler does not report a kind without a number.
+#[expect(unsafe_code, reason = "reads the C strings that the library returns")]
 #[test]
 fn every_error_kind_has_a_name_and_a_number() {
     let source = include_str!("../../../src/error.rs");

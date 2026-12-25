@@ -1,0 +1,27 @@
+# frozen_string_literal: true
+
+module Charon
+  # The numbers that the C API has for names.
+  module Numbers
+    OPEN = {
+      read: 1 << 0, write: 1 << 1, create: 1 << 2, truncate: 1 << 3, exclusive: 1 << 4,
+      direct: 1 << 5, sequential: 1 << 6, random: 1 << 7, same_file_system: 1 << 8,
+      no_magic_links: 1 << 9, no_symlinks: 1 << 10, beneath: 1 << 11, in_root: 1 << 12
+    }.freeze #: Hash[Symbol, Integer]
+    SYNC = { wait_before: 1, write: 2, wait_after: 4 }.freeze #: Hash[Symbol, Integer]
+    ALLOCATE = { reserve: 0, reserve_keep_size: 1, punch_hole: 2, zero: 3 }.freeze #: Hash[Symbol, Integer]
+    ADVICE = {
+      normal: 0, random: 1, sequential: 2, will_need: 3, dont_need: 4, no_reuse: 5
+    }.freeze #: Hash[Symbol, Integer]
+    ATTRIBUTE = { set: 0, create: 1, replace: 2 }.freeze #: Hash[Symbol, Integer]
+
+    def self.of(numbers, name)
+      numbers.fetch(name) { raise Error, :invalid_input }
+    end
+
+    def self.flags(numbers, names)
+      names.uniq.sum { |name| of(numbers, name) }
+    end
+  end
+  private_constant :Numbers
+end

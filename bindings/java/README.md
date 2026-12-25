@@ -1,7 +1,8 @@
 # Java binding
 
 A provisional binding of charon for Java 25 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) through the FFM API and covers files, timers and cancellation.
+calls the [C API](../c/README.md) through the FFM API and covers files, paths, timers and
+cancellation.
 
 ```java
 try (Engine engine = new Engine();
@@ -18,6 +19,8 @@ try (Engine engine = new Engine();
   be added with an `Async` method.
 - Failures are `CharonException`, with the system's code and what the operation did before it
   failed.
+- `engine.open` waits for the system. `openAt` starts an operation, takes a path that may start at an
+  open directory, `directory.at("name")`, and leaves no file open if nobody takes its result.
 - Reads and writes copy. Virtual threads may call every method.
 - There is no `offload`, because an executor does the same.
 

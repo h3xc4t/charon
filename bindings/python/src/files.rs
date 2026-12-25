@@ -1,0 +1,58 @@
+//! The operations on files and paths. The Python package knows the numbers and names of each.
+
+use charon::op::Metadata as Found;
+use charon_c::host::{FileRequest, Host, Operation, file_kind_name};
+use pyo3::prelude::*;
+
+use crate::Engine;
+
+/// The metadata of a file. What the system did not tell is `None`.
+#[pyclass(frozen, get_all, module = "charon._native")]
+pub(crate) struct Metadata {
+    kind: Option<&'static str>,
+    permissions: Option<u16>,
+    size: Option<u64>,
+    links: Option<u32>,
+    inode: Option<u64>,
+    /// Seconds since 1970 and nanoseconds.
+    modified: Option<(i64, u32)>,
+}
+
+impl From<&Found> for Metadata {
+    fn from(found: &Found) -> Self {
+        Self {
+            kind: found.kind.map(file_kind_name),
+            permissions: found.permissions,
+            size: found.size,
+            links: found.links,
+            inode: found.inode,
+            modified: found.modified.map(|time| (time.seconds, time.nanoseconds)),
+        }
+    }
+}
+
+const NOTHING: &[u8] = &[];
+
+/// Start the operation with the C function's name and return its number.
+#[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+#[pyfunction]
+#[pyo3(signature = (engine, name, tag, *, file=0, directory=0, path=NOTHING, second=NOTHING,
+    offset=0, size=0, flags=0, data=NOTHING))]
+pub(crate) fn start(
+    py: Python<'_>,
+    engine: &Bound<'_, Engine>,
+    name: &str,
+    tag: u64,
+    file: u64,
+    directory: u64,
+    path: &[u8],
+    second: &[u8],
+    offset: u64,
+    size: u64,
+    flags: u32,
+    data: &[u8],
+) -> PyResult<u64> {
+    let request = FileRequest { file, directory, path, second, offset, len: size, flags, data };
+    let submit = |host: &Host| host.submit(Operation::File(request.operation(name)?), tag);
+    engine.get().ask(py, submit).map(|id| id.0)
+}

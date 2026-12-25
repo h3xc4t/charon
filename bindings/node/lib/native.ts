@@ -7,12 +7,35 @@ export interface Refusal {
   readonly osCode: number;
 }
 
+export interface Metadata {
+  readonly kind?: string;
+  readonly permissions?: number;
+  readonly size?: bigint;
+  readonly links?: number;
+  readonly inode?: bigint;
+  readonly modifiedSeconds?: number;
+  readonly modifiedNanoseconds?: number;
+}
+
+export interface FileArguments {
+  readonly file?: bigint;
+  readonly directory?: bigint;
+  readonly path?: string;
+  readonly second?: string;
+  readonly offset?: bigint;
+  readonly size?: bigint;
+  readonly flags?: number;
+  readonly data?: Uint8Array;
+}
+
 export interface Completion {
   readonly refusal?: Refusal;
   readonly effect: "none" | "partial" | "partialLoss" | "committed" | "uncertain";
   readonly transferred: number;
   readonly lost: number;
   readonly data?: Uint8Array<ArrayBuffer>;
+  readonly file?: bigint;
+  readonly metadata?: Metadata;
 }
 
 export interface Started {
@@ -26,14 +49,7 @@ export interface NativeEngine {
   write(file: bigint, offset: bigint | undefined, data: Uint8Array): Started;
   sleep(milliseconds: number): Started;
   cancel(operation: bigint): void;
-  open(
-    path: string,
-    read: boolean,
-    write: boolean,
-    create: boolean,
-    truncate: boolean,
-    exclusive: boolean,
-  ): Promise<bigint | Refusal>;
+  file(name: string, options: FileArguments): Started;
   closeFile(file: bigint): Promise<bigint | Refusal>;
   close(): Promise<bigint | Refusal>;
 }

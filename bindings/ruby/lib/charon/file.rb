@@ -1,0 +1,103 @@
+# frozen_string_literal: true
+
+module Charon
+  # A path that starts at an open directory. `File#at` makes it.
+  At = Data.define(:directory, :path)
+
+  # An open file or directory. Close it. The engine closes it at the latest.
+  #
+  # A range is an `offset` and a `size`, where 0 means up to the end.
+  class File
+    # Its number in the engine.
+    # @api private
+    attr_reader :number # @dynamic number
+
+    def initialize(engine, number)
+      @engine = engine
+      @number = number
+    end
+
+    # A path that starts at this directory.
+    def at(path)
+      At.new(directory: self, path: path)
+    end
+
+    # Reads up to `size` bytes, from the file's own position if there is no offset. The value is a
+    # binary string, and an empty one at the end of the file.
+    def read(size, offset: nil)
+      @engine.start(->(_, _, data) { data || ''.b }) do |native, tag|
+        native.read(@number, offset, size, tag)
+      end
+    end
+
+    # Writes a copy of `data`. The value is the number of bytes written, maybe fewer.
+    def write(data, offset: nil)
+      @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
+        native.write(@number, offset, data, tag)
+      end
+    end
+
+    # Writes the file through to storage. With `data_only`, metadata that reading the data does not
+    # need may stay behind.
+    def sync(data_only: false)
+      run('sync', flags: data_only ? 1 : 0)
+    end
+
+    # Writes a range to storage. The steps are :wait_before, :write and :wait_after. It covers no
+    # metadata, so the data may not survive a power failure.
+    def sync_range(*steps, offset: 0, size: 0)
+      run('sync_range', offset, size, flags: Numbers.flags(Numbers::SYNC, steps))
+    end
+
+    # Changes the space of a range, whose size must not be 0: :reserve, :reserve_keep_size,
+    # :punch_hole or :zero.
+    def allocate(offset, size, how = :reserve)
+      run('allocate', offset, size, flags: Numbers.of(Numbers::ALLOCATE, how))
+    end
+
+    # Sets the length. What is added reads as zeros.
+    def truncate(size)
+      run('truncate', 0, size)
+    end
+
+    # Tells the system how a range will be used: :normal, :random, :sequential, :will_need,
+    # :dont_need or :no_reuse.
+    def advise(advice, offset: 0, size: 0)
+      run('advise', offset, size, flags: Numbers.of(Numbers::ADVICE, advice))
+    end
+
+    # Locks a range, or the whole file without one, until `unlock` or until the file is closed. With
+    # `wait: false` it fails with :would_block if another holds the lock.
+    def lock(offset: 0, size: 0, shared: false, wait: true)
+      run('lock', offset, size, flags: (shared ? 1 : 0) | (wait ? 0 : 2))
+    end
+
+    # Releases a lock, given as for `lock`.
+    def unlock(offset: 0, size: 0)
+      run('unlock', offset, size)
+    end
+
+    # Reads an extended attribute of up to `size` bytes.
+    def attribute(name, size)
+      @engine.attribute_of([@number, ''], name, size)
+    end
+
+    # Writes an extended attribute. The mode is :set, :create or :replace.
+    def set_attribute(name, value, mode: :set)
+      @engine.set_attribute_of([@number, ''], name, value, mode)
+    end
+
+    # Closes the file. The error :busy means that an operation still uses it.
+    def close
+      @engine.start(->(*) {}) { |native, tag| native.close_file(@number, tag) }.value
+    end
+
+    private
+
+    def run(name, offset = 0, size = 0, flags: 0)
+      raise Error, :invalid_input if offset.negative? || size.negative?
+
+      @engine.run(name, [@number, ''], numbers: [offset, size, flags])
+    end
+  end
+end

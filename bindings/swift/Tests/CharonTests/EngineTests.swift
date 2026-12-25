@@ -22,25 +22,25 @@ private func expect<T>(
         let engine = try Engine()
         #expect(try engine.supports("Read"))
         await expect(.notFound) { () throws(CharonError) in try engine.supports("read") }
-        await expect(.notFound) { () throws(CharonError) in try engine.open(path) }
-        let file = try engine.open(path, [.read, .write, .create, .exclusive])
+        await expect(.notFound) { () async throws(CharonError) in try await engine.open(path) }
+        let file = try await engine.open(path, [.read, .write, .create, .exclusive])
         #expect(try await file.write(Array("carried across".utf8), at: 0) == 14)
         #expect(try await file.read(100, at: 8) == Array("across".utf8))
         #expect(try await file.read(100, at: 1000) == [])
         #expect(try await file.write([], at: 0) == 0)
         await expect(.invalidInput) { () async throws(CharonError) in try await file.read(-1, at: 0) }
-        try file.close()
+        try await file.close()
         await expect(.badDescriptor) { () async throws(CharonError) in try await file.read(1, at: 0) }
-        await expect(.alreadyExists) { () throws(CharonError) in
-            try engine.open(path, [.write, .create, .exclusive])
+        await expect(.alreadyExists) { () async throws(CharonError) in
+            try await engine.open(path, [.write, .create, .exclusive])
         }
-        await expect(.invalidInput) { () throws(CharonError) in try engine.open("a\0b") }
+        await expect(.invalidInput) { () async throws(CharonError) in try await engine.open("a\0b") }
         await engine.close()
     }
 
     @Test func droppedFilesGiveTheirPlaceBack() async throws {
         let engine = try Engine(capacity: 1)
-        for _ in 0..<10 { _ = try engine.open(#filePath) }
+        for _ in 0..<10 { _ = try await engine.open(#filePath) }
         await engine.close()
     }
 

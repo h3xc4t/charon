@@ -23,20 +23,53 @@ public enum OpenModes
 
     /// <summary>Fail if the file exists. Needs <see cref="Create"/>.</summary>
     Exclusive = 16,
+
+    /// <summary>
+    /// Go around the system's cache, which demands aligned offsets and sizes. This mode and those
+    /// after it are only for <see cref="Engine.OpenAsync"/>.
+    /// </summary>
+    Direct = 1 << 5,
+
+    /// <summary>The file will be read from start to end.</summary>
+    Sequential = 1 << 6,
+
+    /// <summary>The file will be read in no order.</summary>
+    Random = 1 << 7,
+
+    /// <summary>Fail if the path leaves the file system where it starts.</summary>
+    SameFileSystem = 1 << 8,
+
+    /// <summary>
+    /// Fail if the path goes through a link that the system makes up, such as those in /proc.
+    /// </summary>
+    NoMagicLinks = 1 << 9,
+
+    /// <summary>Fail if any part of the path is a symbolic link.</summary>
+    NoSymbolicLinks = 1 << 10,
+
+    /// <summary>Fail if the path leaves the directory where it starts.</summary>
+    Beneath = 1 << 11,
+
+    /// <summary>Treat the directory where the path starts as the root directory.</summary>
+    InRoot = 1 << 12,
 }
 
-/// <summary>An open file of an engine, which closes it at the latest.</summary>
+/// <summary>An open file or directory of an engine, which closes it at the latest.</summary>
 public sealed class CharonFile : IDisposable
 {
     private readonly Engine _engine;
-    private readonly ulong _number;
     private bool _closed;
 
     internal CharonFile(Engine engine, ulong number)
     {
         _engine = engine;
-        _number = number;
+        Number = number;
     }
+
+    internal ulong Number { get; }
+
+    /// <summary>A path that starts at this directory.</summary>
+    public Location At(string path) => new(this, path);
 
     /// <summary>Reads into the start of a buffer. 0 bytes mean the end of the file.</summary>
     /// <param name="buffer">It is written just before the task ends.</param>
@@ -54,7 +87,7 @@ public sealed class CharonFile : IDisposable
         ulong position = Position(offset);
         Engine.Ended ended = await _engine.RunAsync(
             (EngineHandle engine, ulong tag, out ulong operation) => Native.Read(
-                engine, _number, position, (nuint)buffer.Length, tag, out operation),
+                engine, Number, position, (nuint)buffer.Length, tag, out operation),
             cancellationToken).ConfigureAwait(false);
         ended.Data.CopyTo(buffer);
         return ended.Data.Length;
@@ -76,9 +109,153 @@ public sealed class CharonFile : IDisposable
         ulong position = Position(offset);
         Engine.Ended ended = await _engine.RunAsync(
             (EngineHandle engine, ulong tag, out ulong operation) => Native.Write(
-                engine, _number, position, data.Span, (nuint)data.Length, tag, out operation),
+                engine, Number, position, data.Span, (nuint)data.Length, tag, out operation),
             cancellationToken).ConfigureAwait(false);
         return (int)ended.Transferred;
+    }
+
+    /// <summary>Writes the file through to storage.</summary>
+    /// <param name="dataOnly">Whether metadata that reading the data does not need may stay behind.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SyncAsync(
+        bool dataOnly = false, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Sync(engine, Number, dataOnly ? 1u : 0u, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes a range to storage. It covers no metadata, so the data may not survive a power
+    /// failure.
+    /// </summary>
+    /// <param name="range">The range.</param>
+    /// <param name="steps">What to do, in the order of the enumeration.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SyncRangeAsync(
+        ByteRange range, SyncSteps steps, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.SyncRange(engine, Number, range.Offset, range.Size, (uint)steps, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Reserves, releases or zeroes the space of a range.</summary>
+    /// <param name="range">The range, whose size must not be 0.</param>
+    /// <param name="how">What to do.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task AllocateAsync(
+        ByteRange range, Allocation how, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Allocate(engine, Number, range.Offset, range.Size, (uint)how, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Sets the length. What is added reads as zeros.</summary>
+    /// <param name="size">The length.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task TruncateAsync(
+        ulong size, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Truncate(engine, Number, size, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Tells the system how a range will be used.</summary>
+    /// <param name="range">The range.</param>
+    /// <param name="advice">How.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task AdviseAsync(
+        ByteRange range, Advice advice, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Advise(engine, Number, range.Offset, range.Size, (uint)advice, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Locks a range until it is unlocked or the file is closed.</summary>
+    /// <param name="range">The range.</param>
+    /// <param name="modes">How to lock.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task LockAsync(
+        ByteRange range, LockModes modes = LockModes.None, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Lock(engine, Number, range.Offset, range.Size, (uint)modes, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Releases a lock.</summary>
+    /// <param name="range">As it was locked.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task UnlockAsync(
+        ByteRange range, CancellationToken cancellationToken = default)
+    {
+        return _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Unlock(engine, Number, range.Offset, range.Size, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Reads an extended attribute.</summary>
+    /// <param name="name">The name of the attribute.</param>
+    /// <param name="size">The most bytes that its value may have.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task<byte[]> GetAttributeAsync(
+        string name, int size, CancellationToken cancellationToken = default) =>
+        _engine.GetAttributeAsync(Number, "", name, size, cancellationToken);
+
+    /// <summary>Writes a copy of the value to an extended attribute.</summary>
+    /// <param name="name">The name of the attribute.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="mode">Whether it may or must exist.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SetAttributeAsync(
+        string name,
+        ReadOnlyMemory<byte> value,
+        AttributeMode mode = AttributeMode.Set,
+        CancellationToken cancellationToken = default) =>
+        _engine.SetAttributeAsync(Number, "", name, value, mode, cancellationToken);
+
+    /// <summary>
+    /// Closes the file on the engine, and tells what the system reports only then.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        _ = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Close(engine, Number, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        _closed = true;
     }
 
     /// <summary>
@@ -96,7 +273,7 @@ public sealed class CharonFile : IDisposable
 
         try
         {
-            _engine.Close(_number);
+            _engine.Close(Number);
         }
         catch (ObjectDisposedException)
         {

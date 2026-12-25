@@ -1,0 +1,104 @@
+import asyncio
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+import charon
+from charon import errors
+
+LIMIT = 20
+
+
+def test_paths_start_at_an_open_directory(tmp_path: Path) -> None:
+    with charon.Engine() as engine:
+        engine.create_directory(tmp_path / "d").result(LIMIT)
+        top = engine.open_at(tmp_path).result(LIMIT)
+
+        def create() -> charon.File:
+            return engine.open_at(top.at("a"), "write", "create", "exclusive").result(LIMIT)
+
+        file = create()
+        with pytest.raises(errors.AlreadyExistsError):
+            _ = create()
+        with pytest.raises(errors.NotADirectoryError):
+            _ = engine.create_directory(file.at("b"))
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.open_at(top.at("a"), "rea")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+        file.truncate(12).result(LIMIT)
+        file.sync(data_only=True).result(LIMIT)
+        file.sync().result(LIMIT)
+        found = engine.metadata(top.at("a")).result(LIMIT)
+        assert (found.kind, found.size) == ("file", 12)
+        file.close_async().result(LIMIT)
+        with pytest.raises(errors.BadDescriptorError):
+            _ = file.close_async()
+
+        engine.rename(top.at("a"), top.at("b")).result(LIMIT)
+        engine.link(top.at("b"), top.at("c")).result(LIMIT)
+        if sys.platform != "win32":
+            engine.symlink("b", top.at("s")).result(LIMIT)
+            assert engine.metadata(top.at("s"), follow=False).result(LIMIT).kind == "symlink"
+            engine.remove_file(top.at("s")).result(LIMIT)
+        for name in ("b", "c"):
+            engine.remove_file(top.at(name)).result(LIMIT)
+        engine.remove_directory(top.at("d")).result(LIMIT)
+        with pytest.raises(errors.NotFoundError):
+            _ = engine.metadata(top.at("b")).result(LIMIT)
+        assert list(tmp_path.iterdir()) == []
+
+
+def optional(start: Callable[[], charon.Operation[None]]) -> bool:
+    """Whether the system has it. The engine or the system refuses what is missing."""
+    try:
+        start().result(LIMIT)
+    except errors.UnsupportedError:
+        return False
+    return True
+
+
+def test_locks_attributes_and_space(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    with charon.Engine() as engine:
+        one = engine.open_at(path, "read", "write", "create").result(LIMIT)
+        two = engine.open_at(path, "read", "write").result(LIMIT)
+        one.lock(wait=False).result(LIMIT)
+        with pytest.raises(errors.WouldBlockError):
+            two.lock(shared=True, wait=False).result(LIMIT)
+        one.unlock().result(LIMIT)
+        two.lock(shared=True, wait=False).result(LIMIT)
+
+        _ = optional(lambda: one.sync_range("write"))
+        _ = optional(lambda: one.advise("random"))
+        _ = optional(lambda: one.allocate(0, 4096, "reserve keep size"))
+        if optional(lambda: one.set_attribute("user.charon", b"abc")):
+            assert engine.get_attribute(path, "user.charon", 16).result(LIMIT) == b"abc"
+            with pytest.raises(errors.AlreadyExistsError):
+                engine.set_attribute(path, "user.charon", b"", mode="create").result(LIMIT)
+            assert one.get_attribute("user.charon", 16).result(LIMIT) == b"abc"
+
+
+def test_an_abandoned_open_gives_its_place_back(tmp_path: Path) -> None:
+    async def main() -> None:
+        async with charon.Engine(capacity=4) as engine:
+            for _ in range(200):
+                task = asyncio.create_task(open_one(engine))
+                await asyncio.sleep(0)
+                _ = task.cancel()
+                results = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(results[0], charon.File):
+                    results[0].close()
+            # Whatever was abandoned is closed once its operation has ended.
+            files: list[charon.File] = []
+            async with asyncio.timeout(LIMIT):
+                while len(files) < 4:
+                    try:
+                        files.append(await open_one(engine))
+                    except errors.BusyError:
+                        await asyncio.sleep(0.001)
+
+    async def open_one(engine: charon.Engine) -> charon.File:
+        return await engine.open_at(tmp_path)
+
+    asyncio.run(main())

@@ -1,0 +1,263 @@
+//! File operations given as plain numbers and bytes. The numbers are those of the C API.
+
+use alloc::ffi::CString;
+use core::num::NonZeroU64;
+
+use charon::buf::{Heap, IoBuf};
+use charon::error::ErrorKind;
+use charon::op::{
+    Allocation, Disposition, FileAccess, FileAdvice, FileKind, LockMode, LockRange, LockWait,
+    Symlinks, SyncRangeFlags, UnlinkKind, XattrFlags,
+};
+use charon::options::{AccessPattern, CacheMode, OpenResolve, OpenSetup};
+use charon::path::KernelPath;
+use charon::state::Unsubmitted;
+
+use super::{AttributeOwner, FileId, FileOperation, HostError, PathAt};
+use crate::fallible;
+use crate::ffi::{
+    CHARON_ADVICE_DONT_NEED, CHARON_ADVICE_NO_REUSE, CHARON_ADVICE_NORMAL, CHARON_ADVICE_RANDOM,
+    CHARON_ADVICE_SEQUENTIAL, CHARON_ADVICE_WILL_NEED, CHARON_ALLOCATE_KEEP_SIZE,
+    CHARON_ALLOCATE_PUNCH_HOLE, CHARON_ALLOCATE_RESERVE, CHARON_ALLOCATE_ZERO,
+    CHARON_ATTRIBUTE_CREATE, CHARON_ATTRIBUTE_REPLACE, CHARON_ATTRIBUTE_SET, CHARON_LOCK_NO_WAIT,
+    CHARON_LOCK_SHARED, CHARON_NO_FOLLOW, CHARON_OPEN_BENEATH, CHARON_OPEN_CREATE,
+    CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT, CHARON_OPEN_NO_MAGIC_LINKS,
+    CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ, CHARON_OPEN_SAME_FILE_SYSTEM,
+    CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
+};
+
+fn invalid() -> HostError {
+    ErrorKind::InvalidInput.into()
+}
+
+/// Text for the system: a path or a name. It is UTF-8 on Windows and any bytes elsewhere, without
+/// a zero byte.
+pub(crate) fn text(text: &[u8]) -> Result<KernelPath, HostError> {
+    if cfg!(windows) && core::str::from_utf8(text).is_err() {
+        return Err(invalid());
+    }
+    // One more for the zero byte that `CString` adds.
+    let mut copy = fallible::list(text.len().checked_add(1).ok_or_else(invalid)?)?;
+    copy.extend_from_slice(text);
+    Ok(CString::new(copy).map_err(|_| invalid())?.into())
+}
+
+/// Refuse flags that this library does not know.
+fn known(flags: u32, all: u32) -> Result<impl Fn(u32) -> bool, HostError> {
+    if flags & !all != 0 {
+        return Err(invalid());
+    }
+    Ok(move |flag| flags & flag != 0)
+}
+
+/// Whether to use the target of a symbolic link: 0 or `CHARON_NO_FOLLOW`.
+pub(crate) fn symlinks(flags: u32) -> Result<Symlinks, HostError> {
+    let has = known(flags, CHARON_NO_FOLLOW)?;
+    Ok(if has(CHARON_NO_FOLLOW) { Symlinks::DoNotFollow } else { Symlinks::Follow })
+}
+
+/// Length 0 at offset 0 is the whole file.
+pub(crate) fn range(offset: u64, len: u64) -> Result<LockRange, HostError> {
+    match (offset, NonZeroU64::new(len)) {
+        (0, None) => Ok(LockRange::WholeFile),
+        (_, None) => Err(invalid()),
+        (offset, Some(len)) => Ok(LockRange::Bytes { offset, len }),
+    }
+}
+
+/// `CHARON_OPEN_*`.
+pub(crate) fn opening(flags: u32) -> Result<(FileAccess, Disposition, OpenSetup), HostError> {
+    let has = known(flags, (CHARON_OPEN_IN_ROOT << 1) - 1)?;
+    let access = match (has(CHARON_OPEN_READ), has(CHARON_OPEN_WRITE)) {
+        (true, false) => FileAccess::Read,
+        (false, true) => FileAccess::Write,
+        (true, true) => FileAccess::ReadWrite,
+        (false, false) => return Err(invalid()),
+    };
+    let modifies = has(CHARON_OPEN_CREATE) || has(CHARON_OPEN_TRUNCATE);
+    if modifies && !has(CHARON_OPEN_WRITE) {
+        return Err(invalid());
+    }
+    let choice = (has(CHARON_OPEN_EXCLUSIVE), has(CHARON_OPEN_CREATE), has(CHARON_OPEN_TRUNCATE));
+    let disposition = match choice {
+        (true, false, _) => return Err(invalid()),
+        (true, true, _) => Disposition::CreateNew,
+        (false, true, true) => Disposition::CreateOrTruncate,
+        (false, true, false) => Disposition::OpenOrCreate,
+        (false, false, true) => Disposition::TruncateExisting,
+        (false, false, false) => Disposition::OpenExisting,
+    };
+    let pattern = match (has(CHARON_OPEN_SEQUENTIAL), has(CHARON_OPEN_RANDOM)) {
+        (false, false) => AccessPattern::Unspecified,
+        (true, false) => AccessPattern::Sequential,
+        (false, true) => AccessPattern::Random,
+        (true, true) => return Err(invalid()),
+    };
+    let mut resolve = OpenResolve::empty();
+    resolve.set(OpenResolve::NO_XDEV, has(CHARON_OPEN_SAME_FILE_SYSTEM));
+    resolve.set(OpenResolve::NO_MAGICLINKS, has(CHARON_OPEN_NO_MAGIC_LINKS));
+    resolve.set(OpenResolve::NO_SYMLINKS, has(CHARON_OPEN_NO_SYMLINKS));
+    resolve.set(OpenResolve::BENEATH, has(CHARON_OPEN_BENEATH));
+    resolve.set(OpenResolve::IN_ROOT, has(CHARON_OPEN_IN_ROOT));
+    let cache = if has(CHARON_OPEN_DIRECT) { CacheMode::Direct } else { CacheMode::Cached };
+    Ok((access, disposition, OpenSetup { cache, resolve, pattern }))
+}
+
+/// `CHARON_SYNC_*`.
+pub(crate) fn sync_steps(flags: u32) -> Result<SyncRangeFlags, HostError> {
+    SyncRangeFlags::from_bits(flags).ok_or_else(invalid)
+}
+
+/// One of `CHARON_ALLOCATE_*`.
+pub(crate) fn allocation(mode: u32) -> Result<Allocation, HostError> {
+    match mode {
+        CHARON_ALLOCATE_RESERVE => Ok(Allocation::Reserve),
+        CHARON_ALLOCATE_KEEP_SIZE => Ok(Allocation::ReserveKeepSize),
+        CHARON_ALLOCATE_PUNCH_HOLE => Ok(Allocation::PunchHole),
+        CHARON_ALLOCATE_ZERO => Ok(Allocation::ZeroRange),
+        _ => Err(invalid()),
+    }
+}
+
+/// One of `CHARON_ADVICE_*`.
+pub(crate) fn advice(advice: u32) -> Result<FileAdvice, HostError> {
+    match advice {
+        CHARON_ADVICE_NORMAL => Ok(FileAdvice::Normal),
+        CHARON_ADVICE_RANDOM => Ok(FileAdvice::Random),
+        CHARON_ADVICE_SEQUENTIAL => Ok(FileAdvice::Sequential),
+        CHARON_ADVICE_WILL_NEED => Ok(FileAdvice::WillNeed),
+        CHARON_ADVICE_DONT_NEED => Ok(FileAdvice::DontNeed),
+        CHARON_ADVICE_NO_REUSE => Ok(FileAdvice::NoReuse),
+        _ => Err(invalid()),
+    }
+}
+
+/// One of `CHARON_ATTRIBUTE_*`.
+pub(crate) fn attribute_mode(mode: u32) -> Result<XattrFlags, HostError> {
+    match mode {
+        CHARON_ATTRIBUTE_SET => Ok(XattrFlags::ReplaceOrCreate),
+        CHARON_ATTRIBUTE_CREATE => Ok(XattrFlags::Create),
+        CHARON_ATTRIBUTE_REPLACE => Ok(XattrFlags::Replace),
+        _ => Err(invalid()),
+    }
+}
+
+/// `CHARON_LOCK_*`.
+pub(crate) fn lock(flags: u32) -> Result<(LockMode, LockWait), HostError> {
+    let has = known(flags, CHARON_LOCK_SHARED | CHARON_LOCK_NO_WAIT)?;
+    let mode = if has(CHARON_LOCK_SHARED) { LockMode::Shared } else { LockMode::Exclusive };
+    let wait = if has(CHARON_LOCK_NO_WAIT) { LockWait::Fail } else { LockWait::Wait };
+    Ok((mode, wait))
+}
+
+/// The name of a kind of file, for bindings that use names.
+#[must_use]
+pub const fn file_kind_name(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::File => "file",
+        FileKind::Directory => "directory",
+        FileKind::Symlink => "symlink",
+        FileKind::Fifo => "fifo",
+        FileKind::Socket => "socket",
+        FileKind::CharDevice => "character device",
+        FileKind::BlockDevice => "block device",
+        FileKind::Other => "other",
+    }
+}
+
+/// The arguments of any [`FileOperation`], for a binding that has one native function for all.
+/// What an operation does not use is ignored.
+#[derive(Debug, Default)]
+pub struct FileRequest<'a> {
+    /// The file, or the open directory where `path` starts, or 0.
+    pub file: u64,
+    /// The open directory where the second path starts, or 0.
+    pub directory: u64,
+    /// The path.
+    pub path: &'a [u8],
+    /// The new path, what a symbolic link says, or the name of an attribute.
+    pub second: &'a [u8],
+    /// The start of a range.
+    pub offset: u64,
+    /// A length.
+    pub len: u64,
+    /// The flags or the mode, as the C function takes them.
+    pub flags: u32,
+    /// The value of an attribute.
+    pub data: &'a [u8],
+}
+
+impl FileRequest<'_> {
+    fn at(&self) -> Result<PathAt, HostError> {
+        let directory = (self.file != 0).then_some(FileId(self.file));
+        Ok(PathAt::new(directory, text(self.path)?))
+    }
+
+    fn to(&self) -> Result<PathAt, HostError> {
+        let directory = (self.directory != 0).then_some(FileId(self.directory));
+        Ok(PathAt::new(directory, text(self.second)?))
+    }
+
+    fn owner(&self) -> Result<AttributeOwner, HostError> {
+        Ok(match self.file {
+            0 => AttributeOwner::Path(text(self.path)?),
+            file => AttributeOwner::File(FileId(file)),
+        })
+    }
+
+    /// The operation of this name, which is that of the C function without `charon_`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a name, path, number or length that the operation does not have, and
+    /// `OutOfMemory`.
+    pub fn operation(&self, name: &str) -> Result<FileOperation, HostError> {
+        let &Self { offset, len, flags, .. } = self;
+        let file = FileId(self.file);
+        Ok(match name {
+            "open" => {
+                let (access, disposition, setup) = opening(flags)?;
+                FileOperation::Open { at: self.at()?, access, disposition, setup }
+            }
+            "close" => FileOperation::Close(file),
+            "stat" => FileOperation::Metadata { at: self.at()?, symlinks: symlinks(flags)? },
+            "sync" => FileOperation::Sync { file, data_only: flags != 0 },
+            "sync_range" => {
+                FileOperation::SyncRange { file, offset, len, flags: sync_steps(flags)? }
+            }
+            "allocate" => {
+                let len = NonZeroU64::new(len).ok_or_else(invalid)?;
+                FileOperation::Allocate { file, offset, len, mode: allocation(flags)? }
+            }
+            "truncate" => FileOperation::Truncate { file, len },
+            "advise" => FileOperation::Advise { file, offset, len, advice: advice(flags)? },
+            "create_directory" => FileOperation::CreateDirectory(self.at()?),
+            "remove_file" => FileOperation::Remove { at: self.at()?, kind: UnlinkKind::File },
+            "remove_directory" => {
+                FileOperation::Remove { at: self.at()?, kind: UnlinkKind::Directory }
+            }
+            "rename" => FileOperation::Rename { from: self.at()?, to: self.to()? },
+            "symlink" => FileOperation::Symlink { target: text(self.second)?, link: self.at()? },
+            "link" => {
+                FileOperation::Link { from: self.at()?, to: self.to()?, symlinks: symlinks(flags)? }
+            }
+            "get_attribute" => FileOperation::GetAttribute {
+                owner: self.owner()?,
+                name: text(self.second)?,
+                len: usize::try_from(len).map_err(|_| invalid())?,
+            },
+            "set_attribute" => {
+                let mut value: IoBuf<Heap, Unsubmitted> = IoBuf::try_heap(self.data.len())?;
+                value.fill_from(self.data);
+                let (owner, name) = (self.owner()?, text(self.second)?);
+                FileOperation::SetAttribute { owner, name, value, flags: attribute_mode(flags)? }
+            }
+            "lock" => {
+                let (mode, wait) = lock(flags)?;
+                FileOperation::Lock { file, mode, range: range(offset, len)?, wait }
+            }
+            "unlock" => FileOperation::Unlock { file, range: range(offset, len)? },
+            _ => return Err(invalid()),
+        })
+    }
+}

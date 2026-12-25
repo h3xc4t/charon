@@ -104,10 +104,10 @@ fn cancel_stops_a_queued_closure_and_not_a_running_one() {
         if finished.tag == 2 {
             assert_eq!(finished.id, queued);
             assert_eq!(finished.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-            assert_eq!(finished.value, None);
+            assert_eq!(finished.output.value(), None);
         } else {
             assert_eq!(finished.id, running);
-            assert_eq!(finished.value, Some(7), "its result is not lost");
+            assert_eq!(finished.output.value(), Some(7), "its result is not lost");
             assert_eq!(finished.outcome, TerminalOutcome::Completed(0));
         }
     }

@@ -1,0 +1,303 @@
+"""Files and paths."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Self, final
+
+import charon._native as native
+from charon._operation import Operation
+from charon.errors import ClosedError, InvalidInputError
+
+if TYPE_CHECKING:
+    from collections.abc import Buffer, Iterable
+    from types import TracebackType
+
+    from charon._operation import Pending
+
+type Mode = Literal["read", "write", "create", "truncate", "exclusive"]
+type OpenMode = Literal[
+    "direct",
+    "sequential",
+    "random",
+    "same file system",
+    "no magic links",
+    "no symlinks",
+    "beneath",
+    "in root",
+]
+"""Further modes of `Engine.open_at`."""
+type SyncStep = Literal["wait before", "write", "wait after"]
+type Allocation = Literal["reserve", "reserve keep size", "punch hole", "zero"]
+type Advice = Literal["normal", "random", "sequential", "will need", "dont need", "no reuse"]
+type AttributeMode = Literal["set", "create", "replace"]
+type FileKind = Literal[
+    "file", "directory", "symlink", "fifo", "socket", "character device", "block device", "other"
+]
+
+_MODES: dict[str, int] = {
+    "read": 1 << 0,
+    "write": 1 << 1,
+    "create": 1 << 2,
+    "truncate": 1 << 3,
+    "exclusive": 1 << 4,
+    "direct": 1 << 5,
+    "sequential": 1 << 6,
+    "random": 1 << 7,
+    "same file system": 1 << 8,
+    "no magic links": 1 << 9,
+    "no symlinks": 1 << 10,
+    "beneath": 1 << 11,
+    "in root": 1 << 12,
+}
+_STEPS: dict[str, int] = {"wait before": 1, "write": 2, "wait after": 4}
+_ALLOCATIONS: dict[str, int] = {"reserve": 0, "reserve keep size": 1, "punch hole": 2, "zero": 3}
+_ADVICE: dict[str, int] = {
+    "normal": 0,
+    "random": 1,
+    "sequential": 2,
+    "will need": 3,
+    "dont need": 4,
+    "no reuse": 5,
+}
+_ATTRIBUTE_MODES: dict[str, int] = {"set": 0, "create": 1, "replace": 2}
+
+
+def _number(numbers: dict[str, int], name: str) -> int:
+    number = numbers.get(name)
+    if number is None:
+        raise InvalidInputError
+    return number
+
+
+def _flags(numbers: dict[str, int], names: Iterable[str]) -> int:
+    flags = 0
+    for name in names:
+        flags |= _number(numbers, name)
+    return flags
+
+
+def modes(names: Iterable[str]) -> int:
+    return _flags(_MODES, names)
+
+
+def attribute_mode(name: str) -> int:
+    return _number(_ATTRIBUTE_MODES, name)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class At:
+    """A path that starts at an open directory."""
+
+    directory: File
+    path: Path | str
+
+
+type Place = Path | str | At
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Metadata:
+    """What the system told about a file. What it did not tell is `None`."""
+
+    kind: FileKind | None
+    permissions: int | None
+    size: int | None
+    links: int | None
+    inode: int | None
+    modified_ns: int | None
+    """The last change of the content, in nanoseconds since 1970."""
+
+
+def place(path: Place) -> tuple[int, bytes]:
+    """The number of the directory where a path starts, or 0, and the path."""
+    if isinstance(path, At):
+        return path.directory.number, os.fsencode(path.path)
+    return 0, os.fsencode(path)
+
+
+def metadata(completion: native.Completion) -> Metadata:
+    found = completion.metadata
+    if found is None:
+        message = "no metadata"
+        raise AssertionError(message)
+    modified = found.modified
+    return Metadata(
+        found.kind,
+        found.permissions,
+        found.size,
+        found.links,
+        found.inode,
+        None if modified is None else modified[0] * 10**9 + modified[1],
+    )
+
+
+def opened(inner: native.Engine, pending: Pending, completion: native.Completion) -> File:
+    if completion.file is None:
+        message = "no file"
+        raise AssertionError(message)
+    return File(inner, pending, completion.file)
+
+
+@final
+class File:
+    """An open file or directory of one engine. Closing the engine closes it."""
+
+    __slots__ = ("_inner", "_pending", "number")
+
+    def __init__(self, inner: native.Engine, pending: Pending, number: int) -> None:
+        self._inner = inner
+        self._pending = pending
+        self.number = number
+
+    def at(self, path: Path | str) -> At:
+        """A path that starts at this directory."""
+        return At(self, path)
+
+    def _do(
+        self,
+        name: str,
+        *,
+        offset: int = 0,
+        size: int = 0,
+        flags: int = 0,
+    ) -> Operation[None]:
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                name,
+                tag,
+                file=self.number,
+                offset=offset,
+                size=size,
+                flags=flags,
+            ),
+            lambda _: None,
+        )
+
+    def read(self, size: int, *, offset: int | None = None) -> Operation[bytes]:
+        """Read up to `size` bytes. No bytes mean the end of the file.
+
+        Without an offset this uses the file's own position, which Windows refuses for a file
+        that has offsets.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.read(self.number, offset, size, tag),
+            lambda completion: completion.data or b"",
+        )
+
+    def write(self, data: Buffer, *, offset: int | None = None) -> Operation[int]:
+        """Write a copy of `data`. The result is the number of bytes written, maybe fewer."""
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.write(self.number, offset, data, tag),
+            lambda completion: completion.transferred,
+        )
+
+    def sync(self, *, data_only: bool = False) -> Operation[None]:
+        """Write the file through to storage.
+
+        With `data_only`, metadata that reading the data does not need may stay behind.
+        """
+        return self._do("sync", flags=int(data_only))
+
+    def sync_range(self, *steps: SyncStep, offset: int = 0, size: int = 0) -> Operation[None]:
+        """Write a range to storage, up to the end if `size` is 0.
+
+        It covers no metadata, so the data may not survive a power failure.
+        """
+        return self._do("sync_range", offset=offset, size=size, flags=_flags(_STEPS, steps))
+
+    def allocate(self, offset: int, size: int, how: Allocation = "reserve") -> Operation[None]:
+        """Reserve, release or zero the space of a range."""
+        return self._do("allocate", offset=offset, size=size, flags=_number(_ALLOCATIONS, how))
+
+    def truncate(self, size: int) -> Operation[None]:
+        """Set the length. What is added reads as zeros."""
+        return self._do("truncate", size=size)
+
+    def advise(self, advice: Advice, *, offset: int = 0, size: int = 0) -> Operation[None]:
+        """Tell the system how a range will be used, up to the end if `size` is 0."""
+        return self._do("advise", offset=offset, size=size, flags=_number(_ADVICE, advice))
+
+    def lock(
+        self, *, offset: int = 0, size: int = 0, shared: bool = False, wait: bool = True
+    ) -> Operation[None]:
+        """Lock a range, or the whole file without one.
+
+        `wait=False` raises WouldBlockError if another holds the lock. It ends with `unlock` or
+        when the file is closed.
+        """
+        flags = (1 if shared else 0) | (0 if wait else 2)
+        return self._do("lock", offset=offset, size=size, flags=flags)
+
+    def unlock(self, *, offset: int = 0, size: int = 0) -> Operation[None]:
+        """Release a lock, given as for `lock`."""
+        return self._do("unlock", offset=offset, size=size)
+
+    def get_attribute(self, name: str, size: int) -> Operation[bytes]:
+        """Read an extended attribute of up to `size` bytes."""
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "get_attribute",
+                tag,
+                file=self.number,
+                second=os.fsencode(name),
+                size=size,
+            ),
+            lambda completion: completion.data or b"",
+        )
+
+    def set_attribute(
+        self, name: str, value: Buffer, *, mode: AttributeMode = "set"
+    ) -> Operation[None]:
+        """Write an extended attribute."""
+        data = memoryview(value).tobytes()
+        flags = attribute_mode(mode)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "set_attribute",
+                tag,
+                file=self.number,
+                second=os.fsencode(name),
+                flags=flags,
+                data=data,
+            ),
+            lambda _: None,
+        )
+
+    def close(self) -> None:
+        """Close the file. BusyError means that an operation still uses it."""
+        self._inner.close(self.number)
+
+    def close_async(self) -> Operation[None]:
+        """Close the file on the engine, which reports what the system says only then."""
+        return self._do("close")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
+        with contextlib.suppress(ClosedError):
+            self.close()

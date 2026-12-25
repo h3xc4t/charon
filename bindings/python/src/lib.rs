@@ -1,19 +1,26 @@
 //! The native module `charon._native`. The Python package puts the public interface over it.
 
+extern crate alloc;
+
 use core::time::Duration;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use charon::buf::IoBuf;
+use charon::buf::{Heap, IoBuf};
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
 use charon::quirks::Quirks;
-use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use charon::state::Unsubmitted;
+use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output};
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+
+mod files;
+
+use files::Metadata;
 
 /// How long a wait goes on before it lets Python handle signals.
 const SIGNALS: Duration = Duration::from_millis(100);
@@ -34,6 +41,15 @@ fn failure(py: Python<'_>, error: HostError) -> PyErr {
     }
 }
 
+/// The bytes of a Python object in memory of the library.
+fn copied(py: Python<'_>, data: &PyBuffer<u8>) -> PyResult<IoBuf<Heap, Unsubmitted>> {
+    let room = IoBuf::try_heap_zeroed(data.item_count());
+    let mut bytes = room.map_err(|error| failure(py, error.into()))?;
+    bytes.set_len(data.item_count());
+    data.copy_to_slice(py, bytes.as_mut_slice())?;
+    Ok(bytes)
+}
+
 /// How one operation ended.
 #[pyclass(frozen, get_all, module = "charon._native")]
 struct Completion {
@@ -48,10 +64,13 @@ struct Completion {
     error: Option<(String, i32)>,
     /// The bytes that a read returned.
     data: Option<Py<PyBytes>>,
+    /// The number of a file that was opened.
+    file: Option<u64>,
+    metadata: Option<Py<Metadata>>,
 }
 
 impl Completion {
-    fn new(py: Python<'_>, finished: &Finished) -> Self {
+    fn new(py: Python<'_>, finished: &Finished) -> PyResult<Self> {
         let (outcome, effect, transferred, lost) = match finished.outcome {
             TerminalOutcome::Completed(moved) => ("completed", "none", moved, 0),
             TerminalOutcome::Canceled(effect) => {
@@ -84,8 +103,14 @@ impl Completion {
             }
             TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => None,
         };
-        let data = finished.data.as_ref().map(|data| PyBytes::new(py, data.as_slice()).unbind());
-        Self { tag: finished.tag, outcome, effect, transferred, lost, error, data }
+        let data = finished.output.bytes().map(|data| PyBytes::new(py, data).unbind());
+        let file = if let Output::File(FileId(file)) = finished.output { Some(file) } else { None };
+        let metadata = match &finished.output {
+            Output::Metadata(found) => Some(Py::new(py, Metadata::from(found))?),
+            Output::None | Output::Bytes(_) | Output::Value(_) | Output::File(_) => None,
+        };
+        let tag = finished.tag;
+        Ok(Self { tag, outcome, effect, transferred, lost, error, data, file, metadata })
     }
 }
 
@@ -189,10 +214,7 @@ impl Engine {
         data: PyBuffer<u8>,
         tag: u64,
     ) -> PyResult<u64> {
-        let copied = IoBuf::try_heap_zeroed(data.item_count());
-        let mut bytes = copied.map_err(|error| failure(py, error.into()))?;
-        bytes.set_len(data.item_count());
-        data.copy_to_slice(py, bytes.as_mut_slice())?;
+        let bytes = copied(py, &data)?;
         let file = FileId(file);
         let write = Operation::Write { file, offset, data: bytes };
         self.ask(py, |host| host.submit(write, tag)).map(|id| id.0)
@@ -227,7 +249,7 @@ impl Engine {
             let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let turn = left.map_or(SIGNALS, |left| left.min(SIGNALS));
             match py.detach(|| self.host().and_then(|host| host.wait(Some(turn)))) {
-                Ok(finished) => return Ok(Some(Completion::new(py, &finished))),
+                Ok(finished) => return Completion::new(py, &finished).map(Some),
                 Err(HostError::Engine(error)) if error.kind() == ErrorKind::TimedOut => {}
                 Err(error) => return Err(failure(py, error)),
             }
@@ -248,6 +270,8 @@ impl Engine {
 
 #[pymodule(gil_used = false)]
 mod _native {
+    #[pymodule_export]
+    use super::files::{Metadata, start};
     #[pymodule_export]
     use super::{Completion, Engine};
 }

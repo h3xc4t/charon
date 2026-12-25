@@ -1,5 +1,6 @@
 package io.github.h3xc4t.charon.kotlin
 
+import io.github.h3xc4t.charon.OpenFile
 import io.github.h3xc4t.charon.Operation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -14,7 +15,8 @@ import kotlin.coroutines.resumeWithException
  *
  * Cancelling the coroutine cancels the operation, and this throws once that has ended. The
  * [CancellationException] then has the operation's [io.github.h3xc4t.charon.CharonException], which
- * tells what it did, among its suppressed exceptions. A result that came anyway is dropped.
+ * tells what it did, among its suppressed exceptions. A result that came anyway is dropped, and a
+ * file is closed.
  */
 public suspend fun <T> Operation<T>.await(): T =
     try {
@@ -35,10 +37,19 @@ public suspend fun Operation<Void?>.await() {
     val _ = this.await<Void?>()
 }
 
-/** Waits for the end, whatever happens to the coroutine. Null if the operation succeeded. */
+/**
+ * Waits for the end, whatever happens to the coroutine. Null if the operation succeeded. Nobody gets
+ * its result, so a file is closed.
+ */
 private suspend fun Operation<*>.failure(): Throwable? =
     suspendCancellableCoroutine { waiter ->
-        onEnd({ waiter.resume(null) }, { waiter.resume(it) })
+        onEnd(
+            {
+                (it as? OpenFile)?.close()
+                waiter.resume(null)
+            },
+            { waiter.resume(it) },
+        )
     }
 
 private fun <T> Operation<T>.onEnd(

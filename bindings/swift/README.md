@@ -1,12 +1,12 @@
 # Swift binding
 
 A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It is not
-published, and it may change. It calls the [C API](../c/README.md) and covers files, timers and
-cancellation.
+published, and it may change. It calls the [C API](../c/README.md) and covers files, paths, timers
+and cancellation.
 
 ```swift
 let engine = try Engine()
-let file = try engine.open("notes.txt")
+let file = try await engine.open("notes.txt")
 let start = try await file.read(4096, at: 0)
 try await engine.sleep(for: .seconds(1))
 await engine.close()
@@ -16,6 +16,8 @@ await engine.close()
   `canceled` or, if it ended first, its result.
 - Every call throws `CharonError`, which has the system's code and what the operation did before
   it failed.
+- A path is a `String`, or `directory.at("name")` for one that starts at an open directory.
+- A canceled `open` closes the file if it was open by then.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.
 - There is no `offload`, because tasks and threads do the same.

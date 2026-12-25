@@ -121,13 +121,13 @@ pub const Engine = struct {
         const why = native_api.why(&completion);
         if (canceled) {
             if (why != null and why.?.effect == .none) {
-                native_api.release(&completion);
+                engine.native.abandon(&completion);
                 return error.Canceled;
             }
             io.recancel();
         }
         if (why) |failed| {
-            native_api.release(&completion);
+            engine.native.abandon(&completion);
             return .{ .failed = failed };
         }
         return .{ .completed = completion };
@@ -153,44 +153,115 @@ pub const Engine = struct {
         }
     }
 
-    /// Opens a file. The calling thread waits for the system to do so.
-    pub fn open(engine: *Engine, path: []const u8, mode: File.Mode) Outcome(File) {
-        return switch (engine.native.open(path, @as(u5, @bitCast(mode)))) {
-            .failed => |failed| .{ .failed = failed },
-            .completed => |number| .{ .completed = .{ .engine = engine, .number = number } },
-        };
-    }
-};
-
-/// An open file. `Engine.deinit` closes it at the latest. The fields are private.
-pub const File = struct {
-    engine: *Engine,
-    number: u64,
-
-    pub const Mode = packed struct(u5) {
-        read: bool = false,
-        write: bool = false,
-        /// Create the file if it does not exist. Needs `write`.
-        create: bool = false,
-        /// Empty the file. Needs `write`.
-        truncate: bool = false,
-        /// Fail if the file exists. Needs `create`.
-        exclusive: bool = false,
-    };
-
-    /// `error.Busy` means that an operation still uses the file.
-    pub fn close(file: File) Error!void {
-        if (file.engine.native.close(file.number)) |failed| return failed.kind.err();
+    /// Runs an operation that gives nothing.
+    fn do(engine: *Engine, io: Io, comptime name: []const u8, args: anytype) Io.Cancelable!Outcome(void) {
+        switch (try engine.run(io, Native.start, .{ engine.native, name, args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                native_api.release(&completion);
+                return .{ .completed = {} };
+            },
+        }
     }
 
-    /// Reads into the start of `buffer`, and returns the number of bytes. 0 is the end of the file.
-    ///
-    /// Without an offset this uses the file's own position, which Windows refuses for a file that
-    /// has offsets.
-    pub fn read(file: File, io: Io, buffer: []u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
-        const at = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
-        const native = file.engine.native;
-        switch (try file.engine.run(io, Native.read, .{ native, file.number, at, buffer.len })) {
+    /// Opens a file. A canceled call closes the file if it was open by then.
+    pub fn open(engine: *Engine, io: Io, path: Path, mode: File.Mode) Io.Cancelable!Outcome(File) {
+        const args = .{ path.number(), path.name.ptr, path.name.len, @as(u13, @bitCast(mode)) };
+        switch (try engine.run(io, Native.start, .{ engine.native, "open", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = .{ .engine = engine, .number = completion.value } };
+            },
+        }
+    }
+
+    /// Reads the metadata of a file, or of a symbolic link itself.
+    pub fn stat(engine: *Engine, io: Io, path: Path, links: Links) Io.Cancelable!Outcome(File.Metadata) {
+        const args = .{ path.number(), path.name.ptr, path.name.len, @backingInt(links) };
+        switch (try engine.run(io, Native.start, .{ engine.native, "stat", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                const found = native_api.metadata(&completion) orelse
+                    return .{ .failed = .{ .kind = .other } };
+                return .{ .completed = .{
+                    .kind = native_api.known(&found, "KIND", @as(File.Metadata.Kind, @fromBackingInt(found.kind))),
+                    .permissions = native_api.known(&found, "PERMISSIONS", found.permissions),
+                    .size = native_api.known(&found, "SIZE", found.size),
+                    .links = native_api.known(&found, "LINKS", found.links),
+                    .inode = native_api.known(&found, "INODE", found.inode),
+                    .modified = native_api.known(&found, "MODIFIED", @as(Io.Timestamp, .fromNanoseconds(
+                        @as(i96, found.modified_seconds) * std.time.ns_per_s + found.modified_nanoseconds,
+                    ))),
+                } };
+            },
+        }
+    }
+
+    pub fn createDirectory(engine: *Engine, io: Io, path: Path) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "create_directory", .{ path.number(), path.name.ptr, path.name.len });
+    }
+
+    /// Removes a file, or a symbolic link itself.
+    pub fn removeFile(engine: *Engine, io: Io, path: Path) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "remove_file", .{ path.number(), path.name.ptr, path.name.len });
+    }
+
+    /// Removes an empty directory.
+    pub fn removeDirectory(engine: *Engine, io: Io, path: Path) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "remove_directory", .{ path.number(), path.name.ptr, path.name.len });
+    }
+
+    /// Renames a file or directory. It replaces a file that has the new name.
+    pub fn rename(engine: *Engine, io: Io, old: Path, new: Path) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "rename", .{
+            old.number(), old.name.ptr, old.name.len, new.number(), new.name.ptr, new.name.len,
+        });
+    }
+
+    /// Creates a symbolic link that says `target`.
+    pub fn symlink(engine: *Engine, io: Io, target: []const u8, path: Path) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "symlink", .{
+            target.ptr, target.len, path.number(), path.name.ptr, path.name.len,
+        });
+    }
+
+    /// Gives a file another name.
+    pub fn link(engine: *Engine, io: Io, old: Path, new: Path, links: Links) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "link", .{
+            old.number(), old.name.ptr, old.name.len,       new.number(),
+            new.name.ptr, new.name.len, @backingInt(links),
+        });
+    }
+
+    /// Reads an extended attribute of the file at `path` into the start of `buffer`.
+    pub fn attribute(engine: *Engine, io: Io, path: []const u8, name: []const u8, buffer: []u8) Io.Cancelable!Outcome(usize) {
+        return engine.getAttribute(io, 0, path, name, buffer);
+    }
+
+    /// Writes an extended attribute of the file at `path`.
+    pub fn setAttribute(engine: *Engine, io: Io, path: []const u8, name: []const u8, value: []const u8, mode: File.AttributeMode) Io.Cancelable!Outcome(void) {
+        return engine.putAttribute(io, 0, path, name, value, mode);
+    }
+
+    fn getAttribute(engine: *Engine, io: Io, file: u64, path: []const u8, name: []const u8, buffer: []u8) Io.Cancelable!Outcome(usize) {
+        const args = .{ file, path.ptr, path.len, name.ptr, name.len, buffer.len };
+        return fill(try engine.run(io, Native.start, .{ engine.native, "get_attribute", args }), buffer);
+    }
+
+    fn putAttribute(engine: *Engine, io: Io, file: u64, path: []const u8, name: []const u8, value: []const u8, mode: File.AttributeMode) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "set_attribute", .{
+            file, path.ptr, path.len, name.ptr, name.len, value.ptr, value.len, @backingInt(mode),
+        });
+    }
+
+    /// Copies the bytes of a completion to the start of `buffer`.
+    fn fill(result: Outcome(Completion), buffer: []u8) Outcome(usize) {
+        switch (result) {
             .failed => |failed| return .{ .failed = failed },
             .completed => |ended| {
                 var completion = ended;
@@ -201,12 +272,201 @@ pub const File = struct {
             },
         }
     }
+};
+
+/// Whether to use the target of a symbolic link or the link itself.
+pub const Links = enum(u32) { follow = 0, no_follow = 1 };
+
+/// A path, which starts at an open directory or at the current one.
+pub const Path = struct {
+    directory: ?File = null,
+    name: []const u8,
+
+    pub fn of(name: []const u8) Path {
+        return .{ .name = name };
+    }
+
+    fn number(path: Path) u64 {
+        return if (path.directory) |directory| directory.number else 0;
+    }
+};
+
+/// An open file or directory. `Engine.deinit` closes it at the latest. The fields are private.
+pub const File = struct {
+    engine: *Engine,
+    number: u64,
+
+    pub const Mode = packed struct(u13) {
+        read: bool = false,
+        write: bool = false,
+        /// Create the file if it does not exist. Needs `write`.
+        create: bool = false,
+        /// Empty the file. Needs `write`.
+        truncate: bool = false,
+        /// Fail if the file exists. Needs `create`.
+        exclusive: bool = false,
+        /// Go around the system's cache, which demands aligned offsets and sizes.
+        direct: bool = false,
+        /// The file will be read from start to end.
+        sequential: bool = false,
+        /// The file will be read in no order.
+        random: bool = false,
+        /// Fail if the path leaves the file system where it starts.
+        same_file_system: bool = false,
+        /// Fail if the path goes through a link that the system makes up, such as those in /proc.
+        no_magic_links: bool = false,
+        /// Fail if any part of the path is a symbolic link.
+        no_symlinks: bool = false,
+        /// Fail if the path leaves the directory where it starts.
+        beneath: bool = false,
+        /// Treat the directory where the path starts as the root directory.
+        in_root: bool = false,
+    };
+
+    /// A part of a file. A length of 0 means up to the end.
+    pub const Range = struct {
+        offset: u64 = 0,
+        len: u64 = 0,
+    };
+
+    pub const SyncSteps = packed struct(u3) {
+        wait_before: bool = false,
+        write: bool = false,
+        wait_after: bool = false,
+    };
+
+    pub const LockMode = packed struct(u2) {
+        shared: bool = false,
+        /// Fail with `would_block` if another holds the lock.
+        no_wait: bool = false,
+    };
+
+    pub const Allocation = enum(u32) {
+        /// Reserve space, and make the file longer if the range ends after it.
+        reserve = 0,
+        /// Reserve space and keep the file's length.
+        keep_size = 1,
+        /// Release the space, which then reads as zeros.
+        punch_hole = 2,
+        /// Make the range read as zeros.
+        zero = 3,
+    };
+
+    pub const Advice = enum(u32) {
+        normal = 0,
+        random = 1,
+        sequential = 2,
+        will_need = 3,
+        dont_need = 4,
+        no_reuse = 5,
+    };
+
+    pub const AttributeMode = enum(u32) { set = 0, create = 1, replace = 2 };
+
+    /// What the system told about a file. What it did not tell is null.
+    pub const Metadata = struct {
+        kind: ?Metadata.Kind,
+        permissions: ?u32,
+        size: ?u64,
+        links: ?u32,
+        inode: ?u64,
+        /// The last change of the content.
+        modified: ?Io.Timestamp,
+
+        pub const Kind = enum(u32) {
+            other = 0,
+            file = 1,
+            directory = 2,
+            symlink = 3,
+            fifo = 4,
+            socket = 5,
+            character_device = 6,
+            block_device = 7,
+        };
+    };
+
+    /// A path that starts at this directory.
+    pub fn at(file: File, name: []const u8) Path {
+        return .{ .directory = file, .name = name };
+    }
+
+    /// Closes the file now, also in a canceled task. `error.Busy` means that an operation still uses
+    /// it.
+    pub fn close(file: File) Error!void {
+        if (file.engine.native.close(file.number)) |failed| return failed.kind.err();
+    }
+
+    /// Closes the file on the engine, and returns what the system reports only then.
+    pub fn closeWait(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "close", .{file.number});
+    }
+
+    /// Writes the file through to storage.
+    pub fn sync(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "sync", .{ file.number, 0 });
+    }
+
+    /// As `sync`, but metadata that reading the data does not need may stay behind.
+    pub fn syncData(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "sync", .{ file.number, 1 });
+    }
+
+    /// Writes a range to storage. It covers no metadata, so the data may not survive a power
+    /// failure.
+    pub fn syncRange(file: File, io: Io, range: Range, steps: SyncSteps) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "sync_range", .{ file.number, range.offset, range.len, @as(u3, @bitCast(steps)) });
+    }
+
+    /// Reserves, releases or zeroes the space of a range, whose length must not be 0.
+    pub fn allocate(file: File, io: Io, range: Range, how: Allocation) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "allocate", .{ file.number, range.offset, range.len, @backingInt(how) });
+    }
+
+    /// Sets the length. What is added reads as zeros.
+    pub fn truncate(file: File, io: Io, len: u64) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "truncate", .{ file.number, len });
+    }
+
+    /// Tells the system how a range will be used.
+    pub fn advise(file: File, io: Io, range: Range, advice: Advice) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "advise", .{ file.number, range.offset, range.len, @backingInt(advice) });
+    }
+
+    /// Locks a range until `unlock` or until the file is closed.
+    pub fn lock(file: File, io: Io, range: Range, mode: LockMode) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "lock", .{ file.number, range.offset, range.len, @as(u2, @bitCast(mode)) });
+    }
+
+    /// Releases a lock, given as for `lock`.
+    pub fn unlock(file: File, io: Io, range: Range) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "unlock", .{ file.number, range.offset, range.len });
+    }
+
+    /// Reads an extended attribute into the start of `buffer`.
+    pub fn attribute(file: File, io: Io, name: []const u8, buffer: []u8) Io.Cancelable!Outcome(usize) {
+        return file.engine.getAttribute(io, file.number, "", name, buffer);
+    }
+
+    /// Writes an extended attribute.
+    pub fn setAttribute(file: File, io: Io, name: []const u8, value: []const u8, mode: AttributeMode) Io.Cancelable!Outcome(void) {
+        return file.engine.putAttribute(io, file.number, "", name, value, mode);
+    }
+
+    /// Reads into the start of `buffer`, and returns the number of bytes. 0 is the end of the file.
+    ///
+    /// Without an offset this uses the file's own position, which Windows refuses for a file that
+    /// has offsets.
+    pub fn read(file: File, io: Io, buffer: []u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
+        const start = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
+        const native = file.engine.native;
+        return Engine.fill(try file.engine.run(io, Native.read, .{ native, file.number, start, buffer.len }), buffer);
+    }
 
     /// Writes a copy of `data`, and returns the number of bytes written, maybe fewer.
     pub fn write(file: File, io: Io, data: []const u8, offset: ?u64) Io.Cancelable!Outcome(usize) {
-        const at = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
+        const start = position(offset) orelse return .{ .failed = .{ .kind = .invalid_input } };
         const native = file.engine.native;
-        switch (try file.engine.run(io, Native.write, .{ native, file.number, at, data })) {
+        switch (try file.engine.run(io, Native.write, .{ native, file.number, start, data })) {
             .failed => |failed| return .{ .failed = failed },
             .completed => |ended| {
                 var completion = ended;
@@ -217,8 +477,8 @@ pub const File = struct {
     }
 
     fn position(offset: ?u64) ?u64 {
-        const at = offset orelse return native_api.current_position;
-        return if (at == native_api.current_position) null else at;
+        const start = offset orelse return native_api.current_position;
+        return if (start == native_api.current_position) null else start;
     }
 };
 

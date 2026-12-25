@@ -31,6 +31,7 @@ internal readonly struct Completion
     public readonly ulong Operation;
     public readonly ulong Tag;
     public readonly ulong Value;
+    public readonly ulong Second;
     public readonly nint Data;
     public readonly nuint DataLength;
     public readonly nint Buffer;
@@ -39,6 +40,21 @@ internal readonly struct Completion
     public readonly uint Transferred;
     public readonly uint Lost;
     public readonly Status Error;
+}
+
+/// <summary>The structure <c>charon_metadata</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly struct Found
+{
+    public readonly uint Known;
+    public readonly uint Kind;
+    public readonly uint Permissions;
+    public readonly uint Links;
+    public readonly ulong Size;
+    public readonly ulong Inode;
+    public readonly long ModifiedSeconds;
+    public readonly uint ModifiedNanoseconds;
+    public readonly uint Reserved;
 }
 
 /// <summary>
@@ -58,7 +74,7 @@ internal sealed class EngineHandle() : SafeHandle(nint.Zero, ownsHandle: true)
 /// <summary>The functions of <c>charon.h</c>.</summary>
 internal static partial class Native
 {
-    public const uint AbiVersion = 1;
+    public const uint AbiVersion = 2;
     public const ulong Forever = ulong.MaxValue;
     public const ulong CurrentPosition = ulong.MaxValue;
     public const uint Completed = 1;
@@ -107,6 +123,88 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_sleep")]
     internal static partial Status Sleep(
         EngineHandle engine, ulong nanoseconds, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_open")]
+    internal static partial Status Open(
+        EngineHandle engine, ulong directory, ReadOnlySpan<byte> path, nuint length, uint flags, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_close")]
+    internal static partial Status Close(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_stat")]
+    internal static partial Status Stat(
+        EngineHandle engine, ulong directory, ReadOnlySpan<byte> path, nuint length, uint flags, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_sync")]
+    internal static partial Status Sync(
+        EngineHandle engine, ulong file, uint dataOnly, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_sync_range")]
+    internal static partial Status SyncRange(
+        EngineHandle engine, ulong file, ulong offset, ulong size, uint steps, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_allocate")]
+    internal static partial Status Allocate(
+        EngineHandle engine, ulong file, ulong offset, ulong size, uint mode, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_truncate")]
+    internal static partial Status Truncate(
+        EngineHandle engine, ulong file, ulong size, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_advise")]
+    internal static partial Status Advise(
+        EngineHandle engine, ulong file, ulong offset, ulong size, uint advice, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_create_directory")]
+    internal static partial Status CreateDirectory(
+        EngineHandle engine, ulong directory, ReadOnlySpan<byte> path, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_remove_file")]
+    internal static partial Status RemoveFile(
+        EngineHandle engine, ulong directory, ReadOnlySpan<byte> path, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_remove_directory")]
+    internal static partial Status RemoveDirectory(
+        EngineHandle engine, ulong directory, ReadOnlySpan<byte> path, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_rename")]
+    internal static partial Status Rename(
+        EngineHandle engine, ulong fromDirectory, ReadOnlySpan<byte> from, nuint fromLength,
+        ulong toDirectory, ReadOnlySpan<byte> to, nuint toLength, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_symlink")]
+    internal static partial Status Symlink(
+        EngineHandle engine, ReadOnlySpan<byte> target, nuint targetLength,
+        ulong directory, ReadOnlySpan<byte> path, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_link")]
+    internal static partial Status Link(
+        EngineHandle engine, ulong fromDirectory, ReadOnlySpan<byte> from, nuint fromLength,
+        ulong toDirectory, ReadOnlySpan<byte> to, nuint toLength,
+        uint flags, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_get_attribute")]
+    internal static partial Status GetAttribute(
+        EngineHandle engine, ulong file, ReadOnlySpan<byte> path, nuint length,
+        ReadOnlySpan<byte> name, nuint nameLength, nuint size, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_set_attribute")]
+    internal static partial Status SetAttribute(
+        EngineHandle engine, ulong file, ReadOnlySpan<byte> path, nuint length,
+        ReadOnlySpan<byte> name, nuint nameLength,
+        ReadOnlySpan<byte> value, nuint valueLength, uint mode, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_lock")]
+    internal static partial Status Lock(
+        EngineHandle engine, ulong file, ulong offset, ulong size, uint flags, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unlock")]
+    internal static partial Status Unlock(
+        EngineHandle engine, ulong file, ulong offset, ulong size, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_completion_metadata")]
+    internal static partial Status CompletionMetadata(in Completion completion, out Found found);
 
     [LibraryImport(Library, EntryPoint = "charon_cancel")]
     internal static partial Status Cancel(EngineHandle engine, ulong operation);
