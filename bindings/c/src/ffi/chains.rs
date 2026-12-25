@@ -46,7 +46,8 @@ pub unsafe extern "C" fn charon_chain_new(chain: *mut *mut charon_engine) -> cha
 
 /// Start the operations of a chain. Each starts once the one before it has completed in full. If
 /// one fails, is canceled or moves less than asked, the later ones end with CHARON_CANCELED and
-/// have no effect. Each has a completion of its own, with its tag. `count` is how many operations
+/// have no effect. Each has a completion of its own, with its tag. With io_uring, one that is canceled
+/// while it waits can end only after the one before it. `count` is how many operations
 /// the chain has, at most 64, and their numbers go to `operations` in the same order.
 ///
 /// Either all are accepted, or none is and nothing starts. The chain is empty after both.
@@ -111,4 +112,19 @@ pub unsafe extern "C" fn charon_deadline(
     let deadline = || Ok(Operation::Deadline(Duration::from_nanos(duration_ns)));
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, deadline) }
+}
+
+/// As charon_cancel(), for every operation with this tag. An operation of a chain has no number for
+/// the caller until charon_chain_submit() returns, but a tag. Streams go on.
+///
+/// # Safety
+///
+/// `engine` is null or an engine that no thread releases during the call.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_cancel_tag(engine: *const charon_engine, tag: u64) -> charon_error {
+    guarded(|| {
+        // SAFETY: as the caller promises.
+        unsafe { host(engine) }?.cancel_tag(tag)
+    })
 }

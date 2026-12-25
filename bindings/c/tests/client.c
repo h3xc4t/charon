@@ -1216,6 +1216,17 @@ static void chains(const charon_engine *const engine, const char *const path) {
             next.outcome == (next.operation == operations[0] ? CHARON_CANCELED : CHARON_COMPLETED));
         charon_completion_free(&next);
     }
+    CHECK(charon_cancel_tag(engine, TAG).kind == CHARON_ERROR_NOT_FOUND);
+    ok(charon_sleep(chain, UINT64_C(600000000000), TAG, &operations[0]));
+    ok(charon_sync(chain, file, 1, TAG, &operations[0]));
+    ok(charon_chain_submit(engine, chain, operations, 2));
+    ok(charon_cancel_tag(engine, TAG));
+    for (int index = 0; index < 2; ++index) {
+        charon_completion next = {0};
+        ok(charon_wait(engine, LIMIT, &next));
+        CHECK(next.outcome == CHARON_CANCELED);
+        charon_completion_free(&next);
+    }
     CHECK(charon_deadline(engine, 1, TAG, &operations[0]).kind == CHARON_ERROR_INVALID_INPUT);
     charon_engine_free(&chain);
     CHECK(chain == NULL);

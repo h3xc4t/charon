@@ -48,6 +48,7 @@ mod streams;
 mod transfer;
 
 pub use crate::ffi::{Address, backing, charon_signal as SignalRecord, child_signal, signal_set};
+use chains::Collected;
 pub use chains::Step;
 pub use compute::{Compute, ComputeOperation, Input, Secret};
 pub use devices::DeviceOperation;
@@ -466,6 +467,8 @@ enum Request {
     /// Start operations one after another.
     Chain(Vec<Step>, SyncSender<Result<Vec<OperationId>, Error>>),
     Cancel(OperationId, SyncSender<Result<(), Error>>),
+    /// Cancel every operation with this tag.
+    CancelTag(u64, SyncSender<Result<(), Error>>),
     /// Take a place for a file, before anything is opened.
     Reserve(SyncSender<Result<FileId, Error>>),
     /// Fill the place, or give it back.
@@ -561,6 +564,7 @@ fn own(config: &Config, shared: &Shared, inbox: &Receiver<Request>, started: &Sy
 /// A closure that never returns therefore blocks the drop.
 #[derive(Debug)]
 pub struct Host {
+    collected: Collected,
     requests: SyncSender<Request>,
     remote: Remote,
     shared: Arc<Shared>,
@@ -608,7 +612,14 @@ impl Host {
             .spawn(run)
             .map_err(Error::from)?;
         let (remote, supported) = start.recv().map_err(|_| HostError::Closed)??;
-        Ok(Self { requests, remote, shared, supported, thread: Some(thread) })
+        Ok(Self {
+            collected: Mutex::default(),
+            requests,
+            remote,
+            shared,
+            supported,
+            thread: Some(thread),
+        })
     }
 
     /// Whether this engine runs operations of this kind.
@@ -759,6 +770,8 @@ impl Host {
         let mut operation = operation;
         #[cfg(windows)]
         operation.anchor()?;
+        // The caller makes a chain: `Self::collect`.
+        let Some(operation) = self.keep(operation, tag)? else { return Ok(OperationId(0)) };
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
@@ -1013,6 +1026,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
             Request::Chain(steps, reply) => drop(reply.send(self.submit_chain(steps))),
             Request::Cancel(id, reply) => drop(reply.send(self.cancel(id))),
+            Request::CancelTag(tag, reply) => drop(reply.send(self.cancel_tag(tag))),
             Request::Reserve(reply) => drop(reply.send(self.reserve())),
             Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),

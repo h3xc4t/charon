@@ -165,6 +165,7 @@ impl Owner<'_, '_, '_> {
             Request::Submit(..)
             | Request::Chain(..)
             | Request::Cancel(..)
+            | Request::CancelTag(..)
             | Request::Reservation(..)
             | Request::Reserve(_)
             | Request::Attach(..)

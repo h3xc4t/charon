@@ -130,11 +130,10 @@ fn cancellation_and_shutdown_end_what_waits() {
     let ids = host.submit_chain(numbered([long(), write(file, 0, b"no")])).unwrap();
     // The waiting operation holds the file.
     assert!(host.detach(file).is_err());
+    // With io_uring the waiting one ends only after the one before it.
     host.cancel(ids[1]).unwrap();
-    let waiting = host.wait(LIMIT).unwrap();
-    assert!(waiting.id == ids[1] && canceled(&waiting), "{waiting:?}");
     host.cancel(ids[0]).unwrap();
-    assert!(canceled(&host.wait(LIMIT).unwrap()));
+    assert!(ended(&host, 2).iter().all(canceled));
     host.submit_chain(numbered([long(), write(file, 0, b"no")])).unwrap();
     host.shutdown();
     assert!(ended(&host, 2).iter().all(canceled));
@@ -160,4 +159,26 @@ fn a_deadline_bounds_one_operation() {
     let all = ended(&host, 2);
     assert!(matches!(all[0].outcome, TerminalOutcome::Completed(_)), "{all:?}");
     assert!(canceled(&all[1]), "{all:?}");
+}
+
+#[test]
+fn a_thread_collects_what_it_submits() {
+    let (host, other) =
+        (Host::start(&Config::default()).unwrap(), Host::start(&Config::default()).unwrap());
+    let brief = || Operation::Sleep(Duration::from_millis(1));
+    host.collect().unwrap();
+    assert!(host.collect().is_err());
+    assert_eq!(host.submit(brief(), 1).unwrap().0, 0);
+    // Another host, and another thread, start theirs.
+    assert_ne!(other.submit(brief(), 2).unwrap().0, 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_ne!(host.submit(brief(), 3).unwrap().0, 0)).join().unwrap();
+    });
+    let steps = host.collection();
+    assert_eq!(steps.iter().map(|&(_, tag)| tag).collect::<Vec<_>>(), [1]);
+    assert_eq!(ended(&other, 1)[0].tag, 2);
+    assert_eq!(ended(&host, 1)[0].tag, 3);
+    host.submit_chain(steps).unwrap();
+    assert_eq!(ended(&host, 1)[0].tag, 1);
+    assert!(host.collection().is_empty());
 }
