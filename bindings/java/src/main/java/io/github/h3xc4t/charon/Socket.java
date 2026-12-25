@@ -13,6 +13,7 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.util.List;
 
 /** A socket of an engine, which closes it at the latest. */
 public final class Socket implements AutoCloseable {
@@ -82,6 +83,38 @@ public final class Socket implements AutoCloseable {
                 (api, tag) -> api.send(file.number, data, tag), Native.Completion::transferred);
     }
 
+    /** Sends one datagram to an IPv4 or IPv6 address. */
+    public Operation<@Nullable Void> sendDatagram(byte[] data, Address to) {
+        Native.Address raw = raw(to);
+        return engine.act((api, tag) -> api.sendTo(file.number, data, raw, tag));
+    }
+
+    /** Sends one datagram to the peer of a connected socket. */
+    public Operation<@Nullable Void> sendDatagram(byte[] data) {
+        return engine.act((api, tag) -> api.sendTo(file.number, data, null, tag));
+    }
+
+    /** Receives up to {@code size} bytes, at least 1, of one datagram. */
+    public Operation<Datagram> receiveDatagram(int size) {
+        if (size < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        return engine.run(
+                (api, tag) -> api.receiveFrom(file.number, size, tag),
+                completion -> {
+                    List<Native.Address> sender = completion.addresses();
+                    return new Datagram(
+                            completion.data(),
+                            sender.isEmpty() ? null : address(sender.getFirst()),
+                            completion.value() != 0);
+                });
+    }
+
+    /** Sets an option. */
+    public Operation<@Nullable Void> setOption(StreamOption option, long value) {
+        return engine.act((api, tag) -> api.setOption(file.number, option.number, value, tag));
+    }
+
     /** Ends one or both directions of the connection. */
     public Operation<@Nullable Void> shutdown(Direction direction) {
         return engine.act((api, tag) -> api.shutdown(file.number, direction.number, tag));
@@ -133,7 +166,7 @@ public final class Socket implements AutoCloseable {
         };
     }
 
-    private static Address address(Native.Address raw) {
+    static Address address(Native.Address raw) {
         return switch (raw.family()) {
             case 0 -> new Address.Unnamed();
             case 1, 2 -> new Address.Ip(new InetSocketAddress(ip(raw), raw.port()));

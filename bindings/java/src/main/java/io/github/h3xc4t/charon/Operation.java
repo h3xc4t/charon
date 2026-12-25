@@ -48,6 +48,7 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
         switch (result) {
             case OpenFile file -> file.close();
             case Socket socket -> socket.close();
+            case Pipe pipe -> pipe.close();
             case null, default -> {}
         }
     }
@@ -65,8 +66,11 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
                 };
             }
             if (completion.value() != 0) {
-                // A canceled operation can still have opened its file or socket.
+                // A canceled operation can still have opened its file, socket or pipe.
                 new OpenFile(engine, completion.value()).close();
+                if (completion.second() != 0) {
+                    new OpenFile(engine, completion.second()).close();
+                }
             }
             ErrorKind kind =
                     completion.outcome() == Native.CANCELED

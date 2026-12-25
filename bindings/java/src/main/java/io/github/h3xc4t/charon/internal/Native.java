@@ -5,6 +5,8 @@ import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
+import org.jspecify.annotations.Nullable;
+
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -101,6 +103,20 @@ public final class Native {
             start("charon_write_vectored", JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG);
     private static final MethodHandle COPY_RANGE =
             start("charon_copy_range", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SPLICE =
+            start("charon_splice", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle TEE = start("charon_tee", JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle PIPE = start("charon_pipe");
+    private static final MethodHandle RESOLVE =
+            start("charon_resolve", ADDRESS, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle SEND_TO =
+            start("charon_send_to", JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS);
+    private static final MethodHandle RECEIVE_FROM =
+            start("charon_receive_from", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SET_OPTION =
+            start("charon_set_option", JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle ADDRESS_OF =
+            call("charon_completion_address", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle DIRECT_ALIGNMENT =
             call("charon_direct_alignment", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle PART_OF =
@@ -312,10 +328,8 @@ public final class Native {
 
         /** A copy of the parts of a vectored read. */
         public List<byte[]> parts() {
-            long count =
-                    raw.get(
-                            JAVA_LONG,
-                            COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("second")));
+            // With a value, the second one is the end of a pipe.
+            long count = value() == 0 ? second() : 0;
             List<byte[]> parts = new ArrayList<>();
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment length = arena.allocate(JAVA_LONG);
@@ -339,6 +353,33 @@ public final class Native {
             return raw.get(
                     JAVA_LONG,
                     COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("value")));
+        }
+
+        /** The end of a pipe to write, or a count. */
+        public long second() {
+            return raw.get(
+                    JAVA_LONG,
+                    COMPLETION.byteOffset(MemoryLayout.PathElement.groupElement("second")));
+        }
+
+        /** The addresses that a lookup found, or the sender of a datagram if the system told. */
+        public List<Address> addresses() {
+            List<Address> found = new ArrayList<>();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment place = arena.allocate(ADDRESS_RECORD);
+                while (true) {
+                    MemorySegment status =
+                            (MemorySegment)
+                                    ADDRESS_OF.invokeExact(
+                                            (SegmentAllocator) arena, raw, (long) found.size(), place);
+                    if (status.get(JAVA_INT, 0) != 0) {
+                        return found;
+                    }
+                    var _ = found.add(taken(place));
+                }
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
         }
 
         /** What {@link Native#stat} found. */
@@ -610,6 +651,67 @@ public final class Native {
                                 operation));
     }
 
+    /** Starts to move bytes to or from a pipe. */
+    public long splice(long from, long fromOffset, long to, long toOffset, int length, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SPLICE.invokeExact(
+                                (SegmentAllocator) arena, engine, from, fromOffset, to, toOffset, length, tag, operation));
+    }
+
+    /** Starts to copy from one pipe to another. */
+    public long tee(long from, long to, int length, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        TEE.invokeExact(
+                                (SegmentAllocator) arena, engine, from, to, length, tag, operation));
+    }
+
+    /** Starts to create a pipe. */
+    public long pipe(long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        PIPE.invokeExact(
+                                (SegmentAllocator) arena, engine, tag, operation));
+    }
+
+    /** Starts to look a host up. */
+    public long resolve(String host, int port, int family, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment name = text(arena, host);
+            return (MemorySegment)
+                    RESOLVE.invokeExact(
+                            (SegmentAllocator) arena, engine, name, name.byteSize(), port, family, tag, operation);
+        });
+    }
+
+    /** Starts to send one datagram, without an address to the peer. */
+    public long sendTo(long socket, byte[] data, @Nullable Address to, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
+            MemorySegment address = to == null ? MemorySegment.NULL : place(arena, to);
+            return (MemorySegment)
+                    SEND_TO.invokeExact(
+                            (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, address, tag, operation);
+        });
+    }
+
+    /** Starts to receive one datagram. */
+    public long receiveFrom(long socket, long size, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        RECEIVE_FROM.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, size, tag, operation));
+    }
+
+    /** Starts to set an option of a stream socket. */
+    public long setOption(long socket, int option, long value, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        SET_OPTION.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, option, value, tag, operation));
+    }
+
     /** What divides offsets, what divides lengths, and the limit of direct I/O, or zeros. */
     public long[] directAlignment(long file) throws Refused {
         try (Arena arena = Arena.ofConfined()) {
@@ -729,6 +831,21 @@ public final class Native {
         return raw;
     }
 
+    private static Address taken(MemorySegment raw) {
+        int family = raw.getAtIndex(JAVA_INT, 0);
+        int length =
+                switch (family) {
+                    case 1 -> 4;
+                    case 2 -> 16;
+                    default -> raw.getAtIndex(JAVA_INT, 4);
+                };
+        return new Address(
+                family,
+                raw.getAtIndex(JAVA_INT, 1),
+                raw.getAtIndex(JAVA_INT, 2),
+                raw.asSlice(ADDRESS_BYTES, length).toArray(JAVA_BYTE));
+    }
+
     /** The address of a socket or of its peer. */
     public Address address(long socket, boolean peer) throws Refused {
         try (Arena arena = Arena.ofConfined()) {
@@ -737,18 +854,7 @@ public final class Native {
                     (MemorySegment)
                             SOCKET_ADDRESS.invokeExact(
                                     (SegmentAllocator) arena, engine, socket, peer ? 1 : 0, raw));
-            int family = raw.getAtIndex(JAVA_INT, 0);
-            int length =
-                    switch (family) {
-                        case 1 -> 4;
-                        case 2 -> 16;
-                        default -> raw.getAtIndex(JAVA_INT, 4);
-                    };
-            return new Address(
-                    family,
-                    raw.getAtIndex(JAVA_INT, 1),
-                    raw.getAtIndex(JAVA_INT, 2),
-                    raw.asSlice(ADDRESS_BYTES, length).toArray(JAVA_BYTE));
+            return taken(raw);
         } catch (Refused refused) {
             throw refused;
         } catch (Throwable error) {

@@ -8,6 +8,7 @@ import java.lang.foreign.Arena;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -270,6 +271,35 @@ public final class Engine implements AutoCloseable {
         return run(
                 (api, tag) -> api.socket(family.number, kind.number, all, tag),
                 completion -> new Socket(this, completion.value()));
+    }
+
+    /** Creates a pipe. If the operation is canceled, no end stays open. */
+    public Operation<Pipe> pipe() {
+        return run(
+                (api, tag) -> api.pipe(tag),
+                completion ->
+                        new Pipe(
+                                new OpenFile(this, completion.value()),
+                                new OpenFile(this, completion.second())));
+    }
+
+    /**
+     * Finds up to 16 IPv4 and IPv6 addresses of a host. Each gets the port. Except on Windows it
+     * needs {@link Quirk#DNS_MAY_BLOCK}: a lookup that runs cannot be canceled.
+     */
+    public Operation<List<Address>> resolve(String host, int port) {
+        return resolve(host, port, 0);
+    }
+
+    /** As {@link #resolve(String, int)}, with addresses of one family. */
+    public Operation<List<Address>> resolve(String host, int port, Address.Family family) {
+        return resolve(host, port, family.number);
+    }
+
+    private Operation<List<Address>> resolve(String host, int port, int family) {
+        return run(
+                (api, tag) -> api.resolve(host, port, family, tag),
+                completion -> completion.addresses().stream().map(Socket::address).toList());
     }
 
     private static int flags(LinkOption... options) {

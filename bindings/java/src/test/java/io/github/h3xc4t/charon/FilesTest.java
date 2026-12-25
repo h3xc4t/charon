@@ -209,6 +209,77 @@ final class FilesTest {
     }
 
     @Test
+    void datagramsNamesAndOptions() {
+        Engine.Config config = new Engine.Config().with(Quirk.DNS_MAY_BLOCK);
+        try (Engine engine = new Engine(config);
+                Socket stream = engine.socket(Address.Family.IPV4, SocketKind.STREAM).join();
+                Socket socket = engine.socket(Address.Family.IPV4, SocketKind.DATAGRAM).join()) {
+            Address any = engine.resolve("127.0.0.1", 0).join().getFirst();
+            assertEquals(Address.of(InetAddress.ofLiteral("127.0.0.1"), 0), any);
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> engine.resolve("a", 0, Address.Family.UNIX)));
+
+            done(() -> stream.setOption(StreamOption.TTL, 9));
+            done(() -> stream.setOption(StreamOption.LINGER, StreamOption.LINGER_OFF));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT, failure(() -> stream.setOption(StreamOption.TTL, 256)));
+
+            done(() -> socket.bind(any));
+            Address own = socket.localAddress();
+            done(() -> socket.sendDatagram("hello".getBytes(UTF_8), own));
+            Datagram got = socket.receiveDatagram(2).join();
+            assertArrayEquals("he".getBytes(UTF_8), got.data());
+            assertEquals(own, got.sender());
+            assertTrue(got.truncated());
+            done(() -> socket.connect(own));
+            done(() -> socket.sendDatagram(new byte[0]));
+            assertEquals(0, socket.receiveDatagram(2).join().data().length);
+        }
+    }
+
+    @Test
+    void pipes() {
+        Engine.Config config = new Engine.Config(4, 1).with(Quirk.POOL_MAY_WAIT);
+        try (Engine engine = new Engine(config)) {
+            for (int turn = 0; turn < 200; turn++) {
+                Operation<Pipe> operation = engine.pipe();
+                if (turn % 2 == 0) {
+                    boolean _ = operation.cancel(true);
+                } else {
+                    boolean _ = operation.completeExceptionally(new TimeoutException());
+                }
+                try {
+                    operation.join().close();
+                } catch (CompletionException dropped) {
+                    // Canceled, or completed by this test.
+                }
+                // The places are free once the completion was delivered.
+                while (failure(() -> engine.sleep(java.time.Duration.ZERO)) == ErrorKind.BUSY) {
+                    Thread.onSpinWait();
+                }
+            }
+            try (Pipe one = engine.pipe().join();
+                    Pipe two = engine.pipe().join()) {
+                assertEquals(ErrorKind.BUSY, failure(engine::pipe));
+                assertEquals(4, one.writer().write("pipe".getBytes(UTF_8)).join());
+                Supplier<Operation<Integer>> tee = () -> two.writer().tee(one.reader(), 100);
+                if (engine.supports("Splice")) {
+                    assertEquals(4, tee.get().join());
+                    long current = OpenFile.CURRENT_POSITION;
+                    assertEquals(
+                            4, two.writer().splice(current, one.reader(), current, 100).join());
+                    assertArrayEquals(
+                            "pipepipe".getBytes(UTF_8), two.reader().read(100).join());
+                } else {
+                    assertEquals(ErrorKind.UNSUPPORTED, failure(tee));
+                    assertArrayEquals("pipe".getBytes(UTF_8), one.reader().read(100).join());
+                }
+            }
+        }
+    }
+
+    @Test
     void anOpenThatNobodyTakesGivesItsPlaceBack(@TempDir Path base) {
         Location place = Location.of(base);
         try (Engine engine = new Engine(new Engine.Config(1, 1))) {

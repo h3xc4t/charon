@@ -106,15 +106,46 @@ public final class OpenFile implements AutoCloseable {
      * result is how many; 0 is the end of that file. Linux and FreeBSD only.
      */
     public Operation<Integer> copyRange(long offset, OpenFile from, long fromOffset, int length) {
-        if (from.engine != engine) {
-            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
-        }
+        sameEngine(from);
         long start = position(offset);
         long fromStart = position(fromOffset);
         int most = Math.toIntExact(checked(length));
         return engine.run(
                 (api, tag) -> api.copyRange(from.number, fromStart, number, start, most, tag),
                 Native.Completion::transferred);
+    }
+
+    /**
+     * Moves up to {@code length} bytes from another file of the same engine inside the system. The
+     * result is how many; 0 is the end of the input. One of the two is a pipe, whose offset is
+     * {@link #CURRENT_POSITION}. It waits while the input is empty or the output is full. Linux only.
+     */
+    public Operation<Integer> splice(long offset, OpenFile from, long fromOffset, int length) {
+        sameEngine(from);
+        long start = position(offset);
+        long fromStart = position(fromOffset);
+        int most = Math.toIntExact(checked(length));
+        return engine.run(
+                (api, tag) -> api.splice(from.number, fromStart, number, start, most, tag),
+                Native.Completion::transferred);
+    }
+
+    /**
+     * Copies up to {@code length} bytes from one pipe to this one. They stay in the first. Otherwise
+     * it is like {@link #splice}.
+     */
+    public Operation<Integer> tee(OpenFile from, int length) {
+        sameEngine(from);
+        int most = Math.toIntExact(checked(length));
+        return engine.run(
+                (api, tag) -> api.tee(from.number, number, most, tag),
+                Native.Completion::transferred);
+    }
+
+    private void sameEngine(OpenFile other) {
+        if (other.engine != engine) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
     }
 
     /**
