@@ -1208,12 +1208,12 @@ static void chains(const charon_engine *const engine, const char *const path) {
     ok(charon_deadline(chain, 1000000, TAG, &operations[0]));
     const charon_error started = charon_chain_submit(engine, chain, operations, 2);
     ok(charon_engine_supports(engine, "LinkTimeout", 11, &yes));
-    CHECK(started.kind == (yes ? 0 : CHARON_ERROR_UNSUPPORTED));
+    CHECK(yes ? started.kind == 0 : started.kind == CHARON_ERROR_UNSUPPORTED);
     for (int index = 0; yes && index < 2; ++index) {
         charon_completion next = {0};
         ok(charon_wait(engine, LIMIT, &next));
-        CHECK(
-            next.outcome == (next.operation == operations[0] ? CHARON_CANCELED : CHARON_COMPLETED));
+        const int slept = next.operation == operations[0];
+        CHECK(slept ? next.outcome == CHARON_CANCELED : next.outcome == CHARON_COMPLETED);
         charon_completion_free(&next);
     }
     CHECK(charon_cancel_tag(engine, TAG).kind == CHARON_ERROR_NOT_FOUND);
