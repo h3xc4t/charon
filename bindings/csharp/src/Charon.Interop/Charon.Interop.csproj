@@ -2,6 +2,9 @@
   <!-- The only project with unsafe code, which [LibraryImport] generates. -->
   <PropertyGroup>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The library lies next to the assembly, where only its installer can write.
+         The path sections of .editorconfig fail in a checkout behind a symbolic link. -->
+    <NoWarn>$(NoWarn);CA5393</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Charon" />

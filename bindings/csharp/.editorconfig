@@ -9,19 +9,3 @@ dotnet_diagnostic.IDE0058.severity = error
 csharp_style_unused_value_expression_statement_preference = discard_variable
 # Unions are not meant for equality comparison.
 dotnet_diagnostic.CA1815.severity = none
-
-[src/Charon.Interop/**.cs]
-# The library lies next to the assembly, where only its installer can write.
-dotnet_diagnostic.CA5393.severity = none
-
-[tests/**.cs]
-# Names of tests are sentences.
-dotnet_diagnostic.CA1707.severity = none
-# Tests have no other callers.
-dotnet_diagnostic.CS1591.severity = none
-# A test runs without a synchronization context.
-dotnet_diagnostic.CA2007.severity = none
-# The test framework finds only public classes.
-dotnet_diagnostic.CA1515.severity = none
-# Disposing of an engine while its tasks run is what these tests are about.
-dotnet_diagnostic.CA2025.severity = none
