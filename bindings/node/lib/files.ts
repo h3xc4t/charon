@@ -129,7 +129,10 @@ const KINDS = [
 ] as const;
 
 /** The number of a name, which JavaScript may have wrong. */
-export function numbered<Name extends string>(numbers: Readonly<Record<Name, number>>, name: Name): number {
+export function numbered<Name extends string>(
+  numbers: Readonly<Record<Name, number>>,
+  name: Name,
+): number {
   if (!Object.hasOwn(numbers, name)) throw invalid();
   return numbers[name];
 }
@@ -214,7 +217,12 @@ export async function setAttribute(
 ): Promise<void> {
   if (!(value instanceof Uint8Array)) throw invalid();
   const flags = numbered(ATTRIBUTE_MODES, options.mode ?? "set");
-  await act(native, options.signal, "set_attribute", { ...owner, second: name, data: value, flags });
+  await act(native, options.signal, "set_attribute", {
+    ...owner,
+    second: name,
+    data: value,
+    flags,
+  });
 }
 
 export interface CopyOptions extends TransferOptions {
@@ -326,8 +334,7 @@ export class File implements AsyncDisposable {
     whole(size, U32);
     const from = position(options.sourceOffset);
     const to = position(options.offset);
-    const start = (): Started =>
-      this.#native.splice(source.#number, from, this.#number, to, size);
+    const start = (): Started => this.#native.splice(source.#number, from, this.#number, to, size);
     return (await run(this.#native, options.signal, start)).transferred;
   }
 

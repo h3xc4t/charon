@@ -30,18 +30,28 @@ class [[nodiscard]] Task {
         Task get_return_object() {
             return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
         }
-        static std::suspend_never initial_suspend() noexcept { return {}; }
-        static std::suspend_always final_suspend() noexcept { return {}; }
+        static std::suspend_never initial_suspend() noexcept {
+            return {};
+        }
+        static std::suspend_always final_suspend() noexcept {
+            return {};
+        }
         static void return_void() noexcept {}
-        [[noreturn]] static void unhandled_exception() noexcept { std::terminate(); }
+        [[noreturn]] static void unhandled_exception() noexcept {
+            std::terminate();
+        }
     };
     explicit Task(const std::coroutine_handle<promise_type> handle) noexcept : handle_{handle} {}
     Task(Task &&) = delete;
     Task &operator=(Task &&) = delete;
     Task(const Task &) = delete;
     Task &operator=(const Task &) = delete;
-    ~Task() { handle_.destroy(); }
-    [[nodiscard]] bool done() const noexcept { return handle_.done(); }
+    ~Task() {
+        handle_.destroy();
+    }
+    [[nodiscard]] bool done() const noexcept {
+        return handle_.done();
+    }
 
   private:
     std::coroutine_handle<promise_type> handle_;
@@ -53,7 +63,8 @@ charon::Loop make_loop() {
                   charon::Quirk::signal_wait_may_block | charon::Quirk::copy_zero_copy_send |
                   charon::Quirk::recv_handles_late_cloexec |
                   charon::Quirk::unix_path_connect_may_block |
-                  charon::Quirk::open_may_modify_at_fd_limit,
+                  charon::Quirk::open_may_modify_at_fd_limit | charon::Quirk::lazy_commit |
+                  charon::Quirk::decommit_may_lose_granules | charon::Quirk::map_may_lose_granules,
         .stream_buffers = 8,
         .stream_buffer_size = 1024};
     return charon::Loop{charon::Engine::start(config).value()};
@@ -101,6 +112,64 @@ bool optional(const charon::Result<charon::Completion> &result) {
     return completed(result);
 }
 
+Task memory(const charon::Loop &loop, const std::string path) {
+    using charon::Backing, charon::Granule, charon::Granules, charon::Open;
+    constexpr std::size_t length = 65536;
+    const auto &engine = loop.engine();
+    CHECK(engine.reserve(3, 1, Backing::memory).error().kind == CHARON_ERROR_INVALID_INPUT);
+    const auto space = engine.reserve(length, 2, Backing::memory).value();
+    const Granules both{.reservation = space, .count = 2};
+    const Granule one{space, 0};
+    const Granule two{space, 1};
+    const std::string text = "memory";
+    const auto data = std::as_bytes(std::span{text});
+    const auto write = [&] {
+        return loop.run([=](auto &e, auto tag) { return e.write_memory(one, data, tag); });
+    };
+    const auto holds = [&](const charon::Result<charon::Completion> &read) {
+        return completed(read) && std::ranges::equal(read->bytes(), data);
+    };
+    const auto moved = [&](const charon::Result<charon::Completion> &move) {
+        return std::get<charon::Completed>(move.value().outcome()).transferred == text.size();
+    };
+    CHECK(failure(co_await write()) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.commit(both, tag); })));
+    CHECK(moved(co_await write()));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.advise_memory(one, charon::MemoryAdvice::will_need, tag);
+    })));
+
+    const auto how = Open::read | Open::write | Open::create | Open::truncate;
+    const auto file = engine.open(path, how).value();
+    CHECK(moved(co_await loop.run([=](auto &e, auto tag) {
+        return e.write_from_memory(file, 0, one, 6, tag);
+    })));
+    CHECK(moved(
+        co_await loop.run([=](auto &e, auto tag) { return e.read_to_memory(file, 0, two, tag); })));
+    CHECK(holds(co_await loop.run([=](auto &e, auto tag) { return e.read_memory(two, 6, tag); })));
+
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.truncate(file, length, tag); })));
+    const auto mapped = engine.reserve(length, 1, Backing::files).value();
+    const Granules all{.reservation = mapped};
+    CHECK(
+        completed(co_await loop.run([=](auto &e, auto tag) { return e.map(all, file, 0, tag); })));
+    CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
+              return e.read_memory(Granule{mapped, 0}, 6, tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(moved(co_await loop.run([=](auto &e, auto tag) {
+        return e.write_from_memory(file, length, Granule{mapped, 0}, 6, tag);
+    })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.unmap(all, tag); })));
+    CHECK(holds(co_await loop.read(file, length, 9)));
+    CHECK(engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.decommit(both, tag); })));
+    CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
+              return e.read_memory(one, 1, tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
+}
+
 Task paths(const charon::Loop &loop, const std::string base) {
     using charon::At, charon::Links, charon::Open;
     const auto make = [&](const At at) {
@@ -146,10 +215,12 @@ Task paths(const charon::Loop &loop, const std::string base) {
     CHECK(completed(co_await lock(second, Lock::shared | Lock::no_wait)));
     CHECK(loop.engine().close(second));
 
-    static_cast<void>(optional(co_await loop.run(
-        [=](auto &e, auto tag) { return e.sync_range(file, {}, charon::SyncStep::write, tag); })));
-    static_cast<void>(optional(co_await loop.run(
-        [=](auto &e, auto tag) { return e.advise(file, {}, charon::Advice::random, tag); })));
+    static_cast<void>(optional(co_await loop.run([=](auto &e, auto tag) {
+        return e.sync_range(file, {}, charon::SyncStep::write, tag);
+    })));
+    static_cast<void>(optional(co_await loop.run([=](auto &e, auto tag) {
+        return e.advise(file, {}, charon::Advice::random, tag);
+    })));
     static_cast<void>(optional(co_await loop.run([=](auto &e, auto tag) {
         return e.allocate(file, {.length = 4096}, charon::Allocation::keep_size, tag);
     })));
@@ -164,8 +235,9 @@ Task paths(const charon::Loop &loop, const std::string base) {
             return e.set_attribute(path, name, value, charon::AttributeMode::create, tag);
         });
         // Windows and others cannot create an attribute and refuse to replace it in one step.
-        CHECK(failure(again) == CHARON_ERROR_ALREADY_EXISTS ||
-              failure(again) == CHARON_ERROR_UNSUPPORTED);
+        CHECK(
+            failure(again) == CHARON_ERROR_ALREADY_EXISTS ||
+            failure(again) == CHARON_ERROR_UNSUPPORTED);
         const auto by_file = co_await loop.run(
             [=](auto &e, auto tag) { return e.get_attribute(file, name, 16, tag); });
         CHECK(std::ranges::equal(by_file.value().bytes(), value));
@@ -181,8 +253,9 @@ Task paths(const charon::Loop &loop, const std::string base) {
 #ifndef _WIN32
     const At s{top, "s"};
     CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.symlink("b", s, tag); })));
-    CHECK((co_await stat(s, Links::no_follow)).value().metadata().value().kind ==
-          charon::FileKind::symlink);
+    CHECK(
+        (co_await stat(s, Links::no_follow)).value().metadata().value().kind ==
+        charon::FileKind::symlink);
     CHECK(completed(co_await remove(s)));
 #endif
     CHECK(completed(co_await remove(b)));
@@ -200,8 +273,9 @@ Task vectored(const charon::Loop &loop, const std::string path) {
     const std::string_view one = "one";
     const std::string_view two = "two";
     const std::array parts{std::as_bytes(std::span{one}), std::as_bytes(std::span{two})};
-    CHECK(completed(co_await loop.run(
-        [&](auto &e, auto tag) { return e.write_vectored(file, 0, parts, tag); })));
+    CHECK(completed(co_await loop.run([&](auto &e, auto tag) {
+        return e.write_vectored(file, 0, parts, tag);
+    })));
     const std::array<std::size_t, 3> lengths{4, 9, 1};
     const auto read = co_await loop.run(
         [&](auto &e, auto tag) { return e.read_vectored(file, 0, lengths, tag); });
@@ -215,10 +289,12 @@ Task vectored(const charon::Loop &loop, const std::string path) {
           })) == CHARON_ERROR_INVALID_INPUT);
     CHECK(!loop.engine().direct_alignment(file).value());
     CHECK(!loop.engine().direct_alignment(charon::File{99}));
-    static_cast<void>(optional(co_await loop.run(
-        [=](auto &e, auto tag) { return e.copy_range(file, 0, file, 10, 3, tag); })));
-    CHECK(completed(co_await loop.run(
-        [=](auto &e, auto tag) { return e.transfer(file, 0, file, 10, 3, tag); })));
+    static_cast<void>(optional(co_await loop.run([=](auto &e, auto tag) {
+        return e.copy_range(file, 0, file, 10, 3, tag);
+    })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.transfer(file, 0, file, 10, 3, tag);
+    })));
     CHECK(loop.engine().close(file));
     CHECK(std::remove(path.c_str()) == 0);
 }
@@ -251,8 +327,9 @@ Task messages(const charon::Loop &loop) {
         const auto own = engine.address(socket).value();
         const std::string text = "hello";
         const auto data = std::as_bytes(std::span{text});
-        CHECK(completed(co_await loop.run(
-            [=](auto &e, auto tag) { return e.send_to(socket, data, own, tag); })));
+        CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+            return e.send_to(socket, data, own, tag);
+        })));
         const auto got =
             co_await loop.run([=](auto &e, auto tag) { return e.receive_from(socket, 2, tag); });
         CHECK(completed(got) && got.value().truncated() && got.value().bytes().size() == 2);
@@ -320,17 +397,18 @@ Task processes(charon::Loop &loop) {
     const auto &engine = loop.engine();
     const auto input = (co_await loop.pipe()).value().pipe().value();
     const auto output = (co_await loop.pipe()).value().pipe().value();
-    const auto spawned = co_await loop.spawn(charon::Command{"/bin/sh"}
-                                                 .argument("-c")
-                                                 .argument("cat; echo \" $1 $CPP $PWD\"; exit 7")
-                                                 .argument("sh")
-                                                 .argument("two words")
-                                                 .variable("CPP", "a=b")
-                                                 .variable("PATH", "/usr/bin:/bin")
-                                                 .directory("/usr")
-                                                 .input(input.reader)
-                                                 .output(output.writer)
-                                                 .error(output.writer));
+    const auto spawned = co_await loop.spawn(
+        charon::Command{"/bin/sh"}
+            .argument("-c")
+            .argument("cat; echo \" $1 $CPP $PWD\"; exit 7")
+            .argument("sh")
+            .argument("two words")
+            .variable("CPP", "a=b")
+            .variable("PATH", "/usr/bin:/bin")
+            .directory("/usr")
+            .input(input.reader)
+            .output(output.writer)
+            .error(output.writer));
     CHECK(completed(spawned) && spawned.value().child().value().id != 0);
     const auto child = spawned.value().child().value().child;
     CHECK(engine.close(input.reader).error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
@@ -430,8 +508,9 @@ Task passing(const charon::Loop &loop) {
     }
     CHECK(completed(co_await loop.sleep(1ms)));
 
-    CHECK(completed(co_await loop.run(
-        [&](auto &e, auto tag) { return e.send_files(client, 200, files, tag); })));
+    CHECK(completed(co_await loop.run([&](auto &e, auto tag) {
+        return e.send_files(client, 200, files, tag);
+    })));
     CHECK(engine.close(client) && engine.close(ends.writer));
 
     const auto received = co_await loop.receive_files(server, 16);
@@ -452,8 +531,9 @@ Task passing(const charon::Loop &loop) {
     CHECK(engine.close(server) && engine.close(listener) && engine.close(ends.reader));
 #endif
     const std::array<charon::File, 17> many{};
-    CHECK(engine.send_files(many[0], 0, many, charon::Tag{0}).error().kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        engine.send_files(many[0], 0, many, charon::Tag{0}).error().kind ==
+        CHARON_ERROR_INVALID_INPUT);
 }
 
 Task sockets(const charon::Loop &loop) {
@@ -470,19 +550,21 @@ Task sockets(const charon::Loop &loop) {
             .value()
             .file()
             .value();
-    CHECK(completed(co_await loop.run(
-        [=](auto &e, auto tag) { return e.bind(listener, Address::ipv6(loopback, 0), tag); })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.bind(listener, Address::ipv6(loopback, 0), tag);
+    })));
     CHECK(completed(
         co_await loop.run([=](auto &e, auto tag) { return e.listen(listener, 8, tag); })));
     const Address address = engine.address(listener).value();
     CHECK(address.family() == Family::ipv6 && address.port() != 0);
     CHECK(std::ranges::equal(address.bytes(), loopback));
 
-    const auto client = (co_await loop.socket(Family::ipv6, SocketKind::stream,
-                                              SocketOption::no_delay | SocketOption::keep_alive))
-                            .value()
-                            .file()
-                            .value();
+    const auto client =
+        (co_await loop.socket(
+             Family::ipv6, SocketKind::stream, SocketOption::no_delay | SocketOption::keep_alive))
+            .value()
+            .file()
+            .value();
     CHECK(engine.peer_address(client).error().kind == CHARON_ERROR_NOT_CONNECTED);
     CHECK(completed(
         co_await loop.run([=](auto &e, auto tag) { return e.connect(client, address, tag); })));
@@ -506,8 +588,9 @@ Task sockets(const charon::Loop &loop) {
     const auto received =
         co_await loop.run([=](auto &e, auto tag) { return e.receive(server, 100, tag); });
     CHECK(std::ranges::equal(received.value().bytes(), data));
-    CHECK(completed(co_await loop.run(
-        [=](auto &e, auto tag) { return e.shutdown(client, charon::Shutdown::send, tag); })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.shutdown(client, charon::Shutdown::send, tag);
+    })));
     const auto end =
         co_await loop.run([=](auto &e, auto tag) { return e.receive(server, 100, tag); });
     CHECK(completed(end) && end.value().bytes().empty());
@@ -652,12 +735,13 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
 }
 
 void blocking() {
-    const charon::Config config{.capacity = 1,
-                                .quirks = charon::Quirk::open_may_modify_at_fd_limit};
+    const charon::Config config{
+        .capacity = 1, .quirks = charon::Quirk::open_may_modify_at_fd_limit};
     auto engine = charon::Engine::start(config).value();
     CHECK(engine.supports("Read").value());
-    CHECK(engine.offload(nullptr, nullptr, charon::Tag{0}).error().kind ==
-          CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        engine.offload(nullptr, nullptr, charon::Tag{0}).error().kind ==
+        CHARON_ERROR_INVALID_INPUT);
     const auto operation = engine.sleep(1h, charon::Tag{7}).value();
     CHECK(engine.sleep(1h, charon::Tag{8}).error().kind == CHARON_ERROR_BUSY);
     CHECK(engine.wait(1ms).error().kind == CHARON_ERROR_TIMED_OUT);
@@ -684,6 +768,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, task);
         const Task names = paths(loop, std::string{arguments[1]} + "-directory");
         finish(loop, names);
+        const Task granules = memory(loop, std::string{arguments[1]} + "-memory");
+        finish(loop, granules);
         const Task parts = vectored(loop, arguments[1]);
         finish(loop, parts);
         const Task connections = sockets(loop);

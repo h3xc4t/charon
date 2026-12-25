@@ -133,7 +133,8 @@ public final class OpenFile implements AutoCloseable {
     /**
      * Moves up to {@code length} bytes from another file of the same engine inside the system. The
      * result is how many; 0 is the end of the input. One of the two is a pipe, whose offset is
-     * {@link #CURRENT_POSITION}. It waits while the input is empty or the output is full. Linux only.
+     * {@link #CURRENT_POSITION}. It waits while the input is empty or the output is full. Linux
+     * only.
      */
     public Operation<Integer> splice(long offset, OpenFile from, long fromOffset, int length) {
         sameEngine(from);
@@ -165,8 +166,8 @@ public final class OpenFile implements AutoCloseable {
     }
 
     /**
-     * Copies up to {@code length} bytes from one pipe to this one. They stay in the first. Otherwise
-     * it is like {@link #splice}.
+     * Copies up to {@code length} bytes from one pipe to this one. They stay in the first.
+     * Otherwise it is like {@link #splice}.
      */
     public Operation<Integer> tee(OpenFile from, int length) {
         sameEngine(from);
@@ -177,9 +178,15 @@ public final class OpenFile implements AutoCloseable {
     }
 
     private void sameEngine(OpenFile other) {
-        if (other.engine != engine) {
+        long _ = other.numberFor(engine);
+    }
+
+    /** Its number, for an operation of that engine. */
+    long numberFor(Engine user) {
+        if (user != engine) {
             throw new CharonException(ErrorKind.INVALID_INPUT, 0);
         }
+        return number;
     }
 
     /**

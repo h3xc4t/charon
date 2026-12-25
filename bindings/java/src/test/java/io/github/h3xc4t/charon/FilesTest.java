@@ -185,8 +185,7 @@ final class FilesTest {
                         engine.supports("Send") ? client.send(hello) : client.file().write(hello);
                 assertEquals(5, sent.join());
                 if (engine.supports("PollReady")) {
-                    assertTrue(
-                            server.file().poll(Readiness.READ).join().contains(Readiness.READ));
+                    assertTrue(server.file().poll(Readiness.READ).join().contains(Readiness.READ));
                 }
                 assertArrayEquals(hello, server.receive(100).join());
                 done(() -> client.shutdown(Direction.SEND));
@@ -221,9 +220,7 @@ final class FilesTest {
         Address address = new Address.Unix(path.toString());
         Engine.Config config =
                 new Engine.Config()
-                        .with(
-                                Quirk.RECV_HANDLES_LATE_CLOEXEC,
-                                Quirk.UNIX_PATH_CONNECT_MAY_BLOCK);
+                        .with(Quirk.RECV_HANDLES_LATE_CLOEXEC, Quirk.UNIX_PATH_CONNECT_MAY_BLOCK);
         try (Engine engine = new Engine(config);
                 Socket listener = engine.socket(Address.Family.UNIX, SocketKind.STREAM).join();
                 Socket client = engine.socket(Address.Family.UNIX, SocketKind.STREAM).join()) {
@@ -295,7 +292,8 @@ final class FilesTest {
             done(() -> stream.setOption(StreamOption.TTL, 9));
             done(() -> stream.setOption(StreamOption.LINGER, StreamOption.LINGER_OFF));
             assertEquals(
-                    ErrorKind.INVALID_INPUT, failure(() -> stream.setOption(StreamOption.TTL, 256)));
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> stream.setOption(StreamOption.TTL, 256)));
 
             done(() -> socket.bind(any));
             Address own = socket.localAddress();
@@ -341,8 +339,7 @@ final class FilesTest {
                     long current = OpenFile.CURRENT_POSITION;
                     assertEquals(
                             4, two.writer().splice(current, one.reader(), current, 100).join());
-                    assertArrayEquals(
-                            "pipepipe".getBytes(UTF_8), two.reader().read(100).join());
+                    assertArrayEquals("pipepipe".getBytes(UTF_8), two.reader().read(100).join());
                 } else {
                     assertEquals(ErrorKind.UNSUPPORTED, failure(tee));
                     assertArrayEquals("pipe".getBytes(UTF_8), one.reader().read(100).join());

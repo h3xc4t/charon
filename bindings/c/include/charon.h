@@ -531,6 +531,62 @@
 #define CHARON_KIND_BLOCK_DEVICE 7
 
 /**
+ * The most reservations of one engine.
+ */
+#define CHARON_MAX_RESERVATIONS 16
+
+/**
+ * Granules get memory, by charon_commit().
+ */
+#define CHARON_RESERVE_MEMORY 0
+
+/**
+ * Granules get parts of files, by charon_map(). Only the system reads and writes them, so
+ * charon_write_memory() and charon_read_memory() refuse them.
+ */
+#define CHARON_RESERVE_FILES 1
+
+/**
+ * The memory will be used soon.
+ */
+#define CHARON_MEMORY_WILL_NEED 1
+
+/**
+ * The bytes are not needed any more. The memory reads as zero afterwards.
+ */
+#define CHARON_MEMORY_DONT_NEED 2
+
+/**
+ * Take these pages first when memory is short. They keep their bytes. Linux only.
+ */
+#define CHARON_MEMORY_COLD 3
+
+/**
+ * Move the pages out now. They keep their bytes. Linux only.
+ */
+#define CHARON_MEMORY_PAGE_OUT 4
+
+/**
+ * Make every page ready to read now. Not on BSD, macOS, illumos and Solaris.
+ */
+#define CHARON_MEMORY_POPULATE_READ 5
+
+/**
+ * Make every page ready to write now. Not on BSD, macOS, illumos and Solaris.
+ */
+#define CHARON_MEMORY_POPULATE_WRITE 6
+
+/**
+ * Use huge pages if possible. Linux only.
+ */
+#define CHARON_MEMORY_HUGE_PAGE 7
+
+/**
+ * Never use huge pages. Linux only.
+ */
+#define CHARON_MEMORY_NO_HUGE_PAGE 8
+
+/**
  * Give the child the variables of this process too.
  */
 #define CHARON_SPAWN_INHERIT_ENVIRONMENT 1
@@ -1898,6 +1954,179 @@ charon_error charon_unlock(const charon_engine *engine,
 CHARON_NODISCARD
 charon_error charon_completion_metadata(const charon_completion *completion,
                                         charon_metadata *metadata);
+
+/**
+ * Reserve address space for `count` granules of `granule_len` bytes and write its number to
+ * `*reservation`. `granule_len` is a power of two and at least a page of the system; on Windows it
+ * is at least 65536 for files. `kind` is CHARON_RESERVE_MEMORY or CHARON_RESERVE_FILES. Nothing is
+ * behind the granules yet, and they take no memory. The reservation stays until the engine is
+ * freed. More than CHARON_MAX_RESERVATIONS are CHARON_ERROR_BUSY.
+ *
+ * A granule is a buffer that the engine keeps: read a file into it with charon_read_to_memory() and
+ * write it with charon_write_from_memory(), without a copy in between. While an operation uses a
+ * granule, others get CHARON_ERROR_BUSY for it.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call. `reservation` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_reserve(const charon_engine *engine,
+                            size_t granule_len,
+                            uint32_t count,
+                            uint32_t kind,
+                            uint64_t *reservation);
+
+/**
+ * Start to put memory behind `count` granules from `first`, which have nothing behind them. It
+ * reads as zero. Except on Linux and Windows this needs CHARON_QUIRK_LAZY_COMMIT.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_commit(const charon_engine *engine,
+                           uint64_t reservation,
+                           uint32_t first,
+                           uint32_t count,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to take the memory of granules away. Their bytes are lost. Except on Linux and Windows this
+ * needs CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_decommit(const charon_engine *engine,
+                             uint64_t reservation,
+                             uint32_t first,
+                             uint32_t count,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
+ * Start to map a file from `offset` into `count` granules from `first` of a reservation for files.
+ * What the system reads into them changes the file. The file is open to read and write, and
+ * `offset` is a multiple of the size of a page; on Windows of 65536. Except on Linux and Windows
+ * this needs CHARON_QUIRK_MAP_MAY_LOSE_GRANULES.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_map(const charon_engine *engine,
+                        uint64_t reservation,
+                        uint32_t first,
+                        uint32_t count,
+                        uint64_t file,
+                        uint64_t offset,
+                        uint64_t tag,
+                        uint64_t *operation);
+
+/**
+ * Start to take a file out of granules. The quirk is that of charon_map().
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_unmap(const charon_engine *engine,
+                          uint64_t reservation,
+                          uint32_t first,
+                          uint32_t count,
+                          uint64_t tag,
+                          uint64_t *operation);
+
+/**
+ * Start to tell the system how a granule will be used. `advice` is one of CHARON_MEMORY_*.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_advise_memory(const charon_engine *engine,
+                                  uint64_t reservation,
+                                  uint32_t granule,
+                                  uint32_t advice,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to copy `len` bytes to the start of a granule that has memory. They are copied once more
+ * first, so `data` may change after the call.
+ *
+ * # Safety
+ *
+ * As for charon_write().
+ */
+CHARON_NODISCARD
+charon_error charon_write_memory(const charon_engine *engine,
+                                 uint64_t reservation,
+                                 uint32_t granule,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to copy the first `len` bytes of a granule that has memory. The completion has them as its
+ * `data`.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_read_memory(const charon_engine *engine,
+                                uint64_t reservation,
+                                uint32_t granule,
+                                size_t len,
+                                uint64_t tag,
+                                uint64_t *operation);
+
+/**
+ * Start to read from a file into a granule, at most until the end of the granule. `offset` is that
+ * of charon_read(). `transferred` tells how many bytes were read; 0 is the end of the file.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_read_to_memory(const charon_engine *engine,
+                                   uint64_t file,
+                                   uint64_t offset,
+                                   uint64_t reservation,
+                                   uint32_t granule,
+                                   uint64_t tag,
+                                   uint64_t *operation);
+
+/**
+ * Start to write the first `len` bytes of a granule to a file. `offset` is that of charon_write().
+ * `transferred` tells how many were written.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_write_from_memory(const charon_engine *engine,
+                                      uint64_t file,
+                                      uint64_t offset,
+                                      uint64_t reservation,
+                                      uint32_t granule,
+                                      size_t len,
+                                      uint64_t tag,
+                                      uint64_t *operation);
 
 /**
  * Start a program. The completion has the number of the child once the program runs, or the

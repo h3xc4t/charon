@@ -43,13 +43,16 @@ private func expect<T>(
         #expect(try await file.read(100, at: 8) == Array("across".utf8))
         #expect(try await file.read(100, at: 1000) == [])
         #expect(try await file.write([], at: 0) == 0)
-        await expect(.invalidInput) { () async throws(CharonError) in try await file.read(-1, at: 0) }
+        await expect(.invalidInput) { () async throws(CharonError) in try await file.read(-1, at: 0)
+        }
         try await file.close()
-        await expect(.badDescriptor) { () async throws(CharonError) in try await file.read(1, at: 0) }
+        await expect(.badDescriptor) { () async throws(CharonError) in try await file.read(1, at: 0)
+        }
         await expect(.alreadyExists) { () async throws(CharonError) in
             try await engine.open(path, [.write, .create, .exclusive])
         }
-        await expect(.invalidInput) { () async throws(CharonError) in try await engine.open("a\0b") }
+        await expect(.invalidInput) { () async throws(CharonError) in try await engine.open("a\0b")
+        }
         await engine.close()
     }
 
@@ -263,9 +266,11 @@ private func expect<T>(
 
     @Test func everyKindOfTheHeaderHasAName() throws {
         let bindings = URL(filePath: #filePath).appending(path: "../../../..").standardized
-        let header = try String(contentsOf: bindings.appending(path: "c/include/charon.h"), encoding: .utf8)
+        let header = try String(
+            contentsOf: bindings.appending(path: "c/include/charon.h"), encoding: .utf8)
         let source = try String(
-            contentsOf: bindings.appending(path: "swift/Sources/Charon/CharonError.swift"), encoding: .utf8)
+            contentsOf: bindings.appending(path: "swift/Sources/Charon/CharonError.swift"),
+            encoding: .utf8)
         let rows = header.matches(of: /#define CHARON_ERROR_\w+ (\d+)/)
         #expect(rows.count > 20)
         for row in rows where row.1 != "0" {

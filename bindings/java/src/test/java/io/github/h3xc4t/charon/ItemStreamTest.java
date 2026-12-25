@@ -32,9 +32,12 @@ final class ItemStreamTest {
         Socket listener =
                 engine.socket(Address.Family.IPV4, SocketKind.STREAM, SocketOption.REUSE_ADDRESS)
                         .join();
-        var _ = listener.bind(new Address.Ip(
+        var _ =
+                listener.bind(
+                                new Address.Ip(
                                         new InetSocketAddress(
-                                                InetAddress.ofLiteral("127.0.0.1"), 0))).join();
+                                                InetAddress.ofLiteral("127.0.0.1"), 0)))
+                        .join();
         var _ = listener.listen(64).join();
         return listener;
     }
@@ -90,16 +93,14 @@ final class ItemStreamTest {
             }
             Socket client = clients.getLast();
             CompletableFuture<Void> writing =
-                    CompletableFuture.runAsync(
-                            () -> {
-                                int done = 0;
-                                while (done < sent.length) {
-                                    byte[] rest =
-                                            Arrays.copyOfRange(sent, done, sent.length);
-                                    done += client.file().write(rest).join();
-                                }
-                                client.close();
-                            });
+                    CompletableFuture.runAsync(() -> {
+                        int done = 0;
+                        while (done < sent.length) {
+                            byte[] rest = Arrays.copyOfRange(sent, done, sent.length);
+                            done += client.file().write(rest).join();
+                        }
+                        client.close();
+                    });
             ByteArrayOutputStream received = new ByteArrayOutputStream();
             try (ItemStream<byte[]> parts = servers.getLast().receiveStream()) {
                 for (byte[] part; (part = parts.next().join()) != null; ) {

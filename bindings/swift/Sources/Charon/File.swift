@@ -244,7 +244,8 @@ public final class File: Sendable {
         let found = try engine.native.directAlignment(number)
         guard found.offset != 0 else { return nil }
         return Alignment(
-            offset: found.offset, count: found.len, maxCount: found.max_len == 0 ? nil : found.max_len)
+            offset: found.offset, count: found.len,
+            maxCount: found.max_len == 0 ? nil : found.max_len)
     }
 
     /// Writes the file through to storage. With `dataOnly`, metadata that reading the data does not

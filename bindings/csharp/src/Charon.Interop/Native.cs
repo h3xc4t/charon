@@ -284,6 +284,72 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_child_signal")]
     internal static partial Status SignalChild(EngineHandle engine, ulong child, uint signal);
 
+    [LibraryImport(Library, EntryPoint = "charon_reserve")]
+    internal static partial Status Reserve(
+        EngineHandle engine, nuint granule, uint count, uint kind, out ulong reservation);
+
+    [LibraryImport(Library, EntryPoint = "charon_commit")]
+    internal static partial Status Commit(
+        EngineHandle engine, ulong memory, uint first, uint count, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_decommit")]
+    internal static partial Status Decommit(
+        EngineHandle engine, ulong memory, uint first, uint count, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_map")]
+    internal static partial Status Map(
+        EngineHandle engine,
+        ulong memory,
+        uint first,
+        uint count,
+        ulong file,
+        ulong offset,
+        ulong tag,
+        out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unmap")]
+    internal static partial Status Unmap(
+        EngineHandle engine, ulong memory, uint first, uint count, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_advise_memory")]
+    internal static partial Status AdviseMemory(
+        EngineHandle engine, ulong memory, uint granule, uint advice, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_write_memory")]
+    internal static partial Status WriteMemory(
+        EngineHandle engine,
+        ulong memory,
+        uint granule,
+        ReadOnlySpan<byte> data,
+        nuint length,
+        ulong tag,
+        out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_read_memory")]
+    internal static partial Status ReadMemory(
+        EngineHandle engine, ulong memory, uint granule, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_read_to_memory")]
+    internal static partial Status ReadToMemory(
+        EngineHandle engine,
+        ulong file,
+        ulong offset,
+        ulong memory,
+        uint granule,
+        ulong tag,
+        out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_write_from_memory")]
+    internal static partial Status WriteFromMemory(
+        EngineHandle engine,
+        ulong file,
+        ulong offset,
+        ulong memory,
+        uint granule,
+        nuint length,
+        ulong tag,
+        out ulong operation);
+
     [LibraryImport(Library, EntryPoint = "charon_child_release")]
     internal static partial Status ReleaseChild(EngineHandle engine, ulong child);
 

@@ -17,8 +17,8 @@ import java.util.stream.Stream;
  * @param arguments those after the name of the program itself
  * @param environment the variables of the child
  * @param inheritEnvironment gives the child the variables of this process too
- * @param directory where the child starts, for which the program's path must not be relative, or null
- *     for the directory of this process
+ * @param directory where the child starts, for which the program's path must not be relative, or
+ *     null for the directory of this process
  * @param input the standard input, or null for the null device. The engine closes the three files
  *     here once the operation has started.
  * @param output the standard output, or null
@@ -47,8 +47,7 @@ public record Command(
 
     /** The same with these variables, and those of this process if {@code inherit}. */
     public Command withEnvironment(Map<String, String> variables, boolean inherit) {
-        return new Command(
-                program, arguments, variables, inherit, directory, input, output, error);
+        return new Command(program, arguments, variables, inherit, directory, input, output, error);
     }
 
     /** The same in this directory. */

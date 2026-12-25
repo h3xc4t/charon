@@ -46,7 +46,8 @@ import Testing
 
     @Test func refusals() async throws {
         let engine = try Engine()
-        #expect(await failure { _ = try await engine.spawn(Command("/no such program")) } == .notFound)
+        #expect(
+            await failure { _ = try await engine.spawn(Command("/no such program")) } == .notFound)
         var assigned = Command("/bin/cat")
         assigned.environment = ["a=b": ""]
         for command in [Command("/bin/cat", ["\0"]), assigned] {

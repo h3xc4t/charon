@@ -7,6 +7,7 @@ capability queries.
 
 ```sh
 cargo build --release   # target/release: a shared and a static library
+clang-format --dry-run -Werror tests/client.c    # version 23
 cargo test              # Rust tests, header check, and a C client in C11, C17 and C23
 ```
 
@@ -29,6 +30,7 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |
 | Passing files | `charon_send_files` sends copies of open files over a Unix-domain socket, and `charon_receive_files` opens them in the receiver. `charon_completion_file` gives their numbers, and the receiver closes each. Windows refuses both ([sockets](../../docs/sockets.md)) |
 | Child processes | `charon_spawn` starts a program with only what its `charon_command` names. `charon_wait_child` gives the exit code or signal, and holds the child until it ends or is canceled. `charon_child_signal` and `charon_child_release` act at once |
+| Reserved memory | `charon_reserve` reserves address space in granules that the engine keeps. `charon_commit` puts memory behind them and `charon_map` a file. `charon_read_to_memory` and `charon_write_from_memory` move files without a copy in the program, and no pointer to a granule leaves the engine |
 | Signals | `charon_block_signals` at the start of `main` keeps signals for `charon_wait_signal`, and `charon_completion_signal` tells which came and who sent it. Every thread must block them, so C#, Go, Java, Kotlin, Node and Ruby have no signal waits |
 | Offload | Refused unless the engine has `CHARON_QUIRK_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)) |
 | Direct I/O | A file opened with `CHARON_OPEN_DIRECT` gets direct reads and writes from the same functions. The library aligns the memory; `charon_direct_alignment()` tells what offsets and lengths must be |

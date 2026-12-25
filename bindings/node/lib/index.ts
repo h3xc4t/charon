@@ -17,6 +17,7 @@ import {
   second,
   setAttribute,
 } from "./files.ts";
+import { type Memory, reserveMemory, type ReserveOptions } from "./memory.ts";
 import { NativeEngine, type Started } from "./native.ts";
 import { type Child, spawnChild, type SpawnOptions } from "./processes.ts";
 import { accepted, act, type OperationOptions, run } from "./run.ts";
@@ -54,6 +55,7 @@ export {
   type SyncStep,
   type TransferOptions,
 } from "./files.ts";
+export type { Memory, MemoryAdvice, ReserveOptions } from "./memory.ts";
 export type { Child, Exit, Signal, SpawnOptions, WaitOptions } from "./processes.ts";
 export type { OperationOptions } from "./run.ts";
 export type { Backend, EngineOptions, Quirk } from "./settings.ts";
@@ -84,7 +86,9 @@ export class Engine implements AsyncDisposable {
       this.#native = new NativeEngine(settings);
     } catch (error) {
       const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
-      throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, { cause: error });
+      throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, {
+        cause: error,
+      });
     }
   }
 
@@ -108,6 +112,16 @@ export class Engine implements AsyncDisposable {
     const { file } = await run(this.#native, options.signal, start);
     if (file === undefined) throw new CharonError({ kind: "Other", osCode: 0 });
     return new File(this.#native, file);
+  }
+
+  /**
+   * Reserves address space for `count` granules of `granule` bytes. It takes no memory yet.
+   *
+   * `granule` is a power of two and at least a page of the system; on Windows at least 65536 for
+   * files. An engine has at most 16 reservations.
+   */
+  reserve(granule: number, count: number, options: ReserveOptions = {}): Memory {
+    return reserveMemory(this.#native, granule, count, options);
   }
 
   /** Creates a socket. An aborted call leaves no socket open. */

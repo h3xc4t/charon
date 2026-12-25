@@ -100,7 +100,7 @@ fn os_text(text: &[u8]) -> Result<&str, HostError> {
     core::str::from_utf8(text).map_err(|_| request::invalid())
 }
 
-impl Owner<'_, '_> {
+impl Owner<'_, '_, '_> {
     pub(super) fn submit_process(
         &mut self,
         operation: ProcessOperation,
@@ -164,6 +164,7 @@ impl Owner<'_, '_> {
             | Request::Submit(Operation::Process(ProcessOperation::Wait(child, _)), ..) => *child,
             Request::Submit(..)
             | Request::Cancel(..)
+            | Request::Reservation(..)
             | Request::Reserve(_)
             | Request::Attach(..)
             | Request::Detach(..)

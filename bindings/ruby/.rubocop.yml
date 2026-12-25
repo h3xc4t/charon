@@ -8,5 +8,7 @@ Layout/LeadingCommentSpace:
 Metrics:
   Exclude:
     - test/**/*
+Metrics/ClassLength:
+  Max: 120
 Style/Documentation:
   Enabled: false

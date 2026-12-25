@@ -79,14 +79,18 @@ struct Completion: Sendable {
         try check(unsafe charon_file_close(raw, file))
     }
 
-    func read(_ file: UInt64, _ offset: UInt64, _ size: Int, tag: UInt64) throws(CharonError) -> UInt64 {
+    func read(_ file: UInt64, _ offset: UInt64, _ size: Int, tag: UInt64) throws(CharonError)
+        -> UInt64
+    {
         var operation: UInt64 = 0
         try check(unsafe charon_read(raw, file, offset, size, tag, &operation))
         return operation
     }
 
     /// The library copies `data` before this returns.
-    func write(_ file: UInt64, _ offset: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError) -> UInt64 {
+    func write(_ file: UInt64, _ offset: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError)
+        -> UInt64
+    {
         var operation: UInt64 = 0
         let started = data.withUnsafeBufferPointer {
             unsafe charon_write(raw, file, offset, $0.baseAddress, $0.count, tag, &operation)
@@ -145,13 +149,17 @@ struct Completion: Sendable {
     func allocate(
         _ file: UInt64, _ range: ByteRange, _ mode: UInt32, tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_allocate($0, file, range.offset, range.count, mode, tag, $1) }
+        try unsafe start {
+            unsafe charon_allocate($0, file, range.offset, range.count, mode, tag, $1)
+        }
     }
 
     func readVectored(
         _ file: UInt64, _ offset: UInt64, _ counts: [Int], tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_read_vectored($0, file, offset, counts, counts.count, tag, $1) }
+        try unsafe start {
+            unsafe charon_read_vectored($0, file, offset, counts, counts.count, tag, $1)
+        }
     }
 
     /// The library copies `parts` before this returns.
@@ -178,21 +186,27 @@ struct Completion: Sendable {
         _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
         tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_copy_range($0, from, fromOffset, to, toOffset, count, tag, $1) }
+        try unsafe start {
+            unsafe charon_copy_range($0, from, fromOffset, to, toOffset, count, tag, $1)
+        }
     }
 
     func splice(
         _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
         tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_splice($0, from, fromOffset, to, toOffset, count, tag, $1) }
+        try unsafe start {
+            unsafe charon_splice($0, from, fromOffset, to, toOffset, count, tag, $1)
+        }
     }
 
     func transfer(
         _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
         tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_transfer($0, from, fromOffset, to, toOffset, count, tag, $1) }
+        try unsafe start {
+            unsafe charon_transfer($0, from, fromOffset, to, toOffset, count, tag, $1)
+        }
     }
 
     func tee(
@@ -244,6 +258,77 @@ struct Completion: Sendable {
         try check(unsafe charon_child_signal(raw, child, signal))
     }
 
+    func reserve(_ granule: Int, _ count: UInt32, _ kind: Int32) throws(CharonError) -> UInt64 {
+        var reservation: UInt64 = 0
+        try check(unsafe charon_reserve(raw, granule, count, UInt32(kind), &reservation))
+        return reservation
+    }
+
+    func commit(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_commit($0, memory, first, count, tag, $1) }
+    }
+
+    func decommit(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_decommit($0, memory, first, count, tag, $1) }
+    }
+
+    func map(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, _ file: UInt64, _ offset: UInt64,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_map($0, memory, first, count, file, offset, tag, $1) }
+    }
+
+    func unmap(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_unmap($0, memory, first, count, tag, $1) }
+    }
+
+    func adviseMemory(
+        _ memory: UInt64, _ granule: UInt32, _ advice: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_advise_memory($0, memory, granule, advice, tag, $1) }
+    }
+
+    func writeMemory(
+        _ memory: UInt64, _ granule: UInt32, _ data: [UInt8], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer {
+                unsafe charon_write_memory(
+                    engine, memory, granule, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func readMemory(
+        _ memory: UInt64, _ granule: UInt32, _ count: Int, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_read_memory($0, memory, granule, count, tag, $1) }
+    }
+
+    func readToMemory(
+        _ file: UInt64, _ offset: UInt64, _ memory: UInt64, _ granule: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start {
+            unsafe charon_read_to_memory($0, file, offset, memory, granule, tag, $1)
+        }
+    }
+
+    func writeFromMemory(
+        _ file: UInt64, _ offset: UInt64, _ memory: UInt64, _ granule: UInt32, _ count: Int,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start {
+            unsafe charon_write_from_memory($0, file, offset, memory, granule, count, tag, $1)
+        }
+    }
+
     func releaseChild(_ child: UInt64) throws(CharonError) {
         try check(unsafe charon_child_release(raw, child))
     }
@@ -264,7 +349,8 @@ struct Completion: Sendable {
     func send(
         _ socket: UInt64, _ data: [UInt8], to address: SocketAddress?, tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        let record = try address.map { address throws(CharonError) in try Charon.record(of: address) }
+        let record = try address.map { address throws(CharonError) in try Charon.record(of: address)
+        }
         return try unsafe start { engine, operation in
             data.withUnsafeBufferPointer { data in
                 guard var target = record else {
@@ -281,7 +367,8 @@ struct Completion: Sendable {
     func sendZeroCopy(
         _ socket: UInt64, _ data: [UInt8], to address: SocketAddress?, tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        let record = try address.map { address throws(CharonError) in try Charon.record(of: address) }
+        let record = try address.map { address throws(CharonError) in try Charon.record(of: address)
+        }
         return try unsafe start { engine, operation in
             data.withUnsafeBufferPointer { data in
                 guard var target = record else {
@@ -333,7 +420,9 @@ struct Completion: Sendable {
     func advise(
         _ file: UInt64, _ range: ByteRange, _ advice: UInt32, tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_advise($0, file, range.offset, range.count, advice, tag, $1) }
+        try unsafe start {
+            unsafe charon_advise($0, file, range.offset, range.count, advice, tag, $1)
+        }
     }
 
     func createDirectory(_ at: At, tag: UInt64) throws(CharonError) -> UInt64 {
@@ -436,7 +525,8 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_socket($0, family, kind, options, tag, $1) }
     }
 
-    func bind(_ socket: UInt64, _ address: SocketAddress, tag: UInt64) throws(CharonError) -> UInt64 {
+    func bind(_ socket: UInt64, _ address: SocketAddress, tag: UInt64) throws(CharonError) -> UInt64
+    {
         var record = try record(of: address)
         return try unsafe start { unsafe charon_bind($0, socket, &record, tag, $1) }
     }
@@ -470,10 +560,12 @@ struct Completion: Sendable {
     }
 
     /// As `send`, without the copy of the kernel.
-    func sendZeroCopy(_ socket: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError) -> UInt64 {
+    func sendZeroCopy(_ socket: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError) -> UInt64
+    {
         try unsafe start { engine, operation in
             data.withUnsafeBufferPointer {
-                unsafe charon_send_zero_copy(engine, socket, $0.baseAddress, $0.count, tag, operation)
+                unsafe charon_send_zero_copy(
+                    engine, socket, $0.baseAddress, $0.count, tag, operation)
             }
         }
     }
@@ -492,11 +584,14 @@ struct Completion: Sendable {
         return try socketAddress(of: found)
     }
 
-    func acceptStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+    func acceptStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64
+    {
         try unsafe start { unsafe charon_accept_stream($0, socket, credit, tag, $1) }
     }
 
-    func receiveStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+    func receiveStream(_ socket: UInt64, _ credit: UInt32, tag: UInt64) throws(CharonError)
+        -> UInt64
+    {
         try unsafe start { unsafe charon_receive_stream($0, socket, credit, tag, $1) }
     }
 
@@ -521,7 +616,8 @@ struct Completion: Sendable {
             tag: taken.tag, outcome: taken.outcome, effect: taken.effect,
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
             osCode: taken.error.os_code, more: taken.more != 0,
-            hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value, second: taken.second,
+            hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value,
+            second: taken.second,
             files: files(of: &taken), addresses: addresses(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
             parts: parts(of: &taken), metadata: metadata(of: &taken),
@@ -565,7 +661,8 @@ private func record(of address: SocketAddress) throws(CharonError) -> charon_add
         (record.family, record.port, bytes) = (UInt32(CHARON_ADDRESS_IPV6), UInt32(port), ip)
         record.number = scope
     case .unix(let path): (record.family, bytes) = (UInt32(CHARON_ADDRESS_UNIX), Array(path.utf8))
-    case .unixAbstract(let name): (record.family, bytes) = (UInt32(CHARON_ADDRESS_UNIX_ABSTRACT), name)
+    case .unixAbstract(let name):
+        (record.family, bytes) = (UInt32(CHARON_ADDRESS_UNIX_ABSTRACT), name)
     case .vsock(let cid, let port):
         (record.family, record.number, record.port) = (UInt32(CHARON_ADDRESS_VSOCK), cid, port)
         bytes = []
@@ -620,7 +717,8 @@ private func files(of completion: inout charon_completion) -> [UInt64] {
 }
 
 private func parts(of completion: inout charon_completion) -> [[UInt8]] {
-    let count = unsafe completion.carries == UInt32(CHARON_CARRIES_PARTS) ? Int(completion.second) : 0
+    let count =
+        unsafe completion.carries == UInt32(CHARON_CARRIES_PARTS) ? Int(completion.second) : 0
     return (0..<count).map { index in
         var size = 0
         let data = unsafe charon_completion_part(&completion, index, &size)
@@ -644,7 +742,8 @@ private func signal(of completion: inout charon_completion) -> ReceivedSignal? {
 let firstRealTimeSignal = UInt32(CHARON_SIGNAL_REAL_TIME)
 
 func blockSignals(numbers: [UInt32]) throws(CharonError) {
-    try check(numbers.withUnsafeBufferPointer { unsafe charon_block_signals($0.baseAddress, $0.count) })
+    try check(
+        numbers.withUnsafeBufferPointer { unsafe charon_block_signals($0.baseAddress, $0.count) })
 }
 
 private func metadata(of completion: inout charon_completion) -> Metadata? {

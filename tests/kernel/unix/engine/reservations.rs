@@ -258,3 +258,47 @@ fn file_mapping_refuses_cpu_visible_reservations() {
     })
     .expect("engine");
 }
+
+/// An engine whose buffers are a set registers a reservation of each access in the set.
+#[test]
+fn a_buffer_set_takes_reservations_of_both_accesses() {
+    use crate::state::KernelOnly;
+    type Buffers<'r> = crate::buffer_set![Heap, VmSlice<'r>, VmSlice<'r, KernelOnly>];
+    let order = crate::slab::GranuleOrder::new(16).expect("order");
+    for &backends in &ALL {
+        let memory = reservation();
+        let files = Reservation::<KernelOnly>::with_access(order, 1).expect("reserve");
+        let config = config(backends).with_quirks(Quirks::LAZY_COMMIT);
+        Engine::<Buffers<'_>>::scope(&PCB, &config, |engine| {
+            let _files = engine.register_reservation(&files).expect("kernel-only");
+            let range = granules(engine.register_reservation(&memory).expect("memory"), 1, 1);
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+
+            let granule = IoBuf::new(memory.take(1).expect("committed"));
+            let copy = |from, to| SyscallOp::Transfer {
+                from: Endpoint::Buffer(from),
+                to: Endpoint::Buffer(to),
+                len: 5,
+            };
+            let heap = |text: &[u8]| {
+                let mut heap = IoBuf::try_heap_zeroed(5).expect("heap");
+                heap.fill_from(text);
+                heap.widen()
+            };
+            let _ticket =
+                engine.submit(copy(heap(b"bytes"), granule.widen())).expect("into the granule");
+            let Done::TransferBuffers { to: granule, .. } = only(engine).done else {
+                panic!("both buffers come back");
+            };
+            let _ticket =
+                engine.submit(copy(granule.reset(), heap(b""))).expect("out of the granule");
+            let Done::TransferBuffers { to: heap, .. } = only(engine).done else {
+                panic!("both buffers come back");
+            };
+            let heap = heap.narrow::<Heap, _>().expect("a heap buffer");
+            assert_eq!(heap.as_slice(), b"bytes");
+        })
+        .expect("engine");
+    }
+}

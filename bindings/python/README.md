@@ -32,6 +32,8 @@ asyncio.run(main())
 - `engine.spawn` starts a program with only the environment and files that it is given, unlike
   `subprocess`. `child.wait()` gives its exit code or signal. After a timeout, `child.kill()` ends it.
 - `charon.block_signals` before any other thread starts keeps signals for `engine.wait_signal`.
+- `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
+  reads files into them and writes them out without a copy in Python.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
 - `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.

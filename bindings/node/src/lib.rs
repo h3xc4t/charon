@@ -796,6 +796,20 @@ impl NativeEngine {
         }
     }
 
+    /// Reserve address space. `kind` is a number of the C API.
+    #[napi]
+    pub fn reserve(&self, granule: BigInt, count: u32, kind: u32) -> Either<BigInt, Refusal> {
+        let made = host::backing(kind).and_then(|kind| {
+            let granule = usize::try_from(number(&granule))
+                .map_err(|_| ErrorKind::InvalidInput)?;
+            self.handle.0.reserve_memory(granule, count, kind)
+        });
+        match made {
+            Ok(id) => Either::A(id.0.into()),
+            Err(error) => Either::B(error.into()),
+        }
+    }
+
     /// The address of a socket or of its peer.
     #[napi]
     pub fn address(&self, socket: BigInt, peer: bool) -> Either<NativeAddress, Refusal> {

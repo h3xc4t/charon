@@ -42,7 +42,8 @@ public final class Engine: Sendable {
     /// Returns after `duration`. A negative one is zero.
     public func sleep(for duration: Duration) async throws(CharonError) {
         let (seconds, attoseconds) = duration.components
-        let (whole, tooLong) = UInt64(max(seconds, 0)).multipliedReportingOverflow(by: 1_000_000_000)
+        let (whole, tooLong) = UInt64(max(seconds, 0)).multipliedReportingOverflow(
+            by: 1_000_000_000)
         let (sum, over) = whole.addingReportingOverflow(UInt64(max(attoseconds, 0) / 1_000_000_000))
         // The largest number would mean no limit.
         let nanoseconds = tooLong || over ? UInt64.max - 1 : sum

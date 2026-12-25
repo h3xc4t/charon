@@ -25,7 +25,9 @@ func check() async throws {
     _ = try await child.wait()
 
     func refused(_ signals: [Signal], realTime: [UInt8] = []) async -> CharonError.Kind? {
-        do { _ = try await engine.waitSignal(signals, realTime: realTime) } catch { return error.kind }
+        do { _ = try await engine.waitSignal(signals, realTime: realTime) } catch {
+            return error.kind
+        }
         return nil
     }
     let wrong: [([Signal], [UInt8])] = [([], []), ([.kill], []), ([], [200])]

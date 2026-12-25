@@ -135,7 +135,12 @@ function described(found: NativeAddress): Address | undefined {
     case FAMILIES.ipv4:
       return { family: "ipv4", address: text, port };
     case FAMILIES.ipv6:
-      return { family: "ipv6", address: text, port, ...(number === 0 ? {} : { scope: number }) };
+      return {
+        family: "ipv6",
+        address: text,
+        port,
+        ...(number === 0 ? {} : { scope: number }),
+      };
     case FAMILIES.unix:
       return { family: "unix", path: pathOf(bytes) };
     case FAMILIES.unixAbstract:
@@ -286,11 +291,7 @@ export class Socket implements AsyncDisposable {
    * Sends a copy of `data` as one datagram to an IPv4 or IPv6 address, or without one to the peer of
    * a connected socket.
    */
-  async sendTo(
-    data: Uint8Array,
-    address?: Address,
-    options: OperationOptions = {},
-  ): Promise<void> {
+  async sendTo(data: Uint8Array, address?: Address, options: OperationOptions = {}): Promise<void> {
     await this.#sendTo("send_to", data, address, options);
   }
 

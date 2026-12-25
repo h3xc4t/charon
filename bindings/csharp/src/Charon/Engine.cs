@@ -74,6 +74,25 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         return yes != 0;
     }
 
+    /// <summary>Reserves address space. It takes no memory yet.</summary>
+    /// <param name="granule">
+    /// The size of a granule: a power of two and at least a page of the system. On Windows it is at
+    /// least 65536 for files.
+    /// </param>
+    /// <param name="count">How many granules.</param>
+    /// <param name="files">
+    /// The granules are for <see cref="GranuleMemory.MapAsync"/>. Only the system reads and writes them:
+    /// <see cref="GranuleMemory.ReadAsync"/> and <see cref="GranuleMemory.WriteAsync"/> refuse them.
+    /// </param>
+    /// <returns>The memory. An engine has at most 16 of them.</returns>
+    public GranuleMemory Reserve(int granule, uint count, bool files = false)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(granule);
+        CharonException.ThrowIfRefused(
+            Native.Reserve(_handle, (nuint)granule, count, files ? 1u : 0u, out ulong number));
+        return new GranuleMemory(this, number);
+    }
+
     /// <summary>Opens a file. The calling thread waits for the system to do so.</summary>
     public CharonFile Open(string path, OpenModes modes = OpenModes.Read)
     {

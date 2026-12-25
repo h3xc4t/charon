@@ -151,7 +151,8 @@ public struct Socket: Sendable {
     }
 
     /// As `send(_:to:)`, but without the copy of the kernel, as for `sendZeroCopy(_:)`.
-    public func sendZeroCopy(_ data: [UInt8], to address: SocketAddress?) async throws(CharonError) {
+    public func sendZeroCopy(_ data: [UInt8], to address: SocketAddress?) async throws(CharonError)
+    {
         try await file.run { native, number, tag throws(CharonError) in
             try native.sendZeroCopy(number, data, to: address, tag: tag)
         }

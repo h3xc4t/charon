@@ -34,6 +34,7 @@ use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod files;
+mod memory;
 mod processes;
 pub(crate) mod request;
 mod settings;
@@ -41,8 +42,10 @@ mod sockets;
 mod streams;
 mod transfer;
 
-pub use crate::ffi::{Address, charon_signal as SignalRecord, child_signal, signal_set};
+pub use crate::ffi::{Address, backing, charon_signal as SignalRecord, child_signal, signal_set};
 pub use files::{AttributeOwner, FileOperation, PathAt};
+pub use memory::{Backing, Granule, Granules, MAX_RESERVATIONS, MemoryOperation, ReservationId};
+use memory::{Buffers, Regions, Registered};
 pub use processes::{ChildId, ProcessOperation, command};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
@@ -196,6 +199,8 @@ pub enum Operation {
     Socket(SocketOperation),
     /// Work with child processes.
     Process(ProcessOperation),
+    /// Work with reserved address space.
+    Memory(MemoryOperation),
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -228,6 +233,7 @@ impl core::fmt::Debug for Operation {
             Self::File(operation) => return operation.fmt(f),
             Self::Socket(operation) => return operation.fmt(f),
             Self::Process(operation) => return operation.fmt(f),
+            Self::Memory(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -411,6 +417,7 @@ enum Request {
     /// Send a signal to a child process, or end it.
     Signal(ChildId, Option<Signal>, SyncSender<Result<(), Error>>),
     Release(ChildId, SyncSender<Result<(), Error>>),
+    Reservation(usize, u32, Backing, SyncSender<Result<ReservationId, Error>>),
     Name(FileId, bool, SyncSender<Result<SocketName, Error>>),
     Align(FileId, SyncSender<Result<Option<DirectAlign>, Error>>),
     /// Let a stream give more items.
@@ -475,11 +482,12 @@ type Started = Result<(Remote, [bool; SyscallOpKind::COUNT]), Error>;
 
 /// The engine thread: run an engine until it is told to stop.
 fn own(config: &Config, shared: &Shared, inbox: &Receiver<Request>, started: &SyncSender<Started>) {
-    let ran = Engine::<Heap>::scope(&PCB, config, |engine| {
+    let regions = Regions::default();
+    let ran = Engine::<Buffers<'_>>::scope(&PCB, config, |engine| {
         let supported = SyscallOpKind::ALL.map(|kind| engine.supports(kind));
         let remote = engine.remote();
         // A failed answer means that `Host::start` is gone.
-        match Owner::new(engine, shared, inbox) {
+        match Owner::new(engine, &regions, shared, inbox) {
             Ok(owner) if started.send(Ok((remote, supported))).is_ok() => owner.run(),
             Ok(_) => {}
             Err(error) => drop(started.send(Err(error))),
@@ -530,7 +538,9 @@ impl Host {
         let (requests, inbox) = sync_channel(QUEUED);
         let (started, start) = sync_channel(1);
         let gone = Gone(Arc::clone(&shared));
+        let reservations = u32::try_from(MAX_RESERVATIONS).map_err(|_| ErrorKind::InvalidInput)?;
         let config = config.clone().with_registered_files(slots);
+        let config = config.with_registered_reservations(reservations);
         let run = move || own(&config, &gone.0, &inbox, &started);
         #[expect(
             clippy::disallowed_methods,
@@ -699,6 +709,22 @@ impl Host {
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
+    /// Reserve address space for `count` granules of `granule` bytes, which is a power of two and at
+    /// least a page of the system. Nothing is behind them yet. It stays until the host is dropped.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for other sizes or no granules, `Busy` for more than [`MAX_RESERVATIONS`], and
+    /// the system's error.
+    pub fn reserve_memory(
+        &self,
+        granule: usize,
+        count: u32,
+        backing: Backing,
+    ) -> Result<ReservationId, HostError> {
+        self.ask(|reply| Request::Reservation(granule, count, backing, reply))
+    }
+
     /// Ask the engine to stop an operation. Its completion still arrives and tells what
     /// happened. Asking again changes nothing.
     ///
@@ -830,9 +856,17 @@ impl Place<'_> {
     }
 }
 
+/// The bytes that an operation gave, or nothing if they are in a granule, which is free again.
+fn own_bytes(bytes: IoBuf<Buffers<'_>, Completed>) -> Output {
+    bytes.narrow::<Heap, _>().map_or(Output::None, Output::Bytes)
+}
+
 /// The engine thread's side.
-struct Owner<'a, 'env> {
-    engine: &'a mut Engine<'env, Heap>,
+struct Owner<'a, 'env, 'r> {
+    engine: &'a mut Engine<'env, Buffers<'r>>,
+    /// Room for the address space of each reservation, and those that are in use.
+    regions: &'r Regions,
+    registered: Vec<Registered<'env, 'r>>,
     shared: &'a Shared,
     inbox: &'a Receiver<Request>,
     /// By the slot of the operation's cookie.
@@ -844,9 +878,10 @@ struct Owner<'a, 'env> {
     stopping: bool,
 }
 
-impl<'a, 'env> Owner<'a, 'env> {
+impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
     fn new(
-        engine: &'a mut Engine<'env, Heap>,
+        engine: &'a mut Engine<'env, Buffers<'r>>,
+        regions: &'r Regions,
         shared: &'a Shared,
         inbox: &'a Receiver<Request>,
     ) -> Result<Self, Error> {
@@ -856,6 +891,8 @@ impl<'a, 'env> Owner<'a, 'env> {
         let streams = Streams::new(shared.capacity, engine.capacity())?;
         Ok(Self {
             engine,
+            regions,
+            registered: Vec::new(),
             shared,
             inbox,
             pending,
@@ -927,6 +964,9 @@ impl<'a, 'env> Owner<'a, 'env> {
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
             Request::Signal(child, by, reply) => drop(reply.send(self.signal(child, by))),
             Request::Release(child, reply) => drop(reply.send(self.release(child))),
+            Request::Reservation(granule, count, backing, reply) => {
+                reply.send(self.reserve_memory(granule, count, backing)).ok();
+            }
             Request::Name(socket, peer, reply) => drop(reply.send(self.name(socket, peer))),
             Request::Align(file, reply) => drop(reply.send(self.direct_align(file))),
             Request::Credit(id, items, reply) => drop(reply.send(self.credit(id, items))),
@@ -989,6 +1029,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             Operation::File(operation) => return self.submit_file(operation, tag),
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Process(operation) => return self.submit_process(operation, tag),
+            Operation::Memory(operation) => return self.submit_memory(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
@@ -1017,7 +1058,11 @@ impl<'a, 'env> Owner<'a, 'env> {
         }
     }
 
-    fn start(&mut self, op: SyscallOp<'env, '_, Heap>, tag: u64) -> Result<OperationId, Error> {
+    fn start(
+        &mut self,
+        op: SyscallOp<'env, '_, Buffers<'r>>,
+        tag: u64,
+    ) -> Result<OperationId, Error> {
         let ticket = self.engine.submit(op).map_err(|rejected| rejected.error)?;
         Ok(self.admitted(tag, Pending::Running(ticket), None))
     }
@@ -1070,7 +1115,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         });
     }
 
-    fn finish(&mut self, completion: charon::op::Completion<Heap>) {
+    fn finish(&mut self, completion: charon::op::Completion<Buffers<'r>>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
         let (tag, pending, place, writer, mut parts, files) = match entry {
             Some(Entry { tag, pending, place, writer, parts, files }) => {
@@ -1093,10 +1138,11 @@ impl<'a, 'env> Owner<'a, 'env> {
             | Done::ReadDirect(bytes)
             | Done::Recv(bytes)
             | Done::GetXattr { buf: bytes, .. }
-            | Done::FGetXattr { buf: bytes, .. } => Output::Bytes(bytes),
+            | Done::FGetXattr { buf: bytes, .. } => own_bytes(bytes),
+            Done::TransferBuffers { to, .. } => own_bytes(to),
             Done::Readv(read) | Done::ReadvDirect(read) => {
                 // `submit` made room for them.
-                parts.extend(read);
+                parts.extend(read.into_iter().filter_map(|part| part.narrow::<Heap, _>().ok()));
                 Output::Parts(parts)
             }
             Done::Statx { metadata: Some(metadata), .. } => Output::Metadata(metadata),
@@ -1110,14 +1156,16 @@ impl<'a, 'env> Owner<'a, 'env> {
                 let end = self.opened(writer, end, &mut outcome);
                 self.both(reader, end)
             }
-            Done::RecvMsg { bufs, message } => match (bufs.into_iter().next(), message) {
-                (Some(bytes), Some(message)) => Output::Datagram {
-                    bytes,
-                    source: message.source,
-                    truncated: message.payload_truncated,
-                },
-                _ => Output::None,
-            },
+            Done::RecvMsg { bufs, message } => {
+                match (bufs.into_iter().next().map(IoBuf::narrow), message) {
+                    (Some(Ok(bytes)), Some(message)) => Output::Datagram {
+                        bytes,
+                        source: message.source,
+                        truncated: message.payload_truncated,
+                    },
+                    _ => Output::None,
+                }
+            }
             Done::RecvHandles(mut receipt) => self.received(files, receipt.take(), &mut outcome),
             Done::ResolveDns { buf, .. } => Output::Addresses(buf),
             Done::Spawn { child, .. } => self.spawned(place, child),

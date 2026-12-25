@@ -291,6 +291,12 @@ impl Engine {
         self.ask(py, |host| host.release(ChildId(child)))
     }
 
+    /// Reserve address space. `kind` is a number of the C API.
+    fn reserve(&self, py: Python<'_>, granule: usize, count: u32, kind: u32) -> PyResult<u64> {
+        self.ask(py, |host| host.reserve_memory(granule, count, host::backing(kind)?))
+            .map(|id| id.0)
+    }
+
     /// Each of these returns the operation's number.
     fn read(
         &self,

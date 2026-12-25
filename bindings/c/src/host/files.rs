@@ -17,6 +17,7 @@ use charon::state::Unsubmitted;
 
 #[cfg(windows)]
 use super::HostError;
+use super::memory::{Buffer, Buffers};
 use super::{FileId, OperationId, Owner, Pending};
 
 /// A path, and the open directory where it starts if it is relative.
@@ -255,7 +256,7 @@ fn borrowed(file: &File) -> BorrowedDescriptor<'_> {
     }
 }
 
-impl<'env> Owner<'_, 'env> {
+impl<'env, 'r> Owner<'_, 'env, 'r> {
     pub(super) fn target(
         &mut self,
         file: FileId,
@@ -302,7 +303,7 @@ impl<'env> Owner<'_, 'env> {
                 return self.submit_opening(op, tag);
             }
             FileOperation::GetAttribute { owner, name, len } => {
-                let buf = IoBuf::try_heap(len)?;
+                let buf = IoBuf::try_heap(len)?.widen();
                 match owner {
                     AttributeOwner::Path(path) => SyscallOp::GetXattr { path, name, buf },
                     AttributeOwner::File(file) => {
@@ -310,12 +311,9 @@ impl<'env> Owner<'_, 'env> {
                     }
                 }
             }
-            FileOperation::SetAttribute { owner, name, value, flags } => match owner {
-                AttributeOwner::Path(path) => SyscallOp::SetXattr { path, name, value, flags },
-                AttributeOwner::File(file) => {
-                    SyscallOp::FSetXattr { target: self.target(file)?, name, value, flags }
-                }
-            },
+            FileOperation::SetAttribute { owner, name, value, flags } => {
+                self.set_attribute(owner, name, value.widen(), flags)?
+            }
             FileOperation::Metadata { at: PathAt { directory, path, parent }, symlinks } => {
                 first = parent;
                 let buf = MetadataBuf::try_new()?;
@@ -388,11 +386,26 @@ impl<'env> Owner<'_, 'env> {
         self.start(op, tag)
     }
 
+    fn set_attribute(
+        &mut self,
+        owner: AttributeOwner,
+        name: KernelPath,
+        value: Buffer<'r>,
+        flags: XattrFlags,
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        Ok(match owner {
+            AttributeOwner::Path(path) => SyscallOp::SetXattr { path, name, value, flags },
+            AttributeOwner::File(file) => {
+                SyscallOp::FSetXattr { target: self.target(file)?, name, value, flags }
+            }
+        })
+    }
+
     /// Start an operation whose completion brings a descriptor. Its place is taken first, so
     /// a full host refuses before the system does anything.
     pub(super) fn submit_opening(
         &mut self,
-        op: SyscallOp<'env, '_, Heap>,
+        op: SyscallOp<'env, '_, Buffers<'r>>,
         tag: u64,
     ) -> Result<OperationId, Error> {
         let place = self.reserve()?;
