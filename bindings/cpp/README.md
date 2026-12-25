@@ -38,6 +38,10 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
 - A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
   Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
   end of a named pipe of Windows.
+- `loop.chain(loop.write(…), loop.read(…))` runs operations one after another. Each starts once the
+  one before it has completed in full, and a failure cancels the later ones. `Engine::chain` and
+  `submit_chain` do it without coroutines. `Engine::deadline` as the second of two bounds the first,
+  only with io_uring.
 - `Engine::reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in the program.
 - `Engine::encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
