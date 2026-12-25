@@ -45,7 +45,8 @@ end
 - Close each engine. One that is not closed stays until the program ends.
 - There is no `offload`, because Ruby code cannot run on the engine's workers.
 
-The native module links to the engine host of `../c` in Rust and has no unsafe code of its own. Its
+The native module links to the engine host of `../c` in Rust. Its only unsafe code
+starts the commands for which the caller vouches. The
 build needs libclang. There is no gem yet, and Windows is not supported.
 
 ```sh

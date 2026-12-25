@@ -464,20 +464,6 @@ impl Engine {
         self.ask(py, |host| host.submit(wake, tag)).map(|id| id.0)
     }
 
-    /// Call `function()` on a worker. It must keep its result and its exception itself.
-    fn offload(&self, py: Python<'_>, function: Py<PyAny>, tag: u64) -> PyResult<u64> {
-        let call = move || {
-            Python::attach(|py| {
-                let called = function.call0(py);
-                called.map_or_else(|error| error.write_unraisable(py, None), drop);
-                drop(function);
-            });
-            0
-        };
-        let call = Operation::offload(call).map_err(|error| failure(py, error.into()))?;
-        self.ask(py, |host| host.submit(call, tag)).map(|id| id.0)
-    }
-
     fn cancel(&self, py: Python<'_>, operation: u64) -> PyResult<()> {
         self.ask(py, |host| host.cancel(OperationId(operation)))
     }

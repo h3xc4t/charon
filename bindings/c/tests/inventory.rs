@@ -104,6 +104,7 @@ const LEFT_OUT: &[(&str, &str, &str)] = &[
     ("java", "charon_offload", "an executor does the same"),
     ("node", "charon_wait_signal", RUNTIME),
     ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
+    ("python", "charon_offload", "`asyncio.to_thread` and `ThreadPoolExecutor` do the same"),
     ("ruby", "charon_wait_signal", RUNTIME),
     ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
     ("swift", "charon_offload", "tasks and threads do the same"),

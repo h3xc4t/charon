@@ -48,7 +48,8 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   with operations in flight.
 - There is no `offload`, because JavaScript functions cannot run on the engine's workers.
 
-The native module links to the engine host of `../c` in Rust and has no unsafe code of its own.
+The native module links to the engine host of `../c` in Rust. Its only unsafe code
+starts the commands for which the caller vouches.
 
 ```sh
 npm ci --ignore-scripts

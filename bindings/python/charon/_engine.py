@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import threading
 import weakref
-from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, Unpack, final
 
@@ -22,7 +21,7 @@ from charon._signals import wait_signal
 from charon._sockets import create, look_up
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable, Iterable
+    from collections.abc import Buffer, Iterable
     from contextlib import AbstractContextManager
     from datetime import timedelta
     from types import TracebackType
@@ -37,11 +36,7 @@ if TYPE_CHECKING:
 
 @final
 class Engine(Computing):
-    """An engine on a thread of its own. Any thread may use it.
-
-    The quirk `offload_may_block` allows `offload`, whose functions nothing bounds: one that does
-    not return holds a worker, and `close` waits for it.
-    """
+    """An engine on a thread of its own. Any thread may use it."""
 
     def __init__(self, **settings: Unpack[Settings]) -> None:
         inner = Native(
@@ -309,23 +304,6 @@ class Engine(Computing):
             self._pending,
             lambda tag: self._inner.word_wake(word, most, tag),
             lambda completion: completion.value or 0,
-        )
-
-    def offload[T](self, function: Callable[[], T]) -> Operation[T]:
-        """Call `function` on a worker. The result is what it returns or raises."""
-        returned = Future[T]()
-
-        def call() -> None:
-            try:
-                returned.set_result(function())
-            except BaseException as error:  # noqa: BLE001 - whoever waits gets it
-                returned.set_exception(error)
-
-        return Operation(
-            self._inner,
-            self._pending,
-            lambda tag: self._inner.offload(call, tag),
-            lambda _: returned.result(),
         )
 
     def close(self) -> None:
