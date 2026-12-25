@@ -188,6 +188,13 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_splice($0, from, fromOffset, to, toOffset, count, tag, $1) }
     }
 
+    func transfer(
+        _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_transfer($0, from, fromOffset, to, toOffset, count, tag, $1) }
+    }
+
     func tee(
         _ from: UInt64, to: UInt64, _ count: UInt32, tag: UInt64
     ) throws(CharonError) -> UInt64 {

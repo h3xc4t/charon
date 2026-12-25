@@ -6,7 +6,8 @@
 use charon::buf::{Heap, IoBuf};
 use charon::direct::DirectAlign;
 use charon::error::{Error, ErrorKind};
-use charon::op::{MAX_IOV, SyscallOp};
+use charon::op::{Endpoint, MAX_IOV, SyscallOp};
+use charon::resource::Resource;
 use charon::state::Unsubmitted;
 
 use super::{FileId, Operation, Owner};
@@ -162,6 +163,26 @@ impl<'env> Owner<'_, 'env> {
                 SyscallOp::WritevDirect { target, bufs, offset: direct_offset(offset)? }
             }
         })
+    }
+
+    /// One end of a transfer.
+    pub(super) fn endpoint(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+    ) -> Result<Endpoint<'env, Heap>, Error> {
+        match (self.file(file)?, offset) {
+            (Resource::Seekable(file), Some(offset)) => Ok(Endpoint::Seekable { file, offset }),
+            (Resource::Sequential(stream), None) => Ok(Endpoint::Sequential(stream)),
+            (
+                Resource::Seekable(_)
+                | Resource::Sequential(_)
+                | Resource::Datagram(_)
+                | Resource::Listener(_)
+                | Resource::Directory(_),
+                _,
+            ) => Err(Error::new(ErrorKind::InvalidInput)),
+        }
     }
 
     pub(super) fn direct_align(&mut self, file: FileId) -> Result<Option<DirectAlign>, Error> {

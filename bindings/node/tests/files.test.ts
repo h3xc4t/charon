@@ -116,6 +116,8 @@ void suite("files", { timeout: 60_000 }, () => {
       const copy = file.copyRange(file, 3, { sourceOffset: 0, offset: 10 });
       if (engine.supports("CopyFileRange")) assert.equal(await copy, 3);
       else await fails("Unsupported", copy);
+      assert.equal(await file.transfer(file, 3, { sourceOffset: 0, offset: 10 }), 3);
+      await fails("InvalidInput", file.transfer(file, 3));
       await file.close();
       assert.throws(() => file.directAlignment(), { code: "BadDescriptor" });
     });

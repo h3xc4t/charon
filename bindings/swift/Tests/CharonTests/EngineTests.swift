@@ -74,6 +74,7 @@ private func expect<T>(
                 try await file.copyRange(3, from: file, at: 0, to: 10)
             }
         }
+        #expect(try await file.transfer(3, from: file, at: 0, to: 10) == 3)
         try await file.close()
         await expect(.badDescriptor) { () throws(CharonError) in try file.directAlignment() }
         await engine.close()

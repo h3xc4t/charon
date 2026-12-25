@@ -110,6 +110,8 @@ public final class Native {
             start("charon_copy_range", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle SPLICE =
             start("charon_splice", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle TRANSFER =
+            start("charon_transfer", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle TEE = start("charon_tee", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle PIPE = start("charon_pipe");
     private static final StructLayout COMMAND =
@@ -787,6 +789,13 @@ public final class Native {
         return start((arena, operation) ->
                 (MemorySegment)
                         SPLICE.invokeExact(
+                                (SegmentAllocator) arena, engine, from, fromOffset, to, toOffset, length, tag, operation));
+    }
+    /** Starts to move bytes between two files, by the way that they allow. */
+    public long transfer(long from, long fromOffset, long to, long toOffset, int length, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        TRANSFER.invokeExact(
                                 (SegmentAllocator) arena, engine, from, fromOffset, to, toOffset, length, tag, operation));
     }
 

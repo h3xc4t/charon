@@ -390,6 +390,27 @@ impl Engine {
         self.ask(py, |host| host.submit(splice, tag)).map(|id| id.0)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+    fn transfer(
+        &self,
+        py: Python<'_>,
+        source: u64,
+        source_offset: Option<u64>,
+        file: u64,
+        offset: Option<u64>,
+        size: u32,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let transfer = Operation::Transfer {
+            from: FileId(source),
+            from_offset: source_offset,
+            to: FileId(file),
+            to_offset: offset,
+            len: size,
+        };
+        self.ask(py, |host| host.submit(transfer, tag)).map(|id| id.0)
+    }
+
     fn tee(&self, py: Python<'_>, source: u64, file: u64, size: u32, tag: u64) -> PyResult<u64> {
         let tee = Operation::Tee { from: FileId(source), to: FileId(file), len: size };
         self.ask(py, |host| host.submit(tee, tag)).map(|id| id.0)

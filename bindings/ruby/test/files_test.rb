@@ -35,6 +35,8 @@ class FilesTest < Minitest::Test
           file.copy_range(file, 3, source_offset: 0, offset: 10).tap { |copy| assert_equal 3, copy.value }
         end
         assert_equal engine.supports?('CopyFileRange'), copied
+        assert_equal 3, file.transfer(file, 3, source_offset: 0, offset: 10).value
+        assert_kind(:invalid_input) { file.transfer(file, 3).value }
         file.close
         assert_kind(:bad_descriptor) { file.direct_alignment }
       end

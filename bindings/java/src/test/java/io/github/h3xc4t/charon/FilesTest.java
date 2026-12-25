@@ -156,6 +156,7 @@ final class FilesTest {
             } else {
                 assertEquals(ErrorKind.UNSUPPORTED, failure(() -> file.copyRange(10, file, 0, 3)));
             }
+            assertEquals(3, file.transfer(10, file, 0, 3).join());
         }
     }
 

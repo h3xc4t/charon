@@ -127,6 +127,7 @@ def test_vectored(tmp_path: Path) -> None:
         else:
             with pytest.raises(errors.UnsupportedError):
                 _ = file.copy_range(file, 3, source_offset=0, offset=10)
+        assert file.transfer(file, 3, source_offset=0, offset=10).result(LIMIT) == 3
         file.close()
         with pytest.raises(errors.BadDescriptorError):
             _ = file.direct_alignment()

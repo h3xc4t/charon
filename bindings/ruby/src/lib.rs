@@ -370,6 +370,24 @@ impl Native {
         self.submit(splice, tag)
     }
 
+    /// `from` and `to` are a file and an offset.
+    fn transfer(
+        &self,
+        from: (u64, Option<u64>),
+        to: (u64, Option<u64>),
+        len: u32,
+        tag: u64,
+    ) -> Answer {
+        let transfer = Operation::Transfer {
+            from: FileId(from.0),
+            from_offset: from.1,
+            to: FileId(to.0),
+            to_offset: to.1,
+            len,
+        };
+        self.submit(transfer, tag)
+    }
+
     fn tee(&self, from: u64, to: u64, len: u32, tag: u64) -> Answer {
         self.submit(Operation::Tee { from: FileId(from), to: FileId(to), len }, tag)
     }
@@ -552,6 +570,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("write_vectored", method!(Native::write_vectored, 4))?;
     class.define_method("copy_range", method!(Native::copy_range, 4))?;
     class.define_method("splice", method!(Native::splice, 4))?;
+    class.define_method("transfer", method!(Native::transfer, 4))?;
     class.define_method("tee", method!(Native::tee, 4))?;
     class.define_method("address", method!(Native::address, 2))?;
     class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;

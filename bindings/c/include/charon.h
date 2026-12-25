@@ -2501,6 +2501,28 @@ charon_error charon_splice(const charon_engine *engine,
                            uint64_t *operation);
 
 /**
+ * Start to move up to `len` bytes from one file to another, by the best way that the system has.
+ * Each of the two is a file, a pipe, a stream socket or a device. If the system cannot move the
+ * bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a time. A file
+ * needs an offset and must not be open for direct I/O. That of a pipe, a socket or a device is
+ * CHARON_CURRENT_POSITION. `transferred` tells how many were moved; 0 is the end of the input. If
+ * it is canceled or fails, bytes that it took from a pipe, a socket or a device can be lost.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_transfer(const charon_engine *engine,
+                             uint64_t from,
+                             uint64_t from_offset,
+                             uint64_t to,
+                             uint64_t to_offset,
+                             uint32_t len,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
  * Start to copy up to `len` bytes from one pipe to another. They stay in the first. Otherwise it
  * is like charon_splice().
  *

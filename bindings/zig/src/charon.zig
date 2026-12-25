@@ -885,6 +885,16 @@ pub const File = struct {
         return file.move(io, "splice", offset, from, from_offset, len);
     }
 
+    /// Moves up to `len` bytes from another file of the same engine, by the best way that the
+    /// system has. Each of the two is a file, a pipe, a stream socket or a device. If the system
+    /// cannot move the bytes itself, they go through a buffer of the engine, at most 16 KiB of them
+    /// at a time. A file needs an offset and must not be open for direct I/O. A pipe, a socket or a
+    /// device has no offset. Returns how many were moved; 0 is the end of the input. If it is
+    /// canceled or fails, bytes that it took from a pipe, a socket or a device can be lost.
+    pub fn transfer(file: File, io: Io, offset: ?u64, from: File, from_offset: ?u64, len: u32) Io.Cancelable!Outcome(usize) {
+        return file.move(io, "transfer", offset, from, from_offset, len);
+    }
+
     /// Copies up to `len` bytes from one pipe to this one. They stay in the first. Otherwise it is
     /// like `splice`.
     pub fn tee(file: File, io: Io, from: File, len: u32) Io.Cancelable!Outcome(usize) {

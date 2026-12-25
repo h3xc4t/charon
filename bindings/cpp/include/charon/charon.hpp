@@ -897,6 +897,23 @@ class [[nodiscard]] Engine {
                 std::to_underlying(tag), operation);
         });
     }
+    /// Start to move up to `length` bytes from one file to another, by the best way that the system
+    /// has. Each of the two is a file, a pipe, a stream socket or a device. If the system cannot
+    /// move the bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a
+    /// time. A file needs an offset and must not be open for direct I/O. A pipe, a socket or a
+    /// device has no offset. If it is canceled or fails, bytes that it took from a pipe, a socket
+    /// or a device can be lost.
+    [[nodiscard]] Result<Operation>
+    transfer(const File from, const std::optional<std::uint64_t> from_offset, const File to,
+             const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
+             const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_transfer(
+                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
+                std::to_underlying(tag), operation);
+        });
+    }
     /// Start to copy up to `length` bytes from one pipe to another. They stay in the first.
     /// Otherwise like splice().
     [[nodiscard]] Result<Operation> tee(const File from, const File to, const std::uint32_t length,

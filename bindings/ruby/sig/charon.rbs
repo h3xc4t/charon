@@ -119,6 +119,7 @@ module Charon
     def write_vectored: (*String parts, ?offset: Integer?) -> Operation[Integer]
     def copy_range: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
     def splice: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
+    def transfer: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
     def tee: (File source, Integer size) -> Operation[Integer]
     def poll: (*readiness interest) -> Operation[Array[readiness]]
     def direct_alignment: () -> Alignment?
@@ -412,6 +413,7 @@ module Charon
     def write_vectored: (Integer file, Integer? offset, Array[String] parts, Integer tag) -> answer
     def copy_range: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
     def splice: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
+    def transfer: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
     def tee: (Integer from, Integer to, Integer size, Integer tag) -> answer
     def address: (Integer socket, bool peer) -> [ raw_address?, String?, Integer ]
     def direct_alignment: (Integer file) -> [ [ Integer, Integer, Integer ]?, String?, Integer ]

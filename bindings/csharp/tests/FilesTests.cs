@@ -73,6 +73,7 @@ public sealed class FilesTests
             await FailsAsync(
                 ErrorKind.Unsupported, () => file.CopyRangeAsync(10, file, 0, 3, token));
         }
+        Assert.AreEqual(3, await file.TransferAsync(10, file, 0, 3, token));
     }
 
     [TestMethod]

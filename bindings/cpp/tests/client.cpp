@@ -217,6 +217,8 @@ Task vectored(const charon::Loop &loop, const std::string path) {
     CHECK(!loop.engine().direct_alignment(charon::File{99}));
     static_cast<void>(optional(co_await loop.run(
         [=](auto &e, auto tag) { return e.copy_range(file, 0, file, 10, 3, tag); })));
+    CHECK(completed(co_await loop.run(
+        [=](auto &e, auto tag) { return e.transfer(file, 0, file, 10, 3, tag); })));
     CHECK(loop.engine().close(file));
     CHECK(std::remove(path.c_str()) == 0);
 }

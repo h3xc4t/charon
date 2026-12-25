@@ -332,6 +332,24 @@ export class File implements AsyncDisposable {
   }
 
   /**
+   * Moves up to `size` bytes from another file of the same engine, by the best way that the system
+   * has. Each of the two is a file, a pipe, a stream socket or a device. If the system cannot move
+   * the bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a time. A
+   * file needs an offset and must not be open for direct I/O. A pipe, a socket or a device has no
+   * offset. Returns how many were moved; 0 is the end of the input. If it is canceled or fails,
+   * bytes that it took from a pipe, a socket or a device can be lost.
+   */
+  async transfer(source: File, size: number, options: CopyOptions = {}): Promise<number> {
+    if (source.#native !== this.#native) throw invalid();
+    whole(size, U32);
+    const from = position(options.sourceOffset);
+    const to = position(options.offset);
+    const start = (): Started =>
+      this.#native.transfer(source.#number, from, this.#number, to, size);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
    * Copies up to `size` bytes from one pipe to this one. They stay in the first. Otherwise it is
    * like `splice`.
    */

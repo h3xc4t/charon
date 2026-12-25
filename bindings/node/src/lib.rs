@@ -745,6 +745,31 @@ impl NativeEngine {
         self.start(env, Ok(splice))
     }
 
+    /// Start to move bytes from one file to another, by the way that the two allow.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn transfer<'env>(
+        &self,
+        env: &'env Env,
+        from: BigInt,
+        from_offset: Option<BigInt>,
+        to: BigInt,
+        to_offset: Option<BigInt>,
+        size: u32,
+    ) -> napi::Result<Started<'env>> {
+        let transfer = Operation::Transfer {
+            from: FileId(number(&from)),
+            from_offset: from_offset.as_ref().map(number),
+            to: FileId(number(&to)),
+            to_offset: to_offset.as_ref().map(number),
+            len: size,
+        };
+        self.start(env, Ok(transfer))
+    }
+
     /// Start to copy from one pipe to another.
     ///
     /// # Errors
