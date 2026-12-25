@@ -268,6 +268,36 @@ impl Output {
         }
     }
 
+    /// [`Output::addresses`] in the numbers of the C API.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`].
+    pub fn raw_addresses(&self) -> Result<Vec<Address<Vec<u8>>>, HostError> {
+        let found = self.addresses();
+        let mut raw = fallible::list(found.len())?;
+        for address in found {
+            raw.push(Address::try_from(&SocketName::Ip(*address))?);
+        }
+        Ok(raw)
+    }
+
+    /// The file that was opened, or both ends of a pipe: the one to read first.
+    #[must_use]
+    pub const fn files(&self) -> (Option<FileId>, Option<FileId>) {
+        match self {
+            Self::File(file) => (Some(*file), None),
+            Self::Pipe(reader, writer) => (Some(*reader), Some(*writer)),
+            Self::None
+            | Self::Bytes(_)
+            | Self::Parts(_)
+            | Self::Value(_)
+            | Self::Metadata(_)
+            | Self::Datagram { .. }
+            | Self::Addresses(_) => (None, None),
+        }
+    }
+
     /// The parts of a vectored read, or none.
     #[must_use]
     pub fn parts(&self) -> &[IoBuf<Heap, Completed>] {
