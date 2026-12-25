@@ -189,6 +189,26 @@ enum class SocketOption : std::uint32_t {
     /// Take IPv4 on an IPv6 socket too. Not with `ipv6_only`.
     dual_stack = CHARON_SOCKET_DUAL_STACK,
 };
+/// An option of a stream socket that has a number. Engine::set_option takes its value.
+enum class StreamOption : std::uint32_t {
+    /// Send small amounts at once: 0 or 1.
+    no_delay = CHARON_OPTION_NO_DELAY,
+    /// Probe an idle connection: 0 or 1.
+    keep_alive = CHARON_OPTION_KEEP_ALIVE,
+    /// 0 makes closing reset the connection, and `CHARON_LINGER_OFF` undoes that. Other values are
+    /// refused.
+    linger = CHARON_OPTION_LINGER,
+    receive_buffer = CHARON_OPTION_RECEIVE_BUFFER,
+    send_buffer = CHARON_OPTION_SEND_BUFFER,
+    /// The time to live of IPv4 packets.
+    ttl = CHARON_OPTION_TTL,
+    /// The hop limit of IPv6 packets.
+    hop_limit = CHARON_OPTION_HOP_LIMIT,
+    /// Of IPv4 packets.
+    type_of_service = CHARON_OPTION_TYPE_OF_SERVICE,
+    /// Of IPv6 packets.
+    traffic_class = CHARON_OPTION_TRAFFIC_CLASS,
+};
 enum class Shutdown : std::uint32_t {
     receive = CHARON_SHUTDOWN_RECEIVE,
     send = CHARON_SHUTDOWN_SEND,
@@ -345,6 +365,12 @@ struct Alignment {
     std::uint64_t max_length;
 };
 
+/// The two ends of a pipe.
+struct Pipe {
+    File reader;
+    File writer;
+};
+
 /// How an operation ended. It owns the bytes that a read returned.
 class [[nodiscard]] Completion {
   public:
@@ -371,6 +397,27 @@ class [[nodiscard]] Completion {
     /// close it.
     [[nodiscard]] std::optional<File> file() const noexcept {
         return raw_.value == 0 ? std::nullopt : std::optional{File{raw_.value}};
+    }
+    /// The ends that a pipe gave. A canceled one can have them too: close both.
+    [[nodiscard]] std::optional<Pipe> pipe() const noexcept {
+        return raw_.value == 0 ? std::nullopt
+                               : std::optional{Pipe{File{raw_.value}, File{raw_.second}}};
+    }
+    /// Whether a datagram was longer than the room for it. The rest is gone.
+    [[nodiscard]] bool truncated() const noexcept { return raw_.value != 0; }
+    /// The number of addresses that Engine::resolve found, up to 16.
+    [[nodiscard]] std::size_t addresses() const noexcept {
+        return raw_.value == 0 && address(0) ? static_cast<std::size_t>(raw_.second) : 0;
+    }
+    /// An address that Engine::resolve found, or as number 0 the sender of a datagram. The error is
+    /// CHARON_ERROR_NOT_FOUND if there is none.
+    [[nodiscard]] Result<Address> address(const std::size_t index) const noexcept {
+        charon_address raw{};
+        const charon_error error = charon_completion_address(&raw_, index, &raw);
+        if (error.kind != CHARON_ERROR_NONE) {
+            return std::unexpected{Error{error.kind, error.os_code}};
+        }
+        return Address{raw};
     }
     /// What Engine::stat found, or CHARON_ERROR_INVALID_INPUT for another operation.
     [[nodiscard]] Result<Metadata> metadata() const noexcept {
@@ -399,7 +446,8 @@ class [[nodiscard]] Completion {
     }
     /// The number of parts of a vectored read, or 0.
     [[nodiscard]] std::size_t parts() const noexcept {
-        return static_cast<std::size_t>(raw_.second);
+        // Otherwise it is the end of a pipe or the number of addresses.
+        return raw_.value == 0 && !address(0) ? static_cast<std::size_t>(raw_.second) : 0;
     }
     /// A part of a vectored read, valid as long as this object. It is empty if the read did not
     /// reach it or if it does not exist.
@@ -583,6 +631,35 @@ class [[nodiscard]] Engine {
                 std::to_underlying(tag), operation);
         });
     }
+    /// Start to create a pipe. Completion::pipe() then has its ends, which are closed like files.
+    /// On Windows reading and writing them needs Quirk::pool_may_wait.
+    [[nodiscard]] Result<Operation> pipe(const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_pipe(raw_.get(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to move up to `length` bytes inside the system. One of the two is a pipe, which takes
+    /// no offset. It waits while the input is empty or the output is full. Linux only.
+    [[nodiscard]] Result<Operation>
+    splice(const File from, const std::optional<std::uint64_t> from_offset, const File to,
+           const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
+           const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_splice(
+                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
+                std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to copy up to `length` bytes from one pipe to another. They stay in the first.
+    /// Otherwise like splice().
+    [[nodiscard]] Result<Operation> tee(const File from, const File to, const std::uint32_t length,
+                                        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_tee(raw_.get(), std::to_underlying(from), std::to_underlying(to), length,
+                              std::to_underlying(tag), operation);
+        });
+    }
     /// What the offsets and lengths of a file that was opened with Open::direct must be. None for
     /// another file.
     [[nodiscard]] Result<std::optional<Alignment>>
@@ -652,6 +729,47 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_send(raw_.get(), std::to_underlying(socket), detail::octets(data),
                                data.size(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to send a copy of one datagram to an address, or to the peer of a connected socket.
+    [[nodiscard]] Result<Operation> send_to(const File socket,
+                                            const std::span<const std::byte> data,
+                                            const std::optional<Address> &to,
+                                            const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_send_to(raw_.get(), std::to_underlying(socket), detail::octets(data),
+                                  data.size(), to ? &to->raw() : nullptr, std::to_underlying(tag),
+                                  operation);
+        });
+    }
+    /// Start to receive one datagram of up to `length` bytes, which is not 0. Completion::address()
+    /// gives its sender, and Completion::truncated() tells whether it was longer.
+    [[nodiscard]] Result<Operation> receive_from(const File socket, const std::size_t length,
+                                                 const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_receive_from(raw_.get(), std::to_underlying(socket), length,
+                                       std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to change an option of an IPv4 or IPv6 stream socket.
+    [[nodiscard]] Result<Operation> set_option(const File socket, const StreamOption option,
+                                               const std::uint64_t value,
+                                               const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_set_option(raw_.get(), std::to_underlying(socket),
+                                     std::to_underlying(option), value, std::to_underlying(tag),
+                                     operation);
+        });
+    }
+    /// Start to find the addresses of a host, of one family or both, for Completion::address().
+    /// Each gets the port. Except on Windows this needs Quirk::dns_may_block.
+    [[nodiscard]] Result<Operation> resolve(const std::string_view host, const std::uint16_t port,
+                                            const std::optional<Family> family,
+                                            const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_resolve(raw_.get(), detail::octets(std::as_bytes(std::span{host})),
+                                  host.size(), port, family ? std::to_underlying(*family) : 0,
+                                  std::to_underlying(tag), operation);
         });
     }
     /// Start to end one or both directions of a connection.
@@ -937,6 +1055,7 @@ struct State {
     std::optional<Operation> running;
     std::shared_ptr<void> context;
     bool opens = false;
+    bool pipes = false;
     const Engine *engine = nullptr;
 };
 
@@ -1060,6 +1179,11 @@ class [[nodiscard]] Loop {
         state->completion = std::move(*completion);
         if (const auto waiting = std::exchange(state->waiting, nullptr)) {
             waiting.resume();
+        } else if (state->pipes && state->completion) {
+            if (const auto ends = state->completion->pipe()) {
+                static_cast<void>(engine_->close(ends->reader));
+                static_cast<void>(engine_->close(ends->writer));
+            }
         } else if (state->opens && state->completion) {
             // Nobody is left who could close the file.
             if (const auto file = state->completion->file()) {
@@ -1069,8 +1193,8 @@ class [[nodiscard]] Loop {
         return true;
     }
 
-    /// `co_await` any operation of Engine, except `open`, `socket`, `accept` and `offload`, which
-    /// have their own:
+    /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `pipe` and
+    /// `offload`, which have their own:
     /// `loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); })`.
     template <std::invocable<const Engine &, Tag> F> [[nodiscard]] auto run(F submit) const {
         return awaitable(
@@ -1098,6 +1222,13 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.accept(socket, tag);
+        });
+    }
+    /// The completion has both ends. If the coroutine is destroyed first, the loop closes them.
+    [[nodiscard]] auto pipe() const {
+        return awaitable([](const Engine &engine, detail::State &state, const Tag tag) {
+            state.pipes = true;
+            return engine.pipe(tag);
         });
     }
     [[nodiscard]] auto read(const File file, const std::optional<std::uint64_t> offset,

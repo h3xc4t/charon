@@ -121,7 +121,11 @@ pub const Native = struct {
     /// Releases the completion of an operation that did not complete, and closes the file that a
     /// canceled `open` can still have opened.
     pub fn abandon(native: Native, completion: *Completion) void {
-        if (completion.value != 0) _ = native.close(completion.value);
+        if (completion.value != 0) {
+            _ = native.close(completion.value);
+            // The other end of a pipe.
+            if (completion.second != 0) _ = native.close(completion.second);
+        }
         release(completion);
     }
 
@@ -158,6 +162,13 @@ pub fn part(completion: *const Completion, index: usize) []const u8 {
     var len: usize = 0;
     const data = c.charon_completion_part(completion, index, &len);
     return if (len == 0) &.{} else data[0..len];
+}
+
+/// Address `index` that `resolve` found, or as number 0 the sender of a datagram.
+pub fn addressOf(completion: *const Completion, index: usize) ?Address {
+    var found: Address = undefined;
+    const status = c.charon_completion_address(completion, index, &found);
+    return if (failed(status) == null) found else null;
 }
 
 /// The bytes that were read. They live until `release`.
@@ -224,6 +235,8 @@ test "the constants match the header" {
     try expectEnum(Socket.Mode, "CHARON_SOCKET_");
     try expectFlags(Socket.Options, "CHARON_SOCKET_");
     try expectEnum(Socket.Direction, "CHARON_SHUTDOWN_");
+    try expectEnum(Socket.Option, "CHARON_OPTION_");
+    try std.testing.expectEqual(Socket.linger_off, c.CHARON_LINGER_OFF);
     try expectFlags(@import("charon.zig").Ready, "CHARON_READY_");
     try std.testing.expectEqual(current_position, c.CHARON_CURRENT_POSITION);
     try std.testing.expectEqual(@backingInt(failure.Effect.uncertain), c.CHARON_EFFECT_UNCERTAIN);

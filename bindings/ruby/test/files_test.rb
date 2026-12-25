@@ -97,6 +97,45 @@ class FilesTest < Minitest::Test
     end
   end
 
+  # Closing the ends of a canceled pipe takes a moment.
+  def pipe(engine)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
+    begin
+      engine.pipe.value
+    rescue Charon::Error => e
+      raise unless e.kind == :busy && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+
+      retry
+    end
+  end
+
+  def test_pipes
+    Charon::Engine.open(capacity: 4) do |engine|
+      200.times do
+        making = engine.pipe
+        making.cancel
+        making.value.close
+      rescue Charon::Error => e
+        raise unless %i[busy canceled].include?(e.kind)
+      end
+      one = pipe(engine)
+      two = pipe(engine)
+      assert_equal :busy, assert_raises(Charon::Error) { engine.pipe }.kind
+      assert_equal 4, one.writer.write('pipe').value
+      if engine.supports?('Splice')
+        assert_equal 4, two.writer.tee(one.reader, 100).value
+        assert_equal 4, two.writer.splice(one.reader, 100).value
+        assert_equal 'pipepipe', two.reader.read(100).value
+      else
+        assert_equal :unsupported, assert_raises(Charon::Error) { two.writer.tee(one.reader, 100).value }.kind
+        assert_equal 'pipe', one.reader.read(100).value
+      end
+      # Closing the pipe passes over this end.
+      one.writer.close
+      [one, two].each(&:close)
+    end
+  end
+
   def test_an_interrupted_open_gives_its_place_back
     Charon::Engine.open(capacity: 1) do |engine|
       200.times do |turn|

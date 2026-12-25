@@ -101,6 +101,10 @@ func (e Engine) SocketAddress(socket uint64, peer bool) (Address, Status) {
 		other = 1
 	}
 	asked := status(C.charon_socket_address(e.raw, C.uint64_t(socket), other, &raw))
+	return address(&raw), asked
+}
+
+func address(raw *C.charon_address) Address {
 	size := int(raw.len)
 	switch raw.family {
 	case C.CHARON_ADDRESS_IPV4:
@@ -115,5 +119,52 @@ func (e Engine) SocketAddress(socket uint64, peer bool) (Address, Status) {
 		Number: uint32(raw.number),
 		Flow:   uint32(raw.flow),
 		Bytes:  append([]byte(nil), bytes[:min(size, MaxName)]...),
-	}, asked
+	}
+}
+
+func addresses(completion *C.charon_completion) []Address {
+	var found []Address
+	for {
+		var raw C.charon_address
+		if status(C.charon_completion_address(completion, C.size_t(len(found)), &raw)).Kind != 0 {
+			return found
+		}
+		found = append(found, address(&raw))
+	}
+}
+
+// SendTo starts to send a datagram. Without an address it goes to the peer.
+func (e Engine) SendTo(socket uint64, data []byte, to *Address, tag uint64) (uint64, Status) {
+	var raw C.charon_address
+	var target *C.charon_address
+	if to != nil {
+		raw = to.native()
+		target = &raw
+	}
+	var operation C.uint64_t
+	started := C.charon_send_to(e.raw, C.uint64_t(socket), (*C.uint8_t)(unsafe.SliceData(data)),
+		C.size_t(len(data)), target, C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// ReceiveFrom starts to receive a datagram.
+func (e Engine) ReceiveFrom(socket uint64, size int, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_receive_from(e.raw, C.uint64_t(socket), C.size_t(size), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// SetOption starts to change an option of a socket.
+func (e Engine) SetOption(socket uint64, option uint32, value, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_set_option(e.raw, C.uint64_t(socket), C.uint32_t(option), C.uint64_t(value), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// Resolve starts to find the addresses of a host.
+func (e Engine) Resolve(host string, port uint16, family uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_resolve(e.raw, (*C.uint8_t)(unsafe.StringData(host)), C.size_t(len(host)),
+		C.uint32_t(port), C.uint32_t(family), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
 }

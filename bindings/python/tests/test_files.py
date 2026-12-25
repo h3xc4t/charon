@@ -1,12 +1,19 @@
 import asyncio
+import contextlib
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 import charon
 from charon import errors
+from charon._operation import Pending
+
+if TYPE_CHECKING:
+    import charon._native as native
 
 LIMIT = 20
 
@@ -156,3 +163,68 @@ def test_sockets() -> None:
             _ = client.connect(charon.VsockAddress(-1, 0))
         client.close()
         listener.close()
+
+
+def test_datagrams_names_and_options() -> None:
+    with charon.Engine(quirks=["dns_may_block"]) as engine:
+        found = engine.resolve("127.0.0.1", 0).result(LIMIT)[0]
+        assert found == charon.IPAddress.of("127.0.0.1", 0)
+        stream = engine.socket("ipv4").result(LIMIT)
+        stream.set_option("ttl", 9).result(LIMIT)
+        stream.set_option("linger", None).result(LIMIT)
+        with pytest.raises(errors.InvalidInputError):
+            stream.set_option("ttl", 256).result(LIMIT)
+
+        socket = engine.socket("ipv4", "datagram").result(LIMIT)
+        socket.bind(found).result(LIMIT)
+        own = socket.local_address()
+        socket.send_to(b"hello", own).result(LIMIT)
+        assert socket.receive_from(2).result(LIMIT) == charon.Datagram(b"he", own, truncated=True)
+        assert own is not None
+        socket.connect(own).result(LIMIT)
+        socket.send_to(b"").result(LIMIT)
+        assert socket.receive_from(2).result(LIMIT).data == b""
+
+
+def test_pipes() -> None:
+    with charon.Engine(capacity=4, quirks=["pool_may_wait"]) as engine:
+        # More often than there are places.
+        for _ in range(200):
+            making = engine.pipe()
+            making.cancel()
+            with contextlib.suppress(errors.CanceledError):
+                making.result(LIMIT).close()
+        with engine.pipe().result(LIMIT) as one, engine.pipe().result(LIMIT) as two:
+            with pytest.raises(errors.BusyError):
+                _ = engine.pipe()
+            assert one.writer.write(b"pipe").result(LIMIT) == 4
+            if engine.supports("Splice"):
+                assert two.writer.tee(one.reader, 100).result(LIMIT) == 4
+                assert two.writer.splice(one.reader, 100).result(LIMIT) == 4
+                assert two.reader.read(100).result(LIMIT) == b"pipepipe"
+            else:
+                with pytest.raises(errors.UnsupportedError):
+                    _ = two.writer.tee(one.reader, 100).result(LIMIT)
+                assert one.reader.read(100).result(LIMIT) == b"pipe"
+            # Closing the pipe passes over this end.
+            one.writer.close()
+
+
+def test_a_canceled_operation_closes_what_it_opened() -> None:
+    closed: list[int] = []
+    engine = cast("native.Engine", cast("object", SimpleNamespace(close=closed.append)))
+    ended = SimpleNamespace(
+        outcome="canceled", effect="committed", transferred=0, lost=0, error=None, file=7, second=8
+    )
+    pending = Pending()
+    tags: list[int] = []
+
+    def submit(tag: int) -> int:
+        tags.append(tag)
+        return 1
+
+    operation = charon.Operation(engine, pending, submit, lambda _: None)
+    pending.take(tags[0])(cast("native.Completion", cast("object", ended)))
+    assert closed == [7, 8]
+    with pytest.raises(errors.CanceledError):
+        operation.result(LIMIT)

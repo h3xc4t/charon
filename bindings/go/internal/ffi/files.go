@@ -200,3 +200,25 @@ func (e Engine) Unlock(file, offset, size, tag uint64) (uint64, Status) {
 		C.uint64_t(tag), &operation)
 	return uint64(operation), status(started)
 }
+
+// Pipe starts to create a pipe.
+func (e Engine) Pipe(tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_pipe(e.raw, C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// Splice starts to move bytes between a pipe and a file.
+func (e Engine) Splice(from, fromOffset, to, toOffset uint64, size uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_splice(e.raw, C.uint64_t(from), C.uint64_t(fromOffset), C.uint64_t(to),
+		C.uint64_t(toOffset), C.uint32_t(size), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// Tee starts to copy bytes from one pipe to another.
+func (e Engine) Tee(from, to uint64, size uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_tee(e.raw, C.uint64_t(from), C.uint64_t(to), C.uint32_t(size), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}

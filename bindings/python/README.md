@@ -1,7 +1,7 @@
 # Python binding
 
 A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
-It covers files, paths, sockets, timers, offloaded functions and cancellation, like the
+It covers files, paths, sockets, pipes, timers, offloaded functions and cancellation, like the
 [C API](../c/README.md).
 
 ```python

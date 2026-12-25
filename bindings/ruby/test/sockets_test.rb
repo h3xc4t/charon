@@ -55,6 +55,26 @@ class SocketsTest < Minitest::Test
     end
   end
 
+  def test_datagrams_names_and_options
+    Charon::Engine.open(quirks: [:dns_may_block]) do |engine|
+      found = engine.resolve('127.0.0.1').value.first
+      assert_equal Charon::IPAddress.new('127.0.0.1', 0), found
+      stream = engine.socket(:ipv4).value
+      stream.set_option(:ttl, 9).value
+      stream.set_option(:linger, nil).value
+      assert_kind(:invalid_input) { stream.set_option(:ttl, 256).value }
+
+      socket = engine.socket(:ipv4, :datagram).value
+      socket.bind(found).value
+      own = socket.local_address
+      socket.send_to('hello', own).value
+      assert_equal Charon::Datagram.new(data: 'he', sender: own, truncated: true), socket.receive_from(2).value
+      socket.connect(own).value
+      socket.send_to('').value
+      assert_empty socket.receive_from(2).value.data
+    end
+  end
+
   def test_refusals
     Charon::Engine.open do |engine|
       socket = engine.socket(:ipv6, :stream, :reuse_address, :ipv6_only).value

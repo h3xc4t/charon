@@ -121,6 +121,64 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func datagramsNamesAndOptions() async throws {
+        var config = Config()
+        config.quirks = .dnsMayBlock
+        let engine = try Engine(config)
+        let found = try await engine.resolve("127.0.0.1", port: 7)
+        #expect(found.first == .ipv4([127, 0, 0, 1], port: 7))
+        await expect(.invalidInput) { () async throws(CharonError) in
+            try await engine.resolve("a", family: .unix)
+        }
+
+        let stream = try await engine.socket(.ipv4)
+        try await stream.set(.ttl, to: 9)
+        try await stream.set(.linger, to: Socket.lingerOff)
+        await expect(.invalidInput) { () async throws(CharonError) in
+            try await stream.set(.ttl, to: 256)
+        }
+
+        let socket = try await engine.socket(.ipv4, .datagram)
+        try await socket.bind(to: .ipv4([127, 0, 0, 1], port: 0))
+        let own = try socket.localAddress()
+        try await socket.send(Array("hello".utf8), to: own)
+        let cut = Socket.Datagram(data: Array("he".utf8), sender: own, isTruncated: true)
+        #expect(try await socket.receiveDatagram(2) == cut)
+        try await socket.connect(to: own)
+        try await socket.send([], to: nil)
+        #expect(try await socket.receiveDatagram(2).data.isEmpty)
+        await engine.close()
+    }
+
+    @Test func pipes() async throws {
+        var config = Config()
+        config.capacity = 4
+        config.quirks = .poolMayWait
+        let engine = try Engine(config)
+        // More often than there are places.
+        for _ in 0..<100 {
+            let task = Task { _ = try await engine.pipe() }
+            task.cancel()
+            _ = await task.result
+        }
+        let one = try await engine.pipe()
+        let two = try await engine.pipe()
+        await expect(.busy) { () async throws(CharonError) in _ = try await engine.pipe() }
+        #expect(try await one.writer.write(Array("pipe".utf8)) == 4)
+        if try engine.supports("Splice") {
+            #expect(try await two.writer.tee(100, from: one.reader) == 4)
+            #expect(try await two.writer.splice(100, from: one.reader) == 4)
+            #expect(try await two.reader.read(100) == Array("pipepipe".utf8))
+        } else {
+            await expect(.unsupported) { () async throws(CharonError) in
+                try await two.writer.tee(100, from: one.reader)
+            }
+            #expect(try await one.reader.read(100) == Array("pipe".utf8))
+        }
+        withExtendedLifetime((one, two)) {}
+        await engine.close()
+    }
+
     @Test func droppedFilesGiveTheirPlaceBack() async throws {
         let engine = try Engine(capacity: 1)
         for _ in 0..<10 { _ = try await engine.open(#filePath) }

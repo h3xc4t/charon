@@ -74,6 +74,12 @@ class Operation[T]:
         self._discard = discard
 
         def end(completion: Completion) -> None:
+            if completion.outcome != "completed":
+                # A canceled operation can still have opened its file, socket or pipe.
+                for number in (completion.file, completion.second):
+                    if number is not None:
+                        with contextlib.suppress(CharonError):
+                            native.close(number)
             try:
                 future.set_result(_checked(completion, finish))
             except BaseException as error:  # noqa: BLE001 - whoever waits gets it

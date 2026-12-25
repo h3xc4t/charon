@@ -1,6 +1,9 @@
 //! The functions for sockets.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use core::num::NonZeroU32;
+use core::ptr;
+use core::time::Duration;
 use std::net::Shutdown;
 use std::path::Path;
 
@@ -8,11 +11,14 @@ use charon::error::ErrorKind;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use charon::net::VsockAddress;
 use charon::net::{SocketName, UnixAddress};
-use charon::op::{PollInterest, SocketDomain, SocketType};
-use charon::options::{ReuseMode, SocketFlags, SocketSetup};
+use charon::op::{IpFamily, PollInterest, SocketDomain, SocketType};
+use charon::options::{Linger, ReuseMode, SocketFlags, SocketOption, SocketSetup};
 
-use super::{bytes, charon_engine, charon_error, copy, guarded, host, invalid, submit};
+use super::{
+    bytes, charon_completion, charon_engine, charon_error, copy, guarded, host, invalid, submit,
+};
 use crate::fallible;
+use crate::host::request::text;
 use crate::host::{FileId, HostError, Operation, SocketOperation};
 
 /// A Unix-domain socket without a name.
@@ -67,6 +73,28 @@ pub const CHARON_READY_WRITE: u32 = 4;
 pub const CHARON_READY_ERROR: u32 = 8;
 /// The other end hung up. Only in results.
 pub const CHARON_READY_HANG_UP: u32 = 16;
+
+/// Send small amounts at once: 0 or 1.
+pub const CHARON_OPTION_NO_DELAY: u32 = 1;
+/// Probe an idle connection: 0 or 1.
+pub const CHARON_OPTION_KEEP_ALIVE: u32 = 2;
+/// 0 makes closing reset the connection, and CHARON_LINGER_OFF undoes that. A number of seconds is
+/// CHARON_ERROR_UNSUPPORTED: closing would wait that long, and the whole engine with it.
+pub const CHARON_OPTION_LINGER: u32 = 3;
+/// The size of the system's buffer for receiving, which it may change.
+pub const CHARON_OPTION_RECEIVE_BUFFER: u32 = 4;
+/// The size of the system's buffer for sending, which it may change.
+pub const CHARON_OPTION_SEND_BUFFER: u32 = 5;
+/// The time to live of IPv4 packets, up to 255.
+pub const CHARON_OPTION_TTL: u32 = 6;
+/// The hop limit of IPv6 packets, up to 255.
+pub const CHARON_OPTION_HOP_LIMIT: u32 = 7;
+/// The type of service of IPv4 packets, up to 255.
+pub const CHARON_OPTION_TYPE_OF_SERVICE: u32 = 8;
+/// The traffic class of IPv6 packets, up to 255.
+pub const CHARON_OPTION_TRAFFIC_CLASS: u32 = 9;
+/// Closing does not wait, and the system sends what is left.
+pub const CHARON_LINGER_OFF: u64 = u64::MAX;
 
 /// The address of a socket. Set what the family does not use to 0.
 #[allow(non_camel_case_types)]
@@ -239,6 +267,54 @@ pub(crate) fn direction(how: u32) -> Result<Shutdown, HostError> {
     }
 }
 
+/// The address of a datagram, which only IP has.
+pub(crate) fn ip(name: &SocketName) -> Result<SocketAddr, HostError> {
+    if let SocketName::Ip(address) = name { Ok(*address) } else { Err(invalid()) }
+}
+
+/// `CHARON_OPTION_*` and its value.
+pub(crate) fn option(option: u32, value: u64) -> Result<SocketOption, HostError> {
+    let on = || match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid()),
+    };
+    let byte = || u8::try_from(value).map_err(|_| invalid());
+    let size = || {
+        let size = u32::try_from(value).ok().and_then(NonZeroU32::new);
+        size.ok_or_else(invalid)
+    };
+    Ok(match option {
+        CHARON_OPTION_NO_DELAY => SocketOption::TcpNoDelay(on()?),
+        CHARON_OPTION_KEEP_ALIVE => SocketOption::KeepAlive(on()?),
+        CHARON_OPTION_LINGER => SocketOption::Linger(match value {
+            CHARON_LINGER_OFF => Linger::Disabled,
+            0 => Linger::Timeout(Duration::ZERO),
+            // The engine's thread closes sockets.
+            _ => return Err(ErrorKind::Unsupported.into()),
+        }),
+        CHARON_OPTION_RECEIVE_BUFFER => SocketOption::RecvBuffer(size()?),
+        CHARON_OPTION_SEND_BUFFER => SocketOption::SendBuffer(size()?),
+        CHARON_OPTION_TTL => SocketOption::Ttl(byte()?),
+        CHARON_OPTION_HOP_LIMIT => SocketOption::HopLimit(byte()?),
+        CHARON_OPTION_TYPE_OF_SERVICE => SocketOption::Tos(byte()?),
+        CHARON_OPTION_TRAFFIC_CLASS => SocketOption::TrafficClass(byte()?),
+        _ => return Err(invalid()),
+    })
+}
+
+/// The name of a host, the port, and `CHARON_ADDRESS_IPV4`, `CHARON_ADDRESS_IPV6` or 0 for both.
+pub(crate) fn resolve(host: &[u8], port: u32, family: u32) -> Result<SocketOperation, HostError> {
+    let family = match family {
+        0 => None,
+        CHARON_ADDRESS_IPV4 => Some(IpFamily::Ipv4),
+        CHARON_ADDRESS_IPV6 => Some(IpFamily::Ipv6),
+        _ => return Err(invalid()),
+    };
+    let port = u16::try_from(port).map_err(|_| invalid())?;
+    Ok(SocketOperation::Resolve { host: text(host)?, port, family })
+}
+
 /// `CHARON_READY_*` that can be asked for.
 pub(crate) fn interest(flags: u32) -> Result<PollInterest, HostError> {
     let interest = PollInterest::from_bits(flags).filter(|interest| !interest.is_empty());
@@ -299,7 +375,7 @@ unsafe fn name(address: *const charon_address) -> Result<SocketName, HostError> 
 
 /// Start to create a socket for addresses of `family`, one of CHARON_ADDRESS_*. `kind` is one of
 /// CHARON_SOCKET_STREAM, CHARON_SOCKET_DATAGRAM and CHARON_SOCKET_SEQUENCED, and `flags` are the
-/// constants after them. The completion's `value` is the socket. It has a number like a file, and
+/// constants after them. Windows has only streams of IPv4 and IPv6. The completion's `value` is the socket. It has a number like a file, and
 /// charon_close() and charon_file_close() close it.
 ///
 /// # Safety
@@ -517,6 +593,139 @@ pub unsafe extern "C" fn charon_socket_address(
         let found = charon_address::try_from(&host.socket_name(FileId(socket), peer != 0)?)?;
         // SAFETY: not null, and writable as the caller promises.
         unsafe { address.write(found) };
+        Ok(())
+    })
+}
+
+/// Start to send a copy of one datagram on an IPv4 or IPv6 datagram socket, to `address`, or to
+/// the peer of a connected socket if that is null.
+///
+/// # Safety
+///
+/// As for charon_write(), and `address` is null or readable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_send_to(
+    engine: *const charon_engine,
+    socket: u64,
+    data: *const u8,
+    len: usize,
+    address: *const charon_address,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let data = copy(unsafe { bytes(data, len) }?)?;
+        // SAFETY: as the caller promises.
+        let to = if address.is_null() { None } else { Some(ip(&unsafe { name(address) }?)?) };
+        Ok(Operation::Socket(SocketOperation::SendTo(FileId(socket), data, to)))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to receive one datagram of up to `len` bytes, which is not 0, on an IPv4 or IPv6
+/// datagram socket. charon_completion_address() gives the sender. The completion's `value` is 1 if
+/// the datagram was longer: the rest is gone.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_receive_from(
+    engine: *const charon_engine,
+    socket: u64,
+    len: usize,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || Ok(Operation::Socket(SocketOperation::ReceiveFrom(FileId(socket), len)));
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_set_option(
+    engine: *const charon_engine,
+    socket: u64,
+    option: u32,
+    value: u64,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        let option = self::option(option, value)?;
+        Ok(Operation::Socket(SocketOperation::SetOption(FileId(socket), option)))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to find the addresses of a host, whose name is `len` bytes at `host`. `family` is
+/// CHARON_ADDRESS_IPV4, CHARON_ADDRESS_IPV6 or 0 for both. The completion's `second` is the number
+/// of addresses, up to 16, for charon_completion_address(). Each has the port `port`.
+///
+/// Except on Windows this needs CHARON_QUIRK_DNS_MAY_BLOCK: a lookup that runs cannot be canceled,
+/// and the end of the engine waits for it.
+///
+/// # Safety
+///
+/// As for charon_read(), and `host` is readable for `len` bytes.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_resolve(
+    engine: *const charon_engine,
+    host: *const u8,
+    len: usize,
+    port: u32,
+    family: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let host = unsafe { bytes(host, len) }?;
+        resolve(host, port, family).map(Operation::Socket)
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Write address `index` of a completion to `*address`: one that charon_resolve() found, or as
+/// number 0 the sender of a datagram. The error is CHARON_ERROR_NOT_FOUND if there is none.
+///
+/// # Safety
+///
+/// `completion` is null, or a record from charon_wait() that was not released. `address` is null
+/// or writable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_completion_address(
+    completion: *const charon_completion,
+    index: usize,
+    address: *mut charon_address,
+) -> charon_error {
+    guarded(|| {
+        // SAFETY: as the caller promises.
+        let completion = unsafe { completion.as_ref() }.ok_or_else(invalid)?;
+        if address.is_null() {
+            return Err(invalid());
+        }
+        // SAFETY: null, or memory that `charon_wait` made and nothing released.
+        let buffer = unsafe { completion.buffer.as_ref() };
+        let found = buffer.and_then(|buffer| buffer.0.addresses().get(index));
+        let found = found.ok_or(HostError::from(ErrorKind::NotFound))?;
+        let raw = charon_address::try_from(&SocketName::Ip(*found))?;
+        // SAFETY: not null, and writable as the caller promises.
+        unsafe { ptr::write(address, raw) };
         Ok(())
     })
 }

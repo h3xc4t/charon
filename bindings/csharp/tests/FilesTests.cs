@@ -131,6 +131,83 @@ public sealed class FilesTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Datagrams_names_and_options()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new(new EngineOptions { Quirks = Quirks.DnsMayBlock });
+        IReadOnlyList<Address> found = await engine.ResolveAsync("127.0.0.1", 7, cancellationToken: token);
+        Address expected = new IPEndPoint(IPAddress.Loopback, 7);
+        Assert.AreEqual(expected, found[0]);
+        await FailsAsync(
+            ErrorKind.InvalidInput, () => engine.ResolveAsync("a", 0, AddressKind.Unix, token));
+
+        using CharonSocket stream = await engine.CreateSocketAsync(
+            AddressKind.IPv4, cancellationToken: token);
+        await stream.SetOptionAsync(StreamOption.TimeToLive, 9, token);
+        await stream.SetOptionAsync(StreamOption.Linger, CharonSocket.LingerOff, token);
+        await FailsAsync(
+            ErrorKind.InvalidInput, () => stream.SetOptionAsync(StreamOption.TimeToLive, 256, token));
+
+        using CharonSocket socket = await engine.CreateSocketAsync(
+            AddressKind.IPv4, SocketKind.Datagram, cancellationToken: token);
+        await socket.BindAsync(new IPEndPoint(IPAddress.Loopback, 0), token);
+        Address own = socket.LocalAddress();
+        await socket.SendToAsync("hello"u8.ToArray(), own, token);
+        byte[] buffer = new byte[2];
+        Assert.AreEqual(new Datagram(2, own, true), await socket.ReceiveFromAsync(buffer, token));
+        CollectionAssert.AreEqual("he"u8.ToArray(), buffer);
+        await socket.ConnectAsync(own, token);
+        await socket.SendToAsync(ReadOnlyMemory<byte>.Empty, null, token);
+        Assert.AreEqual(0, (await socket.ReceiveFromAsync(buffer, token)).Length);
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Pipes()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new(new EngineOptions { Capacity = 4, Quirks = Quirks.PoolMayWait });
+        for (int turn = 0; turn < 200; turn++)
+        {
+            using CancellationTokenSource source = new();
+            Task<CharonPipe> making = engine.CreatePipeAsync(source.Token);
+            if (turn % 2 == 0)
+            {
+                await Task.Yield();
+            }
+
+            await source.CancelAsync();
+            try
+            {
+                (await making).Dispose();
+            }
+            catch (OperationCanceledException)
+            {
+                // The usual end.
+            }
+        }
+
+        using CharonPipe one = await engine.CreatePipeAsync(token);
+        using CharonPipe two = await engine.CreatePipeAsync(token);
+        await FailsAsync(ErrorKind.Busy, () => engine.CreatePipeAsync(token));
+        Assert.AreEqual(4, await one.Writer.WriteAsync("pipe"u8.ToArray(), null, token));
+        byte[] buffer = new byte[100];
+        if (engine.Supports("Splice"))
+        {
+            Assert.AreEqual(4, await two.Writer.TeeAsync(one.Reader, 100, token));
+            Assert.AreEqual(4, await two.Writer.SpliceAsync(null, one.Reader, null, 100, token));
+            Assert.AreEqual(8, await two.Reader.ReadAsync(buffer, null, token));
+            CollectionAssert.AreEqual("pipepipe"u8.ToArray(), buffer[..8]);
+        }
+        else
+        {
+            await FailsAsync(ErrorKind.Unsupported, () => two.Writer.TeeAsync(one.Reader, 100, token));
+            Assert.AreEqual(4, await one.Reader.ReadAsync(buffer, null, token));
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Paths_start_at_an_open_directory()
     {
         CancellationToken token = TestContext.CancellationToken;

@@ -184,6 +184,32 @@ public final class File: Sendable {
         return Int(ended.transferred)
     }
 
+    /// Moves up to `count` bytes from another file of the same engine inside the system. Returns how
+    /// many; 0 is the end of the input. One of the two is a pipe, which has no offset. It waits while
+    /// the input is empty or the output is full. Linux only.
+    public func splice(
+        _ count: UInt32, from source: File, at sourceOffset: UInt64? = nil, to offset: UInt64? = nil
+    ) async throws(CharonError) -> Int {
+        guard source.engine === engine, offset != currentPosition, sourceOffset != currentPosition
+        else { throw CharonError(.invalidInput) }
+        let ended = try await engine.run { [engine, number] tag throws(CharonError) in
+            try engine.native.splice(
+                source.number, sourceOffset ?? currentPosition, to: number,
+                offset ?? currentPosition, count, tag: tag)
+        }
+        return Int(ended.transferred)
+    }
+
+    /// Copies up to `count` bytes from one pipe to this one. They stay in the first. Otherwise it is
+    /// like `splice`.
+    public func tee(_ count: UInt32, from source: File) async throws(CharonError) -> Int {
+        guard source.engine === engine else { throw CharonError(.invalidInput) }
+        let ended = try await engine.run { [engine, number] tag throws(CharonError) in
+            try engine.native.tee(source.number, to: number, count, tag: tag)
+        }
+        return Int(ended.transferred)
+    }
+
     /// What a file that was opened with `direct` needs. The library aligns the memory itself.
     public struct Alignment: Sendable, Hashable {
         /// Divides each offset.

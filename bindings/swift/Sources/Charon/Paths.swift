@@ -68,6 +68,27 @@ extension Engine {
         return file
     }
 
+    /// Creates a pipe. The ends close with their last references. On Windows reading and writing them
+    /// needs the quirk `poolMayWait`.
+    public func pipe() async throws(CharonError) -> (reader: File, writer: File) {
+        let ended = try await end { [native] tag throws(CharonError) in try native.pipe(tag: tag) }
+        // From here on they close with their last references.
+        let ends = ended.value == 0 ? nil : (File(self, ended.value), File(self, ended.second))
+        guard ended.outcome == Outcome.completed, let ends else { throw CharonError(ended) }
+        return ends
+    }
+
+    /// Finds up to 16 addresses of a host, of one family or of IPv4 and IPv6. Each gets the port.
+    /// Except on Windows it needs the quirk `dnsMayBlock`: a lookup that runs cannot be canceled.
+    public func resolve(
+        _ host: String, port: UInt16 = 0, family: SocketAddress.Family? = nil
+    ) async throws(CharonError) -> [SocketAddress] {
+        let ended = try await run { [native] tag throws(CharonError) in
+            try native.resolve(host, port, family?.rawValue ?? 0, tag: tag)
+        }
+        return ended.addresses
+    }
+
     /// Reads the metadata of a file, or of a symbolic link itself.
     public func metadata(
         _ path: some Location, followSymlinks: Bool = true

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Self, final
 
 import charon._native as native
 from charon._operation import Operation
-from charon.errors import ClosedError, InvalidInputError
+from charon.errors import BadDescriptorError, ClosedError, InvalidInputError
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Iterable, Mapping
@@ -270,6 +270,44 @@ class File:
             lambda completion: completion.transferred,
         )
 
+    def splice(
+        self,
+        source: File,
+        size: int,
+        *,
+        source_offset: int | None = None,
+        offset: int | None = None,
+    ) -> Operation[int]:
+        """Move up to `size` bytes from another file of the same engine inside the system.
+
+        The result is how many. 0 is the end of the input. One of the two is a pipe, which has no
+        offset. It waits while the input is empty or the output is full. Linux only.
+        """
+        if source._inner is not self._inner:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.splice(
+                source.number, source_offset, self.number, offset, size, tag
+            ),
+            lambda completion: completion.transferred,
+        )
+
+    def tee(self, source: File, size: int) -> Operation[int]:
+        """Copy up to `size` bytes from one pipe to this one. They stay in the first.
+
+        Otherwise it is like `splice`.
+        """
+        if source._inner is not self._inner:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.tee(source.number, self.number, size, tag),
+            lambda completion: completion.transferred,
+        )
+
     def direct_alignment(self) -> Alignment | None:
         """What direct I/O on the file needs, or `None` if it was opened without `"direct"`."""
         offset, size, limit = self._inner.direct_alignment(self.number)
@@ -387,3 +425,51 @@ class File:
     ) -> None:
         with contextlib.suppress(ClosedError):
             self.close()
+
+
+@final
+class Pipe:
+    """The ends of a pipe: `reader` and `writer`. Closing the engine closes them.
+
+    On Windows reading and writing them needs the quirk `"pool_may_wait"`.
+    """
+
+    __slots__ = ("reader", "writer")
+
+    def __init__(self, reader: File, writer: File) -> None:
+        self.reader = reader
+        self.writer = writer
+
+    def close(self) -> None:
+        """Close the ends that are still open. BusyError means that an operation uses one."""
+        try:
+            with contextlib.suppress(BadDescriptorError):
+                self.reader.close()
+        finally:
+            with contextlib.suppress(BadDescriptorError):
+                self.writer.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
+        with contextlib.suppress(ClosedError):
+            self.close()
+
+
+def create_pipe(inner: native.Engine, pending: Pending) -> Operation[Pipe]:
+    def finish(completion: native.Completion) -> Pipe:
+        if completion.file is None or completion.second is None:
+            message = "no pipe"
+            raise AssertionError(message)
+        ends = (File(inner, pending, number) for number in (completion.file, completion.second))
+        return Pipe(*ends)
+
+    return Operation(
+        inner, pending, lambda tag: native.start(inner, "pipe", tag), finish, Pipe.close
+    )

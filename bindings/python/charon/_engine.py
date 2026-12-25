@@ -7,24 +7,24 @@ import threading
 import weakref
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, Unpack, final
+from typing import TYPE_CHECKING, Literal, Self, Unpack, final
 
 import charon._native as native
-from charon._files import File, attribute_mode, metadata, opened, place
+from charon._files import File, attribute_mode, create_pipe, metadata, opened, place
 from charon._files import modes as mode_flags
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
 from charon._settings import milliseconds, positive
-from charon._sockets import create
+from charon._sockets import create, look_up
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
     from datetime import timedelta
     from types import TracebackType
 
-    from charon._files import AttributeMode, Metadata, Mode, OpenMode, Place
+    from charon._files import AttributeMode, Metadata, Mode, OpenMode, Pipe, Place
     from charon._settings import Settings
-    from charon._sockets import Family, Socket, SocketKind, SocketOption
+    from charon._sockets import Address, Family, Socket, SocketKind, SocketOption
 
 
 @final
@@ -97,6 +97,20 @@ class Engine:
         `"dual stack"`.
         """
         return create(self._inner, self._pending, family, kind, options)
+
+    def pipe(self) -> Operation[Pipe]:
+        """Create a pipe. If the operation is canceled, no end stays open."""
+        return create_pipe(self._inner, self._pending)
+
+    def resolve(
+        self, host: str, port: int = 0, family: Literal["ipv4", "ipv6"] | None = None
+    ) -> Operation[list[Address]]:
+        """Find up to 16 addresses of a host, of one family or of both. Each gets the port.
+
+        Except on Windows it needs the quirk `"dns_may_block"`: a lookup that runs cannot be
+        canceled.
+        """
+        return look_up(self._inner, self._pending, host, port, family)
 
     def _do(
         self, operation: str, path: Place, to: Place = "", flags: int = 0, data: bytes = b""

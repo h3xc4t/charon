@@ -1,0 +1,97 @@
+package charon_test
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+	"time"
+
+	charon "github.com/h3xc4t/charon/bindings/go"
+)
+
+func TestDatagramsAndNames(t *testing.T) {
+	ctx := t.Context()
+	engine := start(t, charon.Config{Quirks: charon.QuirkDNSMayBlock})
+	found, err := engine.Resolve(ctx, "127.0.0.1", 0, charon.Unnamed)
+	want(t, err, nil)
+	same(t, found[0], netip.MustParseAddrPort("127.0.0.1:0"))
+	_, err = engine.Resolve(ctx, "a", 0, charon.UnixPath)
+	want(t, err, charon.InvalidInput)
+
+	stream, err := engine.Socket(ctx, charon.IPv4, charon.Stream, 0)
+	want(t, err, nil)
+	want(t, stream.SetOption(ctx, charon.OptionTTL, 9), nil)
+	want(t, stream.SetOption(ctx, charon.OptionLinger, charon.LingerOff), nil)
+	want(t, stream.SetOption(ctx, charon.OptionTTL, 256), charon.InvalidInput)
+
+	var ends [2]*charon.Socket
+	var own [2]netip.AddrPort
+	for i := range ends {
+		ends[i], err = engine.Socket(ctx, charon.IPv4, charon.Datagram, 0)
+		want(t, err, nil)
+		want(t, ends[i].Bind(ctx, charon.IPAddress(found[0])), nil)
+		var address charon.Address
+		address, err = ends[i].LocalAddress()
+		want(t, err, nil)
+		own[i] = netip.AddrPortFrom(address.IP, uint16(address.Port)) // #nosec G115 -- a port.
+	}
+	want(t, ends[0].SendTo(ctx, []byte("hello"), own[1]), nil)
+	buffer := make([]byte, 2)
+	received, err := ends[1].ReceiveFrom(ctx, buffer)
+	want(t, err, nil)
+	same(t, received, charon.Received{Len: 2, From: own[0], Truncated: true})
+	want(t, ends[1].Connect(ctx, charon.IPAddress(own[0])), nil)
+	want(t, ends[1].SendDatagram(ctx, nil), nil)
+	received, err = ends[0].ReceiveFrom(ctx, buffer)
+	want(t, err, nil)
+	same(t, received, charon.Received{From: own[1]})
+}
+
+func TestPipes(t *testing.T) {
+	ctx := t.Context()
+	engine := start(t, charon.Config{Capacity: 4, Quirks: charon.QuirkPoolMayWait})
+	// More often than there are places, and each time canceled a little later.
+	for turn := range 200 {
+		brief, stop := context.WithTimeout(ctx, time.Duration(turn)*time.Microsecond)
+		one, two, err := engine.Pipe(brief)
+		stop()
+		if err == nil {
+			want(t, one.Close(), nil)
+			want(t, two.Close(), nil)
+		}
+	}
+	reader, writer, err := engine.Pipe(ctx)
+	want(t, err, nil)
+	other, otherWriter, err := engine.Pipe(ctx)
+	want(t, err, nil)
+	_, _, err = engine.Pipe(ctx)
+	want(t, err, charon.Busy)
+	_, err = writer.Write(ctx, []byte("pipe"))
+	want(t, err, nil)
+	splices, err := engine.Supports("Splice")
+	want(t, err, nil)
+	if splices {
+		n, teed := otherWriter.Tee(ctx, reader, 100)
+		want(t, teed, nil)
+		same(t, n, 4)
+		n, err = otherWriter.Splice(ctx, charon.CurrentPosition, reader, charon.CurrentPosition, 100)
+		want(t, err, nil)
+		same(t, n, 4)
+		expect(t, other, "pipepipe")
+	} else {
+		_, err = otherWriter.Tee(ctx, reader, 100)
+		want(t, err, charon.Unsupported)
+		expect(t, reader, "pipe")
+	}
+	for _, end := range []*charon.File{reader, writer, other, otherWriter} {
+		want(t, end.Close(), nil)
+	}
+}
+
+func expect(t *testing.T, file *charon.File, text string) {
+	t.Helper()
+	buffer := make([]byte, 100)
+	n, err := file.Read(t.Context(), buffer)
+	want(t, err, nil)
+	same(t, string(buffer[:n]), text)
+}

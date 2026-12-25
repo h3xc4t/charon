@@ -31,6 +31,17 @@ type SocketOption = Literal[
     "dual stack",
 ]
 type Direction = Literal["receive", "send", "both"]
+type StreamOption = Literal[
+    "no delay",
+    "keep alive",
+    "linger",
+    "receive buffer",
+    "send buffer",
+    "ttl",
+    "hop limit",
+    "type of service",
+    "traffic class",
+]
 
 _FAMILIES = {"ipv4": 1, "ipv6": 2, "unix": 3, "unix abstract": 4, "vsock": 5}
 _KINDS = {"stream": 1, "datagram": 2, "sequenced": 3}
@@ -44,7 +55,19 @@ _OPTIONS = {
     "dual stack": 64,
 }
 _DIRECTIONS = {"receive": 1, "send": 2, "both": 3}
+_STREAM_OPTIONS = {
+    "no delay": 1,
+    "keep alive": 2,
+    "linger": 3,
+    "receive buffer": 4,
+    "send buffer": 5,
+    "ttl": 6,
+    "hop limit": 7,
+    "type of service": 8,
+    "traffic class": 9,
+}
 _U32 = 0xFFFF_FFFF
+_LINGER_OFF = 0xFFFF_FFFF_FFFF_FFFF
 
 
 @final
@@ -137,6 +160,41 @@ def _address(raw: tuple[int, int, int, bytes]) -> Address | None:
             return VsockAddress(number, port)
         case _:
             raise UnsupportedError
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Datagram:
+    """A datagram that was received."""
+
+    data: bytes
+    sender: Address | None
+    """Who sent it, if the system told."""
+    truncated: bool
+    """The datagram was longer. The rest is gone."""
+
+
+def _datagram(completion: native.Completion) -> Datagram:
+    sender = _address(completion.addresses[0]) if completion.addresses else None
+    return Datagram(completion.data or b"", sender, bool(completion.value))
+
+
+def look_up(
+    inner: native.Engine, pending: Pending, host: str, port: int, family: Family | None
+) -> Operation[list[Address]]:
+    if not 0 <= port <= _U32:
+        raise InvalidInputError
+    flags = 0 if family is None else number_of(_FAMILIES, family)
+    return Operation(
+        inner,
+        pending,
+        lambda tag: native.start(
+            inner, "resolve", tag, path=host.encode(), offset=port, flags=flags
+        ),
+        lambda completion: [
+            address for raw in completion.addresses if (address := _address(raw)) is not None
+        ],
+    )
 
 
 def create(
@@ -255,6 +313,54 @@ class Socket:
             lambda tag: native.start(self._inner, "send", tag, file=self.file.number, data=copy),
             lambda completion: completion.transferred,
         )
+
+    def send_to(self, data: Buffer, address: Address | None = None) -> Operation[None]:
+        """Send a copy of `data` as one datagram to an IPv4 or IPv6 address.
+
+        Without an address it goes to the peer of a connected socket.
+        """
+        family, port, number, raw = (0, 0, 0, b"") if address is None else _raw(address)
+        copy = memoryview(data).tobytes()
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "send_to",
+                tag,
+                file=self.file.number,
+                offset=port,
+                size=number,
+                flags=family,
+                second=copy,
+                data=raw,
+            ),
+            lambda _: None,
+        )
+
+    def receive_from(self, size: int) -> Operation[Datagram]:
+        """Receive up to `size` bytes, at least 1, of one datagram."""
+        if size < 0:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "receive_from", tag, file=self.file.number, size=size
+            ),
+            _datagram,
+        )
+
+    def set_option(self, option: StreamOption, value: int | None) -> Operation[None]:
+        """Set an option of an IPv4 or IPv6 stream socket.
+
+        `"no delay"` and `"keep alive"` are 0 or 1. `"linger"` with 0 makes closing reset the
+        connection, and `None` undoes that.
+        """
+        size = _LINGER_OFF if value is None else value
+        if not 0 <= size <= _LINGER_OFF:
+            raise InvalidInputError
+        return self._do("set_option", flags=number_of(_STREAM_OPTIONS, option), size=size)
 
     def shutdown(self, direction: Direction) -> Operation[None]:
         """End one or both directions of the connection."""

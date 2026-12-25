@@ -302,6 +302,44 @@ pub const Engine = struct {
         }
     }
 
+    /// Creates a pipe. A canceled call closes its ends if they were there by then. On Windows reading
+    /// and writing them needs the quirk `pool_may_wait`.
+    pub fn pipe(engine: *Engine, io: Io) Io.Cancelable!Outcome(File.Pipe) {
+        switch (try engine.run(io, Native.start, .{ engine.native, "pipe", .{} })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = .{
+                    .reader = .{ .engine = engine, .number = completion.value },
+                    .writer = .{ .engine = engine, .number = completion.second },
+                } };
+            },
+        }
+    }
+
+    /// Finds addresses of a host, at most 16 and as many as `buffer` has room for. Without a family
+    /// they are of IPv4 and IPv6. Each gets the port. Except on Windows this needs the quirk
+    /// `dns_may_block`: a lookup that runs cannot be canceled.
+    pub fn resolve(engine: *Engine, io: Io, host: []const u8, port: u16, family: ?Address.Family, buffer: []Address) Io.Cancelable!Outcome([]Address) {
+        const number: u32 = if (family) |one| @backingInt(one) else 0;
+        const args = .{ host.ptr, host.len, port, number };
+        switch (try engine.run(io, Native.start, .{ engine.native, "resolve", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                for (buffer, 0..) |*room, index| {
+                    const raw = native_api.addressOf(&completion, index) orelse
+                        return .{ .completed = buffer[0..index] };
+                    room.* = Address.fromNative(raw) catch
+                        return .{ .failed = .{ .kind = .unsupported } };
+                }
+                return .{ .completed = buffer };
+            },
+        }
+    }
+
     /// Reads the metadata of a file, or of a symbolic link itself.
     pub fn stat(engine: *Engine, io: Io, path: Path, links: Links) Io.Cancelable!Outcome(File.Metadata) {
         const args = .{ path.number(), path.name.ptr, path.name.len, @backingInt(links) };
@@ -624,13 +662,35 @@ pub const File = struct {
     /// Copies up to `len` bytes from another file of the same engine inside the system, and returns
     /// how many. 0 is the end of that file. Linux and FreeBSD only.
     pub fn copyRange(file: File, io: Io, offset: ?u64, from: File, from_offset: ?u64, len: u32) Io.Cancelable!Outcome(usize) {
+        return file.move(io, "copy_range", offset, from, from_offset, len);
+    }
+
+    /// Moves up to `len` bytes from another file of the same engine inside the system, and returns
+    /// how many. One of the two is a pipe, which has no offset. It waits while the input is empty or
+    /// the output is full. 0 is the end of the input. Linux only.
+    pub fn splice(file: File, io: Io, offset: ?u64, from: File, from_offset: ?u64, len: u32) Io.Cancelable!Outcome(usize) {
+        return file.move(io, "splice", offset, from, from_offset, len);
+    }
+
+    /// Copies up to `len` bytes from one pipe to this one. They stay in the first. Otherwise it is
+    /// like `splice`.
+    pub fn tee(file: File, io: Io, from: File, len: u32) Io.Cancelable!Outcome(usize) {
+        if (from.engine != file.engine) return .{ .failed = .{ .kind = .invalid_input } };
+        const args = .{ from.number, file.number, len };
+        return transferred(try file.engine.run(io, Native.start, .{ file.engine.native, "tee", args }));
+    }
+
+    fn move(file: File, io: Io, comptime name: []const u8, offset: ?u64, from: File, from_offset: ?u64, len: u32) Io.Cancelable!Outcome(usize) {
         const refused: Outcome(usize) = .{ .failed = .{ .kind = .invalid_input } };
         if (from.engine != file.engine) return refused;
         const to_start = position(offset) orelse return refused;
         const from_start = position(from_offset) orelse return refused;
         const args = .{ from.number, from_start, file.number, to_start, len };
-        return transferred(try file.engine.run(io, Native.start, .{ file.engine.native, "copy_range", args }));
+        return transferred(try file.engine.run(io, Native.start, .{ file.engine.native, name, args }));
     }
+
+    /// The ends of a pipe. Close both.
+    pub const Pipe = struct { reader: File, writer: File };
 
     /// What a file that was opened with `direct` needs. The library aligns the memory itself.
     pub const Alignment = struct {
@@ -853,6 +913,70 @@ pub const Socket = struct {
         const engine = socket.file.engine;
         const args = .{ socket.file.number, data.ptr, data.len };
         return File.transferred(try engine.run(io, Native.start, .{ engine.native, "send", args }));
+    }
+
+    /// Sends one datagram to an IPv4 or IPv6 address, or to the peer of a connected socket.
+    pub fn sendTo(socket: Socket, io: Io, data: []const u8, to: ?Address) Io.Cancelable!Outcome(void) {
+        const raw: native_api.Address = if (to) |address| address.toNative() else undefined;
+        const target: ?*const native_api.Address = if (to == null) null else &raw;
+        return socket.file.engine.do(io, "send_to", .{ socket.file.number, data.ptr, data.len, target });
+    }
+
+    pub const Received = struct {
+        len: usize,
+        /// The sender, if the system told.
+        from: ?Address,
+        /// The datagram was longer. The rest is gone.
+        truncated: bool,
+    };
+
+    /// Receives one datagram into `buffer`, which is not empty.
+    pub fn receiveFrom(socket: Socket, io: Io, buffer: []u8) Io.Cancelable!Outcome(Received) {
+        const engine = socket.file.engine;
+        const args = .{ socket.file.number, buffer.len };
+        switch (try engine.run(io, Native.start, .{ engine.native, "receive_from", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                const data = native_api.bytes(&completion);
+                @memcpy(buffer[0..data.len], data);
+                const raw = native_api.addressOf(&completion, 0);
+                return .{ .completed = .{
+                    .len = data.len,
+                    .from = if (raw) |from| Address.fromNative(from) catch null else null,
+                    .truncated = completion.value != 0,
+                } };
+            },
+        }
+    }
+
+    /// An option of an IPv4 or IPv6 stream socket.
+    pub const Option = enum(u32) {
+        /// Send small amounts at once: 0 or 1.
+        no_delay = 1,
+        /// Probe an idle connection: 0 or 1.
+        keep_alive = 2,
+        /// 0 makes closing reset the connection, and `linger_off` undoes that. Other values are
+        /// refused.
+        linger = 3,
+        receive_buffer = 4,
+        send_buffer = 5,
+        /// The time to live of IPv4 packets.
+        ttl = 6,
+        /// The hop limit of IPv6 packets.
+        hop_limit = 7,
+        /// Of IPv4 packets.
+        type_of_service = 8,
+        /// Of IPv6 packets.
+        traffic_class = 9,
+    };
+
+    /// The system sends what is left after closing.
+    pub const linger_off: u64 = std.math.maxInt(u64);
+
+    pub fn setOption(socket: Socket, io: Io, option: Option, value: u64) Io.Cancelable!Outcome(void) {
+        return socket.file.engine.do(io, "set_option", .{ socket.file.number, @backingInt(option), value });
     }
 
     /// Ends one or both directions of the connection.

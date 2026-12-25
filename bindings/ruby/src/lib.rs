@@ -301,6 +301,28 @@ impl Native {
         self.submit(copy, tag)
     }
 
+    /// `from` and `to` are a file and an offset.
+    fn splice(
+        &self,
+        from: (u64, Option<u64>),
+        to: (u64, Option<u64>),
+        len: u32,
+        tag: u64,
+    ) -> Answer {
+        let splice = Operation::Splice {
+            from: FileId(from.0),
+            from_offset: from.1,
+            to: FileId(to.0),
+            to_offset: to.1,
+            len,
+        };
+        self.submit(splice, tag)
+    }
+
+    fn tee(&self, from: u64, to: u64, len: u32, tag: u64) -> Answer {
+        self.submit(Operation::Tee { from: FileId(from), to: FileId(to), len }, tag)
+    }
+
     /// What divides offsets, what divides sizes, and the limit, or the kind of error.
     /// The family, port, number and bytes of the address of a socket or of its peer.
     fn address(
@@ -311,9 +333,7 @@ impl Native {
     ) -> (Option<RawAddress>, Option<String>, i32) {
         let found = native.0.host.socket_name(FileId(socket), peer);
         match found.and_then(|name| Address::try_from(&name)) {
-            Ok(Address { family, port, number, bytes }) => {
-                (Some((family, port, number, ruby.str_from_slice(&bytes))), None, 0)
-            }
+            Ok(address) => (Some(raw(ruby, &address)), None, 0),
             Err(error) => {
                 let Failure(kind, os_code) = error.into();
                 (None, Some(kind), os_code)
@@ -347,8 +367,9 @@ impl Native {
     }
 
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
-    /// transferred, lost and data, or metadata or a list of parts in
-    /// its place.
+    /// transferred, lost and data. In place of data are metadata, a list of parts, the number of
+    /// the end of a pipe to write, a list of addresses, or a datagram: its data, whether it was
+    /// longer, and its sender.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
         let array = ruby.ary_new_capa(8);
@@ -395,7 +416,8 @@ impl Native {
         };
         let Failure(kind, os_code) = failure.unwrap_or(Failure(String::new(), 0));
         array.push(finished.tag)?;
-        array.push(if let Output::File(file) = finished.output { Some(file.0) } else { None })?;
+        let (file, writer) = finished.output.files();
+        array.push(file.map(|file| file.0))?;
         array.push((!kind.is_empty()).then_some(kind))?;
         array.push(os_code)?;
         array.push(effect)?;
@@ -405,6 +427,13 @@ impl Native {
             array.push(described(ruby, found)?)?;
         } else if let Output::Value(value) = finished.output {
             array.push(value)?;
+        } else if let Some(writer) = writer {
+            array.push(writer.0)?;
+        } else if let Output::Datagram { bytes, truncated, .. } = &finished.output {
+            let sender = addresses(ruby, &finished.output)?.into_iter().next();
+            array.push((ruby.str_from_slice(bytes.as_slice()), *truncated, sender))?;
+        } else if let Output::Addresses(_) = finished.output {
+            array.push(ruby.ary_from_iter(addresses(ruby, &finished.output)?))?;
         } else if !finished.output.parts().is_empty() {
             let parts = finished.output.parts().iter();
             array
@@ -414,6 +443,17 @@ impl Native {
         }
         Ok(Some(array))
     }
+}
+
+fn raw(ruby: &Ruby, address: &Address<Vec<u8>>) -> RawAddress {
+    (address.family, address.port, address.number, ruby.str_from_slice(&address.bytes))
+}
+
+fn addresses(ruby: &Ruby, output: &Output) -> Result<Vec<RawAddress>, magnus::Error> {
+    let found = output.raw_addresses().map_err(|error| {
+        magnus::Error::new(ruby.exception_no_mem_error(), Failure::from(error).0)
+    })?;
+    Ok(found.iter().map(|address| raw(ruby, address)).collect())
 }
 
 /// The members of `Charon::Metadata`, and the time as seconds and nanoseconds.
@@ -443,6 +483,8 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;
     class.define_method("write_vectored", method!(Native::write_vectored, 4))?;
     class.define_method("copy_range", method!(Native::copy_range, 4))?;
+    class.define_method("splice", method!(Native::splice, 4))?;
+    class.define_method("tee", method!(Native::tee, 4))?;
     class.define_method("address", method!(Native::address, 2))?;
     class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;
     class.define_method("sleep", method!(Native::sleep, 2))?;

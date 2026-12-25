@@ -50,6 +50,14 @@ fn copied(py: Python<'_>, data: &PyBuffer<u8>) -> PyResult<IoBuf<Heap, Unsubmitt
     Ok(bytes)
 }
 
+/// The family, port, number and bytes of an address.
+type RawAddress = (u32, u32, u32, Py<PyBytes>);
+
+fn raw(py: Python<'_>, address: &Address<Vec<u8>>) -> RawAddress {
+    let bytes = PyBytes::new(py, &address.bytes).unbind();
+    (address.family, address.port, address.number, bytes)
+}
+
 /// How one operation ended.
 #[pyclass(frozen, get_all, module = "charon._native")]
 struct Completion {
@@ -66,10 +74,14 @@ struct Completion {
     data: Option<Py<PyBytes>>,
     /// The parts that a vectored read returned.
     parts: Option<Vec<Py<PyBytes>>>,
-    /// The number of a file that was opened.
+    /// The number of a file that was opened, or of the end of a pipe to read.
     file: Option<u64>,
-    /// What a file is ready for.
+    /// The number of the end of a pipe to write.
+    second: Option<u64>,
+    /// What a file is ready for, or 1 if a datagram was longer.
     value: Option<u64>,
+    /// The addresses of a host, or the sender of a datagram.
+    addresses: Vec<RawAddress>,
     metadata: Option<Py<Metadata>>,
 }
 
@@ -108,15 +120,23 @@ impl Completion {
             TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => None,
         };
         let data = finished.output.bytes().map(|data| PyBytes::new(py, data).unbind());
-        let file = if let Output::File(FileId(file)) = finished.output { Some(file) } else { None };
-        let value = if let Output::Value(value) = finished.output { Some(value) } else { None };
-        let metadata = match &finished.output {
-            Output::Metadata(found) => Some(Py::new(py, Metadata::from(found))?),
+        let (file, second) = finished.output.files();
+        let value = match finished.output {
+            Output::Value(value) => Some(value),
+            Output::Datagram { truncated, .. } => Some(u64::from(truncated)),
             Output::None
             | Output::Bytes(_)
             | Output::Parts(_)
-            | Output::Value(_)
-            | Output::File(_) => None,
+            | Output::File(_)
+            | Output::Pipe(..)
+            | Output::Metadata(_)
+            | Output::Addresses(_) => None,
+        };
+        let addresses = finished.output.raw_addresses().map_err(|error| failure(py, error))?;
+        let metadata = if let Output::Metadata(found) = &finished.output {
+            Some(Py::new(py, Metadata::from(found))?)
+        } else {
+            None
         };
         let parts = finished.output.parts();
         let parts = (!parts.is_empty())
@@ -131,8 +151,10 @@ impl Completion {
             error,
             data,
             parts,
-            file,
+            file: file.map(|file| file.0),
+            second: second.map(|file| file.0),
             value,
+            addresses: addresses.iter().map(|address| raw(py, address)).collect(),
             metadata,
         })
     }
@@ -311,22 +333,42 @@ impl Engine {
         self.ask(py, |host| host.submit(copy, tag)).map(|id| id.0)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+    fn splice(
+        &self,
+        py: Python<'_>,
+        source: u64,
+        source_offset: Option<u64>,
+        file: u64,
+        offset: Option<u64>,
+        size: u32,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let splice = Operation::Splice {
+            from: FileId(source),
+            from_offset: source_offset,
+            to: FileId(file),
+            to_offset: offset,
+            len: size,
+        };
+        self.ask(py, |host| host.submit(splice, tag)).map(|id| id.0)
+    }
+
+    fn tee(&self, py: Python<'_>, source: u64, file: u64, size: u32, tag: u64) -> PyResult<u64> {
+        let tee = Operation::Tee { from: FileId(source), to: FileId(file), len: size };
+        self.ask(py, |host| host.submit(tee, tag)).map(|id| id.0)
+    }
+
     /// What divides offsets, what divides sizes, and the limit, or zeros.
     fn direct_alignment(&self, py: Python<'_>, file: u64) -> PyResult<[u64; 3]> {
         self.ask(py, |host| host.alignment(FileId(file)))
     }
 
     /// The family, port, number and bytes of the address of a socket or of its peer.
-    fn address(
-        &self,
-        py: Python<'_>,
-        socket: u64,
-        peer: bool,
-    ) -> PyResult<(u32, u32, u32, Py<PyBytes>)> {
+    fn address(&self, py: Python<'_>, socket: u64, peer: bool) -> PyResult<RawAddress> {
         let found =
             self.ask(py, |host| Address::try_from(&host.socket_name(FileId(socket), peer)?))?;
-        let bytes = PyBytes::new(py, &found.bytes).unbind();
-        Ok((found.family, found.port, found.number, bytes))
+        Ok(raw(py, &found))
     }
 
     fn sleep(&self, py: Python<'_>, time: Duration, tag: u64) -> PyResult<u64> {

@@ -21,6 +21,11 @@ module Charon
       no_delay: 1, keep_alive: 2, broadcast: 4, reuse_address: 8, share_port: 16, ipv6_only: 32,
       dual_stack: 64
     }.freeze #: Hash[Symbol, Integer]
+    STREAM_OPTION = {
+      no_delay: 1, keep_alive: 2, linger: 3, receive_buffer: 4, send_buffer: 5, ttl: 6, hop_limit: 7,
+      type_of_service: 8, traffic_class: 9
+    }.freeze #: Hash[Symbol, Integer]
+    LINGER_OFF = 0xffff_ffff_ffff_ffff
     SHUTDOWN = { receive: 1, send: 2, both: 3 }.freeze #: Hash[Symbol, Integer]
 
     def self.of(numbers, name)

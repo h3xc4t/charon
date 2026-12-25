@@ -70,10 +70,14 @@ module Charon
       discard if done?
     end
 
-    # Closes the file that was opened, if there is one. A second time does nothing.
+    # Closes the file, or the ends of the pipe, if there is one. A second time does nothing.
     def discard
       file = @completion[1]
-      @native.close_file(file, 0) if file
+      return unless file
+
+      @native.close_file(file, 0)
+      writer = @completion[7]
+      @native.close_file(writer, 0) if writer
     end
   end
 end

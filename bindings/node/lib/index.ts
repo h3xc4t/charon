@@ -13,13 +13,22 @@ import {
   type Metadata,
   openFlags,
   type OpenOptions,
+  Pipe,
   second,
   setAttribute,
 } from "./files.ts";
 import { NativeEngine, type Started } from "./native.ts";
 import { accepted, act, type OperationOptions, run } from "./run.ts";
 import { type EngineOptions, numbers } from "./settings.ts";
-import { createSocket, type Family, type Socket, type SocketOptions } from "./sockets.ts";
+import {
+  type Address,
+  createSocket,
+  type Family,
+  lookUp,
+  type ResolveOptions,
+  type Socket,
+  type SocketOptions,
+} from "./sockets.ts";
 
 export { CharonError, type Effect } from "./errors.ts";
 export {
@@ -37,6 +46,7 @@ export {
   type LockOptions,
   type Metadata,
   type OpenOptions,
+  type Pipe,
   type RangeOptions,
   type Readiness,
   type SyncOptions,
@@ -45,7 +55,17 @@ export {
 } from "./files.ts";
 export type { OperationOptions } from "./run.ts";
 export type { Backend, EngineOptions, Quirk } from "./settings.ts";
-export type { Address, Direction, Family, Socket, SocketKind, SocketOptions } from "./sockets.ts";
+export type {
+  Address,
+  Datagram,
+  Direction,
+  Family,
+  ResolveOptions,
+  Socket,
+  SocketKind,
+  SocketOptions,
+  StreamOption,
+} from "./sockets.ts";
 
 /**
  * An engine on a thread of its own.
@@ -90,6 +110,24 @@ export class Engine implements AsyncDisposable {
   /** Creates a socket. An aborted call leaves no socket open. */
   async socket(family: Family, options: SocketOptions = {}): Promise<Socket> {
     return createSocket(this.#native, family, options);
+  }
+
+  /** Creates a pipe. An aborted call leaves no end open. */
+  async pipe(options: OperationOptions = {}): Promise<Pipe> {
+    const start = (): Started => this.#native.file("pipe", {});
+    const { file, second: end } = await run(this.#native, options.signal, start);
+    if (file === undefined || end === undefined) {
+      throw new CharonError({ kind: "Other", osCode: 0 });
+    }
+    return new Pipe(new File(this.#native, file), new File(this.#native, end));
+  }
+
+  /**
+   * Finds up to 16 addresses of a host. Except on Windows it needs the quirk "dnsMayBlock": a lookup
+   * that runs cannot be canceled.
+   */
+  async resolve(host: string, options: ResolveOptions = {}): Promise<Address[]> {
+    return lookUp(this.#native, host, options);
   }
 
   /** Reads the metadata of a file, or of a symbolic link itself. */

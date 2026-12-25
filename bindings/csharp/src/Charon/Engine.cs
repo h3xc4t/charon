@@ -169,8 +169,12 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
         if (ended.Failure is not null && ended.Value != 0)
         {
-            // A canceled operation can still have opened its file or socket.
+            // A canceled operation can still have opened its file, socket or pipe.
             new CharonFile(this, ended.Value).Dispose();
+            if (ended.Second != 0)
+            {
+                new CharonFile(this, ended.Second).Dispose();
+            }
         }
 
         return ended.Failure switch
@@ -237,7 +241,8 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
 
     /// <summary>How one operation ended.</summary>
     internal sealed record Ended(
-        CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null)
+        CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null,
+        ulong Second = 0, RawAddress[]? Addresses = null)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -250,7 +255,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
                     Native.CompletionMetadata(completion, out Found told).Kind == 0 ? told : null;
                 return new Ended(
                     failure, completion.Transferred, Native.Data(completion), completion.Value, found,
-                    Native.Parts(completion));
+                    Native.Parts(completion), completion.Second, Native.Addresses(completion));
             }
             catch (OutOfMemoryException)
             {

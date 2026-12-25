@@ -107,6 +107,21 @@ class AwaitTest {
     }
 
     @Test
+    fun aCancelledPipeGivesItsPlacesBack() {
+        Engine(Engine.Config(2, 1)).use { engine ->
+            runBlocking(Dispatchers.Default) {
+                repeat(300) { turn ->
+                    val job = launch { engine.pipe().await().close() }
+                    if (turn % 3 == 1) yield()
+                    if (turn % 3 == 2) delay(1)
+                    job.cancelAndJoin()
+                    engine.pipe().await().close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun aCancelledOpenGivesItsPlaceBack(
         @TempDir directory: Path,
     ) {

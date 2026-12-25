@@ -19,6 +19,20 @@ const OPTIONS = {
 } as const;
 const DIRECTIONS = { receive: 1, send: 2, both: 3 } as const;
 
+const STREAM_OPTIONS = {
+  noDelay: 1,
+  keepAlive: 2,
+  linger: 3,
+  receiveBuffer: 4,
+  sendBuffer: 5,
+  ttl: 6,
+  hopLimit: 7,
+  typeOfService: 8,
+  trafficClass: 9,
+} as const;
+const LINGER_OFF = 0xffff_ffff_ffff_ffffn;
+
+export type StreamOption = keyof typeof STREAM_OPTIONS;
 export type Family = keyof typeof FAMILIES;
 export type SocketKind = keyof typeof KINDS;
 export type Direction = keyof typeof DIRECTIONS;
@@ -53,6 +67,22 @@ export interface SocketOptions extends OperationOptions {
   readonly ipv6Only?: boolean;
   /** Take IPv4 on an IPv6 socket too. Not with `ipv6Only`. */
   readonly dualStack?: boolean;
+}
+
+/** A datagram that was received. */
+export interface Datagram {
+  readonly data: Uint8Array<ArrayBuffer>;
+  /** Who sent it, if the system told. */
+  readonly sender?: Address;
+  /** The datagram was longer. The rest is gone. */
+  readonly truncated: boolean;
+}
+
+export interface ResolveOptions extends OperationOptions {
+  /** The port that each address gets. */
+  readonly port?: number;
+  /** Only addresses of this family. */
+  readonly family?: "ipv4" | "ipv6";
 }
 
 const PORTS = 0xffff;
@@ -107,6 +137,19 @@ function described(found: NativeAddress): Address | undefined {
     default:
       throw new CharonError({ kind: "Unsupported", osCode: 0 });
   }
+}
+
+export async function lookUp(
+  native: NativeEngine,
+  host: string,
+  options: ResolveOptions,
+): Promise<Address[]> {
+  const { port = 0, family } = options;
+  const flags = family === undefined ? 0 : numbered(FAMILIES, family);
+  const request = { path: host, offset: BigInt(whole(port, PORTS)), flags };
+  const start = (): Started => native.file("resolve", request);
+  const { addresses = [] } = await run(native, options.signal, start);
+  return addresses.map(described).filter((address) => address !== undefined);
 }
 
 /** Runs an operation that gives a socket. */
@@ -195,6 +238,47 @@ export class Socket implements AsyncDisposable {
     if (!(data instanceof Uint8Array)) throw invalid();
     const start = (): Started => this.#native.file("send", { file: this.#number, data });
     return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
+   * Sends a copy of `data` as one datagram to an IPv4 or IPv6 address, or without one to the peer of
+   * a connected socket.
+   */
+  async sendTo(
+    data: Uint8Array,
+    address?: Address,
+    options: OperationOptions = {},
+  ): Promise<void> {
+    if (!(data instanceof Uint8Array)) throw invalid();
+    const family = address?.family ?? "ipv4";
+    if (family !== "ipv4" && family !== "ipv6") throw invalid();
+    const to = address === undefined ? {} : raw(address);
+    await act(this.#native, options.signal, "send_to", { ...to, file: this.#number, data });
+  }
+
+  /** Receives up to `size` bytes, at least 1, of one datagram. */
+  async receiveFrom(size: number, options: OperationOptions = {}): Promise<Datagram> {
+    const request = { file: this.#number, size: BigInt(whole(size, U32)) };
+    const start = (): Started => this.#native.file("receive_from", request);
+    const ended = await run(this.#native, options.signal, start);
+    const [found] = ended.addresses ?? [];
+    const sender = found === undefined ? undefined : described(found);
+    const datagram = { data: ended.data ?? new Uint8Array(), truncated: ended.ready === 1 };
+    return sender === undefined ? datagram : { ...datagram, sender };
+  }
+
+  /**
+   * Sets an option of an IPv4 or IPv6 stream socket. "noDelay" and "keepAlive" are 0 or 1. "linger"
+   * with 0 makes closing reset the connection, and "off" undoes that.
+   */
+  async setOption(
+    option: StreamOption,
+    value: number | "off",
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const flags = numbered(STREAM_OPTIONS, option);
+    const size = value === "off" ? LINGER_OFF : BigInt(whole(value, U32));
+    await act(this.#native, options.signal, "set_option", { file: this.#number, flags, size });
   }
 
   /** Ends one or both directions of the connection. */
