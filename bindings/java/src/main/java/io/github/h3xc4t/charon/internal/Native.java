@@ -134,6 +134,25 @@ public final class Native {
             start("charon_wait_child", JAVA_LONG, JAVA_INT);
     private static final MethodHandle CHILD_SIGNAL =
             call("charon_child_signal", ADDRESS, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle RESERVE =
+            call("charon_reserve", ADDRESS, JAVA_LONG, JAVA_INT, JAVA_INT, ADDRESS);
+    private static final MethodHandle COMMIT =
+            start("charon_commit", JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle DECOMMIT =
+            start("charon_decommit", JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle MAP =
+            start("charon_map", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle UNMAP = start("charon_unmap", JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle ADVISE_MEMORY =
+            start("charon_advise_memory", JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle WRITE_MEMORY =
+            start("charon_write_memory", JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG);
+    private static final MethodHandle READ_MEMORY =
+            start("charon_read_memory", JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle READ_TO_MEMORY =
+            start("charon_read_to_memory", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle WRITE_FROM_MEMORY =
+            start("charon_write_from_memory", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle CHILD_RELEASE =
             call("charon_child_release", ADDRESS, JAVA_LONG);
     private static final MethodHandle RESOLVE =
@@ -657,6 +676,134 @@ public final class Native {
                 (MemorySegment)
                         WAIT_CHILD.invokeExact(
                                 (SegmentAllocator) arena, engine, child, flags, tag, operation));
+    }
+
+    /** Reserves address space and returns its number. */
+    public long reserve(long granule, int count, boolean files) throws Refused {
+        int kind = files ? 1 : 0;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment reservation = arena.allocate(JAVA_LONG);
+            check(
+                    (MemorySegment)
+                            RESERVE.invokeExact(
+                                    (SegmentAllocator) arena,
+                                    engine,
+                                    granule,
+                                    count,
+                                    kind,
+                                    reservation));
+            return reservation.get(JAVA_LONG, 0);
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /** Starts to put memory behind granules. */
+    public long commit(long memory, int first, int count, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        COMMIT.invokeExact(
+                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+    }
+
+    /** Starts to take the memory of granules away. */
+    public long decommit(long memory, int first, int count, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        DECOMMIT.invokeExact(
+                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+    }
+
+    /** Starts to map a file into granules. */
+    public long map(long memory, int first, int count, long file, long offset, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        MAP.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                first,
+                                count,
+                                file,
+                                offset,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to take a file out of granules. */
+    public long unmap(long memory, int first, int count, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        UNMAP.invokeExact(
+                                (SegmentAllocator) arena, engine, memory, first, count, tag, operation));
+    }
+
+    /** Starts to tell how a granule will be used. */
+    public long adviseMemory(long memory, int granule, int advice, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        ADVISE_MEMORY.invokeExact(
+                                (SegmentAllocator) arena, engine, memory, granule, advice, tag, operation));
+    }
+
+    /** Starts to write a copy of the data to a granule. */
+    public long writeMemory(long memory, int granule, byte[] data, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        WRITE_MEMORY.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                memory,
+                                granule,
+                                arena.allocateFrom(JAVA_BYTE, data),
+                                (long) data.length,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to copy the start of a granule. */
+    public long readMemory(long memory, int granule, long size, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        READ_MEMORY.invokeExact(
+                                (SegmentAllocator) arena, engine, memory, granule, size, tag, operation));
+    }
+
+    /** Starts to read from a file into a granule. */
+    public long readToMemory(long file, long offset, long memory, int granule, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        READ_TO_MEMORY.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                memory,
+                                granule,
+                                tag,
+                                operation));
+    }
+
+    /** Starts to write the start of a granule to a file. */
+    public long writeFromMemory(long file, long offset, long memory, int granule, long size, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        WRITE_FROM_MEMORY.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                offset,
+                                memory,
+                                granule,
+                                size,
+                                tag,
+                                operation));
     }
 
     /** Sends a signal to a child, or forgets the child for 0. */

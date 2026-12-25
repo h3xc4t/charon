@@ -526,7 +526,12 @@ public sealed class CharonFile : IDisposable
         _closed = true;
     }
 
-    private static ulong Position(long? offset)
+    /// <summary>Its number, for an operation of that engine.</summary>
+    internal ulong NumberFor(Engine user) => ReferenceEquals(user, _engine)
+        ? Number
+        : throw new ArgumentException("The file belongs to another engine.");
+
+    internal static ulong Position(long? offset)
     {
         if (offset is not long position)
         {

@@ -244,6 +244,75 @@ struct Completion: Sendable {
         try check(unsafe charon_child_signal(raw, child, signal))
     }
 
+    func reserve(_ granule: Int, _ count: UInt32, _ kind: Int32) throws(CharonError) -> UInt64 {
+        var reservation: UInt64 = 0
+        try check(unsafe charon_reserve(raw, granule, count, UInt32(kind), &reservation))
+        return reservation
+    }
+
+    func commit(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_commit($0, memory, first, count, tag, $1) }
+    }
+
+    func decommit(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_decommit($0, memory, first, count, tag, $1) }
+    }
+
+    func map(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, _ file: UInt64, _ offset: UInt64,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_map($0, memory, first, count, file, offset, tag, $1) }
+    }
+
+    func unmap(
+        _ memory: UInt64, _ first: UInt32, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_unmap($0, memory, first, count, tag, $1) }
+    }
+
+    func adviseMemory(
+        _ memory: UInt64, _ granule: UInt32, _ advice: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_advise_memory($0, memory, granule, advice, tag, $1) }
+    }
+
+    func writeMemory(
+        _ memory: UInt64, _ granule: UInt32, _ data: [UInt8], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer {
+                unsafe charon_write_memory(
+                    engine, memory, granule, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func readMemory(
+        _ memory: UInt64, _ granule: UInt32, _ count: Int, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_read_memory($0, memory, granule, count, tag, $1) }
+    }
+
+    func readToMemory(
+        _ file: UInt64, _ offset: UInt64, _ memory: UInt64, _ granule: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_read_to_memory($0, file, offset, memory, granule, tag, $1) }
+    }
+
+    func writeFromMemory(
+        _ file: UInt64, _ offset: UInt64, _ memory: UInt64, _ granule: UInt32, _ count: Int,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start {
+            unsafe charon_write_from_memory($0, file, offset, memory, granule, count, tag, $1)
+        }
+    }
+
     func releaseChild(_ child: UInt64) throws(CharonError) {
         try check(unsafe charon_child_release(raw, child))
     }

@@ -28,6 +28,8 @@ try (Engine engine = new Engine();
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - `engine.spawn` starts a program with only the environment and files of its `Command`, unlike
   `ProcessBuilder`. The result of `child.await()` is its exit code or signal.
+- `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
+  reads files into them and writes them out without a copy in Java.
 - Reads and writes copy. Virtual threads may call every method.
   `sendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because an executor does the same.

@@ -583,3 +583,43 @@ test "files and sockets arrive" {
     try testing.expectError(error.InvalidInput, (try server.sendFiles(io, 0, &.{})).get());
     try testing.expectError(error.InvalidInput, (try server.sendFiles(io, 0, &@as([17]charon.File, @splat(client.file)))).get());
 }
+
+test "granules hold memory and files" {
+    const len = 65536;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{
+        .lazy_commit = true,
+        .decommit_may_lose_granules = true,
+        .map_may_lose_granules = true,
+    } });
+    defer engine.deinit(io);
+    try testing.expectError(error.InvalidInput, engine.reserve(3, 1, .memory));
+    const memory = try engine.reserve(len, 2, .memory);
+    try testing.expectError(error.InvalidInput, (try memory.write(io, 0, "nothing there")).get());
+    try (try memory.commit(io, .{ .first = 0, .count = 2 })).get();
+    try testing.expectEqual(6, try (try memory.write(io, 0, "memory")).get());
+    try (try memory.advise(io, 0, .will_need)).get();
+
+    const path = "granules.file";
+    const file = try (try engine.open(io, .of(path), .{ .read = true, .write = true, .create = true })).get();
+    defer Io.Dir.cwd().deleteFile(io, path) catch {};
+    try testing.expectEqual(6, try (try memory.writeFile(io, 0, 6, file, 0)).get());
+    try testing.expectEqual(6, try (try memory.readFile(io, 1, file, 0)).get());
+    var buffer: [6]u8 = undefined;
+    try testing.expectEqual(6, try (try memory.read(io, 1, &buffer)).get());
+    try testing.expectEqualStrings("memory", &buffer);
+
+    try (try file.truncate(io, len)).get();
+    const mapped = try engine.reserve(len, 1, .files);
+    try (try mapped.map(io, .{ .first = 0 }, file, 0)).get();
+    try testing.expectError(error.InvalidInput, (try mapped.read(io, 0, &buffer)).get());
+    try testing.expectEqual(6, try (try mapped.writeFile(io, 0, 6, file, len)).get());
+    try (try mapped.unmap(io, .{ .first = 0 })).get();
+    @memset(&buffer, 0);
+    try testing.expectEqual(6, try (try file.read(io, &buffer, len)).get());
+    try testing.expectEqualStrings("memory", &buffer);
+    try file.close();
+
+    try (try memory.decommit(io, .{ .first = 0, .count = 2 })).get();
+    try testing.expectError(error.InvalidInput, (try memory.read(io, 0, &buffer)).get());
+}

@@ -25,6 +25,8 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
   Unix-domain socket. `file.AsSocket()` makes a socket of such a file.
 - `engine.SpawnAsync` starts a program with only the environment and files of its `Command`, unlike
   `Process`. `child.WaitAsync` returns its exit code or signal.
+- `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
+  reads files into them and writes them out without a copy in C#.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
   `SendZeroCopyAsync` saves only the copy of the kernel.
 - `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed

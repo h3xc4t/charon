@@ -299,6 +299,14 @@ pub const Engine = struct {
         }
     }
 
+    /// Reserves address space for `count` granules of `granule` bytes. It takes no memory yet.
+    /// `granule` is a power of two and at least a page of the system; on Windows at least 65536 for
+    /// files. An engine has at most 16 reservations.
+    pub fn reserve(engine: *Engine, granule: usize, count: u32, backing: Memory.Backing) Error!Memory {
+        const number = try engine.native.reserve(granule, count, @backingInt(backing)).get();
+        return .{ .engine = engine, .number = number };
+    }
+
     /// Opens a file. A canceled call closes the file if it was open by then.
     pub fn open(engine: *Engine, io: Io, path: Path, mode: File.Mode) Io.Cancelable!Outcome(File) {
         const args = .{ path.number(), path.name.ptr, path.name.len, @as(u13, @bitCast(mode)) };
@@ -604,6 +612,96 @@ pub const Command = struct {
     stdout: ?File = null,
     /// May be the same file as `stdout`.
     stderr: ?File = null,
+};
+
+/// Address space that `Engine.reserve` reserved, in granules of one size. A granule is a buffer that
+/// the engine keeps. While an operation uses it, others give `error.Busy`. The address space stays
+/// until the engine ends.
+pub const Memory = struct {
+    engine: *Engine,
+    number: u64,
+
+    /// What can be behind the granules.
+    pub const Backing = enum(u32) {
+        memory = 0,
+        /// Files, by `map`. Only the system reads and writes them: `read` and `write` refuse them.
+        files = 1,
+    };
+
+    pub const Granules = struct { first: u32, count: u32 = 1 };
+
+    /// After `dont_need` a granule reads as zero. macOS and the BSDs have only `will_need`.
+    pub const Advice = enum(u32) {
+        will_need = 1,
+        dont_need = 2,
+        cold = 3,
+        page_out = 4,
+        populate_read = 5,
+        populate_write = 6,
+        huge_pages = 7,
+        no_huge_pages = 8,
+    };
+
+    /// Puts memory behind granules that have nothing behind them. It reads as zero. Except on Linux
+    /// and Windows this needs the quirk `lazy_commit`.
+    pub fn commit(memory: Memory, io: Io, granules: Granules) Io.Cancelable!Outcome(void) {
+        return memory.engine.do(io, "commit", .{ memory.number, granules.first, granules.count });
+    }
+
+    /// Takes the memory of granules away. Their bytes are lost. Except on Linux and Windows this
+    /// needs the quirk `decommit_may_lose_granules`.
+    pub fn decommit(memory: Memory, io: Io, granules: Granules) Io.Cancelable!Outcome(void) {
+        return memory.engine.do(io, "decommit", .{ memory.number, granules.first, granules.count });
+    }
+
+    /// Maps a file into granules that were reserved for files. What is read into them changes the
+    /// file, which is open to read and write. The offset is a multiple of the size of a page, and of
+    /// 65536 on Windows. Except on Linux and Windows this needs the quirk `map_may_lose_granules`.
+    pub fn map(memory: Memory, io: Io, granules: Granules, file: File, offset: u64) Io.Cancelable!Outcome(void) {
+        if (file.engine != memory.engine) return .{ .failed = .{ .kind = .invalid_input } };
+        return memory.engine.do(io, "map", .{ memory.number, granules.first, granules.count, file.number, offset });
+    }
+
+    /// Takes a file out of granules. The quirk is that of `map`.
+    pub fn unmap(memory: Memory, io: Io, granules: Granules) Io.Cancelable!Outcome(void) {
+        return memory.engine.do(io, "unmap", .{ memory.number, granules.first, granules.count });
+    }
+
+    /// Tells the system how a granule will be used.
+    pub fn advise(memory: Memory, io: Io, granule: u32, advice: Advice) Io.Cancelable!Outcome(void) {
+        return memory.engine.do(io, "advise_memory", .{ memory.number, granule, @backingInt(advice) });
+    }
+
+    /// Copies `data` to the start of a granule that has memory, and returns the number of bytes.
+    pub fn write(memory: Memory, io: Io, granule: u32, data: []const u8) Io.Cancelable!Outcome(usize) {
+        const args = .{ memory.number, granule, data.ptr, data.len };
+        return File.transferred(try memory.engine.run(io, Native.start, .{ memory.engine.native, "write_memory", args }));
+    }
+
+    /// Fills `buffer` with the first bytes of a granule that has memory.
+    pub fn read(memory: Memory, io: Io, granule: u32, buffer: []u8) Io.Cancelable!Outcome(usize) {
+        const args = .{ memory.number, granule, buffer.len };
+        return Engine.fill(try memory.engine.run(io, Native.start, .{ memory.engine.native, "read_memory", args }), buffer);
+    }
+
+    /// Reads from a file into a granule, at most until the end of the granule. Returns the number of
+    /// bytes. 0 is the end of the file. The offset is that of `File.read`.
+    pub fn readFile(memory: Memory, io: Io, granule: u32, file: File, offset: ?u64) Io.Cancelable!Outcome(usize) {
+        const refused: Outcome(usize) = .{ .failed = .{ .kind = .invalid_input } };
+        if (file.engine != memory.engine) return refused;
+        const start = File.position(offset) orelse return refused;
+        const args = .{ file.number, start, memory.number, granule };
+        return File.transferred(try memory.engine.run(io, Native.start, .{ memory.engine.native, "read_to_memory", args }));
+    }
+
+    /// Writes the first `len` bytes of a granule to a file, and returns how many, maybe fewer.
+    pub fn writeFile(memory: Memory, io: Io, granule: u32, len: usize, file: File, offset: ?u64) Io.Cancelable!Outcome(usize) {
+        const refused: Outcome(usize) = .{ .failed = .{ .kind = .invalid_input } };
+        if (file.engine != memory.engine) return refused;
+        const start = File.position(offset) orelse return refused;
+        const args = .{ file.number, start, memory.number, granule, len };
+        return File.transferred(try memory.engine.run(io, Native.start, .{ memory.engine.native, "write_from_memory", args }));
+    }
 };
 
 /// A child process. Call `wait` or `release` once for each, or it stays a zombie on Unix.

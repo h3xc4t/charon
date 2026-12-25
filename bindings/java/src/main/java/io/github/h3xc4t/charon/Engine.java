@@ -283,6 +283,23 @@ public final class Engine implements AutoCloseable {
         return use(api -> api.supports(operation));
     }
 
+    /**
+     * Reserves address space for {@code count} granules. It takes no memory yet. The size of a granule
+     * is a power of two and at least a page of the system. An engine has at most 16 reservations.
+     */
+    public Memory reserve(long granule, int count) {
+        return new Memory(this, use(api -> api.reserve(granule, count, false)));
+    }
+
+    /**
+     * As {@link #reserve}, but the granules are for {@link Memory#map}. Only the system reads and
+     * writes them: {@link Memory#read} and {@link Memory#write} refuse them. On Windows a granule has
+     * at least 65536 bytes.
+     */
+    public Memory reserveFiles(long granule, int count) {
+        return new Memory(this, use(api -> api.reserve(granule, count, true)));
+    }
+
     /** Ends after the duration. A negative one is zero. */
     public Operation<@Nullable Void> sleep(Duration duration) {
         long nanoseconds;

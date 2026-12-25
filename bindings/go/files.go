@@ -143,8 +143,8 @@ func (f *File) write(ctx context.Context, p []byte, offset uint64) (int, error) 
 	return n, err
 }
 
-// CurrentPosition is the file's own position, as an offset for CopyRange, ReadVectored and
-// WriteVectored. Windows refuses it for a file that has offsets.
+// CurrentPosition is the file's own position, as an offset for CopyRange, ReadVectored,
+// WriteVectored and Memory. Windows refuses it for a file that has offsets.
 const CurrentPosition int64 = -1
 
 // MaxParts is the most parts of ReadVectored and WriteVectored.

@@ -367,6 +367,35 @@ struct Alignment {
     std::uint64_t max_length;
 };
 
+/// Address space that Engine::reserve reserved, in granules of one size. A granule is a buffer that
+/// the engine keeps. While an operation uses it, others give CHARON_ERROR_BUSY.
+enum class Reservation : std::uint64_t {};
+/// What can be behind the granules of a reservation.
+enum class Backing : std::uint32_t {
+    memory = CHARON_RESERVE_MEMORY,
+    /// Only the system reads and writes them: read_memory() and write_memory() refuse them.
+    files = CHARON_RESERVE_FILES,
+};
+struct Granule {
+    Reservation reservation{};
+    std::uint32_t index = 0;
+};
+struct Granules {
+    Reservation reservation{};
+    std::uint32_t first = 0;
+    std::uint32_t count = 1;
+};
+enum class MemoryAdvice : std::uint32_t {
+    will_need = CHARON_MEMORY_WILL_NEED,
+    /// The granule then reads as zero.
+    dont_need = CHARON_MEMORY_DONT_NEED,
+    cold = CHARON_MEMORY_COLD,
+    page_out = CHARON_MEMORY_PAGE_OUT,
+    populate_read = CHARON_MEMORY_POPULATE_READ,
+    populate_write = CHARON_MEMORY_POPULATE_WRITE,
+    huge_pages = CHARON_MEMORY_HUGE_PAGE,
+    no_huge_pages = CHARON_MEMORY_NO_HUGE_PAGE,
+};
 /// A child process that Engine::spawn started.
 enum class Child : std::uint64_t {};
 
@@ -1207,6 +1236,109 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_truncate(raw_.get(), std::to_underlying(file), length,
                                    std::to_underlying(tag), operation);
+        });
+    }
+    /// Reserve address space for `count` granules of `granule_length` bytes, which is a power of
+    /// two and at least a page of the system; on Windows at least 65536 for files. Nothing is
+    /// behind them yet. The address space stays until the engine is gone.
+    [[nodiscard]] Result<Reservation> reserve(const std::size_t granule_length,
+                                              const std::uint32_t count,
+                                              const Backing backing) const noexcept {
+        std::uint64_t reservation = 0;
+        const auto error = charon_reserve(raw_.get(), granule_length, count,
+                                          std::to_underlying(backing), &reservation);
+        return detail::check(error).transform([&] { return Reservation{reservation}; });
+    }
+    /// Start to put memory behind granules that have nothing behind them. It reads as zero. Except
+    /// on Linux and Windows this needs Quirk::lazy_commit.
+    [[nodiscard]] Result<Operation> commit(const Granules granules, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_commit(raw_.get(), std::to_underlying(granules.reservation),
+                                 granules.first, granules.count, std::to_underlying(tag),
+                                 operation);
+        });
+    }
+    /// Start to take the memory of granules away. Their bytes are lost. Except on Linux and Windows
+    /// this needs Quirk::decommit_may_lose_granules.
+    [[nodiscard]] Result<Operation> decommit(const Granules granules,
+                                             const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_decommit(raw_.get(), std::to_underlying(granules.reservation),
+                                   granules.first, granules.count, std::to_underlying(tag),
+                                   operation);
+        });
+    }
+    /// Start to map a file into granules of Backing::files. What is read into them changes the
+    /// file, which is open to read and write. The offset is a multiple of the size of a page, and
+    /// of 65536 on Windows. Except on Linux and Windows this needs Quirk::map_may_lose_granules.
+    [[nodiscard]] Result<Operation> map(const Granules granules, const File file,
+                                        const std::uint64_t offset, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_map(raw_.get(), std::to_underlying(granules.reservation), granules.first,
+                              granules.count, std::to_underlying(file), offset,
+                              std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to take a file out of granules. The quirk is that of map().
+    [[nodiscard]] Result<Operation> unmap(const Granules granules, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_unmap(raw_.get(), std::to_underlying(granules.reservation),
+                                granules.first, granules.count, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to tell the system how a granule will be used. macOS and the BSDs have only
+    /// MemoryAdvice::will_need.
+    [[nodiscard]] Result<Operation> advise_memory(const Granule granule, const MemoryAdvice advice,
+                                                  const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_advise_memory(raw_.get(), std::to_underlying(granule.reservation),
+                                        granule.index, std::to_underlying(advice),
+                                        std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to copy `data` to the start of a granule that has memory.
+    [[nodiscard]] Result<Operation> write_memory(const Granule granule,
+                                                 const std::span<const std::byte> data,
+                                                 const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_write_memory(raw_.get(), std::to_underlying(granule.reservation),
+                                       granule.index, detail::octets(data), data.size(),
+                                       std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to copy the first `length` bytes of a granule that has memory.
+    [[nodiscard]] Result<Operation> read_memory(const Granule granule, const std::size_t length,
+                                                const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_read_memory(raw_.get(), std::to_underlying(granule.reservation),
+                                      granule.index, length, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to read from a file into a granule, at most until the end of the granule. The offset
+    /// is that of read().
+    [[nodiscard]] Result<Operation> read_to_memory(const File file,
+                                                   const std::optional<std::uint64_t> offset,
+                                                   const Granule granule,
+                                                   const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_read_to_memory(raw_.get(), std::to_underlying(file),
+                                         offset.value_or(CHARON_CURRENT_POSITION),
+                                         std::to_underlying(granule.reservation), granule.index,
+                                         std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to write the first `length` bytes of a granule to a file. The offset is that of
+    /// write().
+    [[nodiscard]] Result<Operation> write_from_memory(const File file,
+                                                      const std::optional<std::uint64_t> offset,
+                                                      const Granule granule,
+                                                      const std::size_t length,
+                                                      const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_write_from_memory(raw_.get(), std::to_underlying(file),
+                                            offset.value_or(CHARON_CURRENT_POSITION),
+                                            std::to_underlying(granule.reservation), granule.index,
+                                            length, std::to_underlying(tag), operation);
         });
     }
     /// Start to tell the system how a range will be used.

@@ -134,6 +134,12 @@ pub const Native = struct {
         return failed(c.charon_child_signal(native.raw, child, signal));
     }
 
+    pub fn reserve(native: Native, granule: usize, count: u32, backing: u32) Outcome(u64) {
+        var reservation: u64 = 0;
+        const status = c.charon_reserve(native.raw, granule, count, backing, &reservation);
+        return outcome(status, reservation);
+    }
+
     pub fn releaseChild(native: Native, child: u64) ?Failure {
         return failed(c.charon_child_release(native.raw, child));
     }

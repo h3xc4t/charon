@@ -53,7 +53,8 @@ charon::Loop make_loop() {
                   charon::Quirk::signal_wait_may_block | charon::Quirk::copy_zero_copy_send |
                   charon::Quirk::recv_handles_late_cloexec |
                   charon::Quirk::unix_path_connect_may_block |
-                  charon::Quirk::open_may_modify_at_fd_limit,
+                  charon::Quirk::open_may_modify_at_fd_limit | charon::Quirk::lazy_commit |
+                  charon::Quirk::decommit_may_lose_granules | charon::Quirk::map_may_lose_granules,
         .stream_buffers = 8,
         .stream_buffer_size = 1024};
     return charon::Loop{charon::Engine::start(config).value()};
@@ -99,6 +100,63 @@ std::uint32_t failure(const charon::Result<charon::Completion> &result) {
 bool optional(const charon::Result<charon::Completion> &result) {
     CHECK(completed(result) || failure(result) == CHARON_ERROR_UNSUPPORTED);
     return completed(result);
+}
+
+Task memory(const charon::Loop &loop, const std::string path) {
+    using charon::Backing, charon::Granule, charon::Granules, charon::Open;
+    constexpr std::size_t length = 65536;
+    const auto &engine = loop.engine();
+    CHECK(engine.reserve(3, 1, Backing::memory).error().kind == CHARON_ERROR_INVALID_INPUT);
+    const auto space = engine.reserve(length, 2, Backing::memory).value();
+    const Granules both{.reservation = space, .count = 2};
+    const Granule one{space, 0};
+    const Granule two{space, 1};
+    const std::string text = "memory";
+    const auto data = std::as_bytes(std::span{text});
+    const auto write = [&] {
+        return loop.run([=](auto &e, auto tag) { return e.write_memory(one, data, tag); });
+    };
+    const auto holds = [&](const charon::Result<charon::Completion> &read) {
+        return completed(read) && std::ranges::equal(read->bytes(), data);
+    };
+    const auto moved = [&](const charon::Result<charon::Completion> &move) {
+        return std::get<charon::Completed>(move.value().outcome()).transferred == text.size();
+    };
+    CHECK(failure(co_await write()) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.commit(both, tag); })));
+    CHECK(moved(co_await write()));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.advise_memory(one, charon::MemoryAdvice::will_need, tag);
+    })));
+
+    const auto how = Open::read | Open::write | Open::create | Open::truncate;
+    const auto file = engine.open(path, how).value();
+    CHECK(moved(co_await loop.run(
+        [=](auto &e, auto tag) { return e.write_from_memory(file, 0, one, 6, tag); })));
+    CHECK(moved(
+        co_await loop.run([=](auto &e, auto tag) { return e.read_to_memory(file, 0, two, tag); })));
+    CHECK(holds(co_await loop.run([=](auto &e, auto tag) { return e.read_memory(two, 6, tag); })));
+
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.truncate(file, length, tag); })));
+    const auto mapped = engine.reserve(length, 1, Backing::files).value();
+    const Granules all{.reservation = mapped};
+    CHECK(
+        completed(co_await loop.run([=](auto &e, auto tag) { return e.map(all, file, 0, tag); })));
+    CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
+              return e.read_memory(Granule{mapped, 0}, 6, tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
+    CHECK(moved(co_await loop.run([=](auto &e, auto tag) {
+        return e.write_from_memory(file, length, Granule{mapped, 0}, 6, tag);
+    })));
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.unmap(all, tag); })));
+    CHECK(holds(co_await loop.read(file, length, 9)));
+    CHECK(engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.decommit(both, tag); })));
+    CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
+              return e.read_memory(one, 1, tag);
+          })) == CHARON_ERROR_INVALID_INPUT);
 }
 
 Task paths(const charon::Loop &loop, const std::string base) {
@@ -684,6 +742,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, task);
         const Task names = paths(loop, std::string{arguments[1]} + "-directory");
         finish(loop, names);
+        const Task granules = memory(loop, std::string{arguments[1]} + "-memory");
+        finish(loop, granules);
         const Task parts = vectored(loop, arguments[1]);
         finish(loop, parts);
         const Task connections = sockets(loop);

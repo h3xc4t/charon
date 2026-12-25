@@ -177,9 +177,15 @@ public final class OpenFile implements AutoCloseable {
     }
 
     private void sameEngine(OpenFile other) {
-        if (other.engine != engine) {
+        long _ = other.numberFor(engine);
+    }
+
+    /** Its number, for an operation of that engine. */
+    long numberFor(Engine user) {
+        if (user != engine) {
             throw new CharonException(ErrorKind.INVALID_INPUT, 0);
         }
+        return number;
     }
 
     /**
