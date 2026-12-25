@@ -92,6 +92,17 @@ pub enum Operation {
     Offload(Box<dyn FnOnce() -> u64 + Send>),
 }
 
+impl Operation {
+    /// Run `closure` on a worker of the engine.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory`. The closure is then dropped.
+    pub fn offload(closure: impl FnOnce() -> u64 + Send + 'static) -> Result<Self, Error> {
+        Ok(Self::Offload(Box::write(fallible::room()?, closure)))
+    }
+}
+
 impl core::fmt::Debug for Operation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {

@@ -1,0 +1,253 @@
+//! The native module `charon._native`. The Python package puts the public interface over it.
+
+use core::time::Duration;
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use charon::buf::IoBuf;
+use charon::engine::Config;
+use charon::error::{Error, ErrorKind};
+use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
+use charon::quirks::Quirks;
+use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use pyo3::buffer::PyBuffer;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+/// How long a wait goes on before it lets Python handle signals.
+const SIGNALS: Duration = Duration::from_millis(100);
+
+/// The exception that `charon.errors` has for this kind.
+fn raise(py: Python<'_>, kind: &str, os_code: i32) -> PyErr {
+    let made = py
+        .import("charon.errors")
+        .and_then(|errors| errors.getattr("make"))
+        .and_then(|make| make.call1((kind, os_code)));
+    made.map_or_else(|error| error, PyErr::from_value)
+}
+
+fn failure(py: Python<'_>, error: HostError) -> PyErr {
+    match error {
+        HostError::Engine(error) => raise(py, &format!("{:?}", error.kind()), error.os_code()),
+        HostError::Closed => raise(py, "Closed", 0),
+    }
+}
+
+/// How one operation ended.
+#[pyclass(frozen, get_all, module = "charon._native")]
+struct Completion {
+    tag: u64,
+    /// "completed", "canceled" or "failed".
+    outcome: &'static str,
+    /// What it did although it did not complete: "none", "partial", "committed" or "uncertain".
+    effect: &'static str,
+    transferred: u32,
+    lost: u32,
+    /// The exception's kind and the system's code, if it failed.
+    error: Option<(String, i32)>,
+    /// The bytes that a read returned.
+    data: Option<Py<PyBytes>>,
+}
+
+impl Completion {
+    fn new(py: Python<'_>, finished: &Finished) -> Self {
+        let (outcome, effect, transferred, lost) = match finished.outcome {
+            TerminalOutcome::Completed(moved) => ("completed", "none", moved, 0),
+            TerminalOutcome::Canceled(effect) => {
+                let (effect, transferred, lost) = match effect {
+                    CancelEffect::NoEffect => ("none", 0, 0),
+                    CancelEffect::Partial(moved) => ("partial", moved.get(), 0),
+                    CancelEffect::PartialLoss { transferred, lost } => {
+                        ("partial", transferred, lost.get())
+                    }
+                    CancelEffect::Committed => ("committed", 0, 0),
+                    CancelEffect::Uncertain => ("uncertain", 0, 0),
+                };
+                ("canceled", effect, transferred, lost)
+            }
+            TerminalOutcome::Failed { effect, .. } => {
+                let (effect, transferred, lost) = match effect {
+                    FailureEffect::NoEffect => ("none", 0, 0),
+                    FailureEffect::Partial(moved) => ("partial", moved.get(), 0),
+                    FailureEffect::PartialLoss { transferred, lost } => {
+                        ("partial", transferred, lost.get())
+                    }
+                    FailureEffect::Uncertain => ("uncertain", 0, 0),
+                };
+                ("failed", effect, transferred, lost)
+            }
+        };
+        let error = match finished.outcome {
+            TerminalOutcome::Failed { error, .. } => {
+                Some((format!("{:?}", error.kind()), error.os_code()))
+            }
+            TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => None,
+        };
+        let data = finished.data.as_ref().map(|data| PyBytes::new(py, data.as_slice()).unbind());
+        Self { tag: finished.tag, outcome, effect, transferred, lost, error, data }
+    }
+}
+
+/// An engine on a thread of its own.
+#[pyclass(frozen, module = "charon._native")]
+struct Engine {
+    /// Taken only by `Drop`.
+    host: Option<Host>,
+}
+
+impl Engine {
+    fn host(&self) -> Result<&Host, HostError> {
+        self.host.as_ref().ok_or(HostError::Closed)
+    }
+
+    /// Run a request without holding the interpreter, which the engine's workers may need.
+    fn ask<T: Send>(
+        &self,
+        py: Python<'_>,
+        request: impl FnOnce(&Host) -> Result<T, HostError> + Send,
+    ) -> PyResult<T> {
+        py.detach(|| self.host().and_then(request)).map_err(|error| failure(py, error))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The host waits for its workers. One of them may run Python code, so this thread must
+        // not hold the interpreter meanwhile.
+        let host = self.host.take();
+        Python::attach(|py| py.detach(|| drop(host)));
+    }
+}
+
+#[pymethods]
+impl Engine {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        capacity: u32,
+        workers: usize,
+        offload_may_block: bool,
+    ) -> PyResult<Self> {
+        let mut config = Config::default().with_capacity(capacity).with_workers(workers);
+        if offload_may_block {
+            config = config.with_quirks(Quirks::OFFLOAD_MAY_BLOCK);
+        }
+        let host = py.detach(|| Host::start(&config)).map_err(|error| failure(py, error))?;
+        Ok(Self { host: Some(host) })
+    }
+
+    fn supports(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let kind = SyscallOpKind::ALL.into_iter().find(|kind| format!("{kind:?}") == name);
+        self.ask(py, |host| {
+            let kind = kind.ok_or(HostError::Engine(Error::new(ErrorKind::NotFound)))?;
+            Ok(host.supports(kind))
+        })
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "the Python package names them")]
+    #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+    fn open(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        read: bool,
+        write: bool,
+        create: bool,
+        truncate: bool,
+        exclusive: bool,
+    ) -> PyResult<u64> {
+        let mut options = OpenOptions::new();
+        options.read(read).write(write).create(create).truncate(truncate).create_new(exclusive);
+        self.ask(py, move |host| host.open(&path, &mut options)).map(|file| file.0)
+    }
+
+    fn close(&self, py: Python<'_>, file: u64) -> PyResult<()> {
+        self.ask(py, |host| host.detach(FileId(file)))
+    }
+
+    /// Each of these returns the operation's number.
+    fn read(
+        &self,
+        py: Python<'_>,
+        file: u64,
+        offset: Option<u64>,
+        size: usize,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let file = FileId(file);
+        let read = Operation::Read { file, offset, len: size };
+        self.ask(py, |host| host.submit(read, tag)).map(|id| id.0)
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a buffer by value")]
+    fn write(
+        &self,
+        py: Python<'_>,
+        file: u64,
+        offset: Option<u64>,
+        data: PyBuffer<u8>,
+        tag: u64,
+    ) -> PyResult<u64> {
+        let copied = IoBuf::try_heap_zeroed(data.item_count());
+        let mut bytes = copied.map_err(|error| failure(py, error.into()))?;
+        bytes.set_len(data.item_count());
+        data.copy_to_slice(py, bytes.as_mut_slice())?;
+        let file = FileId(file);
+        let write = Operation::Write { file, offset, data: bytes };
+        self.ask(py, |host| host.submit(write, tag)).map(|id| id.0)
+    }
+
+    fn sleep(&self, py: Python<'_>, time: Duration, tag: u64) -> PyResult<u64> {
+        self.ask(py, |host| host.submit(Operation::Sleep(time), tag)).map(|id| id.0)
+    }
+
+    /// Call `function()` on a worker. It must keep its result and its exception itself.
+    fn offload(&self, py: Python<'_>, function: Py<PyAny>, tag: u64) -> PyResult<u64> {
+        let call = move || {
+            Python::attach(|py| {
+                let called = function.call0(py);
+                called.map_or_else(|error| error.write_unraisable(py, None), drop);
+                drop(function);
+            });
+            0
+        };
+        let call = Operation::offload(call).map_err(|error| failure(py, error.into()))?;
+        self.ask(py, |host| host.submit(call, tag)).map(|id| id.0)
+    }
+
+    fn cancel(&self, py: Python<'_>, operation: u64) -> PyResult<()> {
+        self.ask(py, |host| host.cancel(OperationId(operation)))
+    }
+
+    /// Take the next completion, or `None` after `limit`.
+    fn wait(&self, py: Python<'_>, limit: Option<Duration>) -> PyResult<Option<Completion>> {
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        loop {
+            let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let turn = left.map_or(SIGNALS, |left| left.min(SIGNALS));
+            match py.detach(|| self.host().and_then(|host| host.wait(Some(turn)))) {
+                Ok(finished) => return Ok(Some(Completion::new(py, &finished))),
+                Err(HostError::Engine(error)) if error.kind() == ErrorKind::TimedOut => {}
+                Err(error) => return Err(failure(py, error)),
+            }
+            py.check_signals()?;
+            if left.is_some_and(|left| left <= turn) {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
+        self.ask(py, |host| {
+            host.shutdown();
+            Ok(())
+        })
+    }
+}
+
+#[pymodule(gil_used = false)]
+mod _native {
+    #[pymodule_export]
+    use super::{Completion, Engine};
+}

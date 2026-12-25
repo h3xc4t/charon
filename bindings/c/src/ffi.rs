@@ -699,7 +699,7 @@ pub unsafe extern "C" fn charon_offload(
 ) -> charon_error {
     let offload = || {
         let call = Call { function: function.ok_or_else(invalid)?, context };
-        Ok(Operation::Offload(Box::write(fallible::room()?, move || call.run())))
+        Ok(Operation::offload(move || call.run())?)
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, offload) }
