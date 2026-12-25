@@ -41,15 +41,19 @@ public final class Engine: Sendable {
 
     /// Returns after `duration`. A negative one is zero.
     public func sleep(for duration: Duration) async throws(CharonError) {
+        let nanoseconds = Engine.nanoseconds(duration)
+        _ = try await run { [native] tag throws(CharonError) in
+            try native.sleep(nanoseconds, tag: tag)
+        }
+    }
+
+    static func nanoseconds(_ duration: Duration) -> UInt64 {
         let (seconds, attoseconds) = duration.components
         let (whole, tooLong) = UInt64(max(seconds, 0)).multipliedReportingOverflow(
             by: 1_000_000_000)
         let (sum, over) = whole.addingReportingOverflow(UInt64(max(attoseconds, 0) / 1_000_000_000))
         // The largest number would mean no limit.
-        let nanoseconds = tooLong || over ? UInt64.max - 1 : sum
-        _ = try await run { [native] tag throws(CharonError) in
-            try native.sleep(nanoseconds, tag: tag)
-        }
+        return tooLong || over ? UInt64.max - 1 : sum
     }
 
     /// Cancels what runs, waits for that, and closes the files. A second call does nothing.
@@ -70,11 +74,17 @@ public final class Engine: Sendable {
     func end(
         _ submit: @Sendable (UInt64) throws(CharonError) -> UInt64
     ) async throws(CharonError) -> Completion {
+        let step = Step.current(of: self)
+        if let step, !step.claim() { throw CharonError(.invalidInput) }
         let tag = pending.add()
         let completion = await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
                 pending.wait(tag, waiter)
                 do throws(CharonError) {
+                    if let step {
+                        try step.collect(tag, submit)
+                        return
+                    }
                     let operation = try submit(tag)
                     if pending.started(tag, operation) {
                         try? native.cancel(operation)
