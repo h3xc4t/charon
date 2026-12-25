@@ -600,7 +600,24 @@ authenticates packets and drops that one, then resends what it lost.
   105 ms, so raise the initial round-trip estimate on slow lines.
 - After an unplug or hangup, open the device again and use a fresh carrier.
 
-USB bulk endpoints, SPI and I²C have no adapter.
+SPI and I²C have no adapter.
+
+### USB bulk endpoints
+
+Two machines, or a host and a device that runs Linux, can exchange QUIC packets over a pair of
+USB bulk endpoints. Wrap the carrier in `Local` with `LocalMode::Record` and send one packet per
+transfer. The host uses [`usb::UsbBulk`](quirks.md#usb-bulk-transfers), and the device the
+endpoint files of a FunctionFS gadget, which move one transfer per read or write.
+
+- A transfer ends at a USB packet that is not full. If the length of a QUIC packet is a multiple
+  of `UsbEndpoint::packet_size`, send an empty transfer after it. Otherwise the other end keeps
+  waiting, or joins the packet to the next one.
+- Receive into at least 1200 bytes, rounded up to whole USB packets, or a packet arrives in
+  parts. `UsbBulk` rounds down to whole packets, so a `buffer_size` of 4096 fits every speed.
+- Both ends must agree to speak QUIC. Do not run this over an interface of a device that you do
+  not know.
+- Bulk transfers have no timeout. Keep a receive pending, and cancel it when the connection ends.
+- After an unplug, open the device again and use a fresh carrier.
 
 ### Segmented records
 
