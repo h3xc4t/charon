@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -152,6 +153,49 @@ final class FilesTest {
             } else {
                 assertEquals(ErrorKind.UNSUPPORTED, failure(() -> file.copyRange(10, file, 0, 3)));
             }
+        }
+    }
+
+    @Test
+    void sockets() {
+        InetAddress loopback = InetAddress.ofLiteral("::1");
+        try (Engine engine = new Engine();
+                Socket listener =
+                        engine.socket(
+                                        Address.Family.IPV6,
+                                        SocketKind.STREAM,
+                                        SocketOption.REUSE_ADDRESS,
+                                        SocketOption.IPV6_ONLY)
+                                .join();
+                Socket client = engine.socket(Address.Family.IPV6, SocketKind.STREAM).join()) {
+            done(() -> listener.bind(Address.of(loopback, 0)));
+            done(() -> listener.listen(8));
+            assertEquals(
+                    ErrorKind.NOT_CONNECTED,
+                    assertThrows(CharonException.class, client::peerAddress).kind());
+            done(() -> client.connect(listener.localAddress()));
+            byte[] hello = "hello".getBytes(UTF_8);
+            try (Socket server = listener.accept().join()) {
+                assertEquals(client.localAddress(), server.peerAddress());
+                Operation<Integer> sent =
+                        engine.supports("Send") ? client.send(hello) : client.file().write(hello);
+                assertEquals(5, sent.join());
+                if (engine.supports("PollReady")) {
+                    assertTrue(
+                            server.file().poll(Readiness.READ).join().contains(Readiness.READ));
+                }
+                assertArrayEquals(hello, server.receive(100).join());
+                done(() -> client.shutdown(Direction.SEND));
+                assertEquals(0, server.receive(100).join().length);
+            }
+            Operation<Socket> waiting = listener.accept();
+            boolean _ = waiting.cancel(true);
+            assertEquals(ErrorKind.CANCELED, failure(() -> waiting));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> client.connect(new Address.Unix("a".repeat(109)))));
+            assertEquals(
+                    ErrorKind.INVALID_INPUT, failure(() -> client.connect(new Address.Unnamed())));
         }
     }
 

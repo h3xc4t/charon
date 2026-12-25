@@ -1,8 +1,8 @@
 # Java binding
 
 A provisional binding of charon for Java 25 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) through the FFM API and covers files, paths, timers and
-cancellation.
+calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, timers
+and cancellation.
 
 ```java
 try (Engine engine = new Engine();

@@ -1,0 +1,155 @@
+package io.github.h3xc4t.charon;
+
+import io.github.h3xc4t.charon.internal.Native;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import org.jspecify.annotations.Nullable;
+
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
+
+/** A socket of an engine, which closes it at the latest. */
+public final class Socket implements AutoCloseable {
+    private final Engine engine;
+    private final OpenFile file;
+
+    Socket(Engine engine, long number) {
+        this.engine = engine;
+        this.file = new OpenFile(engine, number);
+    }
+
+    /** The socket as a file, which reads, writes and closes it too. */
+    public OpenFile file() {
+        return file;
+    }
+
+    /** Gives the socket its own address. Port 0 takes a free one: see {@link #localAddress}. */
+    public Operation<@Nullable Void> bind(Address address) {
+        Native.Address raw = raw(address);
+        return engine.act((api, tag) -> api.bind(file.number, raw, tag));
+    }
+
+    /**
+     * Lets the socket take connections, of which at most {@code backlog} wait. The socket must have
+     * no other operation, and takes none until this one has ended: {@link ErrorKind#BUSY}.
+     */
+    public Operation<@Nullable Void> listen(int backlog) {
+        if (backlog < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        return engine.act((api, tag) -> api.listen(file.number, backlog, tag));
+    }
+
+    /** Takes a connection. If the operation is canceled, no connection stays open. */
+    public Operation<Socket> accept() {
+        return engine.run(
+                (api, tag) -> api.accept(file.number, tag),
+                completion -> new Socket(engine, completion.value()));
+    }
+
+    /**
+     * Connects the socket. Close the socket after a failure: its state is unknown. The path of a
+     * Unix-domain socket needs {@link Quirk#UNIX_PATH_CONNECT_MAY_BLOCK}.
+     */
+    public Operation<@Nullable Void> connect(Address address) {
+        Native.Address raw = raw(address);
+        return engine.act((api, tag) -> api.connect(file.number, raw, tag));
+    }
+
+    /**
+     * Receives up to {@code size} bytes. No bytes mean that the peer of a stream ended sending.
+     */
+    public Operation<byte[]> receive(int size) {
+        if (size < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        return engine.run(
+                (api, tag) -> api.receive(file.number, size, tag), Native.Completion::data);
+    }
+
+    /**
+     * Sends a copy of the data. The result is the number of bytes, maybe fewer. macOS refuses it:
+     * write to {@link #file} there.
+     */
+    public Operation<Integer> send(byte[] data) {
+        return engine.run(
+                (api, tag) -> api.send(file.number, data, tag), Native.Completion::transferred);
+    }
+
+    /** Ends one or both directions of the connection. */
+    public Operation<@Nullable Void> shutdown(Direction direction) {
+        return engine.act((api, tag) -> api.shutdown(file.number, direction.number, tag));
+    }
+
+    /** The address of the socket. */
+    public Address localAddress() {
+        return address(engine.use(api -> api.address(file.number, false)));
+    }
+
+    /**
+     * The address of the peer.
+     *
+     * @throws CharonException {@link ErrorKind#NOT_CONNECTED} if there is none
+     */
+    public Address peerAddress() {
+        return address(engine.use(api -> api.address(file.number, true)));
+    }
+
+    /** Closes the socket, as {@link OpenFile#close} does. */
+    @Override
+    public void close() {
+        file.close();
+    }
+
+    private static Native.Address raw(Address address) {
+        return switch (address) {
+            case Address.Ip(InetSocketAddress ip) ->
+                    switch (ip.getAddress()) {
+                        case Inet4Address four ->
+                                new Native.Address(
+                                        Address.Family.IPV4.number, ip.getPort(), 0, four.getAddress());
+                        case Inet6Address six ->
+                                new Native.Address(
+                                        Address.Family.IPV6.number,
+                                        ip.getPort(),
+                                        six.getScopeId(),
+                                        six.getAddress());
+                        case null, default ->
+                                throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+                    };
+            case Address.Unix(String path) ->
+                    new Native.Address(Address.Family.UNIX.number, 0, 0, path.getBytes(UTF_8));
+            case Address.UnixAbstract(String name) ->
+                    new Native.Address(Address.Family.UNIX_ABSTRACT.number, 0, 0, name.getBytes(UTF_8));
+            case Address.Vsock(int cid, int port) ->
+                    new Native.Address(Address.Family.VSOCK.number, port, cid, new byte[0]);
+            case Address.Unnamed() -> throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        };
+    }
+
+    private static Address address(Native.Address raw) {
+        return switch (raw.family()) {
+            case 0 -> new Address.Unnamed();
+            case 1, 2 -> new Address.Ip(new InetSocketAddress(ip(raw), raw.port()));
+            case 3 -> new Address.Unix(new String(raw.bytes(), UTF_8));
+            case 4 -> new Address.UnixAbstract(new String(raw.bytes(), UTF_8));
+            case 5 -> new Address.Vsock(raw.number(), raw.port());
+            default -> throw new CharonException(ErrorKind.UNSUPPORTED, 0);
+        };
+    }
+
+    private static InetAddress ip(Native.Address raw) {
+        try {
+            // The other method turns an IPv4 address inside an IPv6 one into IPv4.
+            return raw.family() == Address.Family.IPV6.number
+                    ? Inet6Address.getByAddress(null, raw.bytes(), raw.number())
+                    : InetAddress.getByAddress(raw.bytes());
+        } catch (UnknownHostException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+}

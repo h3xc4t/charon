@@ -7,6 +7,7 @@ import org.jspecify.annotations.Nullable;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /** An open file or directory of an engine, which closes it at the latest. */
 public final class OpenFile implements AutoCloseable {
@@ -204,6 +205,21 @@ public final class OpenFile implements AutoCloseable {
     public Operation<@Nullable Void> setAttribute(String name, byte[] value, AttributeMode mode) {
         Native.At owner = new Native.At(number, "");
         return engine.act((api, tag) -> api.setAttribute(owner, name, value, mode.number, tag));
+    }
+
+    /**
+     * Waits until a socket, pipe or device is ready for one of these, and tells what holds. {@link
+     * Readiness#ERROR} and {@link Readiness#HANG_UP} are always told, and cannot be asked for.
+     */
+    public Operation<Set<Readiness>> poll(Readiness first, Readiness... more) {
+        int flags = first.flag;
+        for (Readiness one : more) {
+            flags |= one.flag;
+        }
+        int all = flags;
+        return engine.run(
+                (api, tag) -> api.poll(number, all, tag),
+                completion -> Readiness.of(completion.value()));
     }
 
     /** Closes the file on the engine, and tells what the system reports only then. */
