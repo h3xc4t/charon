@@ -210,7 +210,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Option | Purpose | Source |
 |---|---|---|
 | `TCP_FAIL_CONNECT_ON_ICMP_ERROR`, `TCP_ICMP_ERROR_INFO` | Fail a connect on ICMP unreachable instead of retrying | windows-sys |
-| `SIO_TCP_SET_ACK_FREQUENCY` | Delayed-ACK frequency | windows-sys |
+| `SIO_TCP_SET_ACK_FREQUENCY` | Delayed-ACK frequency. Windows 11 ARM64 takes only 1 and refuses 2, 3 and 255 with `WSAEINVAL` | windows-sys |
 | `SO_RANDOMIZE_PORT`, `SO_REUSE_UNICASTPORT`, `SO_PORT_SCALABILITY` | Outbound port allocation | windows-sys |
 | `SIO_CPU_AFFINITY`, `SIO_QUERY_RSS_PROCESSOR_INFO` | Receive-side scaling: associate a socket with a processor (a different result from Linux's `SO_INCOMING_CPU`, which picks a listener of a group) | windows-sys |
 | `TCP_TIMESTAMPS` | TCP timestamp option | windows-sys |
@@ -235,7 +235,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_QDISC_BYPASS`, `PACKET_IGNORE_OUTGOING` | `SetOption` with `LinuxOption::Packet` |
 | `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PacketTransmitRing::open_skipping` sets `PACKET_LOSS` |
-| `AF_XDP` options | `XDP_MAX_TX_SKB_BUDGET` (Linux 6.18) | `XdpSocket::set_transmit_budget`. The others set up the rings, which `XdpSocket` owns |
+| `AF_XDP` options | `XDP_MAX_TX_SKB_BUDGET` (Linux 6.17) | `XdpSocket::set_transmit_budget`. The others set up the rings, which `XdpSocket` owns |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
 | ISO-TP options | `CAN_ISOTP_RECV_FC`, `CAN_ISOTP_LL_OPTS` | `SetOption` with `LinuxOption::IsoTp`. `CAN_ISOTP_OPTS` is left out: `CanLink::iso_tp` checks its one-way flags once |

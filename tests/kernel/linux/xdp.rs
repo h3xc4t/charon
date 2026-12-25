@@ -85,7 +85,7 @@ fn frames_cross_in_order_while_the_rings_wrap() {
         let none = XdpStatistics { dropped: 0, ring_full: 0, no_frame: 0 };
         assert_eq!(b.statistics().expect("statistics"), none);
         let budget = |frames| b.set_transmit_budget(NonZeroU32::new(frames).expect("nonzero"));
-        // Linux 6.18 has the option, and refuses less than a batch or more than the ring.
+        // Linux 6.17 has the option, and refuses less than a batch or more than the ring.
         match budget(64).map_err(|error| error.os_code()) {
             Err(code) => assert_eq!(code, libc::ENOPROTOOPT),
             Ok(()) => assert!(budget(1).is_err() && budget(65).is_err()),

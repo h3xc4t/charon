@@ -199,9 +199,9 @@ summary checklist in the PR body to record sign-off.
 - [ ] #42: run the socket options that need hardware or a host:
   `rfcomm_options_reach_the_provider` on Windows with a Bluetooth radio,
   `hyperv_options_reach_the_provider` on a Hyper-V host,
-  `l2cap_options_reach_the_kernel` on FreeBSD with `ng_btsocket` loaded, and
-  `SendMtu` of `bluetooth_options_reach_the_kernel` on a Linux kernel that lets it be set.
-  Without them the tests check only the refusals.
+  `SendMtu` of `bluetooth_options_reach_the_kernel` on a Linux kernel that lets it be set, and
+  `frames_cross_in_order_while_the_rings_wrap` as root on Linux 6.17 or later, for
+  `XdpSocket::set_transmit_budget`. Without them the tests check only the refusals.
 - [ ] #132 / #42: Linux is verified on virtual buses only
   ([native runs](native-runs.md), row #132). Run the ignored
   `engine::shared_tests::quic::can` tests as root over two CAN controllers,

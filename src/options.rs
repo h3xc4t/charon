@@ -972,7 +972,7 @@ pub mod windows {
     #[non_exhaustive]
     pub enum WindowsOption {
         /// Segments received before an acknowledgement
-        /// (`SIO_TCP_SET_ACK_FREQUENCY`).
+        /// (`SIO_TCP_SET_ACK_FREQUENCY`). Windows 11 takes only 1.
         AckFrequency(NonZeroU32),
         /// Keep-alive probes and their timing in one call
         /// (`SIO_KEEPALIVE_VALS`).

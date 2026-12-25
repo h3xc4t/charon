@@ -594,7 +594,7 @@ impl XdpSocket {
     }
 
     /// Set how many frames the kernel copies out in one [`send`](Self::send), from 32 to the
-    /// frames of a direction (`XDP_MAX_TX_SKB_BUDGET`, Linux 6.18). It has no effect in
+    /// frames of a direction (`XDP_MAX_TX_SKB_BUDGET`, Linux 6.17). It has no effect in
     /// zero-copy mode.
     ///
     /// # Errors
