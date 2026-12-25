@@ -1,11 +1,16 @@
 # Language APIs and bindings
 
-This is the final roadmap phase. Start implementation once the work tracked by
-[the backend and engine roadmap](https://github.com/h3xc4t/charon/pull/41)
-has landed, [native kernel verification](https://github.com/h3xc4t/charon/pull/42)
-is green, and any other preceding roadmap work is complete. A merged plan
-alone does not satisfy this gate. Rebase onto `main` at that point and confirm
-the API and target matrix against the shipped code.
+The bindings are provisional: their interface may change, and nothing is published. They
+become final once the work tracked by
+[the backend and engine roadmap](https://github.com/h3xc4t/charon/pull/41) has landed,
+[native kernel verification](https://github.com/h3xc4t/charon/pull/42), which needs
+hardware, is green, and any other preceding roadmap work is complete. Then confirm the API
+and target matrix against the shipped code.
+
+| Language | State |
+| --- | --- |
+| C | [`bindings/c`](../../bindings/c/README.md): the first step below. `inventory.txt` there lists each operation with its C function, or `-` |
+| Others | Not started |
 
 ## 1. Establish the C API and ABI
 
@@ -21,7 +26,8 @@ socket family, backend control and opt-in of the Rust API, the task adapters and
 forms of [offload](../architecture.md). Build it in steps. Start with engine setup and
 teardown, capability queries, file read and write, and completion retrieval and
 cancellation. Specify the ownership, validity and thread rules of every
-opaque handle. Keep each engine on its owning thread. Preserve the distinction
+opaque handle. Keep each engine on its owning thread: `charon_c::host` runs it on one of
+its own and takes requests from any thread. Preserve the distinction
 between immediate rejection and terminal outcomes, including partial effects,
 normalized errors and raw OS codes. Prevent Rust unwinding across the ABI.
 Use the [engine contract](../architecture.md#contract) and

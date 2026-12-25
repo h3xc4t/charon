@@ -67,6 +67,14 @@ impl CompletionCookie {
             .with_generation(generation)
     }
 
+    /// The operation's slot, below the engine's
+    /// [`capacity`](crate::engine::Engine::capacity). A caller can index a table of its own
+    /// by it: no two operations in flight share a slot.
+    #[must_use]
+    pub const fn slot_index(&self) -> usize {
+        crate::num::usize_from(self.slot().value())
+    }
+
     /// The operation kind, or `None` if the cookie was not made by this
     /// crate.
     #[must_use]

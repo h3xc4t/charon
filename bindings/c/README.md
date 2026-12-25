@@ -1,0 +1,50 @@
+# C API
+
+A provisional C interface to charon. It is not published, and it may change. It covers files,
+timers, offloaded functions, cancellation and capability queries.
+[`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.
+
+```sh
+cargo build --release   # target/release: a shared and a static library
+cargo test              # Rust tests, header check, and a C client in C11, C17 and C23
+```
+
+[`include/charon.h`](include/charon.h) documents each function, and
+[`tests/client.c`](tests/client.c) uses all of them.
+
+## Contract
+
+| Subject | Rule |
+| --- | --- |
+| Threads | The library runs each engine on a thread of its own. Any thread may call any function, except that nothing else may use an engine during `charon_engine_free` |
+| Errors | Each function returns a `charon_error` by value. There is no per-thread state, so runtimes that move tasks between threads can use it |
+| Submission | The call waits for the engine to accept or refuse. An error means that nothing started and no completion comes |
+| Completion | Each accepted operation has exactly one, also after a cancellation or shutdown. `charon_wait` takes it |
+| Tags | A completion carries the tag that the caller gave the operation. A waiting thread can take it before the submitting call returns the operation's number, so find your own state by the tag |
+| Capacity | An operation keeps its place until its completion is taken. A full engine refuses with `CHARON_ERROR_BUSY`: take a completion before you retry |
+| Memory | `charon_write` copies its input. A completion owns the bytes of a read until `charon_completion_free` |
+| Numbers | Files and operations are numbers, not pointers. A file number stays invalid after its close. An operation number can return after 65,536 further uses of its slot |
+| Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |
+| Offload | Refused unless the engine has `CHARON_CONFIG_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)) |
+| Versions | Compare `charon_abi_version()` with `CHARON_ABI_VERSION`. `charon_config` states its size. The library refuses settings that it does not know |
+
+Load one copy of the library per process: charon's process-wide state belongs to that copy.
+
+## Changing it
+
+The header is generated. After a change to `src/ffi.rs`, run
+
+```sh
+cbindgen --config cbindgen.toml --output include/charon.h
+```
+
+with cbindgen 0.29.4 (`cargo install --locked cbindgen`). It is a tool and not a dependency,
+because `deny.toml` does not allow its licence, MPL-2.0. cbindgen does not expand macros, so
+exported functions stay outside them. A new operation in charon fails `tests/inventory.rs`
+until `inventory.txt` lists it, and a new error kind until the table in `src/ffi.rs` has it.
+
+`CC`, `CXX` and `CFLAGS` choose the compilers and extra flags of the client. The files
+`tests/*.flags` hold the warnings of the [C guide](../../docs/coding_guidelines/c.md).
+
+`charon_c::host` is the safe Rust layer under the C functions. Bindings that link to Rust
+themselves use it directly.
