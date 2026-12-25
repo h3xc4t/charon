@@ -47,6 +47,7 @@ class [[nodiscard]] Task {
 
 charon::Loop make_loop() {
     const charon::Config config{.quirks = charon::Quirk::offload_may_block |
+                                          charon::Quirk::dns_may_block |
                                           charon::Quirk::open_may_modify_at_fd_limit};
     return charon::Loop{charon::Engine::start(config).value()};
 }
@@ -217,6 +218,50 @@ Task open_only(const charon::Loop &loop) {
     static_cast<void>(co_await loop.open(".", charon::Open::read));
 }
 /// An open whose coroutine is gone gives its place back.
+Task messages(const charon::Loop &loop) {
+    using charon::Family;
+    const auto &engine = loop.engine();
+    const auto found = co_await loop.run(
+        [](auto &e, auto tag) { return e.resolve("127.0.0.1", 0, std::nullopt, tag); });
+    CHECK(completed(found) && found.value().addresses() >= 1);
+    const auto any = found.value().address(0).value();
+    CHECK(any.family() == Family::ipv4);
+
+    const auto stream =
+        (co_await loop.socket(Family::ipv4, charon::SocketKind::stream)).value().file().value();
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.set_option(stream, charon::StreamOption::ttl, 9, tag);
+    })));
+    CHECK(engine.close(stream));
+
+    const auto made = co_await loop.socket(Family::ipv4, charon::SocketKind::datagram);
+    if (made || made.error().kind != CHARON_ERROR_UNSUPPORTED) { // Windows
+        const auto socket = made.value().file().value();
+        CHECK(completed(
+            co_await loop.run([=](auto &e, auto tag) { return e.bind(socket, any, tag); })));
+        const auto own = engine.address(socket).value();
+        const std::string text = "hello";
+        const auto data = std::as_bytes(std::span{text});
+        CHECK(completed(co_await loop.run(
+            [=](auto &e, auto tag) { return e.send_to(socket, data, own, tag); })));
+        const auto got =
+            co_await loop.run([=](auto &e, auto tag) { return e.receive_from(socket, 2, tag); });
+        CHECK(completed(got) && got.value().truncated() && got.value().bytes().size() == 2);
+        CHECK(got.value().address(0).value().port() == own.port());
+        CHECK(engine.close(socket));
+    }
+
+    const auto ends = (co_await loop.pipe()).value().pipe().value();
+    CHECK(engine.close(ends.reader) && engine.close(ends.writer));
+    const auto tee = co_await loop.run(
+        [=](auto &e, auto tag) { return e.tee(ends.reader, ends.writer, 1, tag); });
+    CHECK(!tee && tee.error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
+    const auto splice = co_await loop.run([=](auto &e, auto tag) {
+        return e.splice(ends.reader, std::nullopt, ends.writer, std::nullopt, 1, tag);
+    });
+    CHECK(!splice && splice.error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
+}
+
 Task sockets(const charon::Loop &loop) {
     using charon::Address;
     using charon::Family;
@@ -343,6 +388,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, parts);
         const Task connections = sockets(loop);
         finish(loop, connections);
+        const Task datagrams = messages(loop);
+        finish(loop, datagrams);
         const Task work = offloads(loop);
         finish(loop, work);
     }
