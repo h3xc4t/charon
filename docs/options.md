@@ -203,7 +203,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Maximum segment size | `TCP_MAXSEG` | same | same | same | libc |
 | Bind to an address not (yet) local | `IP_FREEBIND`, `IP_TRANSPARENT` | `IP_BINDANY` | not in libc | not in libc | libc |
 | Received-on address | `IP_PKTINFO` | `IP_RECVDSTADDR` | `IP_RECVDSTADDR` | `IP_PKTINFO` | libc |
-| `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | libc (Linux, FreeBSD), DragonFly *unverified*; *planned* |
+| `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | libc (Linux, FreeBSD); not offered. `RecvMsg` takes no Unix datagrams, and `Engine::peer_identity` tells the peer of a stream |
 | `AF_CAN` raw filters & loopback | `CAN_RAW_FILTER`, `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS` | — | — | — (limited NetBSD) | `SetOption` with `LinuxOption::CanRaw`; `CanLink` sets the filter |
 
 ### Tier 2: Windows
@@ -386,7 +386,7 @@ requests that the drive flush its cache. Filesystem errors from
 
 | Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
 |---|---|---|---|---|---|---|
-| Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc, windows-sys; Windows *planned* |
+| Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc, windows-sys; Windows `OpenSetup::with_pattern` |
 | Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInformation` | 1 | libc, windows-sys |
 | Deallocate a range in place | `FALLOC_FL_PUNCH_HOLE` with `FALLOC_FL_KEEP_SIZE` | — | `F_PUNCHHOLE` | — | 1 | libc |
 | Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (`Transfer`) | libc, windows-sys |

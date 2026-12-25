@@ -3125,3 +3125,63 @@ fn windows_pipe_and_wait_child_observe_reap_and_cancel() {
         assert_eq!(dup.error.kind(), ErrorKind::InvalidInput);
     });
 }
+
+/// The file system keeps the sequential hint in the handle's mode. It does not report the
+/// random one, so that open only has to succeed.
+#[test]
+fn an_open_tells_the_access_pattern() {
+    use crate::op::{Disposition, FileAccess};
+    use crate::options::{AccessPattern, OpenSetup};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_MODE_INFORMATION, FILE_SEQUENTIAL_ONLY, FileModeInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let name = format!("charon-pattern-{}.bin", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    std::fs::write(&path, b"styx").expect("seed");
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(std::env::temp_dir())
+        .expect("directory");
+    each(&ALL, |engine| {
+        for (pattern, sequential) in [
+            (AccessPattern::Unspecified, false),
+            (AccessPattern::Sequential, true),
+            (AccessPattern::Random, false),
+        ] {
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(dir.as_handle().into()),
+                    path: KernelPath::from(alloc::ffi::CString::new(name.as_str()).expect("name")),
+                    access: FileAccess::Read,
+                    disposition: Disposition::OpenExisting,
+                    setup: OpenSetup::cached().with_pattern(pattern),
+                })
+                .expect("submit");
+            let Done::OpenAt { file: Some(file), .. } = only(engine).done else {
+                panic!("no handle for {pattern:?}");
+            };
+            let mut status = IO_STATUS_BLOCK::default();
+            let mut mode = FILE_MODE_INFORMATION::default();
+            // SAFETY: the handle is open, and both outputs are writable for their sizes.
+            let result = unsafe {
+                NtQueryInformationFile(
+                    file.as_handle().as_raw_handle(),
+                    &raw mut status,
+                    (&raw mut mode).cast(),
+                    crate::num::size_u32::<FILE_MODE_INFORMATION>(),
+                    FileModeInformation,
+                )
+            };
+            assert_eq!(result, 0);
+            assert_eq!(mode.Mode & FILE_SEQUENTIAL_ONLY != 0, sequential, "{pattern:?}");
+        }
+    });
+    drop(dir);
+    std::fs::remove_file(&path).expect("remove");
+}

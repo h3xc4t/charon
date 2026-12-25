@@ -13,6 +13,7 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows: `OpenSetup::with_pattern` tells the system the order in which a file will be read.
 - `Engine::peer_identity` tells which process, user and group hold the other end of a
   Unix-domain stream.
 - Linux: `PacketTransmitRing::open_skipping` makes a ring that drops a frame the interface

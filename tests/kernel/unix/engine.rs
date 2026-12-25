@@ -5222,13 +5222,24 @@ fn confined_opens(
     at: &std::path::Path,
 ) {
     use crate::op::{Disposition, FileAccess};
-    use crate::options::{OpenResolve, OpenSetup};
+    use crate::options::{AccessPattern, OpenResolve, OpenSetup};
+
+    let kpath = |s: &str| KernelPath::from(alloc::ffi::CString::new(s).expect("no NUL"));
+    // The order of reads is part of the open on Windows only.
+    let hinted = SyscallOp::OpenAt {
+        dir: Some(dir.into()),
+        path: kpath("data.bin"),
+        access: FileAccess::Read,
+        disposition: Disposition::OpenExisting,
+        setup: OpenSetup::cached().with_pattern(AccessPattern::Sequential),
+    };
+    let rejected = engine.submit(hinted).expect_err("no hint at open");
+    assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
 
     let linux = cfg!(target_os = "linux");
     let apple = cfg!(target_vendor = "apple");
     let beneath = linux || apple || cfg!(target_os = "freebsd");
     std::os::unix::fs::symlink("..", at.join("out")).expect("escaping link");
-    let kpath = |s: &str| KernelPath::from(alloc::ffi::CString::new(s).expect("no NUL"));
     let all = OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS;
     for (path, resolve, here, opens) in [
         ("../.", OpenResolve::BENEATH, beneath, false),
