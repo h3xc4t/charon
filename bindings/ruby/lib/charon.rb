@@ -59,6 +59,13 @@ module Charon
       nil
     end
 
+    # The numbers of `File#direct_alignment`.
+    # @api private
+    def direct_alignment(file)
+      found, kind, os_code = @native.direct_alignment(file)
+      found || raise(Error.new(Error.kind(kind || 'Other'), os_code: os_code))
+    end
+
     # Starts an operation. For `File`.
     # @api private
     def start(result, &call)

@@ -26,6 +26,7 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Numbers | Files and operations are numbers, not pointers. A file number stays invalid after its close. An operation number can return after 65,536 further uses of its slot |
 | Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |
 | Offload | Refused unless the engine has `CHARON_QUIRK_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)) |
+| Direct I/O | A file opened with `CHARON_OPEN_DIRECT` gets direct reads and writes from the same functions. The library aligns the memory; `charon_direct_alignment()` tells what offsets and lengths must be |
 | Settings | `charon_config` takes `CHARON_QUIRK_*`, which allow what the engine refuses by default ([quirks](../../docs/quirks.md)), and `CHARON_BACKEND_*`, which limit what it uses. Their numbers are those of the Rust API |
 | Versions | Compare `charon_abi_version()` with `CHARON_ABI_VERSION`. `charon_config` states its size. The library refuses settings that it does not know |
 

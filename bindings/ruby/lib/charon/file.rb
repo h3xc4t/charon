@@ -4,13 +4,18 @@ module Charon
   # A path that starts at an open directory. `File#at` makes it.
   At = Data.define(:directory, :path)
 
+  # What a file that was opened with :direct needs. The library aligns the memory itself. `offset`
+  # divides each offset, `size` the size of each part, and `limit` is the most bytes of one operation
+  # or nil.
+  Alignment = Data.define(:offset, :size, :limit)
+
   # An open file or directory. Close it. The engine closes it at the latest.
   #
   # A range is an `offset` and a `size`, where 0 means up to the end.
   class File
-    # Its number in the engine.
+    # The engine, and the number of the file there.
     # @api private
-    attr_reader :number # @dynamic number
+    attr_reader :engine, :number # @dynamic engine, number
 
     def initialize(engine, number)
       @engine = engine
@@ -35,6 +40,38 @@ module Charon
       @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
         native.write(@number, offset, data, tag)
       end
+    end
+
+    # Reads into parts of these sizes, filled from first to last. There are 1 to 16 of them, none of
+    # them 0. The parts after the end of the file are empty.
+    def read_vectored(*sizes, offset: nil)
+      @engine.start(->(_, _, parts) { parts || [] }) do |native, tag|
+        native.read_vectored(@number, offset, sizes, tag)
+      end
+    end
+
+    # Writes a copy of 1 to 16 parts, none of them empty, from first to last. The value is the number
+    # of bytes written, maybe fewer.
+    def write_vectored(*parts, offset: nil)
+      @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
+        native.write_vectored(@number, offset, parts, tag)
+      end
+    end
+
+    # Copies up to `size` bytes from another file of the same engine inside the system. The value is
+    # how many; 0 is the end of that file. Linux and FreeBSD only.
+    def copy_range(source, size, source_offset: nil, offset: nil)
+      raise Error, :invalid_input unless source.engine.equal?(@engine)
+
+      @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
+        native.copy_range([source.number, source_offset], [@number, offset], size, tag)
+      end
+    end
+
+    # What direct I/O on the file needs, or nil if it was opened without :direct.
+    def direct_alignment
+      offset, size, limit = @engine.direct_alignment(@number)
+      Alignment.new(offset: offset, size: size, limit: limit.zero? ? nil : limit) if offset.positive?
     end
 
     # Writes the file through to storage. With `data_only`, metadata that reading the data does not

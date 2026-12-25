@@ -23,10 +23,12 @@ import { type EngineOptions, numbers } from "./settings.ts";
 export { CharonError, type Effect } from "./errors.ts";
 export {
   type Advice,
+  type Alignment,
   type Allocation,
   type At,
   type AttributeOptions,
   type ByteRange,
+  type CopyOptions,
   type File,
   type FileKind,
   type LinkOptions,

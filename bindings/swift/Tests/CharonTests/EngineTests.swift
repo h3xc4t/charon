@@ -53,6 +53,32 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func vectored() async throws {
+        let path = NSTemporaryDirectory() + "charon-swift-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let engine = try Engine()
+        let file = try await engine.open(path, [.read, .write, .create])
+        #expect(try await file.writeVectored([Array("one".utf8), Array("two".utf8)], at: 0) == 6)
+        let parts = try await file.readVectored([4, 9, 1], at: 0)
+        #expect(parts == [Array("onet".utf8), Array("wo".utf8), []])
+        for parts in [[], [[UInt8]](repeating: [1], count: 17), [[1], []]] {
+            await expect(.invalidInput) { () async throws(CharonError) in
+                try await file.writeVectored(parts, at: 0)
+            }
+        }
+        #expect(try file.directAlignment() == nil)
+        if try engine.supports("CopyFileRange") {
+            #expect(try await file.copyRange(3, from: file, at: 0, to: 10) == 3)
+        } else {
+            await expect(.unsupported) { () async throws(CharonError) in
+                try await file.copyRange(3, from: file, at: 0, to: 10)
+            }
+        }
+        try await file.close()
+        await expect(.badDescriptor) { () throws(CharonError) in try file.directAlignment() }
+        await engine.close()
+    }
+
     @Test func droppedFilesGiveTheirPlaceBack() async throws {
         let engine = try Engine(capacity: 1)
         for _ in 0..<10 { _ = try await engine.open(#filePath) }

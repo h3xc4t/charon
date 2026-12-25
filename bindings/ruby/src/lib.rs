@@ -17,14 +17,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
-use charon::buf::IoBuf;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
     self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
     file_kind_name,
 };
-use magnus::{Class as _, Module as _, Object as _, RArray, RString, Ruby, function, method};
+use magnus::{
+    Class as _, Module as _, Object as _, RArray, RString, Ruby, TryConvert as _, function, method,
+};
 
 /// The name of a kind of error, and the system's code.
 struct Failure(String, i32);
@@ -247,14 +248,65 @@ impl Native {
     }
 
     fn write(&self, file: u64, offset: Option<u64>, data: RString, tag: u64) -> Answer {
-        let bytes = data.to_bytes();
-        let mut copy = match IoBuf::try_heap_zeroed(bytes.len()) {
-            Ok(copy) => copy,
-            Err(error) => return answer(Err(error)),
+        match host::copy(&data.to_bytes()) {
+            Ok(data) => self.submit(Operation::Write { file: FileId(file), offset, data }, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts an array by value")]
+    fn read_vectored(&self, file: u64, offset: Option<u64>, lens: Vec<usize>, tag: u64) -> Answer {
+        match host::read_vectored(FileId(file), offset, &lens) {
+            Ok(operation) => self.submit(operation, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
+    fn write_vectored(
+        &self,
+        file: u64,
+        offset: Option<u64>,
+        parts: RArray,
+        tag: u64,
+    ) -> Result<Answer, magnus::Error> {
+        let mut data = Vec::new();
+        for part in parts {
+            let part = RString::try_convert(part)?;
+            match host::copy(&part.to_bytes()) {
+                Ok(copy) => data.push(copy),
+                Err(error) => return Ok(answer(Err(error))),
+            }
+        }
+        Ok(self.submit(Operation::WriteVectored { file: FileId(file), offset, data }, tag))
+    }
+
+    /// `from` and `to` are a file and an offset.
+    fn copy_range(
+        &self,
+        from: (u64, Option<u64>),
+        to: (u64, Option<u64>),
+        len: u32,
+        tag: u64,
+    ) -> Answer {
+        let copy = Operation::CopyRange {
+            from: FileId(from.0),
+            from_offset: from.1,
+            to: FileId(to.0),
+            to_offset: to.1,
+            len,
         };
-        copy.set_len(bytes.len());
-        copy.as_mut_slice().copy_from_slice(&bytes);
-        self.submit(Operation::Write { file: FileId(file), offset, data: copy }, tag)
+        self.submit(copy, tag)
+    }
+
+    /// What divides offsets, what divides sizes, and the limit, or the kind of error.
+    fn direct_alignment(&self, file: u64) -> (Option<(u64, u64, u64)>, Option<String>, i32) {
+        match self.0.host.alignment(FileId(file)) {
+            Ok(found) => (Some(found.into()), None, 0),
+            Err(error) => {
+                let Failure(kind, os_code) = error.into();
+                (None, Some(kind), os_code)
+            }
+        }
     }
 
     fn sleep(&self, seconds: f64, tag: u64) -> Answer {
@@ -273,7 +325,8 @@ impl Native {
     }
 
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
-    /// transferred, lost and data, or metadata in its place.
+    /// transferred, lost and data, or metadata or a list of parts in
+    /// its place.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
         let array = ruby.ary_new_capa(8);
@@ -328,6 +381,10 @@ impl Native {
         array.push(lost)?;
         if let Output::Metadata(found) = &finished.output {
             array.push(described(ruby, found)?)?;
+        } else if !finished.output.parts().is_empty() {
+            let parts = finished.output.parts().iter();
+            array
+                .push(ruby.ary_from_iter(parts.map(|part| ruby.str_from_slice(part.as_slice()))))?;
         } else {
             array.push(finished.output.bytes().map(|data| ruby.str_from_slice(data)))?;
         }
@@ -359,6 +416,10 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("close_file", method!(Native::close_file, 2))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;
+    class.define_method("read_vectored", method!(Native::read_vectored, 4))?;
+    class.define_method("write_vectored", method!(Native::write_vectored, 4))?;
+    class.define_method("copy_range", method!(Native::copy_range, 4))?;
+    class.define_method("direct_alignment", method!(Native::direct_alignment, 1))?;
     class.define_method("sleep", method!(Native::sleep, 2))?;
     class.define_method("cancel", method!(Native::cancel, 1))?;
     class.define_method("shutdown", method!(Native::shutdown, 0))?;

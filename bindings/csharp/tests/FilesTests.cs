@@ -42,6 +42,39 @@ public sealed class FilesTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Vectored()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        await engine.CreateDirectoryAsync(_base, token);
+        string path = Path.Combine(_base, "file");
+        using CharonFile file = await engine.OpenAsync(
+            path, OpenModes.Read | OpenModes.Write | OpenModes.Create, token);
+        Assert.AreEqual(6, await file.WriteVectoredAsync(["one"u8.ToArray(), "two"u8.ToArray()], 0, token));
+        byte[] first = new byte[4];
+        byte[] second = new byte[9];
+        Assert.AreEqual(6, await file.ReadVectoredAsync([first, second], 0, token));
+        CollectionAssert.AreEqual("onet"u8.ToArray(), first);
+        CollectionAssert.AreEqual("wo"u8.ToArray(), second[..2]);
+        ReadOnlyMemory<byte>[] many = new ReadOnlyMemory<byte>[CharonFile.MaxParts + 1];
+        Array.Fill(many, first);
+        await FailsAsync(ErrorKind.InvalidInput, () => file.WriteVectoredAsync(many, 0, token));
+        await FailsAsync(ErrorKind.InvalidInput, () => file.ReadVectoredAsync([], 0, token));
+
+        Assert.IsNull(file.DirectAlignment());
+        if (engine.Supports("CopyFileRange"))
+        {
+            Assert.AreEqual(3, await file.CopyRangeAsync(10, file, 0, 3, token));
+        }
+        else
+        {
+            await FailsAsync(
+                ErrorKind.Unsupported, () => file.CopyRangeAsync(10, file, 0, 3, token));
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Paths_start_at_an_open_directory()
     {
         CancellationToken token = TestContext.CancellationToken;

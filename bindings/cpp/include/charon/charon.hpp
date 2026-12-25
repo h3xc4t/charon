@@ -3,6 +3,8 @@
 #ifndef CHARON_CHARON_HPP
 #define CHARON_CHARON_HPP
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <concepts>
@@ -15,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -225,6 +228,16 @@ struct Failed {
 };
 using Outcome = std::variant<Completed, Canceled, Failed>;
 
+/// What direct I/O on a file needs. The library aligns the memory itself.
+struct Alignment {
+    /// Offsets are multiples of this.
+    std::uint64_t offset;
+    /// The length of each part is a multiple of this.
+    std::uint64_t length;
+    /// The most bytes of one operation, or 0 for no limit.
+    std::uint64_t max_length;
+};
+
 /// How an operation ended. It owns the bytes that a read returned.
 class [[nodiscard]] Completion {
   public:
@@ -272,6 +285,18 @@ class [[nodiscard]] Completion {
     [[nodiscard]] std::span<const std::byte> bytes() const & noexcept {
         return std::as_bytes(std::span{raw_.data, raw_.data_len});
     }
+    /// The number of parts of a vectored read, or 0.
+    [[nodiscard]] std::size_t parts() const noexcept {
+        return static_cast<std::size_t>(raw_.second);
+    }
+    /// A part of a vectored read, valid as long as this object. It is empty if the read did not
+    /// reach it or if it does not exist.
+    [[nodiscard]] std::span<const std::byte> part(const std::size_t index) const & noexcept {
+        std::size_t size = 0;
+        const std::uint8_t *const data = charon_completion_part(&raw_, index, &size);
+        return std::as_bytes(std::span{data, size});
+    }
+    void part(std::size_t) const && = delete;
     void bytes() const && = delete;
 
     [[nodiscard]] Outcome outcome() const noexcept {
@@ -402,6 +427,60 @@ class [[nodiscard]] Engine {
                                 offset.value_or(CHARON_CURRENT_POSITION), detail::octets(data),
                                 data.size(), std::to_underlying(tag), operation);
         });
+    }
+    /// Start to read into parts, filled from first to last. `lengths` has the most bytes of each,
+    /// none of them 0, for at most CHARON_MAX_PARTS. Completion::part() gives them.
+    [[nodiscard]] Result<Operation> read_vectored(const File file,
+                                                  const std::optional<std::uint64_t> offset,
+                                                  const std::span<const std::size_t> lengths,
+                                                  const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_read_vectored(raw_.get(), std::to_underlying(file),
+                                        offset.value_or(CHARON_CURRENT_POSITION), lengths.data(),
+                                        lengths.size(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to write a copy of at most CHARON_MAX_PARTS parts, none of them empty, from first to
+    /// last.
+    [[nodiscard]] Result<Operation>
+    write_vectored(const File file, const std::optional<std::uint64_t> offset,
+                   const std::span<const std::span<const std::byte>> parts,
+                   const Tag tag) const noexcept {
+        std::array<charon_part, CHARON_MAX_PARTS> raw{};
+        std::ranges::transform(parts | std::views::take(raw.size()), raw.begin(),
+                               [](const std::span<const std::byte> part) {
+                                   return charon_part{detail::octets(part), part.size()};
+                               });
+        return submit([&](std::uint64_t *const operation) {
+            // The library refuses a size above that of `raw` before it reads the parts.
+            return charon_write_vectored(raw_.get(), std::to_underlying(file),
+                                         offset.value_or(CHARON_CURRENT_POSITION), raw.data(),
+                                         parts.size(), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to copy up to `length` bytes between two files inside the system. Linux and FreeBSD
+    /// only.
+    [[nodiscard]] Result<Operation>
+    copy_range(const File from, const std::optional<std::uint64_t> from_offset, const File to,
+               const std::optional<std::uint64_t> to_offset, const std::uint32_t length,
+               const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_copy_range(
+                raw_.get(), std::to_underlying(from), from_offset.value_or(CHARON_CURRENT_POSITION),
+                std::to_underlying(to), to_offset.value_or(CHARON_CURRENT_POSITION), length,
+                std::to_underlying(tag), operation);
+        });
+    }
+    /// What the offsets and lengths of a file that was opened with Open::direct must be. None for
+    /// another file.
+    [[nodiscard]] Result<std::optional<Alignment>>
+    direct_alignment(const File file) const noexcept {
+        charon_alignment raw{};
+        return detail::check(charon_direct_alignment(raw_.get(), std::to_underlying(file), &raw))
+            .transform([&raw] {
+                return raw.offset == 0 ? std::nullopt
+                                       : std::optional{Alignment{raw.offset, raw.len, raw.max_len}};
+            });
     }
     /// Start to open a file. Completion::file() then has it, maybe also if it was canceled.
     [[nodiscard]] Result<Operation> open(const At at, const Open how,

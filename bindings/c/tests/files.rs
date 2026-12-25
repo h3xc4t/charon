@@ -7,17 +7,19 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use std::path::{Path, PathBuf};
 
+use charon::buf::IoBuf;
 use charon::engine::Config;
 use charon::error::ErrorKind;
 use charon::op::{
     Allocation, Disposition, FileAccess, FileAdvice, FileKind, LockMode, LockRange, LockWait,
     Metadata, Symlinks, SyncRangeFlags, SyscallOpKind, TerminalOutcome, UnlinkKind, XattrFlags,
 };
-use charon::options::OpenSetup;
+use charon::options::{CacheMode, OpenSetup};
 use charon::path::KernelPath;
 use charon::quirks::Quirks;
 use charon_c::host::{
     AttributeOwner, FileId, FileOperation, Finished, Host, HostError, Operation, Output, PathAt,
+    copy, read_vectored, write_vectored,
 };
 
 struct Scratch(PathBuf);
@@ -95,7 +97,7 @@ fn a_file_is_opened_changed_described_and_closed() {
     let path = scratch.0.join("one");
     let host = Host::start(&config()).expect("an engine");
     let file = open(&host, at(&path), FileAccess::ReadWrite, Disposition::CreateNew);
-    let mut data = charon::buf::IoBuf::try_heap(5).expect("memory");
+    let mut data = IoBuf::try_heap(5).expect("memory");
     data.fill_from(b"hello");
     host.submit(Operation::Write { file, offset: Some(0), data }, 0).expect("accepted");
     let written = host.wait(None).expect("a completion");
@@ -206,7 +208,7 @@ fn attributes_belong_to_a_path_or_an_open_file() {
     let owners = || [AttributeOwner::Path(text(&path)), AttributeOwner::File(file)];
     let name = || text("user.charon");
     for (owner, reader) in owners().into_iter().zip(owners().into_iter().rev()) {
-        let mut value = charon::buf::IoBuf::try_heap(3).expect("memory");
+        let mut value = IoBuf::try_heap(3).expect("memory");
         value.fill_from(b"abc");
         let flags = XattrFlags::ReplaceOrCreate;
         let set = FileOperation::SetAttribute { owner, name: name(), value, flags };
@@ -253,4 +255,130 @@ fn an_open_without_a_place_creates_nothing() {
     assert!(!scratch.0.join("second").exists());
     done(&host, FileOperation::Close(first));
     done(&host, create("second"));
+}
+
+fn move_bytes(host: &Host, operation: Operation) -> Finished {
+    let id = host.submit(operation, 5).expect("accepted");
+    let finished = host.wait(Some(Duration::from_secs(20))).expect("a completion");
+    assert_eq!((finished.id, finished.tag), (id, 5));
+    finished
+}
+
+fn transferred(finished: &Finished) -> u32 {
+    let TerminalOutcome::Completed(count) = finished.outcome else { panic!("{finished:?}") };
+    count
+}
+
+fn refused(result: Result<impl core::fmt::Debug, HostError>) -> ErrorKind {
+    match result {
+        Err(HostError::Engine(error)) => error.kind(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn opened(host: &Host, path: &Path, cache: CacheMode) -> FileId {
+    let finished = done(
+        host,
+        FileOperation::Open {
+            at: at(path),
+            access: FileAccess::ReadWrite,
+            disposition: Disposition::OpenOrCreate,
+            setup: OpenSetup { cache, ..OpenSetup::default() },
+        },
+    );
+    let Output::File(file) = finished.output else { panic!("{finished:?}") };
+    file
+}
+
+#[test]
+fn parts_are_written_and_read_in_order() {
+    let scratch = Scratch::new("parts");
+    let host = Host::start(&config()).expect("a host");
+    let file = opened(&host, &scratch.0.join("file"), CacheMode::Cached);
+    assert_eq!(host.alignment(file), Ok([0; 3]));
+
+    let parts: [&[u8]; 3] = [b"one", b"twofold", b"3"];
+    let write = write_vectored(file, Some(0), parts.into_iter()).expect("memory");
+    assert_eq!(transferred(&move_bytes(&host, write)), 11);
+    // The file ends within the second part, so the third one stays empty.
+    let read = read_vectored(file, Some(1), &[4, 100, 5]).expect("memory");
+    let finished = move_bytes(&host, read);
+    assert_eq!(transferred(&finished), 10);
+    let read: Vec<_> = finished.output.parts().iter().map(IoBuf::as_slice).collect();
+    assert_eq!(read, [b"netw".as_slice(), b"ofold3", b""]);
+
+    let invalid = ErrorKind::InvalidInput;
+    assert_eq!(read_vectored(file, None, &[1; 17]).expect_err("too many").kind(), invalid);
+    let none = read_vectored(file, Some(0), &[]).expect("memory");
+    assert_eq!(refused(host.submit(none, 0)), invalid);
+    let empty = read_vectored(file, Some(0), &[1, 0]).expect("memory");
+    assert_eq!(refused(host.submit(empty, 0)), invalid);
+    let unknown = read_vectored(FileId(77), Some(0), &[1]).expect("memory");
+    assert_eq!(refused(host.submit(unknown, 0)), ErrorKind::BadDescriptor);
+    assert_eq!(refused(host.alignment(FileId(77))), ErrorKind::BadDescriptor);
+}
+
+#[test]
+fn direct_files_need_only_aligned_offsets_and_lengths() {
+    // Not the system's directory for temporary files, which may be in memory.
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("direct-{}", std::process::id()));
+    let host = Host::start(&config()).expect("a host");
+    let file = opened(&host, &path, CacheMode::Direct);
+    let [offset, len, most] = host.alignment(file).expect("a file");
+    assert!(offset > 0 && len > 0, "{offset} {len}");
+    // Pages are the most that any file system here asks for.
+    let size = usize::try_from(offset.max(len).max(4096)).expect("small");
+    let at = u64::try_from(size).expect("small");
+    let block = |byte: u8| [byte].repeat(size);
+    let (a, b, c) = (block(b'a'), block(b'b'), block(b'c'));
+
+    let write = Operation::Write { file, offset: Some(0), data: copy(&a).expect("memory") };
+    assert_eq!(usize::try_from(transferred(&move_bytes(&host, write))), Ok(size));
+    let parts = [b.as_slice(), &c].into_iter();
+    let write = write_vectored(file, Some(at), parts).expect("memory");
+    assert_eq!(usize::try_from(transferred(&move_bytes(&host, write))), Ok(size * 2));
+
+    let read = Operation::Read { file, offset: Some(at), len: size };
+    assert_eq!(move_bytes(&host, read).output.bytes(), Some(b.as_slice()));
+    let read = read_vectored(file, Some(0), &[size, size, size]).expect("memory");
+    let finished = move_bytes(&host, read);
+    let read: Vec<_> = finished.output.parts().iter().map(IoBuf::as_slice).collect();
+    assert_eq!(read, [a.as_slice(), &b, &c]);
+
+    if cfg!(windows) {
+        // What the host reports as the limit is accepted, in parts of whole pages.
+        let half = b"d".repeat(usize::try_from(most / 2).expect("small"));
+        let parts = [half.as_slice(), &half].into_iter();
+        let write = write_vectored(file, Some(0), parts).expect("memory");
+        assert_eq!(u64::from(transferred(&move_bytes(&host, write))), most);
+    }
+
+    let invalid = ErrorKind::InvalidInput;
+    let position = Operation::Read { file, offset: None, len: size };
+    assert_eq!(refused(host.submit(position, 0)), invalid);
+    if len > 1 {
+        let short = Operation::Read { file, offset: Some(0), len: size - 1 };
+        assert_eq!(refused(host.submit(short, 0)), invalid);
+        let short = Operation::Write { file, offset: Some(0), data: copy(b"x").expect("memory") };
+        assert_eq!(refused(host.submit(short, 0)), invalid);
+    }
+    drop(host);
+    std::fs::remove_file(path).expect("removed");
+}
+
+#[test]
+fn a_range_is_copied_inside_the_system() {
+    let scratch = Scratch::new("copy");
+    std::fs::write(scratch.0.join("from"), "0123456789").expect("written");
+    let host = Host::start(&config()).expect("a host");
+    let from = opened(&host, &scratch.0.join("from"), CacheMode::Cached);
+    let to = opened(&host, &scratch.0.join("to"), CacheMode::Cached);
+    let copy = Operation::CopyRange { from, from_offset: Some(2), to, to_offset: Some(0), len: 5 };
+    if host.supports(SyscallOpKind::CopyFileRange) {
+        assert_eq!(transferred(&move_bytes(&host, copy)), 5);
+        assert_eq!(std::fs::read(scratch.0.join("to")).expect("a file"), b"23456");
+    } else {
+        assert_eq!(refused(host.submit(copy, 0)), ErrorKind::Unsupported);
+    }
 }

@@ -6,7 +6,7 @@ import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, final
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self, final
 
 import charon._native as native
 from charon._operation import Operation
@@ -144,6 +144,17 @@ def opened(inner: native.Engine, pending: Pending, completion: native.Completion
     return File(inner, pending, completion.file)
 
 
+class Alignment(NamedTuple):
+    """What a file that was opened with `"direct"` needs. The library aligns the memory itself."""
+
+    offset: int
+    """Divides each offset."""
+    size: int
+    """Divides the size of each part."""
+    limit: int | None
+    """The most bytes of one operation."""
+
+
 @final
 class File:
     """An open file or directory of one engine. Closing the engine closes it."""
@@ -203,6 +214,58 @@ class File:
             lambda tag: self._inner.write(self.number, offset, data, tag),
             lambda completion: completion.transferred,
         )
+
+    def read_vectored(self, *sizes: int, offset: int | None = None) -> Operation[list[bytes]]:
+        """Read into parts of these sizes, filled from first to last.
+
+        There are 1 to 16 of them, none of them 0. The parts after the end of the file are empty.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.read_vectored(self.number, offset, list(sizes), tag),
+            lambda completion: completion.parts or [],
+        )
+
+    def write_vectored(self, *parts: Buffer, offset: int | None = None) -> Operation[int]:
+        """Write a copy of 1 to 16 parts, none of them empty, from first to last.
+
+        The result is the number of bytes written, maybe fewer.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.write_vectored(self.number, offset, list(parts), tag),
+            lambda completion: completion.transferred,
+        )
+
+    def copy_range(
+        self,
+        source: File,
+        size: int,
+        *,
+        source_offset: int | None = None,
+        offset: int | None = None,
+    ) -> Operation[int]:
+        """Copy up to `size` bytes from another file of the same engine inside the system.
+
+        The result is how many. 0 is the end of that file. Linux and FreeBSD only.
+        """
+        if source._inner is not self._inner:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.copy_range(
+                source.number, source_offset, self.number, offset, size, tag
+            ),
+            lambda completion: completion.transferred,
+        )
+
+    def direct_alignment(self) -> Alignment | None:
+        """What direct I/O on the file needs, or `None` if it was opened without `"direct"`."""
+        offset, size, limit = self._inner.direct_alignment(self.number)
+        return Alignment(offset, size, limit or None) if offset else None
 
     def sync(self, *, data_only: bool = False) -> Operation[None]:
         """Write the file through to storage.

@@ -152,3 +152,104 @@ func (f *File) write(ctx context.Context, p []byte, offset uint64) (int, error) 
 	}
 	return n, err
 }
+
+// CurrentPosition is the file's own position, as an offset for CopyRange, ReadVectored and
+// WriteVectored. Windows refuses it for a file that has offsets.
+const CurrentPosition int64 = -1
+
+// MaxParts is the most parts of ReadVectored and WriteVectored.
+const MaxParts = ffi.MaxParts
+
+func position(offset int64) (uint64, error) {
+	if offset < CurrentPosition {
+		return 0, &Error{Kind: InvalidInput}
+	}
+	// #nosec G115 -- -1 is the number of the current position.
+	return uint64(offset), nil
+}
+
+// ReadVectored reads at an offset into parts, filled from first to last. There are 1 to MaxParts of
+// them, none of them empty. It returns the number of bytes, and io.EOF at the end of the file.
+func (f *File) ReadVectored(ctx context.Context, parts [][]byte, offset int64) (int, error) {
+	start, err := position(offset)
+	if err != nil {
+		return 0, err
+	}
+	sizes := make([]int, len(parts))
+	for i, part := range parts {
+		sizes[i] = len(part)
+	}
+	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.ReadVectored(f.number, start, sizes, tag)
+	})
+	n := 0
+	for i, part := range done.Parts {
+		n += copy(parts[i], part)
+	}
+	if err == nil && n == 0 {
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+// WriteVectored writes parts at an offset, from first to last. There are 1 to MaxParts of them, none
+// of them empty. It may write fewer bytes than they have, and then returns io.ErrShortWrite.
+func (f *File) WriteVectored(ctx context.Context, parts [][]byte, offset int64) (int, error) {
+	start, err := position(offset)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, part := range parts {
+		total += len(part)
+	}
+	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.WriteVectored(f.number, start, parts, tag)
+	})
+	n := int(done.Transferred)
+	if err == nil && n < total {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// CopyRange copies up to size bytes from another file of the same engine inside the system, and
+// returns how many. 0 is the end of that file. Linux and FreeBSD only.
+func (f *File) CopyRange(ctx context.Context, offset int64, from *File, fromOffset int64, size uint32) (int, error) {
+	if from.engine != f.engine {
+		return 0, &Error{Kind: InvalidInput}
+	}
+	start, err := position(offset)
+	if err != nil {
+		return 0, err
+	}
+	fromStart, err := position(fromOffset)
+	if err != nil {
+		return 0, err
+	}
+	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.CopyRange(from.number, fromStart, f.number, start, size, tag)
+	})
+	return int(done.Transferred), err
+}
+
+// Alignment is what a file opened with Direct needs. The library aligns the memory itself.
+type Alignment struct {
+	// Offset divides each offset.
+	Offset uint64
+	// Len divides the length of each part.
+	Len uint64
+	// MaxLen is the most bytes of one operation, or 0 for no limit.
+	MaxLen uint64
+}
+
+// DirectAlignment tells what direct I/O on the file needs. It is zero for a file that was opened
+// without Direct.
+func (f *File) DirectAlignment() (Alignment, error) {
+	var found ffi.Alignment
+	err := f.engine.use(func(native ffi.Engine) (status ffi.Status) {
+		found, status = native.DirectAlignment(f.number)
+		return status
+	})
+	return Alignment(found), err
+}

@@ -200,3 +200,55 @@ func TestSettings(t *testing.T) {
 		}
 	}
 }
+
+func same[T comparable](t *testing.T, got, expected T) {
+	t.Helper()
+	if got != expected {
+		t.Fatalf("got %v, not %v", got, expected)
+	}
+}
+
+func TestVectored(t *testing.T) {
+	engine, err := charon.New(charon.Config{})
+	want(t, err, nil)
+	defer func() { want(t, engine.Close(), nil) }()
+	ctx := t.Context()
+	mode := charon.ForReading | charon.ForWriting | charon.Create
+	path := charon.Path{Name: filepath.Join(t.TempDir(), "file")}
+	file, err := engine.OpenAt(ctx, path, mode)
+	want(t, err, nil)
+
+	n, err := file.WriteVectored(ctx, [][]byte{[]byte("one"), []byte("two")}, 0)
+	want(t, err, nil)
+	same(t, n, 6)
+	parts := [][]byte{make([]byte, 4), make([]byte, 9), make([]byte, 1)}
+	n, err = file.ReadVectored(ctx, parts, 0)
+	want(t, err, nil)
+	same(t, n, 6)
+	same(t, string(parts[0]), "onet")
+	same(t, string(parts[1][:2]), "wo")
+	_, err = file.ReadVectored(ctx, parts, 6)
+	want(t, err, io.EOF)
+	_, err = file.ReadVectored(ctx, make([][]byte, charon.MaxParts+1), 0)
+	want(t, err, charon.InvalidInput)
+	_, err = file.WriteVectored(ctx, nil, 0)
+	want(t, err, charon.InvalidInput)
+	_, err = file.WriteVectored(ctx, parts, -2)
+	want(t, err, charon.InvalidInput)
+
+	alignment, err := file.DirectAlignment()
+	want(t, err, nil)
+	same(t, alignment, charon.Alignment{})
+	copies, err := engine.Supports("CopyFileRange")
+	want(t, err, nil)
+	n, err = file.CopyRange(ctx, 10, file, 0, 3)
+	if copies {
+		want(t, err, nil)
+		same(t, n, 3)
+	} else {
+		want(t, err, charon.Unsupported)
+	}
+	want(t, file.Close(), nil)
+	_, err = file.DirectAlignment()
+	want(t, err, charon.BadDescriptor)
+}

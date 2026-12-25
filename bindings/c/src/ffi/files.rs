@@ -13,8 +13,8 @@ use super::{
 use crate::host::request;
 use crate::host::{AttributeOwner, FileId, FileOperation, HostError, Operation, Output, PathAt};
 
-/// Bypass the page cache. Reads and writes then need aligned memory. For charon_open() only,
-/// as are the flags below.
+/// Bypass the page cache. Offsets and lengths must then be as charon_direct_alignment() tells.
+/// For charon_open() only, as are the flags below.
 pub const CHARON_OPEN_DIRECT: u32 = 1 << 5;
 /// The file will be read from start to end.
 pub const CHARON_OPEN_SEQUENTIAL: u32 = 1 << 6;

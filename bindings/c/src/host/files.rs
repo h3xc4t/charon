@@ -256,7 +256,10 @@ fn borrowed(file: &File) -> BorrowedDescriptor<'_> {
 }
 
 impl<'env> Owner<'_, 'env> {
-    fn target(&mut self, file: FileId) -> Result<TargetDescriptor<'env, 'static>, Error> {
+    pub(super) fn target(
+        &mut self,
+        file: FileId,
+    ) -> Result<TargetDescriptor<'env, 'static>, Error> {
         Ok(self.file(file)?.id().into())
     }
 

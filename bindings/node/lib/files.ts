@@ -215,6 +215,21 @@ export async function setAttribute(
 }
 
 /** An open file or directory. Close it. The engine closes it at the latest. */
+export interface CopyOptions extends TransferOptions {
+  /** Where to read. Without it the source's own position is used. */
+  readonly sourceOffset?: number;
+}
+
+/** What a file that was opened with "direct" needs. The library aligns the memory itself. */
+export interface Alignment {
+  /** Divides each offset. */
+  readonly offset: number;
+  /** Divides the size of each part. */
+  readonly size: number;
+  /** The most bytes of one operation. */
+  readonly limit?: number;
+}
+
 export class File implements AsyncDisposable {
   readonly #native: NativeEngine;
   readonly #number: bigint;
@@ -239,6 +254,58 @@ export class File implements AsyncDisposable {
     const offset = position(options.offset);
     const start = (): Started => this.#native.write(this.#number, offset, data);
     return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
+   * Reads into parts of these sizes, filled from first to last. There are 1 to 16 of them, none of
+   * them 0. The parts after the end of the file are empty.
+   */
+  async readVectored(
+    sizes: readonly number[],
+    options: TransferOptions = {},
+  ): Promise<Uint8Array<ArrayBuffer>[]> {
+    const wanted = sizes.map((size) => whole(size, U32));
+    const offset = position(options.offset);
+    const start = (): Started => this.#native.readVectored(this.#number, offset, wanted);
+    return (await run(this.#native, options.signal, start)).parts ?? [];
+  }
+
+  /**
+   * Writes a copy of 1 to 16 parts, none of them empty, from first to last. Returns the number of
+   * bytes written, maybe fewer.
+   */
+  async writeVectored(
+    parts: readonly Uint8Array[],
+    options: TransferOptions = {},
+  ): Promise<number> {
+    if (!parts.every((part) => part instanceof Uint8Array)) throw invalid();
+    const offset = position(options.offset);
+    const start = (): Started => this.#native.writeVectored(this.#number, offset, [...parts]);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
+   * Copies up to `size` bytes from another file of the same engine inside the system. Returns how
+   * many; 0 is the end of that file. Linux and FreeBSD only.
+   */
+  async copyRange(source: File, size: number, options: CopyOptions = {}): Promise<number> {
+    if (source.#native !== this.#native) throw invalid();
+    whole(size, U32);
+    const from = position(options.sourceOffset);
+    const to = position(options.offset);
+    const start = (): Started =>
+      this.#native.copyRange(source.#number, from, this.#number, to, size);
+    return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /** What direct I/O on the file needs. Undefined if it was opened without "direct". */
+  directAlignment(): Alignment | undefined {
+    const found = this.#native.directAlignment(this.#number);
+    if (!Array.isArray(found)) throw new CharonError(found);
+    const [offset, size, limit] = found;
+    if (offset === 0n) return undefined;
+    const alignment = { offset: Number(offset), size: Number(size) };
+    return limit === 0n ? alignment : { ...alignment, limit: Number(limit) };
   }
 
   /** A path that starts at this directory. */

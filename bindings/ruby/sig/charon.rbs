@@ -75,17 +75,30 @@ module Charon
     def self.from: (described described) -> Metadata
   end
 
+  class Alignment < Data
+    attr_reader offset: Integer
+    attr_reader size: Integer
+    attr_reader limit: Integer?
+
+    def self.new: (offset: Integer, size: Integer, limit: Integer?) -> instance
+  end
+
   class File
     @engine: Engine
     @number: Integer
 
     # Private.
+    attr_reader engine: Engine
     attr_reader number: Integer
 
     def initialize: (Engine engine, Integer number) -> void
     def at: (_ToS path) -> At
     def read: (Integer size, ?offset: Integer?) -> Operation[String]
     def write: (String data, ?offset: Integer?) -> Operation[Integer]
+    def read_vectored: (*Integer sizes, ?offset: Integer?) -> Operation[Array[String]]
+    def write_vectored: (*String parts, ?offset: Integer?) -> Operation[Integer]
+    def copy_range: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
+    def direct_alignment: () -> Alignment?
     def sync: (?data_only: bool) -> Operation[nil]
     def sync_range: (*sync_step steps, ?offset: Integer, ?size: Integer) -> Operation[nil]
     def allocate: (Integer offset, Integer size, ?allocation how) -> Operation[nil]
@@ -162,6 +175,7 @@ module Charon
     def supports?: (String operation) -> bool
     def sleep: (Integer | Float | Rational seconds) -> Operation[nil]
     def close: () -> void
+    def direct_alignment: (Integer file) -> [ Integer, Integer, Integer ]
     def start: [T] (^(Integer?, Integer, untyped) -> T result) { (Native native, Integer tag) -> answer } -> Operation[T]
   end
 
@@ -186,6 +200,10 @@ module Charon
     def close_file: (Integer file, Integer tag) -> answer
     def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
     def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
+    def read_vectored: (Integer file, Integer? offset, Array[Integer] sizes, Integer tag) -> answer
+    def write_vectored: (Integer file, Integer? offset, Array[String] parts, Integer tag) -> answer
+    def copy_range: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
+    def direct_alignment: (Integer file) -> [ [ Integer, Integer, Integer ]?, String?, Integer ]
     def sleep: (Float seconds, Integer tag) -> answer
     def cancel: (Integer? operation) -> void
     def shutdown: () -> void

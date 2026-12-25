@@ -18,6 +18,9 @@ fn outcome(status: c.charon_error, value: anytype) Outcome(@TypeOf(value)) {
     return if (failed(status)) |refused| .{ .failed = refused } else .{ .completed = value };
 }
 
+/// The most parts of one vectored operation.
+pub const max_parts: usize = c.CHARON_MAX_PARTS;
+
 /// Any thread may call these functions, except `free`.
 pub const Native = struct {
     raw: *c.charon_engine,
@@ -65,6 +68,32 @@ pub const Native = struct {
         var operation: u64 = 0;
         const status = c.charon_write(native.raw, file, offset, data.ptr, data.len, tag, &operation);
         return outcome(status, operation);
+    }
+
+    pub fn readVectored(native: Native, file: u64, offset: u64, buffers: []const []u8, tag: u64) Outcome(u64) {
+        var lens: [max_parts]usize = undefined;
+        if (buffers.len > lens.len) return .{ .failed = .{ .kind = .invalid_input } };
+        for (buffers, lens[0..buffers.len]) |buffer, *len| len.* = buffer.len;
+        var operation: u64 = 0;
+        const status = c.charon_read_vectored(native.raw, file, offset, &lens, buffers.len, tag, &operation);
+        return outcome(status, operation);
+    }
+
+    /// The library copies the data before this returns.
+    pub fn writeVectored(native: Native, file: u64, offset: u64, data: []const []const u8, tag: u64) Outcome(u64) {
+        var parts: [max_parts]c.charon_part = undefined;
+        if (data.len > parts.len) return .{ .failed = .{ .kind = .invalid_input } };
+        for (data, parts[0..data.len]) |from, *to| to.* = .{ .data = from.ptr, .len = from.len };
+        var operation: u64 = 0;
+        const status = c.charon_write_vectored(native.raw, file, offset, &parts, data.len, tag, &operation);
+        return outcome(status, operation);
+    }
+
+    /// All 0 for a file that is not open for direct I/O.
+    pub fn directAlignment(native: Native, file: u64) Outcome(c.charon_alignment) {
+        var alignment: c.charon_alignment = undefined;
+        const status = c.charon_direct_alignment(native.raw, file, &alignment);
+        return outcome(status, alignment);
     }
 
     pub fn sleep(native: Native, nanoseconds: u64, tag: u64) Outcome(u64) {
@@ -115,6 +144,13 @@ pub fn metadata(completion: *const Completion) ?c.charon_metadata {
 /// The value if the system told it.
 pub fn known(found: *const c.charon_metadata, comptime field: []const u8, value: anytype) ?@TypeOf(value) {
     return if (found.known & @field(c, "CHARON_METADATA_" ++ field) != 0) value else null;
+}
+
+/// Part `index` of a vectored read. It lives until `release`.
+pub fn part(completion: *const Completion, index: usize) []const u8 {
+    var len: usize = 0;
+    const data = c.charon_completion_part(completion, index, &len);
+    return if (len == 0) &.{} else data[0..len];
 }
 
 /// The bytes that were read. They live until `release`.

@@ -5,20 +5,19 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, TryReserveError};
 use alloc::sync::Arc;
 use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
-use charon::buf::IoBuf;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
     self, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output, Settings,
     file_kind_name,
 };
-use napi::bindgen_prelude::{AsyncTask, BigInt, Object, Uint8Array};
+use napi::bindgen_prelude::{AsyncTask, BigInt, Either, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
 use napi_derive::napi;
 
@@ -153,6 +152,8 @@ pub struct Completion {
     pub lost: u32,
     /// The bytes that a read returned.
     pub data: Option<Uint8Array>,
+    /// The parts that a vectored read returned.
+    pub parts: Option<Vec<Uint8Array>>,
     /// The file that was opened, maybe although the operation was canceled.
     pub file: Option<BigInt>,
     /// What `stat` found.
@@ -167,7 +168,16 @@ impl Completion {
     fn refused(refusal: Refusal, effect: &str) -> Self {
         let refusal = Some(refusal);
         let effect = effect.into();
-        Self { refusal, effect, transferred: 0, lost: 0, data: None, file: None, metadata: None }
+        Self {
+            refusal,
+            effect,
+            transferred: 0,
+            lost: 0,
+            data: None,
+            parts: None,
+            file: None,
+            metadata: None,
+        }
     }
 
     fn new(finished: &Finished) -> Self {
@@ -200,24 +210,29 @@ impl Completion {
         let (file, metadata) = match &finished.output {
             Output::File(file) => (Some(file.0.into()), None),
             Output::Metadata(found) => (None, Some(found.into())),
-            Output::None | Output::Bytes(_) | Output::Value(_) => (None, None),
+            Output::None | Output::Bytes(_) | Output::Parts(_) | Output::Value(_) => (None, None),
         };
         let effect = effect.into();
-        let done = Self { refusal, effect, transferred, lost, data: None, file, metadata };
-        let Some(read) = finished.output.bytes() else { return done };
-        let mut data = Vec::new();
-        if data.try_reserve_exact(read.len()).is_err() {
-            let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
-            return Self {
-                refusal,
-                effect: String::from("partialLoss"),
-                lost: transferred,
-                ..done
-            };
+        let done =
+            Self { refusal, effect, transferred, lost, data: None, parts: None, file, metadata };
+        let data = finished.output.bytes().map(copied).transpose();
+        let parts = finished.output.parts();
+        let parts = (!parts.is_empty())
+            .then(|| parts.iter().map(|part| copied(part.as_slice())).collect())
+            .transpose();
+        if let (Ok(data), Ok(parts)) = (data, parts) {
+            return Self { data, parts, ..done };
         }
-        data.extend_from_slice(read);
-        Self { data: Some(data.into()), ..done }
+        let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
+        Self { refusal, effect: String::from("partialLoss"), lost: transferred, ..done }
     }
+}
+
+fn copied(read: &[u8]) -> Result<Uint8Array, TryReserveError> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(read.len())?;
+    data.extend_from_slice(read);
+    Ok(data.into())
 }
 
 type Resolver = Box<dyn FnOnce(Env) -> napi::Result<Completion> + Send>;
@@ -414,12 +429,84 @@ impl NativeEngine {
         data: Uint8Array,
     ) -> napi::Result<Started<'env>> {
         let offset = offset.as_ref().map(number);
-        let copied = IoBuf::try_heap_zeroed(data.len()).map(|mut copy| {
-            copy.set_len(data.len());
-            copy.as_mut_slice().copy_from_slice(&data);
-            Operation::Write { file: FileId(number(&file)), offset, data: copy }
+        let copied = host::copy(&data).map(|data| Operation::Write {
+            file: FileId(number(&file)),
+            offset,
+            data,
         });
         self.start(env, copied.map_err(Into::into))
+    }
+
+    /// Start to read into parts of these sizes.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn read_vectored<'env>(
+        &self,
+        env: &'env Env,
+        file: BigInt,
+        offset: Option<BigInt>,
+        sizes: Vec<u32>,
+    ) -> napi::Result<Started<'env>> {
+        let lens = sizes.into_iter().map(usize::try_from).collect::<Result<Vec<_>, _>>();
+        let offset = offset.as_ref().map(number);
+        let read = host::read_vectored(FileId(number(&file)), offset, &lens.map_err(thrown)?);
+        self.start(env, read.map_err(Into::into))
+    }
+
+    /// Start to write a copy of the parts.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn write_vectored<'env>(
+        &self,
+        env: &'env Env,
+        file: BigInt,
+        offset: Option<BigInt>,
+        parts: Vec<Uint8Array>,
+    ) -> napi::Result<Started<'env>> {
+        let offset = offset.as_ref().map(number);
+        let parts = parts.iter().map(|part| &**part);
+        let write = host::write_vectored(FileId(number(&file)), offset, parts);
+        self.start(env, write.map_err(Into::into))
+    }
+
+    /// Start to copy between two files.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn copy_range<'env>(
+        &self,
+        env: &'env Env,
+        from: BigInt,
+        from_offset: Option<BigInt>,
+        to: BigInt,
+        to_offset: Option<BigInt>,
+        size: u32,
+    ) -> napi::Result<Started<'env>> {
+        let copy = Operation::CopyRange {
+            from: FileId(number(&from)),
+            from_offset: from_offset.as_ref().map(number),
+            to: FileId(number(&to)),
+            to_offset: to_offset.as_ref().map(number),
+            len: size,
+        };
+        self.start(env, Ok(copy))
+    }
+
+    /// What divides offsets, what divides sizes, and the limit, or zeros.
+    #[napi]
+    pub fn direct_alignment(&self, file: BigInt) -> Either<Vec<BigInt>, Refusal> {
+        match self.handle.0.alignment(FileId(number(&file))) {
+            Ok(found) => Either::A(found.map(BigInt::from).to_vec()),
+            Err(error) => Either::B(error.into()),
+        }
     }
 
     /// Start a timer.
@@ -489,7 +576,7 @@ pub enum Work {
 
 impl Task for Work {
     type Output = Result<u64, HostError>;
-    type JsValue = napi::Either<BigInt, Refusal>;
+    type JsValue = Either<BigInt, Refusal>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(match self {
@@ -504,8 +591,8 @@ impl Task for Work {
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
         Ok(match output {
-            Ok(file) => napi::Either::A(file.into()),
-            Err(error) => napi::Either::B(error.into()),
+            Ok(file) => Either::A(file.into()),
+            Err(error) => Either::B(error.into()),
         })
     }
 }

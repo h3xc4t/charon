@@ -257,8 +257,8 @@
 #define CHARON_ERROR_PANIC 1001
 
 /**
- * Bypass the page cache. Reads and writes then need aligned memory. For charon_open() only,
- * as are the flags below.
+ * Bypass the page cache. Offsets and lengths must then be as charon_direct_alignment() tells.
+ * For charon_open() only, as are the flags below.
  */
 #define CHARON_OPEN_DIRECT (1 << 5)
 
@@ -675,6 +675,11 @@
 #define CHARON_BACKEND_BLOCKING_POOL (1 << 17)
 
 /**
+ * The most parts of one charon_read_vectored() or charon_write_vectored().
+ */
+#define CHARON_MAX_PARTS 16
+
+/**
  * Memory of the library that a completion refers to.
  */
 typedef struct charon_buffer charon_buffer;
@@ -766,7 +771,7 @@ typedef struct {
      */
     uint64_t value;
     /**
-     * The second number of an operation that gives two, or 0.
+     * The number of parts of a vectored read, for charon_completion_part(), or 0.
      */
     uint64_t second;
     /**
@@ -845,6 +850,40 @@ typedef struct {
      */
     uint32_t reserved;
 } charon_metadata;
+
+/**
+ * Memory of yours to write.
+ */
+typedef struct {
+    /**
+     * The bytes. May be null if `len` is 0.
+     */
+    const uint8_t *data;
+    /**
+     * Number of bytes.
+     */
+    size_t len;
+} charon_part;
+
+/**
+ * What a file that was opened with CHARON_OPEN_DIRECT needs of each read and write. The library
+ * aligns the memory itself. On Windows these are the rules for vectored operations; others also
+ * take whole sectors and have no limit.
+ */
+typedef struct {
+    /**
+     * Offsets are multiples of this. 0 if the file is not open for direct I/O.
+     */
+    uint64_t offset;
+    /**
+     * The length of each part is a multiple of this, or 0 as above.
+     */
+    uint64_t len;
+    /**
+     * The most bytes of one operation, or 0 for no limit.
+     */
+    uint64_t max_len;
+} charon_alignment;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1368,6 +1407,90 @@ charon_error charon_unlock(const charon_engine *engine,
 CHARON_NODISCARD
 charon_error charon_completion_metadata(const charon_completion *completion,
                                         charon_metadata *metadata);
+
+/**
+ * Start to read into `count` parts, filled from first to last. `lens` has the most bytes of
+ * each, which is not 0. `count` is 1 to CHARON_MAX_PARTS. charon_completion_part() gives the
+ * parts.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `lens` is readable for `count` values.
+ */
+CHARON_NODISCARD
+charon_error charon_read_vectored(const charon_engine *engine,
+                                  uint64_t file,
+                                  uint64_t offset,
+                                  const size_t *lens,
+                                  size_t count,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to write `count` parts, from first to last. None is empty, and `count` is 1 to
+ * CHARON_MAX_PARTS. They are copied first. The completion tells how many bytes were written.
+ *
+ * # Safety
+ *
+ * As for charon_read(), `parts` is readable for `count` records, and each `data` for its `len`
+ * bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_write_vectored(const charon_engine *engine,
+                                   uint64_t file,
+                                   uint64_t offset,
+                                   const charon_part *parts,
+                                   size_t count,
+                                   uint64_t tag,
+                                   uint64_t *operation);
+
+/**
+ * Start to copy up to `len` bytes from one file to another, or between ranges of one file that
+ * do not overlap, without moving them through the process. `transferred` tells how many were
+ * copied; 0 is the end of the file. An offset may be CHARON_CURRENT_POSITION. Linux and FreeBSD
+ * only.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_copy_range(const charon_engine *engine,
+                               uint64_t from,
+                               uint64_t from_offset,
+                               uint64_t to,
+                               uint64_t to_offset,
+                               uint32_t len,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Write to `*alignment` what direct I/O on a file needs. All of it is 0 for a file that was
+ * opened without CHARON_OPEN_DIRECT.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call. `alignment` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_direct_alignment(const charon_engine *engine,
+                                     uint64_t file,
+                                     charon_alignment *alignment);
+
+/**
+ * The bytes of part `index` of a vectored read, valid until the completion is released, and
+ * their number in `*len`. Null and 0 for a part that is empty or does not exist.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `len` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+const uint8_t *charon_completion_part(const charon_completion *completion,
+                                      size_t index,
+                                      size_t *len);
 
 #ifdef __cplusplus
 }  // extern "C"

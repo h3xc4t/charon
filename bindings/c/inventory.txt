@@ -1,12 +1,12 @@
 # Each operation of charon and the C function that runs it. `-` has none yet.
 Read charon_read
 Write charon_write
-Readv -
-Writev -
-ReadDirect -
-WriteDirect -
-ReadvDirect -
-WritevDirect -
+Readv charon_read_vectored
+Writev charon_write_vectored
+ReadDirect charon_read
+WriteDirect charon_write
+ReadvDirect charon_read_vectored
+WritevDirect charon_write_vectored
 FsSync charon_sync
 Fallocate charon_allocate
 OpenAt charon_open
@@ -55,7 +55,7 @@ PipeConnect -
 PipeDisconnect -
 Splice -
 Tee -
-CopyFileRange -
+CopyFileRange charon_copy_range
 MemCopy -
 Transfer -
 MemAdvise -

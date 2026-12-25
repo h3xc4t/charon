@@ -12,20 +12,22 @@ use std::fs::OpenOptions;
 use std::panic::catch_unwind;
 use std::path::Path;
 
-use charon::buf::{Heap, IoBuf};
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
-use charon::state::Unsubmitted;
 
 use crate::fallible;
-use crate::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings};
+use crate::host::{
+    FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings, copy,
+};
 
 mod files;
 mod settings;
+mod transfer;
 
 pub use files::*;
 pub use settings::*;
+pub use transfer::*;
 
 /// Version of this interface. A library with another number is not compatible.
 pub const CHARON_ABI_VERSION: u32 = 2;
@@ -125,7 +127,7 @@ pub struct charon_completion {
     /// The result of an offloaded function, or the number of a file that was opened. 0 if
     /// there is none.
     pub value: u64,
-    /// The second number of an operation that gives two, or 0.
+    /// The number of parts of a vectored read, for charon_completion_part(), or 0.
     pub second: u64,
     /// The bytes that a read returned, valid until the completion is released.
     pub data: *const u8,
@@ -605,13 +607,6 @@ unsafe fn submit(
     })
 }
 
-/// The bytes in memory of the library.
-fn copy(from: &[u8]) -> Result<IoBuf<Heap, Unsubmitted>, HostError> {
-    let mut data = IoBuf::try_heap(from.len())?;
-    data.fill_from(from);
-    Ok(data)
-}
-
 const fn position(offset: u64) -> Option<u64> {
     if offset == CHARON_CURRENT_POSITION { None } else { Some(offset) }
 }
@@ -776,9 +771,11 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
     };
     let value = match finished.output {
         Output::Value(value) | Output::File(FileId(value)) => value,
-        Output::None | Output::Bytes(_) | Output::Metadata(_) => 0,
+        Output::None | Output::Bytes(_) | Output::Parts(_) | Output::Metadata(_) => 0,
     };
-    let owned = matches!(finished.output, Output::Bytes(_) | Output::Metadata(_));
+    let second = u64::try_from(finished.output.parts().len()).unwrap_or(u64::MAX);
+    let owned =
+        matches!(finished.output, Output::Bytes(_) | Output::Parts(_) | Output::Metadata(_));
     // Boxed first: the bytes then stay where they are.
     let buffer = owned.then(|| Box::write(room, charon_buffer(finished.output)));
     let (data, data_len) = buffer
@@ -790,7 +787,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         operation: finished.id.0,
         tag: finished.tag,
         value,
-        second: 0,
+        second,
         data,
         data_len,
         buffer: buffer.map_or(ptr::null_mut(), Box::into_raw),
