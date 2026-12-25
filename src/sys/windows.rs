@@ -644,12 +644,12 @@ pub(crate) fn open_at(
 
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_CREATE, FILE_NO_INTERMEDIATE_BUFFERING, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF,
+        FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_RANDOM_ACCESS, FILE_SEQUENTIAL_ONLY,
     };
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 
     use crate::op::{Disposition, FileAccess};
-    use crate::options::CacheMode;
+    use crate::options::{AccessPattern, CacheMode};
 
     let access = match access {
         FileAccess::Read => GENERIC_READ,
@@ -667,6 +667,11 @@ pub(crate) fn open_at(
         | match setup.cache {
             CacheMode::Cached => 0,
             CacheMode::Direct => FILE_NO_INTERMEDIATE_BUFFERING,
+        }
+        | match setup.pattern {
+            AccessPattern::Unspecified => 0,
+            AccessPattern::Sequential => FILE_SEQUENTIAL_ONLY,
+            AccessPattern::Random => FILE_RANDOM_ACCESS,
         };
     let handle = open_child(directory, path, access, create_disp, options)?;
     // Normal file handles fit in the driver's existing 32-bit result.

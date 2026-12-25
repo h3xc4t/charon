@@ -83,6 +83,23 @@ impl OpenResolve {
     };
 }
 
+/// The order in which a file will be read, told to Windows when it opens the file. The
+/// system sizes its read-ahead by it; it changes no result.
+///
+/// Elsewhere the order is not part of the open: a value other than [`Self::Unspecified`]
+/// is rejected with [`ErrorKind::Unsupported`]. Use
+/// [`SyscallOp::FileAdvise`](crate::op::SyscallOp::FileAdvise) there.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccessPattern {
+    /// Nothing is known.
+    #[default]
+    Unspecified,
+    /// From start to end (`FILE_SEQUENTIAL_ONLY`).
+    Sequential,
+    /// In no order (`FILE_RANDOM_ACCESS`).
+    Random,
+}
+
 /// Typed options applied when opening a file via
 /// [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,6 +109,8 @@ pub struct OpenSetup {
     /// Path resolution restrictions. Those that the system lacks are rejected with
     /// [`ErrorKind::Unsupported`].
     pub resolve: OpenResolve,
+    /// The order in which the file will be read.
+    pub pattern: AccessPattern,
 }
 
 impl OpenSetup {
@@ -105,19 +124,30 @@ impl OpenSetup {
     /// Normal page-cache-backed open ([`CacheMode::Cached`]).
     #[must_use]
     pub const fn cached() -> Self {
-        Self { cache: CacheMode::Cached, resolve: OpenResolve::empty() }
+        Self {
+            cache: CacheMode::Cached,
+            resolve: OpenResolve::empty(),
+            pattern: AccessPattern::Unspecified,
+        }
     }
 
     /// Direct, unbuffered open ([`CacheMode::Direct`]).
     #[must_use]
     pub const fn direct() -> Self {
-        Self { cache: CacheMode::Direct, resolve: OpenResolve::empty() }
+        Self { cache: CacheMode::Direct, ..Self::cached() }
     }
 
     /// Adds path resolution restrictions (`openat2(2)` on Linux).
     #[must_use]
     pub const fn with_resolve(mut self, resolve: OpenResolve) -> Self {
         self.resolve = resolve;
+        self
+    }
+
+    /// Tells the order in which the file will be read (Windows).
+    #[must_use]
+    pub const fn with_pattern(mut self, pattern: AccessPattern) -> Self {
+        self.pattern = pattern;
         self
     }
 }
