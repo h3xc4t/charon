@@ -7,7 +7,7 @@ namespace Charon;
 /// <summary>
 /// An engine on a thread of its own. Any thread may use it. Dispose of it, or its threads stay.
 /// </summary>
-public sealed class Engine : IDisposable, IAsyncDisposable
+public sealed partial class Engine : IDisposable, IAsyncDisposable
 {
     private readonly EngineHandle _handle;
     private readonly ConcurrentDictionary<ulong, TaskCompletionSource<Ended>> _pending = new();
@@ -132,6 +132,12 @@ public sealed class Engine : IDisposable, IAsyncDisposable
             ended = await source.Task.ConfigureAwait(false);
         }
 
+        if (ended.Failure is not null && ended.Value != 0)
+        {
+            // A canceled operation can still have opened its file.
+            new CharonFile(this, ended.Value).Dispose();
+        }
+
         return ended.Failure switch
         {
             null => ended,
@@ -195,7 +201,8 @@ public sealed class Engine : IDisposable, IAsyncDisposable
     internal delegate Status Start(EngineHandle engine, ulong tag, out ulong operation);
 
     /// <summary>How one operation ended.</summary>
-    internal sealed record Ended(CharonException? Failure, uint Transferred, byte[] Data)
+    internal sealed record Ended(
+        CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -204,7 +211,10 @@ public sealed class Engine : IDisposable, IAsyncDisposable
             {
                 CharonException? failure =
                     completion.Outcome == Native.Completed ? null : new CharonException(completion);
-                return new Ended(failure, completion.Transferred, Native.Data(completion));
+                Found? found =
+                    Native.CompletionMetadata(completion, out Found told).Kind == 0 ? told : null;
+                return new Ended(
+                    failure, completion.Transferred, Native.Data(completion), completion.Value, found);
             }
             catch (OutOfMemoryException)
             {
