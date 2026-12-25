@@ -3468,6 +3468,21 @@ pub enum Wakeup<S: KernelSource> {
     Idle,
 }
 
+/// What [`Engine::wait_event`] returned for.
+#[derive(Debug)]
+#[must_use = "a completion carries the operation's buffer"]
+pub enum Activity<S: KernelSource> {
+    /// An operation finished.
+    Completion(Completion<S>),
+    /// A stream may have an event: take events with
+    /// [`Engine::next_stream_event`] until it returns `None`.
+    Stream,
+    /// A [`Remote`] asked the engine to return.
+    Remote,
+    /// Neither an operation nor a stream is in flight.
+    Idle,
+}
+
 /// State behind every [`Remote`]: allocated once, in [`Engine::scope`].
 /// `CpuBound`'s tasks hold it too, to wake the engine after posting.
 #[derive(Debug)]
@@ -7547,6 +7562,41 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             // accepted.
             if !self.wait_any()? {
                 return Ok(Wakeup::Idle);
+            }
+        }
+    }
+
+    /// Like [`wait_or_wake`](Self::wait_or_wake), and returns for the
+    /// events of streams too, so one thread can serve operations, streams
+    /// and other threads.
+    ///
+    /// A pending completion is reported before a pending wakeup, that
+    /// before a stream's event, and [`Activity::Idle`] means that neither an
+    /// operation nor a stream runs. A stream that a repeater claims does
+    /// not count.
+    ///
+    /// # Errors
+    ///
+    /// If waiting in the kernel fails.
+    pub fn wait_event(&mut self) -> Result<Activity<S>, Error> {
+        loop {
+            if let Some(completion) = self.reap() {
+                return Ok(Activity::Completion(completion));
+            }
+            if self.take_remote_wakeup() {
+                return Ok(Activity::Remote);
+            }
+            // A stream that waited for a buffer must run before the wait.
+            self.rearm_fallback_streams();
+            if self.has_deliverable_stream_event() {
+                return Ok(Activity::Stream);
+            }
+            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
+            if self.slots.len() <= background && !self.has_unclaimed_stream() {
+                return Ok(Activity::Idle);
+            }
+            if !self.wait_any()? {
+                return Ok(Activity::Idle);
             }
         }
     }

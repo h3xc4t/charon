@@ -102,6 +102,50 @@ fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
     });
 }
 
+/// `wait_event` returns for a stream, an operation and another thread, also while the stream
+/// is all that runs.
+#[test]
+fn one_wait_serves_streams_operations_and_wakeups() {
+    for &(backends, emulated) in STREAM_CASES {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            force_fallback(engine, SyscallOpKind::AcceptMultishot, emulated);
+            core::assert_matches!(engine.wait_event().expect("wait"), Activity::Idle);
+            let (listener, address) = listener();
+            let ticket =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept stream");
+
+            let remote = engine.remote();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(20));
+                    remote.wake();
+                });
+                core::assert_matches!(engine.wait_event().expect("wait"), Activity::Remote);
+            });
+
+            let duration = Duration::from_millis(20);
+            let _timer = engine.submit(SyscallOp::Timeout { duration }).expect("timer");
+            core::assert_matches!(engine.wait_event().expect("wait"), Activity::Completion(_));
+
+            let _client = TcpStream::connect(address).expect("connect");
+            core::assert_matches!(engine.wait_event().expect("wait"), Activity::Stream);
+            let event = engine.next_stream_event().expect("event");
+            core::assert_matches!(event.item, StreamItem::Accept(_));
+            drop(event);
+
+            let _canceling = engine.cancel_stream(ticket);
+            loop {
+                core::assert_matches!(engine.wait_event().expect("wait"), Activity::Stream);
+                if engine.next_stream_event().is_some_and(|event| event.is_terminal()) {
+                    break;
+                }
+            }
+            core::assert_matches!(engine.wait_event().expect("wait"), Activity::Idle);
+        })
+        .expect("engine");
+    }
+}
+
 /// Nothing reaps during an offload scope, so its wait leaves a stream's events in the
 /// kernel once the engine holds as many as it has slots. None is lost.
 #[test]
