@@ -263,11 +263,6 @@
 #define CHARON_ERROR_PANIC 1001
 
 /**
- * The most operations and files of one host.
- */
-#define MAX_CAPACITY (1 << 16)
-
-/**
  * Memory of the library that a completion refers to.
  */
 typedef struct charon_buffer charon_buffer;

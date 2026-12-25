@@ -20,6 +20,9 @@ after_includes = '''
 #define CHARON_NODISCARD
 #endif'''
 
+[export]
+exclude = ["MAX_CAPACITY"] # of the Rust host, without the prefix
+
 [fn]
 must_use = "CHARON_NODISCARD"
 
