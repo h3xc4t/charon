@@ -1,7 +1,8 @@
 # C API
 
 A provisional C interface to charon. It is not published, and it may change. It covers files,
-paths, sockets, pipes, streams, timers, offloaded functions, cancellation and capability queries.
+paths, sockets, pipes, streams, child processes, timers, offloaded functions, cancellation and
+capability queries.
 [`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.
 
 ```sh
@@ -27,6 +28,7 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Numbers | Files and operations are numbers, not pointers. A file number stays invalid after its close. An operation number can return after 65,536 further uses of its slot |
 | Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |
 | Passing files | `charon_send_files` sends copies of open files over a Unix-domain socket, and `charon_receive_files` opens them in the receiver. `charon_completion_file` gives their numbers, and the receiver closes each. Windows refuses both ([sockets](../../docs/sockets.md)) |
+| Child processes | `charon_spawn` starts a program with only what its `charon_command` names. `charon_wait_child` gives the exit code or signal, and holds the child until it ends or is canceled. `charon_child_signal` and `charon_child_release` act at once |
 | Offload | Refused unless the engine has `CHARON_QUIRK_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)) |
 | Direct I/O | A file opened with `CHARON_OPEN_DIRECT` gets direct reads and writes from the same functions. The library aligns the memory; `charon_direct_alignment()` tells what offsets and lengths must be |
 | Settings | `charon_config` takes `CHARON_QUIRK_*`, which allow what the engine refuses by default ([quirks](../../docs/quirks.md)), and `CHARON_BACKEND_*`, which limit what it uses. Their numbers are those of the Rust API |

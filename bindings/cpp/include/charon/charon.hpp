@@ -513,7 +513,7 @@ class [[nodiscard]] Completion {
         return has(CHARON_CARRIES_PIPE) ? std::optional{Pipe{File{raw_.value}, File{raw_.second}}}
                                         : std::nullopt;
     }
-    /// The child that Engine::spawn started. A canceled one can have it too.
+    /// The child that Engine::spawn started. One that did not complete started none.
     [[nodiscard]] std::optional<Spawned> child() const noexcept {
         return has(CHARON_CARRIES_CHILD)
                    ? std::optional{Spawned{.child = Child{raw_.value},
