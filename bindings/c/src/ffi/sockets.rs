@@ -222,6 +222,73 @@ fn setup(flags: u32) -> Result<SocketSetup<'static>, HostError> {
     Ok(setup)
 }
 
+/// `CHARON_ADDRESS_*`, `CHARON_SOCKET_*` for the kind, and those for the options.
+pub(crate) fn new_socket(family: u32, kind: u32, flags: u32) -> Result<SocketOperation, HostError> {
+    let (domain, kind) = (domain(family)?, self::kind(kind)?);
+    let setup = Box::write(fallible::room()?, setup(flags)?);
+    Ok(SocketOperation::Create { domain, kind, setup })
+}
+
+/// `CHARON_SHUTDOWN_*`.
+pub(crate) fn direction(how: u32) -> Result<Shutdown, HostError> {
+    match how {
+        CHARON_SHUTDOWN_RECEIVE => Ok(Shutdown::Read),
+        CHARON_SHUTDOWN_SEND => Ok(Shutdown::Write),
+        CHARON_SHUTDOWN_BOTH => Ok(Shutdown::Both),
+        _ => Err(invalid()),
+    }
+}
+
+/// `CHARON_READY_*` that can be asked for.
+pub(crate) fn interest(flags: u32) -> Result<PollInterest, HostError> {
+    let interest = PollInterest::from_bits(flags).filter(|interest| !interest.is_empty());
+    interest.ok_or_else(invalid)
+}
+
+/// An address in the numbers of [`charon_address`], for bindings that do not have the record.
+#[derive(Debug, Clone, Copy)]
+pub struct Address<B> {
+    /// `CHARON_ADDRESS_*`.
+    pub family: u32,
+    /// The port.
+    pub port: u32,
+    /// The scope of an IPv6 address, or the context identifier of a VM socket.
+    pub number: u32,
+    /// The 4 or 16 bytes of an IP address, a path or a name.
+    pub bytes: B,
+}
+
+impl Address<&[u8]> {
+    pub(crate) fn name(&self) -> Result<SocketName, HostError> {
+        let &Self { family, port, number, bytes } = self;
+        let size = bytes.len();
+        if family == CHARON_ADDRESS_IPV4 && size != 4 || family == CHARON_ADDRESS_IPV6 && size != 16
+        {
+            return Err(invalid());
+        }
+        let len = u32::try_from(size).map_err(|_| invalid())?;
+        let mut raw = charon_address { family, port, number, len, ..EMPTY };
+        fill(&mut raw.bytes, bytes)?;
+        SocketName::try_from(&raw)
+    }
+}
+
+impl TryFrom<&SocketName> for Address<Vec<u8>> {
+    type Error = HostError;
+
+    fn try_from(name: &SocketName) -> Result<Self, HostError> {
+        let raw = charon_address::try_from(name)?;
+        let len = match raw.family {
+            CHARON_ADDRESS_IPV4 => 4,
+            CHARON_ADDRESS_IPV6 => 16,
+            _ => usize::try_from(raw.len).map_err(|_| invalid())?,
+        };
+        let mut bytes = fallible::list(len)?;
+        bytes.extend(raw.bytes.iter().take(len));
+        Ok(Self { family: raw.family, port: raw.port, number: raw.number, bytes })
+    }
+}
+
 /// # Safety
 ///
 /// `address` is null or readable.
@@ -248,11 +315,7 @@ pub unsafe extern "C" fn charon_socket(
     tag: u64,
     operation: *mut u64,
 ) -> charon_error {
-    let start = || {
-        let (domain, kind) = (domain(family)?, self::kind(kind)?);
-        let setup = Box::write(fallible::room()?, setup(flags)?);
-        Ok(Operation::Socket(SocketOperation::Create { domain, kind, setup }))
-    };
+    let start = || new_socket(family, kind, flags).map(Operation::Socket);
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
 }
@@ -403,15 +466,8 @@ pub unsafe extern "C" fn charon_shutdown(
     tag: u64,
     operation: *mut u64,
 ) -> charon_error {
-    let start = || {
-        let how = match how {
-            CHARON_SHUTDOWN_RECEIVE => Shutdown::Read,
-            CHARON_SHUTDOWN_SEND => Shutdown::Write,
-            CHARON_SHUTDOWN_BOTH => Shutdown::Both,
-            _ => return Err(invalid()),
-        };
-        Ok(Operation::Socket(SocketOperation::Shutdown(FileId(socket), how)))
-    };
+    let start =
+        || Ok(Operation::Socket(SocketOperation::Shutdown(FileId(socket), direction(how)?)));
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
 }
@@ -432,11 +488,8 @@ pub unsafe extern "C" fn charon_poll(
     tag: u64,
     operation: *mut u64,
 ) -> charon_error {
-    let start = || {
-        let interest = PollInterest::from_bits(interest).filter(|interest| !interest.is_empty());
-        let interest = interest.ok_or_else(invalid)?;
-        Ok(Operation::Socket(SocketOperation::Poll(FileId(file), interest)))
-    };
+    let start =
+        || Ok(Operation::Socket(SocketOperation::Poll(FileId(file), self::interest(interest)?)));
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
 }

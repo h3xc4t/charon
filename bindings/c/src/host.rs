@@ -37,6 +37,7 @@ mod settings;
 mod sockets;
 mod transfer;
 
+pub use crate::ffi::Address;
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
