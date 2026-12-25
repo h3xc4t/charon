@@ -2,6 +2,7 @@ package ffi
 
 // #include "charon.h"
 import "C"
+import "unsafe"
 
 // DeviceFunction is a function for a device that takes at most one number.
 type DeviceFunction int
@@ -77,5 +78,57 @@ func (e Engine) TransferSMBus(
 	started := C.charon_i2c_transfer(
 		e.raw, C.uint64_t(file), C.uint32_t(transfer), C.uint8_t(command), C.uint16_t(value),
 		C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// The kinds of an argument.
+const (
+	ArgumentInteger   = C.CHARON_ARGUMENT_INTEGER
+	ArgumentRead      = C.CHARON_ARGUMENT_READ
+	ArgumentWrite     = C.CHARON_ARGUMENT_WRITE
+	ArgumentReadWrite = C.CHARON_ARGUMENT_READ_WRITE
+)
+
+// Argument is that of a command: a kind, CHARON_ARGUMENT_*, and a number or memory.
+type Argument struct {
+	Kind  uint32
+	Value int32
+	Data  []byte
+}
+
+// Fcntl starts a command that charon knows, without a number if value is nil.
+func (e Engine) Fcntl(file uint64, command int32, value *int32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_fcntl(e.raw, C.uint64_t(file), C.int32_t(command), (*C.int32_t)(value),
+		C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// UnsafeFcntl starts any command. The library copies the memory.
+func (e Engine) UnsafeFcntl(file uint64, command int32, with Argument, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_unsafe_fcntl(e.raw, C.uint64_t(file), C.int32_t(command),
+		C.uint32_t(with.Kind), C.int32_t(with.Value), (*C.uint8_t)(unsafe.SliceData(with.Data)),
+		C.size_t(len(with.Data)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// UnsafeIoctl starts a request. The library copies the memory.
+func (e Engine) UnsafeIoctl(file, request uint64, with Argument, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_unsafe_ioctl(e.raw, C.uint64_t(file), C.uint64_t(request),
+		C.uint32_t(with.Kind), C.int32_t(with.Value), (*C.uint8_t)(unsafe.SliceData(with.Data)),
+		C.size_t(len(with.Data)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// UnsafeUringCommand starts a command to a driver. The library copies the payload and the data.
+func (e Engine) UnsafeUringCommand(
+	file uint64, command uint32, payload, data []byte, tag uint64,
+) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_unsafe_uring_command(e.raw, C.uint64_t(file), C.uint32_t(command),
+		(*C.uint8_t)(unsafe.SliceData(payload)), C.size_t(len(payload)),
+		(*C.uint8_t)(unsafe.SliceData(data)), C.size_t(len(data)), C.uint64_t(tag), &operation)
 	return uint64(operation), status(started)
 }
