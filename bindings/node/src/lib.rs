@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, TryReserveError};
+use alloc::collections::{BTreeMap, TryReserveError, VecDeque};
 use alloc::sync::Arc;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
@@ -99,6 +99,10 @@ pub struct NativeSettings {
     pub elastic_idle_ms: u32,
     /// The longest wait for buffers at the end.
     pub release_grace_ms: u32,
+    /// Buffers for streams that receive or read.
+    pub stream_buffers: u32,
+    /// The size of each.
+    pub stream_buffer_size: u32,
 }
 
 impl NativeSettings {
@@ -112,6 +116,8 @@ impl NativeSettings {
             elastic_workers: self.elastic_workers,
             elastic_idle_ms: self.elastic_idle_ms,
             release_grace_ms: self.release_grace_ms,
+            stream_buffers: self.stream_buffers,
+            stream_buffer_size: self.stream_buffer_size,
         };
         Host::start(&settings.config()?)
     }
@@ -172,7 +178,7 @@ impl From<Address<Vec<u8>>> for NativeAddress {
     }
 }
 
-/// How one operation ended.
+/// How one operation ended, or an item of a stream.
 #[napi(object, object_from_js = false)]
 pub struct Completion {
     /// Absent if it completed.
@@ -199,6 +205,8 @@ pub struct Completion {
     pub ready: Option<u32>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
+    /// The operation is a stream that goes on.
+    pub more: bool,
 }
 
 fn canceled() -> Refusal {
@@ -221,6 +229,7 @@ impl Completion {
             addresses: None,
             ready: None,
             metadata: None,
+            more: false,
         }
     }
 
@@ -256,6 +265,7 @@ impl Completion {
             Output::Datagram { truncated, .. } => Some(u32::from(truncated)),
             Output::None
             | Output::Bytes(_)
+            | Output::Item(_)
             | Output::Parts(_)
             | Output::File(_)
             | Output::Pipe(..)
@@ -278,6 +288,7 @@ impl Completion {
             addresses: None,
             ready,
             metadata,
+            more: finished.more,
         };
         let data = finished.output.bytes().map(copied).transpose();
         let parts = finished.output.parts();
@@ -312,11 +323,31 @@ impl Drop for Handle {
     }
 }
 
+/// What a stream gave and JavaScript has not taken.
+struct Items {
+    ready: VecDeque<Finished>,
+    /// The promise of `next`. While there is one, nothing is ready.
+    next: Option<Deferred>,
+    /// The host has ended and gives no more.
+    closed: bool,
+    #[expect(dead_code, reason = "it keeps the engine running")]
+    handle: Arc<Handle>,
+}
+
 /// The operations that have not ended, by tag. Each keeps the engine running.
 #[derive(Default)]
 struct Waiting {
     next: u64,
     operations: BTreeMap<u64, (Deferred, Arc<Handle>)>,
+    /// Until JavaScript has taken the last completion.
+    streams: BTreeMap<u64, Items>,
+}
+
+impl Waiting {
+    const fn tag(&mut self) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.next
+    }
 }
 
 type Pending = Mutex<Waiting>;
@@ -331,9 +362,27 @@ fn resolve(deferred: Deferred, completion: impl FnOnce() -> Completion + Send + 
     deferred.resolve(Box::new(move |_| Ok(completion())));
 }
 
+/// Pass a completion on if it is of a stream, and return it otherwise.
+fn give(pending: &Pending, finished: Finished) -> Option<Finished> {
+    let mut waiting = lock(pending);
+    let Some(items) = waiting.streams.get_mut(&finished.tag) else { return Some(finished) };
+    let Some(next) = items.next.take() else {
+        items.ready.push_back(finished);
+        return None;
+    };
+    let ended = if finished.more { None } else { waiting.streams.remove(&finished.tag) };
+    drop(waiting);
+    resolve(next, move || {
+        drop(ended);
+        Completion::new(&finished)
+    });
+    None
+}
+
 /// Resolve the promises until the host has ended.
 fn deliver(host: &Host, pending: &Pending) {
     while let Ok(finished) = host.wait(None) {
+        let Some(finished) = give(pending, finished) else { continue };
         let waiting = lock(pending).operations.remove(&finished.tag);
         if let Some((deferred, handle)) = waiting {
             resolve(deferred, move || {
@@ -348,6 +397,13 @@ fn deliver(host: &Host, pending: &Pending) {
             drop(handle);
             Completion::refused(HostError::Closed.into(), "uncertain")
         });
+    }
+    let mut waiting = lock(pending);
+    for items in waiting.streams.values_mut() {
+        items.closed = true;
+        if let Some(next) = items.next.take() {
+            resolve(next, || Completion::refused(HostError::Closed.into(), "uncertain"));
+        }
     }
 }
 
@@ -370,6 +426,15 @@ pub struct Started<'env> {
     /// Resolves when it has ended, and never rejects.
     #[napi(ts_type = "Promise<Completion>")]
     pub ended: Object<'env>,
+}
+
+/// A stream that was accepted.
+#[napi(object, object_from_js = false)]
+pub struct StartedStream {
+    /// Its number, for `cancel` and `stream_credit`.
+    pub operation: BigInt,
+    /// Its tag, for `next`.
+    pub tag: BigInt,
 }
 
 /// An engine on a thread of its own. A second thread resolves the promises.
@@ -443,8 +508,7 @@ impl NativeEngine {
         // Before the submission, because the completion may come before it returns.
         let tag = {
             let mut waiting = lock(&self.pending);
-            waiting.next = waiting.next.wrapping_add(1);
-            let tag = waiting.next;
+            let tag = waiting.tag();
             waiting.operations.insert(tag, (deferred, Arc::clone(&self.handle)));
             tag
         };
@@ -460,6 +524,77 @@ impl NativeEngine {
             }
         };
         Ok(Started { operation, ended })
+    }
+
+    /// Start an operation with several completions, by the name of its C function without `charon_`.
+    #[napi]
+    pub fn stream(
+        &self,
+        name: String,
+        file: BigInt,
+        credit: u32,
+    ) -> Either<StartedStream, Refusal> {
+        let request =
+            FileRequest { file: number(&file), len: credit.into(), ..FileRequest::default() };
+        let handle = Arc::clone(&self.handle);
+        let items = Items { ready: VecDeque::new(), next: None, closed: false, handle };
+        // Before the submission, because the first item may come before it returns.
+        let tag = {
+            let mut waiting = lock(&self.pending);
+            let tag = waiting.tag();
+            waiting.streams.insert(tag, items);
+            tag
+        };
+        let submitted =
+            request.operation(&name).and_then(|operation| self.handle.0.submit(operation, tag));
+        match submitted {
+            Ok(id) => Either::A(StartedStream { operation: id.0.into(), tag: tag.into() }),
+            Err(error) => {
+                lock(&self.pending).streams.remove(&tag);
+                Either::B(error.into())
+            }
+        }
+    }
+
+    /// The next completion of a stream. Call it again once that has resolved, until one has no
+    /// `more`.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi(ts_return_type = "Promise<Completion>")]
+    pub fn next<'env>(&self, env: &'env Env, tag: BigInt) -> napi::Result<Object<'env>> {
+        let (deferred, item) = env.create_deferred::<Completion, Resolver>()?;
+        let tag = number(&tag);
+        let mut waiting = lock(&self.pending);
+        let items = waiting.streams.get_mut(&tag);
+        let ready = match items {
+            Some(items) => match items.ready.pop_front() {
+                None if !items.closed => {
+                    items.next = Some(deferred);
+                    return Ok(item);
+                }
+                ready => ready,
+            },
+            None => None,
+        };
+        let more = ready.as_ref().is_some_and(|finished| finished.more);
+        let ended = if more { None } else { waiting.streams.remove(&tag) };
+        drop(waiting);
+        resolve(deferred, move || {
+            drop(ended);
+            ready.map_or_else(
+                || Completion::refused(HostError::Closed.into(), "uncertain"),
+                |finished| Completion::new(&finished),
+            )
+        });
+        Ok(item)
+    }
+
+    /// Let a stream give more items. It may have ended already.
+    #[napi]
+    pub fn stream_credit(&self, operation: BigInt, items: u32) {
+        self.handle.0.credit(OperationId(number(&operation)), items).ok();
     }
 
     /// Start to read.

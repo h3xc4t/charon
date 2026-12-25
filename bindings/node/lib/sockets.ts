@@ -3,7 +3,7 @@
 import { CharonError, invalid } from "./errors.ts";
 import { File, numbered } from "./files.ts";
 import type { FileArguments, NativeAddress, NativeEngine, Started } from "./native.ts";
-import { act, type OperationOptions, run, U32, whole } from "./run.ts";
+import { act, chunks, type OperationOptions, run, stream, U32, whole } from "./run.ts";
 
 // The numbers of the C API.
 const FAMILIES = { ipv4: 1, ipv6: 2, unix: 3, unixAbstract: 4, vsock: 5 } as const;
@@ -213,6 +213,27 @@ export class Socket implements AsyncDisposable {
   /** Takes a connection. An aborted call leaves no connection open. */
   async accept(options: OperationOptions = {}): Promise<Socket> {
     return opened(this.#native, options.signal, "accept", { file: this.#number });
+  }
+
+  /**
+   * Takes connections with one operation, for `for await`. Close each. It fails with "Busy" once no
+   * further file fits into the engine.
+   */
+  async *acceptStream(options: OperationOptions = {}): AsyncGenerator<Socket, void, undefined> {
+    const connections = stream(this.#native, options.signal, "accept_stream", this.#number);
+    for await (const { file } of connections) {
+      if (file !== undefined) yield new Socket(this.#native, file);
+    }
+  }
+
+  /**
+   * Receives with one operation until the peer ends. Each item has bytes, or one datagram. It needs
+   * `streamBuffers`. Leaving the loop early loses what has arrived.
+   */
+  receiveStream(
+    options: OperationOptions = {},
+  ): AsyncGenerator<Uint8Array<ArrayBuffer>, void, undefined> {
+    return chunks(this.#native, options.signal, "receive_stream", this.#number);
   }
 
   /**

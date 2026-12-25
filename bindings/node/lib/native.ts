@@ -26,6 +26,8 @@ export interface NativeSettings {
   readonly elasticWorkers: number;
   readonly elasticIdleMs: number;
   readonly releaseGraceMs: number;
+  readonly streamBuffers: number;
+  readonly streamBufferSize: number;
 }
 
 export interface FileArguments {
@@ -51,6 +53,7 @@ export interface Completion {
   readonly addresses?: NativeAddress[];
   readonly ready?: number;
   readonly metadata?: Metadata;
+  readonly more: boolean;
 }
 
 export interface NativeAddress {
@@ -64,6 +67,11 @@ export interface NativeAddress {
 export interface Started {
   readonly operation?: bigint;
   readonly ended: Promise<Completion>;
+}
+
+export interface StartedStream {
+  readonly operation: bigint;
+  readonly tag: bigint;
 }
 
 export interface NativeEngine {
@@ -90,6 +98,9 @@ export interface NativeEngine {
   directAlignment(file: bigint): [bigint, bigint, bigint] | Refusal;
   address(socket: bigint, peer: boolean): NativeAddress | Refusal;
   sleep(milliseconds: number): Started;
+  stream(name: string, file: bigint, credit: number): StartedStream | Refusal;
+  next(tag: bigint): Promise<Completion>;
+  streamCredit(operation: bigint, items: number): void;
   cancel(operation: bigint): void;
   file(name: string, options: FileArguments): Started;
   closeFile(file: bigint): Promise<bigint | Refusal>;

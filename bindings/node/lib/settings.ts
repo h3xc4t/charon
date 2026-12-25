@@ -69,6 +69,13 @@ export interface EngineOptions {
   readonly elasticIdleMs?: number;
   /** The longest wait at the end under `leakUnreleasedZeroCopy`, in milliseconds. 5,000 by default. */
   readonly releaseGraceMs?: number;
+  /**
+   * The buffers for `Socket.receiveStream` and `File.readStream`, a power of two up to 32768. By
+   * default the engine has no such streams.
+   */
+  readonly streamBuffers?: number;
+  /** The size of each. 4096 bytes by default. */
+  readonly streamBufferSize?: number;
 }
 
 /** The names of the native module: `dnsMayBlock` is `dns_may_block` there. */
@@ -95,5 +102,7 @@ export function numbers(options: EngineOptions): NativeSettings {
     elasticWorkers: whole(options.elasticWorkers ?? 0, U32),
     elasticIdleMs: positive(options.elasticIdleMs ?? 10_000),
     releaseGraceMs: positive(options.releaseGraceMs ?? 5_000),
+    streamBuffers: whole(options.streamBuffers ?? 0, U32),
+    streamBufferSize: positive(options.streamBufferSize ?? 4096),
   };
 }
