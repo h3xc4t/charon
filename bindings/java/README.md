@@ -30,6 +30,9 @@ try (Engine engine = new Engine();
   `ProcessBuilder`. The result of `child.await()` is its exit code or signal.
 - `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
   workers of the engine. The library wipes its copies of keys and plain text, but not Java's.
+- A file can also be a device: `file.configureSerial` and `drainSerial` are for serial lines, `transferSmbus` for the
+  I2C adapters of Linux, and `waitFence` for the fences of a GPU. `watch` tells of changes to a file on macOS
+  and the BSDs.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Java.
 - Reads and writes copy. Virtual threads may call every method.

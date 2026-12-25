@@ -307,7 +307,7 @@ public sealed partial class Engine
         return ended.Value;
     }
 
-    private static ulong Whole(int value)
+    internal static ulong Whole(int value)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(value);
         return (ulong)value;

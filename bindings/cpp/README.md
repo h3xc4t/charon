@@ -32,6 +32,9 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
   nobody took.
 - `Loop::spawn` starts a program with only the environment and files of its `Command`. If the
   coroutine is gone, the loop ends the child.
+- A file can also be a device: `Engine::configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
+  I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a file on macOS
+  and the BSDs.
 - `Engine::reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in the program.
 - `Engine::encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the

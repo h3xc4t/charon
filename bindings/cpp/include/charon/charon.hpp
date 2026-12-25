@@ -229,10 +229,72 @@ enum class Ready : std::uint32_t {
     hang_up = CHARON_READY_HANG_UP,
 };
 
+/// What can happen to a file or directory. Combine them with `|`. `revoke` ends each watch.
+enum class Change : std::uint32_t {
+    delete_ = CHARON_CHANGE_DELETE,
+    write = CHARON_CHANGE_WRITE,
+    extend = CHARON_CHANGE_EXTEND,
+    attributes = CHARON_CHANGE_ATTRIBUTES,
+    link = CHARON_CHANGE_LINK,
+    rename = CHARON_CHANGE_RENAME,
+    revoke = CHARON_CHANGE_REVOKE,
+};
+/// The parity bit of a serial line.
+enum class Parity : std::uint32_t {
+    none = CHARON_PARITY_NONE,
+    even = CHARON_PARITY_EVEN,
+    odd = CHARON_PARITY_ODD,
+};
+/// The RTS and CTS lines, or the characters XON and XOFF.
+enum class FlowControl : std::uint32_t {
+    none = CHARON_FLOW_NONE,
+    hardware = CHARON_FLOW_HARDWARE,
+    software = CHARON_FLOW_SOFTWARE,
+};
+/// Bytes of a serial line that were not read, or not sent. Combine them with `|`.
+enum class SerialQueue : std::uint32_t {
+    received = CHARON_SERIAL_RECEIVED,
+    unsent = CHARON_SERIAL_UNSENT,
+};
+/// What can happen on a serial line. Combine them with `|`.
+enum class LineEvent : std::uint32_t {
+    input = CHARON_LINE_INPUT,
+    output_empty = CHARON_LINE_OUTPUT_EMPTY,
+    cts = CHARON_LINE_CTS,
+    dsr = CHARON_LINE_DSR,
+    carrier = CHARON_LINE_CARRIER,
+    break_ = CHARON_LINE_BREAK,
+    error = CHARON_LINE_ERROR,
+    ring = CHARON_LINE_RING,
+};
+/// Only the address with a bit, or a byte or word with or without a command.
+enum class SmbusTransfer : std::uint32_t {
+    quick_read = CHARON_SMBUS_QUICK_READ,
+    quick_write = CHARON_SMBUS_QUICK_WRITE,
+    receive_byte = CHARON_SMBUS_RECEIVE_BYTE,
+    send_byte = CHARON_SMBUS_SEND_BYTE,
+    read_byte = CHARON_SMBUS_READ_BYTE,
+    write_byte = CHARON_SMBUS_WRITE_BYTE,
+    read_word = CHARON_SMBUS_READ_WORD,
+    write_word = CHARON_SMBUS_WRITE_WORD,
+};
+/// How a serial line sends and receives.
+struct SerialSettings {
+    std::uint32_t baud;
+    /// 5 to 8.
+    std::uint32_t data_bits = 8;
+    Parity parity = Parity::none;
+    /// 1 or 2.
+    std::uint32_t stop_bits = 1;
+    FlowControl flow = FlowControl::none;
+};
+
 template <class T>
-concept Flags = std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
-                std::same_as<T, Quirk> || std::same_as<T, Backend> ||
-                std::same_as<T, SocketOption> || std::same_as<T, Ready>;
+concept Flags =
+    std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
+    std::same_as<T, Quirk> || std::same_as<T, Backend> || std::same_as<T, SocketOption> ||
+    std::same_as<T, Ready> || std::same_as<T, Change> || std::same_as<T, SerialQueue> ||
+    std::same_as<T, LineEvent>;
 template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noexcept {
     return static_cast<T>(std::to_underlying(a) | std::to_underlying(b));
 }
@@ -732,6 +794,14 @@ class [[nodiscard]] Completion {
     /// What Engine::poll found.
     [[nodiscard]] Ready ready() const noexcept {
         return Ready{static_cast<std::uint32_t>(raw_.value)};
+    }
+    /// What Engine::watch saw.
+    [[nodiscard]] Change changes() const noexcept {
+        return Change{static_cast<std::uint32_t>(raw_.value)};
+    }
+    /// What Engine::wait_serial saw.
+    [[nodiscard]] LineEvent line_events() const noexcept {
+        return LineEvent{static_cast<std::uint32_t>(raw_.value)};
     }
     /// The file or socket that an open, socket or accept gave. A canceled one can have one too:
     /// close it.
@@ -1510,6 +1580,121 @@ class [[nodiscard]] Engine {
                 raw_.get(),
                 std::to_underlying(file),
                 std::to_underlying(interest),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to wait for one of these changes of a file or directory. Completion::changes() then
+    /// tells what happened. Only macOS, the BSDs, illumos and Solaris have this.
+    [[nodiscard]] Result<Operation>
+    watch(const File file, const Change changes, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_watch(
+                raw_.get(),
+                std::to_underlying(file),
+                std::to_underlying(changes),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to wait for the work behind a `sync_file` of Linux, such as that of a GPU.
+    [[nodiscard]] Result<Operation> wait_fence(const File file, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_fence_wait(
+                raw_.get(), std::to_underlying(file), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to put a serial line in raw mode with these settings. If the system does not take
+    /// all of them, it gets the old ones back.
+    [[nodiscard]] Result<Operation> configure_serial(
+        const File file, const SerialSettings &settings, const Tag tag) const noexcept {
+        const charon_serial raw{
+            .baud = settings.baud,
+            .data_bits = settings.data_bits,
+            .parity = std::to_underlying(settings.parity),
+            .stop_bits = settings.stop_bits,
+            .flow = std::to_underlying(settings.flow)};
+        return submit([&](std::uint64_t *const operation) {
+            return charon_serial_configure(
+                raw_.get(), std::to_underlying(file), &raw, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to discard bytes of a serial line that were not read, or not sent.
+    [[nodiscard]] Result<Operation>
+    discard_serial(const File file, const SerialQueue queues, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_serial_discard(
+                raw_.get(),
+                std::to_underlying(file),
+                std::to_underlying(queues),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to refuse further opens of a serial line, or to allow them again.
+    [[nodiscard]] Result<Operation>
+    set_exclusive(const File file, const bool exclusive, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_serial_exclusive(
+                raw_.get(),
+                std::to_underlying(file),
+                exclusive ? 1U : 0U,
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to wait until a serial line has sent everything. This needs Quirk::pool_may_wait.
+    [[nodiscard]] Result<Operation> drain_serial(const File file, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_serial_drain(
+                raw_.get(), std::to_underlying(file), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait for one of these events of a serial line. Completion::line_events() then
+    /// tells what happened. Linux has only cts, dsr, carrier and ring, and needs
+    /// Quirk::pool_may_wait. Windows has all, and other systems none.
+    [[nodiscard]] Result<Operation>
+    wait_serial(const File file, const LineEvent events, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_serial_wait(
+                raw_.get(),
+                std::to_underlying(file),
+                std::to_underlying(events),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to ask an I2C adapter of Linux for its functions. Completion::value() has the bits
+    /// I2C_FUNC_*.
+    [[nodiscard]] Result<Operation> i2c_functions(const File file, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_i2c_functions(
+                raw_.get(), std::to_underlying(file), std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to select the device that later transfers go to, by its address from 0 to 127.
+    [[nodiscard]] Result<Operation>
+    select_i2c(const File file, const std::uint8_t address, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_i2c_select(
+                raw_.get(), std::to_underlying(file), address, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start an SMBus transfer with the selected device. Completion::value() is the byte or word
+    /// that it read. `command` and `value` are 0 for a transfer that has none.
+    [[nodiscard]] Result<Operation> transfer_smbus(
+        const File file,
+        const SmbusTransfer transfer,
+        const std::uint8_t command,
+        const std::uint16_t value,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_i2c_transfer(
+                raw_.get(),
+                std::to_underlying(file),
+                std::to_underlying(transfer),
+                command,
+                value,
                 std::to_underlying(tag),
                 operation);
         });

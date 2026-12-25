@@ -4,6 +4,7 @@ import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
+import static java.lang.foreign.ValueLayout.JAVA_SHORT;
 
 import org.jspecify.annotations.Nullable;
 
@@ -209,6 +210,11 @@ public final class Native {
     private static final MethodHandle SEND = start("charon_send", JAVA_LONG, ADDRESS, JAVA_LONG);
     private static final MethodHandle SHUTDOWN_SOCKET =
             start("charon_shutdown", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SERIAL_CONFIGURE =
+            start("charon_serial_configure", JAVA_LONG, ADDRESS);
+    private static final MethodHandle I2C_SELECT = start("charon_i2c_select", JAVA_LONG, JAVA_BYTE);
+    private static final MethodHandle I2C_TRANSFER =
+            start("charon_i2c_transfer", JAVA_LONG, JAVA_INT, JAVA_BYTE, JAVA_SHORT);
     private static final MethodHandle POLL = start("charon_poll", JAVA_LONG, JAVA_INT);
     private static final MethodHandle SOCKET_ADDRESS =
             call("charon_socket_address", ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS);
@@ -841,6 +847,73 @@ public final class Native {
                                 memory,
                                 granule,
                                 size,
+                                tag,
+                                operation));
+    }
+
+    /** A function for a device that takes at most one number. */
+    public enum Device {
+        WATCH("charon_watch", JAVA_LONG, JAVA_INT),
+        FENCE_WAIT("charon_fence_wait", JAVA_LONG),
+        SERIAL_DISCARD("charon_serial_discard", JAVA_LONG, JAVA_INT),
+        SERIAL_EXCLUSIVE("charon_serial_exclusive", JAVA_LONG, JAVA_INT),
+        SERIAL_DRAIN("charon_serial_drain", JAVA_LONG),
+        SERIAL_WAIT("charon_serial_wait", JAVA_LONG, JAVA_INT),
+        I2C_FUNCTIONS("charon_i2c_functions", JAVA_LONG);
+
+        private final MethodHandle handle;
+
+        Device(String name, ValueLayout... arguments) {
+            handle = start(name, arguments);
+        }
+    }
+
+    /** Starts an operation on a device. */
+    public long device(Device function, long file, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        function.handle.invokeExact(
+                                (SegmentAllocator) arena, engine, file, tag, operation));
+    }
+
+    /** Starts an operation on a device with a number. */
+    public long device(Device function, long file, int number, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        function.handle.invokeExact(
+                                (SegmentAllocator) arena, engine, file, number, tag, operation));
+    }
+
+    /** Starts to set up a serial line with the members of {@code charon_serial}. */
+    public long configureSerial(long file, int[] settings, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment raw = arena.allocateFrom(JAVA_INT, settings);
+            return (MemorySegment)
+                    SERIAL_CONFIGURE.invokeExact(
+                            (SegmentAllocator) arena, engine, file, raw, tag, operation);
+        });
+    }
+
+    /** Starts to select a device of an I2C adapter. */
+    public long selectI2c(long file, byte address, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        I2C_SELECT.invokeExact(
+                                (SegmentAllocator) arena, engine, file, address, tag, operation));
+    }
+
+    /** Starts a transfer with the selected device. */
+    public long transferSmbus(long file, int transfer, byte command, short value, long tag)
+            throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        I2C_TRANSFER.invokeExact(
+                                (SegmentAllocator) arena,
+                                engine,
+                                file,
+                                transfer,
+                                command,
+                                value,
                                 tag,
                                 operation));
     }

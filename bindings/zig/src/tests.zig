@@ -705,3 +705,79 @@ test "computations give the results of other implementations" {
     }
     try testing.expect(checked > 100);
 }
+
+fn openNew(engine: *Engine, buffer: []u8, scratch: *testing.TmpDir) !charon.File {
+    const path = try std.fmt.bufPrint(buffer, ".zig-cache/tmp/{s}/file", .{scratch.sub_path});
+    const mode: charon.File.Mode = .{ .read = true, .write = true, .create = true };
+    return (try engine.open(io, .of(path), mode)).get();
+}
+
+fn writeOften(file: charon.File, done: *std.atomic.Value(bool)) !void {
+    while (!done.load(.acquire)) _ = try (try file.write(io, "new", 0)).get();
+}
+
+test "a change of a file ends a watch" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var buffer: [200]u8 = undefined;
+    const file = try openNew(&engine, &buffer, &scratch);
+    if (try engine.supports("WatchVnode")) {
+        // The watch may start after some of the writes.
+        var done: std.atomic.Value(bool) = .init(false);
+        var writer = try io.concurrent(writeOften, .{ file, &done });
+        const changes = try file.watch(io, .{ .write = true, .delete = true });
+        done.store(true, .release);
+        try writer.await(io);
+        try testing.expectEqual(charon.Changes{ .write = true }, try changes.get());
+    } else {
+        try testing.expectError(error.Unsupported, (try file.watch(io, .{ .write = true })).get());
+    }
+    try file.close();
+}
+
+fn expectFailure(outcome: anytype) !void {
+    if (outcome.get()) |_| return error.NoFailure else |_| {}
+}
+
+test "a file is no device" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var buffer: [200]u8 = undefined;
+    const file = try openNew(&engine, &buffer, &scratch);
+    try expectFailure(try file.configureSerial(io, .{ .baud = 9600 }));
+    try expectFailure(try file.discardSerial(io, .{ .received = true, .unsent = true }));
+    try expectFailure(try file.setExclusive(io, true));
+    try expectFailure(try file.drainSerial(io));
+    try expectFailure(try file.waitSerial(io, .{ .cts = true }));
+    try expectFailure(try file.waitFence(io));
+    try expectFailure(try file.i2cFunctions(io));
+    try expectFailure(try file.selectI2c(io, 8));
+    try expectFailure(try file.transferSmbus(io, .read_byte, 1, 0));
+    const odd: charon.SerialSettings = .{ .baud = 9600, .data_bits = 4 };
+    try testing.expectError(error.InvalidInput, (try file.configureSerial(io, odd)).get());
+    try testing.expectError(error.InvalidInput, (try file.selectI2c(io, 128)).get());
+    try testing.expectError(error.InvalidInput, (try file.transferSmbus(io, .send_byte, 0, 256)).get());
+    try testing.expectError(error.InvalidInput, (try file.transferSmbus(io, .read_word, 1, 1)).get());
+    try file.close();
+}
+
+test "a terminal is configured" {
+    // Other systems refuse the controlling end.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .pool_may_wait = true } });
+    defer engine.deinit(io);
+    const file = try (try engine.open(io, .of("/dev/ptmx"), .{ .read = true, .write = true })).get();
+    try (try file.configureSerial(io, .{ .baud = 19200, .stop_bits = 2, .flow = .software })).get();
+    try (try file.discardSerial(io, .{ .received = true, .unsent = true })).get();
+    try (try file.setExclusive(io, true)).get();
+    try (try file.setExclusive(io, false)).get();
+    try (try file.drainSerial(io)).get();
+    try file.close();
+}

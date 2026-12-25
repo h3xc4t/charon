@@ -602,6 +602,58 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_poll($0, file, interest, tag, $1) }
     }
 
+    func watch(_ file: UInt64, _ changes: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_watch($0, file, changes, tag, $1) }
+    }
+
+    func fenceWait(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_fence_wait($0, file, tag, $1) }
+    }
+
+    func serialDiscard(_ file: UInt64, _ queues: UInt32, tag: UInt64) throws(CharonError) -> UInt64
+    {
+        try unsafe start { unsafe charon_serial_discard($0, file, queues, tag, $1) }
+    }
+
+    func serialExclusive(_ file: UInt64, _ exclusive: UInt32, tag: UInt64) throws(CharonError)
+        -> UInt64
+    {
+        try unsafe start { unsafe charon_serial_exclusive($0, file, exclusive, tag, $1) }
+    }
+
+    func serialDrain(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_serial_drain($0, file, tag, $1) }
+    }
+
+    func serialWait(_ file: UInt64, _ events: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_serial_wait($0, file, events, tag, $1) }
+    }
+
+    func i2cFunctions(_ file: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_i2c_functions($0, file, tag, $1) }
+    }
+
+    func i2cSelect(_ file: UInt64, _ address: UInt8, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_i2c_select($0, file, address, tag, $1) }
+    }
+
+    func i2cTransfer(
+        _ file: UInt64, _ transfer: UInt32, _ command: UInt8, _ value: UInt16, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start {
+            unsafe charon_i2c_transfer($0, file, transfer, command, value, tag, $1)
+        }
+    }
+
+    func serialConfigure(
+        _ file: UInt64, _ settings: SerialSettings, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        var raw = charon_serial(
+            baud: settings.baud, data_bits: settings.dataBits, parity: settings.parity.rawValue,
+            stop_bits: settings.stopBits, flow: settings.flow.rawValue)
+        return try unsafe start { unsafe charon_serial_configure($0, file, &raw, tag, $1) }
+    }
+
     func address(_ socket: UInt64, peer: Bool) throws(CharonError) -> SocketAddress {
         var found = charon_address()
         try check(unsafe charon_socket_address(raw, socket, peer ? 1 : 0, &found))

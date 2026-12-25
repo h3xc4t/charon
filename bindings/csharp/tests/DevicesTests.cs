@@ -1,0 +1,93 @@
+namespace Charon.Tests;
+
+[TestClass]
+public sealed class DevicesTests
+{
+    private readonly string _path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+
+    public required TestContext TestContext { get; init; }
+
+    [TestCleanup]
+    public void Remove()
+    {
+        File.Delete(_path);
+    }
+
+    private CharonFile Open(Engine engine)
+    {
+        return engine.Open(_path, OpenModes.Read | OpenModes.Write | OpenModes.Create);
+    }
+
+    [TestMethod]
+    [Timeout(20_000, CooperativeCancellation = true)]
+    public async Task AChangeEndsAWatch()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        using CharonFile file = Open(engine);
+        Task<FileChanges> watch = file.WatchAsync(FileChanges.Write | FileChanges.Delete, token);
+        if (!engine.Supports("WatchVnode"))
+        {
+            CharonException failure = await Assert.ThrowsExactlyAsync<CharonException>(() => watch);
+            Assert.AreEqual(ErrorKind.Unsupported, failure.Kind);
+            return;
+        }
+
+        _ = await file.WriteAsync("new"u8.ToArray(), 0, token);
+        Assert.AreEqual(FileChanges.Write, await watch);
+    }
+
+    [TestMethod]
+    [Timeout(20_000, CooperativeCancellation = true)]
+    public async Task AFileIsNoDevice()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        using CharonFile file = Open(engine);
+        Func<Task>[] wrong =
+        [
+            () => file.ConfigureSerialAsync(new SerialSettings(9600), token),
+            () => file.DiscardSerialAsync(SerialQueues.Received | SerialQueues.Unsent, token),
+            () => file.SetExclusiveAsync(true, token),
+            () => file.DrainSerialAsync(token),
+            () => file.WaitSerialAsync(LineEvents.Cts, token),
+            () => file.WaitFenceAsync(token),
+            () => file.GetI2cFunctionsAsync(token),
+            () => file.SelectI2cAsync(8, token),
+            () => file.TransferSmbusAsync(SmbusTransfer.ReadByte, 1, 0, token),
+        ];
+        foreach (Func<Task> action in wrong)
+        {
+            _ = await Assert.ThrowsExactlyAsync<CharonException>(action);
+        }
+
+        Func<Task>[] invalid =
+        [
+            () => file.ConfigureSerialAsync(new SerialSettings(9600, DataBits: 4), token),
+            () => file.SelectI2cAsync(128, token),
+            () => file.TransferSmbusAsync(SmbusTransfer.SendByte, 0, 256, token),
+            () => file.TransferSmbusAsync(SmbusTransfer.ReadWord, 1, 1, token),
+        ];
+        foreach (Func<Task> action in invalid)
+        {
+            CharonException failure = await Assert.ThrowsExactlyAsync<CharonException>(action);
+            Assert.AreEqual(ErrorKind.InvalidInput, failure.Kind);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [Timeout(20_000, CooperativeCancellation = true)]
+    public async Task ATerminalIsConfigured()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new(new EngineOptions { Quirks = Quirks.PoolMayWait });
+        using CharonFile file = engine.Open("/dev/ptmx", OpenModes.Read | OpenModes.Write);
+        await file.ConfigureSerialAsync(
+            new SerialSettings(19200, StopBits: 2, Flow: SerialFlow.Software), token);
+        await file.DiscardSerialAsync(SerialQueues.Received | SerialQueues.Unsent, token);
+        await file.SetExclusiveAsync(true, token);
+        await file.SetExclusiveAsync(false, token);
+        await file.DrainSerialAsync(token);
+    }
+}

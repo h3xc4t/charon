@@ -51,6 +51,11 @@ internal struct RawCommand
     public uint Flags;
 }
 
+/// <summary>The structure <c>charon_serial</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct RawSerial(
+    uint Baud, uint DataBits, uint Parity, uint StopBits, uint Flow);
+
 /// <summary>The structure <c>charon_input</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct RawInput
@@ -633,6 +638,46 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_poll")]
     internal static partial Status Poll(
         EngineHandle engine, ulong file, uint interest, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_watch")]
+    internal static partial Status Watch(
+        EngineHandle engine, ulong file, uint changes, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_fence_wait")]
+    internal static partial Status FenceWait(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_serial_discard")]
+    internal static partial Status SerialDiscard(
+        EngineHandle engine, ulong file, uint queues, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_serial_exclusive")]
+    internal static partial Status SerialExclusive(
+        EngineHandle engine, ulong file, uint exclusive, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_serial_drain")]
+    internal static partial Status SerialDrain(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_serial_wait")]
+    internal static partial Status SerialWait(
+        EngineHandle engine, ulong file, uint events, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_serial_configure")]
+    internal static partial Status SerialConfigure(
+        EngineHandle engine, ulong file, in RawSerial settings, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_i2c_functions")]
+    internal static partial Status I2cFunctions(
+        EngineHandle engine, ulong file, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_i2c_select")]
+    internal static partial Status I2cSelect(
+        EngineHandle engine, ulong file, byte address, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_i2c_transfer")]
+    internal static partial Status I2cTransfer(
+        EngineHandle engine, ulong file, uint transfer, byte command, ushort value, ulong tag, out ulong operation);
 
     [LibraryImport(Library, EntryPoint = "charon_socket_address")]
     internal static partial Status SocketAddress(

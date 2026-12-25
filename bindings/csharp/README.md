@@ -28,6 +28,9 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
 - `engine.EncryptAsync`, `HashAsync`, `SignAsync`, `SealAsync`, `CompressAsync`, `ChecksumAsync` and
   their like compute on the workers of the engine. The library wipes its copies of keys and plain
   text, but not those of .NET.
+- A file can also be a device: `file.ConfigureSerialAsync` and `DrainSerialAsync` are for serial lines, `TransferSmbusAsync` for the
+  I2C adapters of Linux, and `WaitFenceAsync` for the fences of a GPU. `WatchAsync` tells of changes to a file on macOS
+  and the BSDs.
 - `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in C#.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
