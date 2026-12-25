@@ -28,6 +28,8 @@ n, err := file.ReadAt(ctx, buffer, 0)
 - `for socket, err := range listener.AcceptStream(ctx)` takes connections with one operation, and
   `ReceiveStream` and `ReadStream` give data the same way. Leaving the loop ends the operation. A
   slow loop stops it for a while, so little waits in memory.
+- `socket.SendFiles` and `ReceiveFiles` pass open files to another process over a Unix-domain socket.
+  `file.Socket` makes a socket of such a file.
 - Reads and writes copy: the library never keeps a pointer to Go memory.
 - There is no `offload`, because a `go` statement does the same.
 

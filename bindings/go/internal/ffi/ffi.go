@@ -39,6 +39,8 @@ type Completion struct {
 	Value uint64
 	// Second is the end of a pipe to write.
 	Second uint64
+	// Files are those that a message brought. Value is the byte that came with them.
+	Files []uint64
 	// Addresses are those that Resolve found, or the sender of a datagram.
 	Addresses []Address
 	// Metadata is set for Stat.
@@ -235,6 +237,7 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 		Tag:         uint64(raw.tag),
 		Value:       uint64(raw.value),
 		Second:      uint64(raw.second),
+		Files:       received(&raw),
 		Addresses:   addresses(&raw),
 		Metadata:    metadata(&raw),
 		Data:        data,
