@@ -35,6 +35,9 @@ asyncio.run(main())
 - A file can also be a device: `file.configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
   I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a
   file or directory.
+- A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
+  Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
+  end of a named pipe of Windows.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Python.
 - `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
