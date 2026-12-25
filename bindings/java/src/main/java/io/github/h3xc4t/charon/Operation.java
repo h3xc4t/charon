@@ -3,6 +3,7 @@ package io.github.h3xc4t.charon;
 import io.github.h3xc4t.charon.internal.Native;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
 
 /**
  * An accepted operation. It fails with a {@link CharonException}.
@@ -12,7 +13,7 @@ import java.util.function.Function;
  *
  * @param <T> the result
  */
-public final class Operation<T> extends CompletableFuture<T> {
+public final class Operation<T extends @Nullable Object> extends CompletableFuture<T> {
     private final Engine engine;
     private final Function<Native.Completion, T> result;
     private volatile long number;

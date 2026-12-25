@@ -20,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.function.Executable;
@@ -65,7 +66,7 @@ final class EngineTest {
     @Test
     void cancel() {
         try (Engine engine = new Engine(new Engine.Config(1, 1))) {
-            Operation<Void> operation = engine.sleep(HOUR);
+            Operation<@Nullable Void> operation = engine.sleep(HOUR);
             refused(ErrorKind.BUSY, () -> engine.sleep(HOUR));
             assertFalse(operation.cancel(true));
             CharonException failure = failure(operation);
@@ -78,7 +79,7 @@ final class EngineTest {
     @Test
     void closeEndsWhatRuns() {
         Engine engine = new Engine();
-        Operation<Void> operation = engine.sleep(HOUR);
+        Operation<@Nullable Void> operation = engine.sleep(HOUR);
         engine.close();
         assertTrue(operation.isDone());
         assertEquals(ErrorKind.CANCELED, failure(operation).kind());
@@ -107,7 +108,7 @@ final class EngineTest {
     void durations() {
         try (Engine engine = new Engine()) {
             var _ = engine.sleep(Duration.ofSeconds(-5)).join();
-            Operation<Void> longest = engine.sleep(Duration.ofSeconds(Long.MAX_VALUE));
+            Operation<@Nullable Void> longest = engine.sleep(Duration.ofSeconds(Long.MAX_VALUE));
             long start = System.nanoTime();
             var _ = engine.sleep(Duration.ofMillis(20)).join();
             assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(20));

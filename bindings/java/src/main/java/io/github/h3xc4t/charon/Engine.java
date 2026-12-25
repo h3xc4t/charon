@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
 
 /**
  * An engine on a thread of its own. Any thread may use it. Close it, or its threads stay.
@@ -123,7 +124,7 @@ public final class Engine implements AutoCloseable {
                         });
     }
 
-    <T> Operation<T> run(Start start, Function<Native.Completion, T> result) {
+    <T extends @Nullable Object> Operation<T> run(Start start, Function<Native.Completion, T> result) {
         Operation<T> operation = new Operation<>(this, result);
         // Before the start, because the completion may come before it returns.
         long tag = tags.incrementAndGet();
@@ -157,7 +158,7 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Ends after the duration. A negative one is zero. */
-    public Operation<Void> sleep(Duration duration) {
+    public Operation<@Nullable Void> sleep(Duration duration) {
         long nanoseconds;
         try {
             nanoseconds = Math.max(duration.toNanos(), 0);
@@ -165,12 +166,7 @@ public final class Engine implements AutoCloseable {
             nanoseconds = duration.isNegative() ? 0 : Long.MAX_VALUE;
         }
         long time = nanoseconds;
-        return run((api, tag) -> api.sleep(time, tag), Engine::nothing);
-    }
-
-    @SuppressWarnings("NullAway") // The only value of Void is null.
-    private static Void nothing(Native.Completion completion) {
-        return null;
+        return run((api, tag) -> api.sleep(time, tag), _ -> null);
     }
 
     /** Opens a file. The calling thread waits for the system to do so. */
