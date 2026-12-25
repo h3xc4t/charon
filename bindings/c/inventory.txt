@@ -58,7 +58,7 @@ Splice charon_splice
 Tee charon_tee
 CopyFileRange charon_copy_range
 MemCopy -
-Transfer -
+Transfer charon_transfer
 MemAdvise -
 VmCommit -
 VmDecommit -

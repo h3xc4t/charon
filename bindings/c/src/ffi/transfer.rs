@@ -194,6 +194,41 @@ pub unsafe extern "C" fn charon_splice(
     unsafe { submit(engine, tag, operation, start) }
 }
 
+/// Start to move up to `len` bytes from one file to another, by the best way that the system has.
+/// Each of the two is a file, a pipe, a stream socket or a device. If the system cannot move the
+/// bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a time. A file
+/// needs an offset and must not be open for direct I/O. That of a pipe, a socket or a device is
+/// CHARON_CURRENT_POSITION. `transferred` tells how many were moved; 0 is the end of the input. If
+/// it is canceled or fails, bytes that it took from a pipe, a socket or a device can be lost.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_transfer(
+    engine: *const charon_engine,
+    from: u64,
+    from_offset: u64,
+    to: u64,
+    to_offset: u64,
+    len: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        Ok(Operation::Transfer {
+            from: FileId(from),
+            from_offset: position(from_offset),
+            to: FileId(to),
+            to_offset: position(to_offset),
+            len,
+        })
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
 /// Start to copy up to `len` bytes from one pipe to another. They stay in the first. Otherwise it
 /// is like charon_splice().
 ///

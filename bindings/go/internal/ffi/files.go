@@ -216,6 +216,14 @@ func (e Engine) Splice(from, fromOffset, to, toOffset uint64, size uint32, tag u
 	return uint64(operation), status(started)
 }
 
+// Transfer starts to move bytes between two files, by the way that they allow.
+func (e Engine) Transfer(from, fromOffset, to, toOffset uint64, size uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_transfer(e.raw, C.uint64_t(from), C.uint64_t(fromOffset), C.uint64_t(to),
+		C.uint64_t(toOffset), C.uint32_t(size), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
 // Tee starts to copy bytes from one pipe to another.
 func (e Engine) Tee(from, to uint64, size uint32, tag uint64) (uint64, Status) {
 	var operation C.uint64_t

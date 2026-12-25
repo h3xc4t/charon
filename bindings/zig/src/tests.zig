@@ -250,6 +250,7 @@ test "vectored" {
     } else {
         try testing.expectError(error.Unsupported, copied.get());
     }
+    try testing.expectEqual(3, try (try file.transfer(io, 10, file, 0, 3)).get());
     try file.close();
     try testing.expectError(error.BadDescriptor, file.directAlignment().get());
 }

@@ -252,6 +252,39 @@ public sealed class CharonFile : IDisposable
     }
 
     /// <summary>
+    /// Moves up to <paramref name="length"/> bytes from another file of the same engine, by the
+    /// best way that the system has. Each of the two is a file, a pipe, a stream socket or a
+    /// device. If the system cannot move the bytes itself, they go through a buffer of the engine,
+    /// at most 16 KiB of them at a time. A file needs an offset and must not be open for direct
+    /// I/O. A pipe, a socket or a device has no offset. If it is canceled or fails, bytes that it
+    /// took from a pipe, a socket or a device can be lost.
+    /// </summary>
+    /// <param name="offset">Where to write, or null for a pipe, a socket or a device.</param>
+    /// <param name="source">The file to read.</param>
+    /// <param name="sourceOffset">Where to read, or null for a pipe, a socket or a device.</param>
+    /// <param name="length">The most bytes to move.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes moved. 0 is the end of the source.</returns>
+    public async Task<int> TransferAsync(
+        long? offset,
+        CharonFile source,
+        long? sourceOffset,
+        int length,
+        CancellationToken cancellationToken = default)
+    {
+        CheckSource(source, length);
+        ulong to = Position(offset);
+        ulong from = Position(sourceOffset);
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.Transfer(
+                engine, source.Number, from, Number, to, (uint)length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>
     /// Copies bytes from one pipe to this one. They stay in the first. Otherwise it is like
     /// <see cref="SpliceAsync"/>.
     /// </summary>

@@ -165,6 +165,20 @@ pub enum Operation {
         /// The most bytes to move.
         len: u32,
     },
+    /// Move up to `len` bytes between files, pipes, stream sockets and devices. Only files get an
+    /// offset.
+    Transfer {
+        /// The file to read.
+        from: FileId,
+        /// Where, or `None` for the file's own position and for a pipe.
+        from_offset: Option<u64>,
+        /// The file to write.
+        to: FileId,
+        /// Where, or `None` for the file's own position and for a pipe.
+        to_offset: Option<u64>,
+        /// The most bytes to move.
+        len: u32,
+    },
     /// Copy up to `len` bytes from one pipe to another, and leave them in the first.
     Tee {
         /// The pipe to read.
@@ -208,6 +222,7 @@ impl core::fmt::Debug for Operation {
             Self::WriteVectored { .. } => "WriteVectored",
             Self::CopyRange { .. } => "CopyRange",
             Self::Splice { .. } => "Splice",
+            Self::Transfer { .. } => "Transfer",
             Self::Tee { .. } => "Tee",
             Self::Pipe => "Pipe",
             Self::File(operation) => return operation.fmt(f),
@@ -962,6 +977,11 @@ impl<'a, 'env> Owner<'a, 'env> {
                 let (from, to) = (self.target(from)?, self.target(to)?);
                 SyscallOp::Splice { from, from_offset, to, to_offset, len }
             }
+            Operation::Transfer { from, from_offset, to, to_offset, len } => SyscallOp::Transfer {
+                from: self.endpoint(from, from_offset)?,
+                to: self.endpoint(to, to_offset)?,
+                len,
+            },
             Operation::Tee { from, to, len } => {
                 SyscallOp::Tee { from: self.target(from)?, to: self.target(to)?, len }
             }

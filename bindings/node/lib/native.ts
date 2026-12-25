@@ -98,6 +98,13 @@ export interface NativeEngine {
     toOffset: bigint | undefined,
     size: number,
   ): Started;
+  transfer(
+    from: bigint,
+    fromOffset: bigint | undefined,
+    to: bigint,
+    toOffset: bigint | undefined,
+    size: number,
+  ): Started;
   tee(from: bigint, to: bigint, size: number): Started;
   directAlignment(file: bigint): [bigint, bigint, bigint] | Refusal;
   address(socket: bigint, peer: boolean): NativeAddress | Refusal;

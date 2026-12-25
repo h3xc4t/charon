@@ -248,6 +248,9 @@ func TestVectored(t *testing.T) {
 	} else {
 		want(t, err, charon.Unsupported)
 	}
+	n, err = file.Transfer(ctx, 10, file, 0, 3)
+	want(t, err, nil)
+	same(t, n, 3)
 	want(t, file.Close(), nil)
 	_, err = file.DirectAlignment()
 	want(t, err, charon.BadDescriptor)

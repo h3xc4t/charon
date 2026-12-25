@@ -147,6 +147,18 @@ func (f *File) Splice(ctx context.Context, offset int64, from *File, fromOffset 
 	})
 }
 
+// Transfer moves up to size bytes from another file of the same engine, by the best way that the
+// system has. Each of the two is a file, a pipe, a stream socket or a device. If the system cannot
+// move the bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a time.
+// A file needs an offset and must not be open for direct I/O. That of a pipe, a socket or a device
+// is CurrentPosition. It returns how many were moved; 0 is the end of the input. If it is canceled
+// or fails, bytes that it took from a pipe, a socket or a device can be lost.
+func (f *File) Transfer(ctx context.Context, offset int64, from *File, fromOffset int64, size uint32) (int, error) {
+	return f.move(ctx, offset, from, fromOffset, func(native ffi.Engine, to, start, tag uint64) (uint64, ffi.Status) {
+		return native.Transfer(from.number, start, f.number, to, size, tag)
+	})
+}
+
 // Tee copies up to size bytes from one pipe to this one. They stay in the first. Otherwise it is
 // like Splice.
 func (f *File) Tee(ctx context.Context, from *File, size uint32) (int, error) {

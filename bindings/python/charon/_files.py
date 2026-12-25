@@ -306,6 +306,33 @@ class File:
             lambda completion: completion.transferred,
         )
 
+    def transfer(
+        self,
+        source: File,
+        size: int,
+        *,
+        source_offset: int | None = None,
+        offset: int | None = None,
+    ) -> Operation[int]:
+        """Move up to `size` bytes from another file of the same engine.
+
+        Each of the two is a file, a pipe, a stream socket or a device. If the system cannot move
+        the bytes itself, they go through a buffer of the engine, at most 16 KiB of them at a time.
+        A file needs an offset and must not be open for direct I/O. A pipe, a socket or a device has
+        no offset. The result is how many bytes were moved. 0 is the end of the input. If it is
+        canceled or fails, bytes that it took from a pipe, a socket or a device can be lost.
+        """
+        if source._inner is not self._inner:
+            raise InvalidInputError
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.transfer(
+                source.number, source_offset, self.number, offset, size, tag
+            ),
+            lambda completion: completion.transferred,
+        )
+
     def tee(self, source: File, size: int) -> Operation[int]:
         """Copy up to `size` bytes from one pipe to this one. They stay in the first.
 

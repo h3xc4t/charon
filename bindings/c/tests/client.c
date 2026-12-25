@@ -367,6 +367,13 @@ static void vectored(const charon_engine *const engine, const char *const path)
         CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 3);
         charon_completion_free(&done);
     }
+    ok(charon_transfer(engine, file, 0, file, 10, 3, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.transferred == 3);
+    charon_completion_free(&done);
+    /* A file needs an offset. */
+    CHECK(charon_transfer(engine, file, CHARON_CURRENT_POSITION, file, 10, 3, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
     ok(charon_file_close(engine, file));
 }
 
@@ -743,9 +750,14 @@ static void pipes(const charon_engine *const engine)
                          CHARON_CURRENT_POSITION, 100, TAG, &operation));
         (void)value(engine, operation);
         expect(engine, readers[1], "pipe");
-    } else {
-        expect(engine, readers[0], "pipe");
+        ok(charon_write(engine, writers[0], CHARON_CURRENT_POSITION, (const uint8_t *)"pipe", 4, TAG,
+                        &operation));
+        (void)value(engine, operation);
     }
+    ok(charon_transfer(engine, readers[0], CHARON_CURRENT_POSITION, writers[1],
+                       CHARON_CURRENT_POSITION, 100, TAG, &operation));
+    (void)value(engine, operation);
+    expect(engine, readers[1], "pipe");
     for (size_t index = 0; index < 2; index++) {
         ok(charon_file_close(engine, writers[index]));
         ok(charon_file_close(engine, readers[index]));

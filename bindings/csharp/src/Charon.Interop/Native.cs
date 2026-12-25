@@ -243,6 +243,11 @@ internal static partial class Native
         EngineHandle engine, ulong from, ulong fromOffset, ulong to, ulong toOffset, uint length,
         ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_transfer")]
+    internal static partial Status Transfer(
+        EngineHandle engine, ulong from, ulong fromOffset, ulong to, ulong toOffset, uint length,
+        ulong tag, out ulong operation);
+
     [LibraryImport(Library, EntryPoint = "charon_tee")]
     internal static partial Status Tee(
         EngineHandle engine, ulong from, ulong to, uint length, ulong tag, out ulong operation);
