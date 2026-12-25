@@ -113,7 +113,7 @@ const fn address(name: &SocketName) -> Result<SocketAddress<'_>, Error> {
     }
 }
 
-impl Owner<'_, '_> {
+impl Owner<'_, '_, '_> {
     pub(super) fn submit_socket(
         &mut self,
         operation: SocketOperation,
@@ -141,11 +141,11 @@ impl Owner<'_, '_> {
             SocketOperation::Listen(socket, backlog) => self.listen(socket, backlog, tag),
             SocketOperation::Receive(socket, len) => {
                 let (target, buf) = (self.target(socket)?, IoBuf::try_heap(len)?);
-                self.start(SyscallOp::Recv { target, buf }, tag)
+                self.start(SyscallOp::Recv { target, buf: buf.widen() }, tag)
             }
             SocketOperation::Send(socket, buf) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::Send { target, buf }, tag)
+                self.start(SyscallOp::Send { target, buf: buf.widen() }, tag)
             }
             SocketOperation::Shutdown(socket, how) => {
                 let target = self.target(socket)?;
@@ -158,7 +158,8 @@ impl Owner<'_, '_> {
             SocketOperation::SendTo(socket, buf, destination) => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
-                let bufs = Some(buf).filter(|buf| !buf.is_empty()).into_iter().collect();
+                let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
+                let bufs = bufs.into_iter().collect();
                 let op = SyscallOp::SendMsg {
                     target,
                     bufs,
@@ -171,12 +172,13 @@ impl Owner<'_, '_> {
             }
             SocketOperation::SendZeroCopy(socket, buf) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::SendZeroCopy { target, buf }, tag)
+                self.start(SyscallOp::SendZeroCopy { target, buf: buf.widen() }, tag)
             }
             SocketOperation::SendToZeroCopy(socket, buf, destination) => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
-                let bufs = Some(buf).filter(|buf| !buf.is_empty()).into_iter().collect();
+                let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
+                let bufs = bufs.into_iter().collect();
                 let op = SyscallOp::SendMsgZeroCopy {
                     target,
                     bufs,
@@ -189,7 +191,7 @@ impl Owner<'_, '_> {
             }
             SocketOperation::ReceiveFrom(socket, len) => {
                 let target = self.target(socket)?;
-                let bufs = core::iter::once(IoBuf::try_heap(len)?).collect();
+                let bufs = core::iter::once(IoBuf::try_heap(len)?.widen()).collect();
                 self.start(
                     SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::Ignore },
                     tag,

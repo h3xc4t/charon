@@ -10,6 +10,7 @@ use charon::op::{Endpoint, MAX_IOV, SyscallOp};
 use charon::resource::Resource;
 use charon::state::Unsubmitted;
 
+use super::memory::{self, Buffers};
 use super::{FileId, Operation, Owner};
 use crate::fallible;
 
@@ -96,20 +97,31 @@ pub fn write_vectored<'a>(
     Ok(Operation::WriteVectored { file, offset, data })
 }
 
-impl<'env> Owner<'_, 'env> {
+impl<'env, 'r> Owner<'_, 'env, 'r> {
     pub(super) fn read(
         &mut self,
         file: FileId,
         offset: Option<u64>,
         len: usize,
-    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        let align = self.direct_align(file)?;
+        let buf = IoBuf::<Heap, _>::try_heap_aligned(len, align.map_or(1, memory_align))?;
+        self.read_to(file, offset, buf.widen(), align.is_some())
+    }
+
+    /// Read into a buffer, whose address suits direct I/O.
+    pub(super) fn read_to(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        buf: memory::Buffer<'r>,
+        direct: bool,
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
         let target = self.target(file)?;
-        Ok(match self.direct_align(file)? {
-            None => SyscallOp::Read { target, buf: IoBuf::try_heap(len)?, offset },
-            Some(align) => {
-                let buf = IoBuf::try_heap_aligned(len, memory_align(align))?;
-                SyscallOp::ReadDirect { target, buf, offset: direct_offset(offset)? }
-            }
+        Ok(if direct {
+            SyscallOp::ReadDirect { target, buf, offset: direct_offset(offset)? }
+        } else {
+            SyscallOp::Read { target, buf, offset }
         })
     }
 
@@ -118,14 +130,28 @@ impl<'env> Owner<'_, 'env> {
         file: FileId,
         offset: Option<u64>,
         data: Buffer,
-    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        let align = self.direct_align(file)?;
+        let buf = match align {
+            Some(align) => realigned(data, align)?,
+            None => data,
+        };
+        self.write_from(file, offset, buf.widen(), align.is_some())
+    }
+
+    /// Write a buffer, whose address suits direct I/O.
+    pub(super) fn write_from(
+        &mut self,
+        file: FileId,
+        offset: Option<u64>,
+        buf: memory::Buffer<'r>,
+        direct: bool,
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
         let target = self.target(file)?;
-        Ok(match self.direct_align(file)? {
-            None => SyscallOp::Write { target, buf: data, offset },
-            Some(align) => {
-                let buf = realigned(data, align)?;
-                SyscallOp::WriteDirect { target, buf, offset: direct_offset(offset)? }
-            }
+        Ok(if direct {
+            SyscallOp::WriteDirect { target, buf, offset: direct_offset(offset)? }
+        } else {
+            SyscallOp::Write { target, buf, offset }
         })
     }
 
@@ -134,12 +160,14 @@ impl<'env> Owner<'_, 'env> {
         file: FileId,
         offset: Option<u64>,
         lens: &[usize],
-    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
         check_count(lens.len())?;
         let target = self.target(file)?;
         let align = self.direct_align(file)?;
         let memory = align.map_or(1, memory_align);
-        let bufs = lens.iter().map(|&len| IoBuf::try_heap_aligned(len, memory));
+        let bufs = lens
+            .iter()
+            .map(|&len| IoBuf::<Heap, _>::try_heap_aligned(len, memory).map(IoBuf::widen));
         let bufs = bufs.collect::<Result<_, _>>()?;
         Ok(match align {
             None => SyscallOp::Readv { target, bufs, offset },
@@ -152,13 +180,17 @@ impl<'env> Owner<'_, 'env> {
         file: FileId,
         offset: Option<u64>,
         data: Vec<Buffer>,
-    ) -> Result<SyscallOp<'env, 'static, Heap>, Error> {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
         check_count(data.len())?;
         let target = self.target(file)?;
         Ok(match self.direct_align(file)? {
-            None => SyscallOp::Writev { target, bufs: data.into_iter().collect(), offset },
+            None => SyscallOp::Writev {
+                target,
+                bufs: data.into_iter().map(IoBuf::widen).collect(),
+                offset,
+            },
             Some(align) => {
-                let bufs = data.into_iter().map(|data| realigned(data, align));
+                let bufs = data.into_iter().map(|data| realigned(data, align).map(IoBuf::widen));
                 let bufs = bufs.collect::<Result<_, _>>()?;
                 SyscallOp::WritevDirect { target, bufs, offset: direct_offset(offset)? }
             }
@@ -170,7 +202,7 @@ impl<'env> Owner<'_, 'env> {
         &mut self,
         file: FileId,
         offset: Option<u64>,
-    ) -> Result<Endpoint<'env, Heap>, Error> {
+    ) -> Result<Endpoint<'env, Buffers<'r>>, Error> {
         match (self.file(file)?, offset) {
             (Resource::Seekable(file), Some(offset)) => Ok(Endpoint::Seekable { file, offset }),
             (Resource::Sequential(stream), None) => Ok(Endpoint::Sequential(stream)),

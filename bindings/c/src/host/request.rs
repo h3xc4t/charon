@@ -15,8 +15,8 @@ use charon::state::Unsubmitted;
 use charon::stream::StreamKind;
 
 use super::{
-    AttributeOwner, ChildId, FileId, FileOperation, HostError, Operation, PathAt, ProcessOperation,
-    SocketOperation, command, copy,
+    AttributeOwner, ChildId, FileId, FileOperation, Granule, HostError, MemoryOperation, Operation,
+    PathAt, ProcessOperation, ReservationId, SocketOperation, command, copy,
 };
 use crate::fallible;
 use crate::ffi::{
@@ -28,8 +28,8 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    direction, inherits, interest, ip, new_socket, option, resolve, send_files, signal_set,
-    standard_files, wait_mode,
+    advice as memory_advice, direction, granules, inherits, interest, ip, new_socket, option,
+    position, resolve, send_files, signal_set, standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -282,6 +282,10 @@ impl FileRequest<'_> {
                 let wait = ProcessOperation::Wait(ChildId(self.file), wait_mode(flags)?);
                 return Ok(Operation::Process(wait));
             }
+            "commit" | "decommit" | "map" | "unmap" | "advise_memory" | "write_memory"
+            | "read_memory" | "read_to_memory" | "write_from_memory" => {
+                return self.memory(name).map(Operation::Memory);
+            }
             // Each byte of the data is the number of a signal.
             "wait_signal" => {
                 let mut numbers = fallible::list(self.data.len())?;
@@ -291,6 +295,35 @@ impl FileRequest<'_> {
             }
             _ => return self.socket(name).map(Operation::Socket),
         }))
+    }
+
+    /// `directory` is the reservation, `flags` the first or only granule, and `len` the number of
+    /// granules or bytes, or the advice.
+    fn memory(&self, name: &str) -> Result<MemoryOperation, HostError> {
+        let &Self { offset, len, flags: granule, data, .. } = self;
+        let (file, reservation) = (FileId(self.file), ReservationId(self.directory));
+        let small = || u32::try_from(len).map_err(|_| invalid());
+        let granules = || granules(self.directory, granule, small()?);
+        let part = || {
+            let len = usize::try_from(len).map_err(|_| invalid())?;
+            Ok::<_, HostError>(Granule { reservation, index: granule, len })
+        };
+        Ok(match name {
+            "commit" => MemoryOperation::Commit(granules()?),
+            "decommit" => MemoryOperation::Decommit(granules()?),
+            "map" => MemoryOperation::Map(granules()?, file, offset),
+            "unmap" => MemoryOperation::Unmap(granules()?),
+            "advise_memory" => {
+                MemoryOperation::Advise(reservation, granule, memory_advice(small()?)?)
+            }
+            "write_memory" => MemoryOperation::Write(reservation, granule, copy(data)?),
+            "read_memory" => MemoryOperation::Read(part()?),
+            "read_to_memory" => {
+                MemoryOperation::ReadFile(reservation, granule, file, position(offset))
+            }
+            "write_from_memory" => MemoryOperation::WriteFile(part()?, file, position(offset)),
+            _ => return Err(invalid()),
+        })
     }
 
     fn socket(&self, name: &str) -> Result<SocketOperation, HostError> {

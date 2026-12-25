@@ -23,6 +23,7 @@ use crate::host::{
 };
 
 mod files;
+mod memory;
 mod processes;
 mod settings;
 mod signals;
@@ -30,6 +31,7 @@ mod sockets;
 mod transfer;
 
 pub use files::*;
+pub use memory::*;
 pub use processes::*;
 pub use settings::*;
 pub use signals::*;
@@ -654,7 +656,7 @@ unsafe fn submit(
     })
 }
 
-const fn position(offset: u64) -> Option<u64> {
+pub(crate) const fn position(offset: u64) -> Option<u64> {
     if offset == CHARON_CURRENT_POSITION { None } else { Some(offset) }
 }
 

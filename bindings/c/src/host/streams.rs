@@ -142,7 +142,7 @@ pub(super) const fn is_stream(operation: OperationId) -> bool {
     operation.0 & 0xFF == STREAM
 }
 
-impl<'env> Owner<'_, 'env> {
+impl<'env> Owner<'_, 'env, '_> {
     pub(super) fn submit_stream(
         &mut self,
         kind: StreamKind,

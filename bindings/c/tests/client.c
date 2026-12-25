@@ -834,6 +834,95 @@ static void processes(const charon_engine *const engine, const char *const progr
 static const uint32_t SIGNALS[] = {CHARON_SIGNAL_TERMINATE, CHARON_SIGNAL_QUIT};
 
 /* main() blocked them before any thread started. */
+/* The bytes at the start of a granule. */
+static void holds(const charon_engine *const engine, const uint64_t reservation,
+                  const uint32_t granule, const char *const text)
+{
+    uint64_t operation = 0;
+    ok(charon_read_memory(engine, reservation, granule, strlen(text), TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.data_len == strlen(text));
+    CHECK(memcmp(done.data, text, done.data_len) == 0);
+    charon_completion_free(&done);
+}
+
+static uint32_t moved(const charon_engine *const engine, const uint64_t operation)
+{
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.data == NULL);
+    const uint32_t transferred = done.transferred;
+    charon_completion_free(&done);
+    return transferred;
+}
+
+static void memory(const charon_engine *const engine, const char *const base)
+{
+    enum { GRANULE = 65536 };
+    char path[512];
+    CHECK(snprintf(path, sizeof path, "%s.memory", base) < (int)sizeof path);
+    uint64_t memory = 0;
+    uint64_t operation = 0;
+    CHECK(charon_reserve(engine, 3, 1, CHARON_RESERVE_MEMORY, &memory).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_reserve(engine, GRANULE, 1, 2, &memory).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_reserve(engine, GRANULE, 1, CHARON_RESERVE_MEMORY, NULL).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    ok(charon_reserve(engine, GRANULE, 4, CHARON_RESERVE_MEMORY, &memory));
+    CHECK(charon_commit(engine, memory + 1, 0, 1, TAG, &operation).kind ==
+          CHARON_ERROR_BAD_DESCRIPTOR);
+    CHECK(charon_commit(engine, memory, 0, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_commit(engine, memory, 0, 2, TAG, &operation));
+    (void)moved(engine, operation);
+
+    const uint8_t text[] = "memory";
+    ok(charon_write_memory(engine, memory, 0, text, 6, TAG, &operation));
+    CHECK(moved(engine, operation) == 6);
+    holds(engine, memory, 0, "memory");
+    CHECK(charon_read_memory(engine, memory, 3, 1, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_read_memory(engine, memory, 0, GRANULE + 1, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    ok(charon_advise_memory(engine, memory, 0, CHARON_MEMORY_WILL_NEED, TAG, &operation));
+    (void)moved(engine, operation);
+    CHECK(charon_advise_memory(engine, memory, 0, 0, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+
+    uint64_t file = 0;
+    ok(charon_file_open(engine, path, strlen(path),
+                        CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE |
+                            CHARON_OPEN_TRUNCATE,
+                        &file));
+    ok(charon_write_from_memory(engine, file, 0, memory, 0, 6, TAG, &operation));
+    CHECK(moved(engine, operation) == 6);
+    ok(charon_read_to_memory(engine, file, 0, memory, 1, TAG, &operation));
+    CHECK(moved(engine, operation) == 6);
+    holds(engine, memory, 1, "memory");
+
+    /* A granule with a file behind it. */
+    uint64_t mapped = 0;
+    ok(charon_reserve(engine, GRANULE, 1, CHARON_RESERVE_FILES, &mapped));
+    ok(charon_truncate(engine, file, GRANULE, TAG, &operation));
+    (void)moved(engine, operation);
+    ok(charon_map(engine, mapped, 0, 1, file, 0, TAG, &operation));
+    (void)moved(engine, operation);
+    CHECK(charon_read_memory(engine, mapped, 0, 6, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    ok(charon_write_from_memory(engine, file, GRANULE, mapped, 0, 6, TAG, &operation));
+    CHECK(moved(engine, operation) == 6);
+    ok(charon_unmap(engine, mapped, 0, 1, TAG, &operation));
+    (void)moved(engine, operation);
+    ok(charon_read_to_memory(engine, file, GRANULE, memory, 0, TAG, &operation));
+    CHECK(moved(engine, operation) == 6);
+    holds(engine, memory, 0, "memory");
+    ok(charon_file_close(engine, file));
+    CHECK(remove(path) == 0);
+
+    ok(charon_decommit(engine, memory, 0, 2, TAG, &operation));
+    (void)moved(engine, operation);
+    CHECK(charon_read_memory(engine, memory, 0, 1, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+}
+
 static void signals(const charon_engine *const engine)
 {
     uint64_t operation = 0;
@@ -904,6 +993,15 @@ int main(const int count, char *const *const arguments)
 
     ok(charon_engine_new(NULL, &engine));
     refusals(engine);
+    charon_engine_free(&engine);
+
+    const charon_config lazy = {.size = (uint32_t)sizeof lazy,
+                                .quirks = CHARON_QUIRK_LAZY_COMMIT |
+                                          CHARON_QUIRK_MAP_MAY_LOSE_GRANULES |
+                                          CHARON_QUIRK_DECOMMIT_MAY_LOSE_GRANULES |
+                                          CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
+    ok(charon_engine_new(&lazy, &engine));
+    memory(engine, arguments[1]);
     charon_engine_free(&engine);
 
     /* Windows reads and writes a pipe only with this quirk. */
