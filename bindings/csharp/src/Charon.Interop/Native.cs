@@ -37,6 +37,20 @@ internal struct Config
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct Part(nint Data, nuint Length);
 
+/// <summary>The structure <c>charon_command</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RawCommand
+{
+    public Part Program;
+    public Part Arguments;
+    public Part Environment;
+    public Part Directory;
+    public ulong Input;
+    public ulong Output;
+    public ulong Error;
+    public uint Flags;
+}
+
 /// <summary>The structure <c>charon_alignment</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct RawAlignment(ulong Offset, ulong Length, ulong MaxLength);
@@ -235,6 +249,38 @@ internal static partial class Native
 
     [LibraryImport(Library, EntryPoint = "charon_pipe")]
     internal static partial Status Pipe(EngineHandle engine, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_spawn")]
+    private static partial Status Spawn(
+        EngineHandle engine, in RawCommand command, ulong tag, out ulong operation);
+
+    /// <summary>
+    /// Starts a program with the files and flags of <paramref name="command"/>. The library copies
+    /// the texts before this returns.
+    /// </summary>
+    internal static unsafe Status Spawn(
+        EngineHandle engine, RawCommand command, byte[] program, byte[] arguments,
+        byte[] environment, byte[] directory, ulong tag, out ulong operation)
+    {
+        fixed (byte* first = program, second = arguments, third = environment, fourth = directory)
+        {
+            command.Program = new Part((nint)first, (nuint)program.Length);
+            command.Arguments = new Part((nint)second, (nuint)arguments.Length);
+            command.Environment = new Part((nint)third, (nuint)environment.Length);
+            command.Directory = new Part((nint)fourth, (nuint)directory.Length);
+            return Spawn(engine, command, tag, out operation);
+        }
+    }
+
+    [LibraryImport(Library, EntryPoint = "charon_wait_child")]
+    internal static partial Status WaitChild(
+        EngineHandle engine, ulong child, uint flags, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_child_signal")]
+    internal static partial Status SignalChild(EngineHandle engine, ulong child, uint signal);
+
+    [LibraryImport(Library, EntryPoint = "charon_child_release")]
+    internal static partial Status ReleaseChild(EngineHandle engine, ulong child);
 
     [LibraryImport(Library, EntryPoint = "charon_resolve")]
     internal static partial Status Resolve(

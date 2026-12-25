@@ -461,6 +461,9 @@ public sealed class CharonFile : IDisposable
     /// <returns>The socket.</returns>
     public CharonSocket AsSocket() => new(_engine, this);
 
+    /// <summary>Notes that the engine closes the file.</summary>
+    internal void Forget() => _closed = true;
+
     /// <summary>
     /// Closes the file. A second call does nothing, and neither does one after the engine.
     /// </summary>

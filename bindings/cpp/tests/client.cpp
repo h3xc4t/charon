@@ -283,6 +283,84 @@ Task messages(const charon::Loop &loop) {
 }
 
 #ifndef _WIN32
+Task start(const charon::Loop &loop, const charon::Command command) {
+    static_cast<void>(co_await loop.spawn(command));
+}
+
+/// The children are shells.
+Task processes(charon::Loop &loop) {
+    using charon::Exit;
+    using charon::Signal;
+    const auto &engine = loop.engine();
+    const auto input = (co_await loop.pipe()).value().pipe().value();
+    const auto output = (co_await loop.pipe()).value().pipe().value();
+    const auto spawned = co_await loop.spawn(charon::Command{"/bin/sh"}
+                                                 .argument("-c")
+                                                 .argument("cat; echo \" $1 $CPP $PWD\"; exit 7")
+                                                 .argument("sh")
+                                                 .argument("two words")
+                                                 .variable("CPP", "a=b")
+                                                 .variable("PATH", "/usr/bin:/bin")
+                                                 .directory("/usr")
+                                                 .input(input.reader)
+                                                 .output(output.writer)
+                                                 .error(output.writer));
+    CHECK(completed(spawned) && spawned.value().child().value().id != 0);
+    const auto child = spawned.value().child().value().child;
+    CHECK(engine.close(input.reader).error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
+    const std::string text = "hello";
+    CHECK(
+        completed(co_await loop.write(input.writer, std::nullopt, std::as_bytes(std::span{text}))));
+    CHECK(engine.close(input.writer));
+    std::string report;
+    while (true) {
+        const auto part = co_await loop.read(output.reader, std::nullopt, 100);
+        CHECK(completed(part));
+        if (part.value().bytes().empty()) {
+            break;
+        }
+        for (const std::byte byte : part.value().bytes()) {
+            report.push_back(std::to_integer<char>(byte));
+        }
+    }
+    CHECK(report == "hello two words a=b /usr\n");
+    CHECK(engine.close(output.reader));
+    for (const auto how : {charon::ChildWait::observe, charon::ChildWait::reap}) {
+        const auto ended =
+            co_await loop.run([=](auto &e, auto tag) { return e.wait_child(child, how, tag); });
+        CHECK((completed(ended) && ended.value().exit() == Exit{.code = 7, .signal = 0}));
+    }
+    CHECK(engine.release(child).error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
+
+    const auto held = (co_await loop.pipe()).value().pipe().value();
+    const auto cat = co_await loop.spawn(charon::Command{"/bin/cat"}.input(held.reader));
+    const auto sleeper = cat.value().child().value().child;
+    CHECK(engine.signal(sleeper, Signal::terminate));
+    const auto ended = co_await loop.run(
+        [=](auto &e, auto tag) { return e.wait_child(sleeper, charon::ChildWait::reap, tag); });
+    CHECK((ended.value().exit() == Exit{.code = 0, .signal = 15}));
+    CHECK(engine.close(held.writer));
+
+    const auto missing = co_await loop.spawn(charon::Command{"/no such program"});
+    CHECK(failure(missing) == CHARON_ERROR_NOT_FOUND);
+    const auto split =
+        co_await loop.spawn(charon::Command{"/bin/cat"}.argument(std::string_view{"a\0b", 3}));
+    CHECK(failure(split) == CHARON_ERROR_INVALID_INPUT);
+
+    // The loop ends the child of a coroutine that is gone. Otherwise the pipe below never ends.
+    const auto kept = (co_await loop.pipe()).value().pipe().value();
+    const auto lost = (co_await loop.pipe()).value().pipe().value();
+    {
+        const Task gone =
+            start(loop, charon::Command{"/bin/cat"}.input(kept.reader).output(lost.writer));
+        std::this_thread::sleep_for(50ms);
+        CHECK(!gone.done());
+    }
+    const auto rest = co_await loop.read(lost.reader, std::nullopt, 1);
+    CHECK(completed(rest) && rest.value().bytes().empty());
+    CHECK(engine.close(kept.writer) && engine.close(lost.reader));
+}
+
 Task receive(const charon::Loop &loop, const charon::File socket) {
     static_cast<void>(co_await loop.receive_files(socket, 1));
 }
@@ -582,6 +660,10 @@ int main(const int count, char *const *const arguments) {
         finish(loop, connections);
         const Task several = streams(loop);
         finish(loop, several);
+#ifndef _WIN32
+        const Task children = processes(loop);
+        finish(loop, children);
+#endif
         const Task passed = passing(loop);
         finish(loop, passed);
         const Task datagrams = messages(loop);

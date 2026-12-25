@@ -20,6 +20,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -366,6 +367,112 @@ struct Alignment {
     std::uint64_t max_length;
 };
 
+/// A child process that Engine::spawn started.
+enum class Child : std::uint64_t {};
+
+struct Spawned {
+    Child child;
+    /// Its number in the system.
+    std::uint32_t id;
+};
+
+/// How a child process ended.
+struct Exit {
+    /// The exit code, or 0 if a signal ended it.
+    std::uint32_t code;
+    /// The system's number of the signal that ended it, or 0.
+    std::uint32_t signal;
+
+    friend bool operator==(const Exit &, const Exit &) = default;
+};
+
+/// A signal for a child process. Windows, illumos and Solaris have only `kill`, which ends a
+/// process at once.
+enum class Signal : std::uint32_t {
+    kill = CHARON_SIGNAL_KILL,
+    hangup = CHARON_SIGNAL_HANGUP,
+    interrupt = CHARON_SIGNAL_INTERRUPT,
+    quit = CHARON_SIGNAL_QUIT,
+    terminate = CHARON_SIGNAL_TERMINATE,
+    user1 = CHARON_SIGNAL_USER1,
+    user2 = CHARON_SIGNAL_USER2,
+    pipe = CHARON_SIGNAL_PIPE,
+    alarm = CHARON_SIGNAL_ALARM,
+    virtual_alarm = CHARON_SIGNAL_VIRTUAL_ALARM,
+    profile = CHARON_SIGNAL_PROFILE,
+    child = CHARON_SIGNAL_CHILD,
+    continue_ = CHARON_SIGNAL_CONTINUE,
+    terminal_stop = CHARON_SIGNAL_TERMINAL_STOP,
+    terminal_input = CHARON_SIGNAL_TERMINAL_INPUT,
+    terminal_output = CHARON_SIGNAL_TERMINAL_OUTPUT,
+    window_change = CHARON_SIGNAL_WINDOW_CHANGE,
+    urgent = CHARON_SIGNAL_URGENT,
+    io = CHARON_SIGNAL_IO,
+    cpu_limit = CHARON_SIGNAL_CPU_LIMIT,
+};
+
+/// Whether a child can be waited for again.
+enum class ChildWait : std::uint32_t { reap = 0, observe = CHARON_WAIT_OBSERVE };
+
+/// A program to start. The child gets only what is named here.
+class Command {
+  public:
+    /// The path of the program, which is not looked up in `PATH`.
+    explicit Command(const std::string_view program) : program_{program} {}
+
+    /// Add an argument after the program's own name.
+    Command &argument(const std::string_view text) { return add(arguments_, text); }
+    /// Give the child a variable. A later one replaces an earlier one.
+    Command &variable(const std::string_view name, const std::string_view value) {
+        // Windows has names that start with it.
+        valid_ = valid_ && !name.empty() && !name.substr(1).contains('=');
+        return add(environment_, std::string{name}.append("=").append(value));
+    }
+    /// Give the child the variables of this process too.
+    Command &inherit_environment() {
+        flags_ = CHARON_SPAWN_INHERIT_ENVIRONMENT;
+        return *this;
+    }
+    /// Where the child starts, instead of the directory of this process. The program's path must
+    /// then not be relative.
+    Command &directory(const std::string_view path) {
+        directory_ = path;
+        return *this;
+    }
+    /// The standard files are the null device unless they are set. The engine closes them here once
+    /// the operation has started. The output and the error may be one file.
+    Command &input(const File file) {
+        input_ = std::to_underlying(file);
+        return *this;
+    }
+    Command &output(const File file) {
+        output_ = std::to_underlying(file);
+        return *this;
+    }
+    Command &error(const File file) {
+        error_ = std::to_underlying(file);
+        return *this;
+    }
+
+  private:
+    friend class Engine;
+    Command &add(std::string &block, const std::string_view text) {
+        valid_ = valid_ && !text.contains('\0');
+        block.append(text).push_back('\0');
+        return *this;
+    }
+
+    std::string program_;
+    std::string arguments_;
+    std::string environment_;
+    std::string directory_;
+    std::uint64_t input_ = 0;
+    std::uint64_t output_ = 0;
+    std::uint64_t error_ = 0;
+    std::uint32_t flags_ = 0;
+    bool valid_ = true;
+};
+
 /// The two ends of a pipe.
 struct Pipe {
     File reader;
@@ -405,6 +512,20 @@ class [[nodiscard]] Completion {
     [[nodiscard]] std::optional<Pipe> pipe() const noexcept {
         return has(CHARON_CARRIES_PIPE) ? std::optional{Pipe{File{raw_.value}, File{raw_.second}}}
                                         : std::nullopt;
+    }
+    /// The child that Engine::spawn started. A canceled one can have it too.
+    [[nodiscard]] std::optional<Spawned> child() const noexcept {
+        return has(CHARON_CARRIES_CHILD)
+                   ? std::optional{Spawned{.child = Child{raw_.value},
+                                           .id = static_cast<std::uint32_t>(raw_.second)}}
+                   : std::nullopt;
+    }
+    /// How the child of Engine::wait_child ended.
+    [[nodiscard]] std::optional<Exit> exit() const noexcept {
+        return has(CHARON_CARRIES_EXIT)
+                   ? std::optional{Exit{.code = static_cast<std::uint32_t>(raw_.value),
+                                        .signal = static_cast<std::uint32_t>(raw_.second)}}
+                   : std::nullopt;
     }
     /// The byte that came with the files of Engine::receive_files, or nothing at the end of the
     /// connection.
@@ -671,6 +792,47 @@ class [[nodiscard]] Engine {
         return submit([&](std::uint64_t *const operation) {
             return charon_pipe(raw_.get(), std::to_underlying(tag), operation);
         });
+    }
+    /// Start to start a program. Completion::child() then has the child, which wait_child() or
+    /// release() must end, or it stays a zombie on Unix. The end of the engine does not end it.
+    [[nodiscard]] Result<Operation> spawn(const Command &command, const Tag tag) const noexcept {
+        if (!command.valid_) {
+            return std::unexpected{Error{CHARON_ERROR_INVALID_INPUT, 0}};
+        }
+        const charon_command raw{.program = command.program_.data(),
+                                 .program_len = command.program_.size(),
+                                 .arguments = command.arguments_.data(),
+                                 .arguments_len = command.arguments_.size(),
+                                 .environment = command.environment_.data(),
+                                 .environment_len = command.environment_.size(),
+                                 .directory = command.directory_.data(),
+                                 .directory_len = command.directory_.size(),
+                                 .input = command.input_,
+                                 .output = command.output_,
+                                 .error = command.error_,
+                                 .flags = command.flags_};
+        return submit([&](std::uint64_t *const operation) {
+            return charon_spawn(raw_.get(), &raw, std::to_underlying(tag), operation);
+        });
+    }
+    /// Start to wait for the end of a child, which Completion::exit() then tells. Meanwhile every
+    /// other use of the child gives CHARON_ERROR_BUSY: cancel the wait first, for example to end
+    /// the child after some time.
+    [[nodiscard]] Result<Operation> wait_child(const Child child, const ChildWait how,
+                                               const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_wait_child(raw_.get(), std::to_underlying(child), std::to_underlying(how),
+                                     std::to_underlying(tag), operation);
+        });
+    }
+    /// Send a signal to a child. It must still be waited for.
+    [[nodiscard]] Result<void> signal(const Child child, const Signal signal) const noexcept {
+        return detail::check(
+            charon_child_signal(raw_.get(), std::to_underlying(child), std::to_underlying(signal)));
+    }
+    /// Forget a child, which runs on.
+    [[nodiscard]] Result<void> release(const Child child) const noexcept {
+        return detail::check(charon_child_release(raw_.get(), std::to_underlying(child)));
     }
     /// Start to move up to `length` bytes inside the system. One of the two is a pipe, which takes
     /// no offset. It waits while the input is empty or the output is full. Linux only.
@@ -1407,6 +1569,8 @@ class [[nodiscard]] Loop {
                 static_cast<void>(engine_->close(ends->reader));
                 static_cast<void>(engine_->close(ends->writer));
             }
+        } else if (const auto spawned = state->completion->child()) {
+            end(spawned->child);
         } else if (state->opens && state->completion) {
             // Nobody is left who could close the file.
             if (const auto file = state->completion->file()) {
@@ -1420,7 +1584,7 @@ class [[nodiscard]] Loop {
     }
 
     /// `co_await` any operation of Engine, except `open`, `socket`, `accept`, `receive_files`,
-    /// `pipe`, `offload` and the streams, which have their own:
+    /// `pipe`, `spawn`, `offload` and the streams, which have their own:
     /// `loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); })`.
     template <std::invocable<const Engine &, Tag> F> [[nodiscard]] auto run(F submit) const {
         return awaitable(
@@ -1481,6 +1645,13 @@ class [[nodiscard]] Loop {
             state.pipes = true;
             return engine.pipe(tag);
         });
+    }
+    /// The completion has the child. If the coroutine is destroyed first, the loop ends the child.
+    [[nodiscard]] auto spawn(Command command) const {
+        return awaitable(
+            [command = std::move(command)](const Engine &engine, detail::State &, const Tag tag) {
+                return engine.spawn(command, tag);
+            });
     }
     [[nodiscard]] auto read(const File file, const std::optional<std::uint64_t> offset,
                             const std::size_t length) const {
@@ -1565,6 +1736,16 @@ class [[nodiscard]] Loop {
         state->running = *started;
         static_cast<void>(reference.release());
         return Stream{std::move(state)};
+    }
+    /// End a child that nobody has, and take its exit code.
+    void end(const Child child) const {
+        static_cast<void>(engine_->signal(child, Signal::kill));
+        auto reference =
+            std::make_unique<std::shared_ptr<detail::State>>(std::make_shared<detail::State>());
+        const Tag tag{std::bit_cast<std::uintptr_t>(reference.get())};
+        if (engine_->wait_child(child, ChildWait::reap, tag)) {
+            static_cast<void>(reference.release());
+        }
     }
     void give(detail::State &state, Completion item) const {
         if (state.items->abandoned) {

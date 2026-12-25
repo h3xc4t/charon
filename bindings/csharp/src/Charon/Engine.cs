@@ -128,6 +128,12 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     internal void Close(ulong file) =>
         CharonException.ThrowIfRefused(Native.FileClose(_handle, file));
 
+    internal void SignalChild(ulong child, Signal signal) =>
+        CharonException.ThrowIfRefused(Native.SignalChild(_handle, child, (uint)signal));
+
+    internal void ReleaseChild(ulong child) =>
+        CharonException.ThrowIfRefused(Native.ReleaseChild(_handle, child));
+
     internal bool IsDisposed => _handle.IsClosed;
 
     internal RawAlignment DirectAlignment(ulong file)
