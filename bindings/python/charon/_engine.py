@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, Unpack, final
 
 import charon._native as native
+from charon._compute import Computing
 from charon._files import File, attribute_mode, create_pipe, metadata, opened, place
 from charon._files import modes as mode_flags
 from charon._memory import Memory
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 
 
 @final
-class Engine:
+class Engine(Computing):
     """An engine on a thread of its own. Any thread may use it.
 
     The quirk `offload_may_block` allows `offload`, whose functions nothing bounds: one that does
@@ -41,7 +42,7 @@ class Engine:
     """
 
     def __init__(self, **settings: Unpack[Settings]) -> None:
-        self._inner = Native(
+        inner = Native(
             capacity=positive(settings.get("capacity", 256)),
             workers=positive(settings.get("workers", 4)),
             quirks=list(settings.get("quirks", ())),
@@ -53,7 +54,7 @@ class Engine:
             stream_buffers=settings.get("stream_buffers", 0),
             stream_buffer_size=positive(settings.get("stream_buffer_size", 4096)),
         )
-        self._pending = Pending()
+        super().__init__(inner, Pending())
         thread = threading.Thread(
             target=deliver, args=(self._inner, self._pending), name="charon-python", daemon=True
         )

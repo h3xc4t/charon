@@ -20,8 +20,8 @@ use std::thread::{Builder, JoinHandle};
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
-    self, Address, ChildId, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId,
-    Output, Settings, file_kind_name,
+    self, Address, ChildId, Compute, FileId, FileRequest, Finished, Host, HostError, Input,
+    Operation, OperationId, Output, Settings, file_kind_name,
 };
 use magnus::{
     Class as _, Module as _, Object as _, RArray, RString, Ruby, TryConvert as _, function, method,
@@ -241,6 +241,36 @@ impl Native {
             ..FileRequest::default()
         };
         match request.operation(&name) {
+            Ok(operation) => self.submit(operation, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
+    /// Start the function of the C API with this name without `charon_`. The parts are the data, key,
+    /// nonce, associated bytes, info and signature.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn compute(
+        &self,
+        name: String,
+        algorithm: u32,
+        der: bool,
+        number: u64,
+        parts: [RString; 6],
+        tag: u64,
+    ) -> Answer {
+        let [data, key, nonce, associated, info, signature] = parts.map(RString::to_bytes);
+        let input = Input {
+            algorithm,
+            der,
+            number,
+            data: &data,
+            key: &key,
+            nonce: &nonce,
+            associated: &associated,
+            info: &info,
+            signature: &signature,
+        };
+        match Compute::named(&name).and_then(|compute| input.operation(compute)) {
             Ok(operation) => self.submit(operation, tag),
             Err(error) => answer(Err(error)),
         }
@@ -567,6 +597,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("take_pipe", method!(Native::take_pipe, 0))?;
     class.define_method("supports", method!(Native::supports, 1))?;
     class.define_method("file", method!(Native::file, 6))?;
+    class.define_method("compute", method!(Native::compute, 6))?;
     class.define_method("close_file", method!(Native::close_file, 2))?;
     class.define_method("send_files", method!(Native::send_files, 4))?;
     class.define_method("spawn", method!(Native::spawn, 6))?;

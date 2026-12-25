@@ -1,7 +1,7 @@
 //! The operations on files and paths. The Python package knows the numbers and names of each.
 
 use charon::op::Metadata as Found;
-use charon_c::host::{FileRequest, Host, file_kind_name};
+use charon_c::host::{Compute, FileRequest, Host, Input, file_kind_name};
 use pyo3::prelude::*;
 
 use crate::Engine;
@@ -69,5 +69,30 @@ pub(crate) fn start(
         environment,
     };
     let submit = |host: &Host| host.submit(request.operation(name)?, tag);
+    engine.get().ask(py, submit).map(|id| id.0)
+}
+
+/// Start the function of the C API with this name without `charon_`.
+#[pyfunction]
+#[pyo3(signature = (engine, name, tag, algorithm, *, der, number, data, key, nonce, associated,
+    info, signature))]
+#[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+pub(crate) fn compute(
+    py: Python<'_>,
+    engine: &Bound<'_, Engine>,
+    name: &str,
+    tag: u64,
+    algorithm: u32,
+    der: bool,
+    number: u64,
+    data: &[u8],
+    key: &[u8],
+    nonce: &[u8],
+    associated: &[u8],
+    info: &[u8],
+    signature: &[u8],
+) -> PyResult<u64> {
+    let input = Input { algorithm, der, number, data, key, nonce, associated, info, signature };
+    let submit = |host: &Host| host.submit(input.operation(Compute::named(name)?)?, tag);
     engine.get().ask(py, submit).map(|id| id.0)
 }

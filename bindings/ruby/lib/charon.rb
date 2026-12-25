@@ -2,6 +2,7 @@
 
 require_relative 'charon/error'
 require_relative 'charon/native'
+require_relative 'charon/compute'
 require_relative 'charon/memory'
 require_relative 'charon/numbers'
 require_relative 'charon/file'
