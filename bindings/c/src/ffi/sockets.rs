@@ -468,7 +468,9 @@ fn system_option(option: u32, value: u64) -> Result<SocketOption, HostError> {
     };
     Ok(match option {
         CHARON_OPTION_NOT_SENT_LOW => {
-            only!(unix, number()?, |value| SocketOption::Unix(UnixOption::NotSentLowat(value)))?
+            only!(any(target_os = "linux", target_vendor = "apple"), number()?, |value| {
+                SocketOption::Unix(UnixOption::NotSentLowat(value))
+            })?
         }
         CHARON_OPTION_RECEIVE_LOW => {
             only!(unix, size()?, |value| SocketOption::Unix(UnixOption::RecvLowat(value)))?
