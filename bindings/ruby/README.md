@@ -29,6 +29,9 @@ end
 - A file can also be a device: `file.configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
   I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a
   file or directory.
+- `file.fcntl` runs the `fcntl` commands that charon knows. `unsafe_fcntl`, `unsafe_ioctl` and
+  `unsafe_uring_command` take any command and memory, and the caller vouches for what it does.
+  Except for known `fcntl` commands they need a module built with `--cfg charon_hazmat`.
 - A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
   Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
   end of a named pipe of Windows.
