@@ -120,15 +120,14 @@ run `clippy --all-targets`, `check-targets` and
 compiled only with that cfg; CI does.
 
 After changing `bindings/c`, `bindings/cpp`, or `SyscallOpKind`, run `cargo clippy --all-targets` and
-`cargo test` in `bindings/c` ([C API](bindings/c/README.md)). It is a package of its own, which
-the commands above and CI do not reach. For
-`bindings/python`, or the host in `bindings/c/src/host.rs`, also run `python3 check.py` in
-`bindings/python`. For `bindings/go`, `bindings/swift` or
-`bindings/zig`, `bindings/java`, `bindings/csharp`, or the C header, run the commands of their READMEs
-([Go](bindings/go/README.md), [Swift](bindings/swift/README.md), [Zig](bindings/zig/README.md),
-[Java](bindings/java/README.md), [C#](bindings/csharp/README.md)). `bindings/kotlin/check.py` includes the Java checks.
-For `bindings/node`, or `bindings/c/src/host.rs`, run `npm run check` in `bindings/node`
-and the commands of the [Ruby README](bindings/ruby/README.md) in `bindings/ruby`.
+`cargo test` in `bindings/c` ([C API](bindings/c/README.md)). The bindings are packages of their own,
+which the commands above and CI do not reach. After changing another binding, run the commands of
+its README. A change to `bindings/c/include/charon.h` affects those for
+[Go](bindings/go/README.md), [Swift](bindings/swift/README.md), [Zig](bindings/zig/README.md),
+[Java](bindings/java/README.md), [Kotlin](bindings/kotlin/README.md) and
+[C#](bindings/csharp/README.md). A change to `bindings/c/src/host.rs` affects all, including
+[Python](bindings/python/README.md), [Node](bindings/node/README.md) and
+[Ruby](bindings/ruby/README.md).
 
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
 `cargo kani`, whose proofs need more memory than a hosted runner has. It
