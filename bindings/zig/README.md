@@ -1,7 +1,7 @@
 # Zig binding
 
 A provisional binding of charon for Zig 0.17.1. It is not published, and it may change. It calls
-the [C API](../c/README.md) and covers files, paths, sockets, pipes,
+the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
 timers and cancellation.
 
 ```zig
@@ -23,7 +23,10 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
 - `directory.at("name")` is a path that starts at an open directory. A canceled `open` closes the
   file if it was open by then.
 - `init` needs `io.concurrent`, and blocks one thread of `io` until `deinit`.
-- The binding allocates nothing. The library copies what is read and written.
+- `socket.acceptStream` starts a `Stream` that takes connections with one operation, and `next` gives
+  them. `receiveStream` and `readStream` give data the same way. A slow task stops the stream for a
+  while. `deinit` ends the operation and closes the sockets that nobody took.
+- Only streams allocate, with the allocator that you pass. The library copies what is read and written.
 - There is no `offload`, because `io.concurrent` does the same.
 
 It links to the shared library in `../c/target/release`:

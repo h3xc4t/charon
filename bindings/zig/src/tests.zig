@@ -356,3 +356,122 @@ test "pipes" {
     }
     for ([_]charon.File{ one.reader, one.writer, two.reader, two.writer }) |end| try end.close();
 }
+
+fn listen(engine: *Engine) !charon.Socket {
+    const listener = try (try charon.Socket.open(engine, io, .ipv4, .stream, .{ .reuse_address = true })).get();
+    try (try listener.bind(io, .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } })).get();
+    try (try listener.listen(io, 64)).get();
+    return listener;
+}
+
+fn connect(engine: *Engine, listener: charon.Socket) !charon.Socket {
+    const client = try (try charon.Socket.open(engine, io, .ipv4, .stream, .{})).get();
+    try (try client.connect(io, try listener.localAddress())).get();
+    return client;
+}
+
+fn writeAll(file: charon.File, data: []const u8) !void {
+    var rest = data;
+    while (rest.len != 0) rest = rest[try (try file.write(io, rest, null)).get()..];
+    try file.close();
+}
+
+test "streams give all items in order" {
+    const Socket = charon.Socket;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .stream_buffers = 8, .stream_buffer_size = 1024 });
+    defer engine.deinit(io);
+    const listener = try listen(&engine);
+    // More than the engine gives without new credit.
+    var clients: [40]Socket = undefined;
+    var servers: [40]Socket = undefined;
+    {
+        var connections: charon.Stream(Socket) = undefined;
+        try listener.acceptStream(io, testing.allocator, &connections).get();
+        defer connections.deinit(io);
+        for (&clients, &servers) |*client, *server| {
+            client.* = try connect(&engine, listener);
+            server.* = (try (try connections.next(io)).get()).?;
+        }
+        var task = try io.concurrent(charon.Stream(Socket).next, .{ &connections, io });
+        try io.sleep(.fromMilliseconds(5), .awake);
+        try testing.expectError(error.Canceled, task.cancel(io));
+        clients[0].close() catch unreachable;
+        servers[0].close() catch unreachable;
+        clients[0] = try connect(&engine, listener);
+        servers[0] = (try (try connections.next(io)).get()).?;
+    }
+
+    var sent: [200_000]u8 = undefined;
+    for (&sent, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    var writing = try io.concurrent(writeAll, .{ clients[0].file, &sent });
+    {
+        var parts: charon.Stream([]const u8) = undefined;
+        try servers[0].receiveStream(io, testing.allocator, &parts).get();
+        defer parts.deinit(io);
+        var len: usize = 0;
+        while (try (try parts.next(io)).get()) |part| {
+            try testing.expectEqualStrings(sent[len..][0..part.len], part);
+            len += part.len;
+            if (len % 5 == 0) try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqual(sent.len, len);
+        try testing.expectEqual(null, try (try parts.next(io)).get());
+    }
+    try writing.await(io);
+    try servers[0].close();
+
+    const ends = try (try engine.pipe(io)).get();
+    try writeAll(ends.writer, "pipe");
+    var parts: charon.Stream([]const u8) = undefined;
+    try ends.reader.readStream(io, testing.allocator, &parts).get();
+    try testing.expectEqualStrings("pipe", (try (try parts.next(io)).get()).?);
+    parts.deinit(io);
+    // Nothing uses it any more.
+    try ends.reader.close();
+}
+
+test "a stream closes what nobody takes" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const listener = try listen(&engine);
+    var bytes: charon.Stream([]const u8) = undefined;
+    try testing.expectError(error.InvalidInput, listener.receiveStream(io, testing.allocator, &bytes).get());
+    var connections: charon.Stream(charon.Socket) = undefined;
+    try testing.expectError(error.OutOfMemory, listener.acceptStream(io, testing.failing_allocator, &connections).get());
+
+    try listener.acceptStream(io, testing.allocator, &connections).get();
+    var clients: [4]charon.Socket = undefined;
+    for (&clients) |*client| client.* = try connect(&engine, listener);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    connections.deinit(io);
+    var buffer: [1]u8 = undefined;
+    for (clients) |client| {
+        try testing.expectEqual(0, try (try client.receive(io, &buffer)).get());
+        try client.close();
+    }
+    try listener.close();
+}
+
+test "a stream without memory for an item ends" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const listener = try listen(&engine);
+    var memory = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    var connections: charon.Stream(charon.Socket) = undefined;
+    try listener.acceptStream(io, memory.allocator(), &connections).get();
+    defer connections.deinit(io);
+    // As if the list were full.
+    connections.items.mutex.lockUncancelable(io);
+    const all = connections.items.queue.buffer;
+    connections.items.queue.buffer = all[0..0];
+    connections.items.mutex.unlock(io);
+    const client = try connect(&engine, listener);
+    try testing.expectError(error.OutOfMemory, (try connections.next(io)).get());
+    try testing.expectEqual(null, try (try connections.next(io)).get());
+    connections.items.queue.buffer = all;
+    var buffer: [1]u8 = undefined;
+    try testing.expectEqual(0, try (try client.receive(io, &buffer)).get());
+}
