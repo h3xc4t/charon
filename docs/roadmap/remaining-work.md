@@ -13,11 +13,6 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] `RecvZeroCopy` on io_uring. It needs a network card with header split and flow
   steering ([#161](https://github.com/h3xc4t/charon/issues/161)).
 
-## Options and engine contracts
-
-- [ ] The option families that the [option catalogue](../options.md) lists as
-  planned ([setup hooks](engine-contracts.md)).
-
 ## Sockets and packets
 
 - [ ] `SendMsg` and `RecvMsg` for sockets other than UDP. Nothing waits for it

@@ -5000,8 +5000,8 @@ fn socket_option<T: bytemuck::Pod>(
 }
 
 /// `SOL_L2CAP` in `<bluetooth/bluetooth.h>`.
-#[cfg(all(feature = "quic", target_os = "linux"))]
-const SOL_L2CAP: libc::c_int = 6;
+#[cfg(target_os = "linux")]
+pub(crate) const SOL_L2CAP: libc::c_int = 6;
 
 /// Succeeds once a Bluetooth socket is connected.
 #[cfg(all(feature = "quic", target_os = "linux"))]
@@ -5020,26 +5020,39 @@ pub(crate) fn bluetooth_connected(
     socket_option::<[u16; 3]>(fd, level, CONNINFO).map(|_| ())
 }
 
+/// `struct l2cap_options` in `include/net/bluetooth/l2cap.h`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+pub(crate) struct L2capOptions {
+    pub(crate) outgoing_mtu: u16,
+    pub(crate) incoming_mtu: u16,
+    flush_timeout: u16,
+    mode: u8,
+    fcs: u8,
+    max_transmit: u8,
+    pad: u8,
+    window: u16,
+}
+#[cfg(target_os = "linux")]
+const _: () = assert!(size_of::<L2capOptions>() == 12);
+#[cfg(target_os = "linux")]
+const _: () = assert!(core::mem::offset_of!(L2capOptions, window) == 10);
+#[cfg(target_os = "linux")]
+pub(crate) const L2CAP_OPTIONS: libc::c_int = 1;
+
+#[cfg(target_os = "linux")]
+impl L2capOptions {
+    /// The options of an L2CAP socket.
+    pub(crate) fn of(fd: BorrowedFd<'_>) -> Result<Self, Error> {
+        socket_option(fd, SOL_L2CAP, L2CAP_OPTIONS)
+    }
+}
+
 /// The largest record a connected L2CAP socket's peer accepts.
 #[cfg(all(feature = "quic", target_os = "linux"))]
 pub(crate) fn l2cap_outgoing_mtu(fd: BorrowedFd<'_>) -> Result<u16, Error> {
-    /// `struct l2cap_options` in `include/net/bluetooth/l2cap.h`.
-    #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
-    struct Options {
-        outgoing_mtu: u16,
-        incoming_mtu: u16,
-        flush_timeout: u16,
-        mode: u8,
-        fcs: u8,
-        max_transmit: u8,
-        pad: u8,
-        window: u16,
-    }
-    const _: () = assert!(size_of::<Options>() == 12);
-    const _: () = assert!(core::mem::offset_of!(Options, window) == 10);
-    const L2CAP_OPTIONS: libc::c_int = 1;
-    socket_option::<Options>(fd, SOL_L2CAP, L2CAP_OPTIONS).map(|options| options.outgoing_mtu)
+    L2capOptions::of(fd).map(|options| options.outgoing_mtu)
 }
 
 /// The largest record a connected L2CAP socket's peer accepts.

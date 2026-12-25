@@ -208,7 +208,7 @@ pub unsafe trait OpaqueSource {
     /// Required, so no implementor exposes uninitialized bytes or loses
     /// `set_len` by default. A [`MemorySource`] returns its initialized
     /// prefix: `0` for fresh allocations, `capacity` for zeroed or
-    /// populated memory ([`SlabSlice`], [`VmSlice`](crate::vm::VmSlice),
+    /// populated memory ([`SlabSlice`], [`VmSlice`],
     /// zeroed [`Heap`]). Memory the CPU never reads through the buffer
     /// (device memory, file ranges, handles) returns
     /// [`capacity`](Self::capacity).

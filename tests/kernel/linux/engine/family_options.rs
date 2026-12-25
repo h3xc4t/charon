@@ -325,6 +325,7 @@ fn bluetooth_options_reach_the_kernel() {
     use BluetoothOption as O;
     use BluetoothSecurity as S;
     const SOL_BLUETOOTH: i32 = 274;
+    const SOL_L2CAP: i32 = 6;
     const RFCOMM: u32 = 3;
     for (kind, protocol) in [(SocketType::SEQPACKET, 0), (SocketType::STREAM, RFCOMM)] {
         let Some(socket) = socket_of(AddressFamily::BLUETOOTH, kind, protocol) else { continue };
@@ -341,6 +342,15 @@ fn bluetooth_options_reach_the_kernel() {
     let Some(socket) = socket(AddressFamily::BLUETOOTH, SocketType::SEQPACKET) else { return };
     let size = [LinuxOption::Bluetooth(O::ReceiveMtu(700))];
     set_all(&socket, &size, refused);
+    // Until it is bound to an LE address, the socket is a classic one.
+    let options = || bytemuck::cast::<[u8; 12], [u16; 6]>(read(&socket, SOL_L2CAP, 1));
+    let before = options();
+    set_all(&socket, &[LinuxOption::Bluetooth(O::ClassicReceiveMtu(900))], done);
+    let mut after = before;
+    after[1] = 900;
+    assert_eq!(options(), after, "nothing else changes");
+    set_all(&socket, &[LinuxOption::Bluetooth(O::ClassicReceiveMtu(1))], refused);
+    set_all(&socket, &[LinuxOption::Bluetooth(O::DeferSetup(true))], refused);
     // `struct sockaddr_l2` for any LE public address: family, PSM, address, channel, type.
     let mut any = [0_u8; 14];
     any[..2].copy_from_slice(&31_u16.to_ne_bytes());
@@ -350,4 +360,17 @@ fn bluetooth_options_reach_the_kernel() {
     assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
     set_all(&socket, &size, done);
     assert_eq!(u16::from_ne_bytes(read(&socket, SOL_BLUETOOTH, 13)), 700);
+    set_all(&socket, &[LinuxOption::Bluetooth(O::ClassicReceiveMtu(900))], refused);
+    for defer in [true, false] {
+        set_all(&socket, &[LinuxOption::Bluetooth(O::DeferSetup(defer))], done);
+        assert_eq!(u32::from_ne_bytes(read(&socket, SOL_BLUETOOTH, 7)), u32::from(defer));
+    }
+    // Older kernels leave the size to the peer.
+    set_all(&socket, &[LinuxOption::Bluetooth(O::SendMtu(600))], |option, outcome| {
+        assert_matches!(
+            outcome,
+            TerminalOutcome::Completed(0) | TerminalOutcome::Failed { .. },
+            "{option:?}"
+        );
+    });
 }

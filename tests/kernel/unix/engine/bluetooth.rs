@@ -48,6 +48,60 @@ fn a_bluetooth_socket_without_a_peer_is_refused() {
     });
 }
 
+/// The kernel module `ng_btsocket` has the sockets. An RFCOMM socket would take the options and
+/// ignore them.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn l2cap_options_reach_the_kernel() {
+    use crate::options::SocketOption;
+    use crate::options::freebsd::{FreeBsdOption, L2capOption as O};
+    use std::os::fd::AsRawFd as _;
+
+    fn set(id: ResourceId<'_>, option: O) -> SyscallOp<'_, '_, Heap> {
+        let option = SocketOption::FreeBsd(FreeBsdOption::L2cap(option));
+        SyscallOp::SetOption { target: id.into(), option }
+    }
+    each(&with_inline(), |engine| {
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let tcp = engine.register(OwnedFd::from(tcp)).expect("register").id();
+        let rejected = engine.submit(set(tcp, O::ReceiveMtu(700))).expect_err("TCP");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        let rfcomm = bluetooth_socket(engine, BluetoothProtocol::Rfcomm);
+        if matches!(rfcomm.outcome, TerminalOutcome::Failed { .. }) {
+            return;
+        }
+        let rfcomm = engine.register(created(rfcomm)).expect("register").id();
+        let rejected = engine.submit(set(rfcomm, O::ReceiveMtu(700))).expect_err("RFCOMM");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        let l2cap = bluetooth_socket(engine, BluetoothProtocol::L2cap);
+        let l2cap = created(l2cap);
+        let copy = l2cap.try_clone().expect("duplicate");
+        let l2cap = engine.register(l2cap).expect("register").id();
+        for (option, name, stored) in [
+            (O::ReceiveMtu(700), 1, 700),
+            (O::FlushTimeout(20), 5, 20),
+            (O::Encrypted(true), 6, 1),
+            (O::Encrypted(false), 6, 0),
+        ] {
+            let _ticket = engine.submit(set(l2cap, option)).expect("admitted");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0), "{option:?}");
+            let mut value = [0_u8; 2];
+            let mut size: libc::socklen_t = 2;
+            // SAFETY: the kernel writes at most `size` bytes, which `value` holds.
+            let read = unsafe {
+                let value = value.as_mut_ptr().cast();
+                libc::getsockopt(copy.as_raw_fd(), 0x1609, name, value, &raw mut size)
+            };
+            assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+            // The kernel keeps the encryption switch in one byte.
+            let found = if size == 1 { u16::from(value[0]) } else { u16::from_ne_bytes(value) };
+            assert_eq!(found, stored, "{option:?}");
+        }
+    });
+}
+
 /// Linux also has L2CAP streams, whose address must not be read as RFCOMM's.
 #[cfg(target_os = "linux")]
 #[test]
