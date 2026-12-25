@@ -25,6 +25,7 @@ try (Engine engine = new Engine();
   or null at the end. `receiveStream` and `readStream` give data the same way. A slow program stops
   the stream for a while. Closing the `ItemStream` ends the operation and closes the sockets that
   nobody took.
+- `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - Reads and writes copy. Virtual threads may call every method.
 - There is no `offload`, because an executor does the same.
 
