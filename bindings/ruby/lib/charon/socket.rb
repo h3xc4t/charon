@@ -139,14 +139,22 @@ module Charon
       run('send', data: data) { |_, transferred, _| transferred }
     end
 
+    # As `send_data`, but the kernel reads the library's copy in place, and the operation ends once it
+    # has let go of that. It needs io_uring, or the quirk :copy_zero_copy_send, which allows an
+    # ordinary send.
+    def send_zero_copy(data)
+      run('send_zero_copy', data: data) { |_, transferred, _| transferred }
+    end
+
     # Sends a copy of `data` as one datagram to an `IPAddress`, or without one to the peer of a
     # connected socket.
     def send_to(data, address = nil)
-      family, port, number, bytes = address ? address.numbers : [nil, 0, 0, '']
-      raise Error, :invalid_input unless [port, number].all? { |given| (0..0xffff_ffff).cover?(given) }
+      send_datagram('send_to', data, address)
+    end
 
-      flags = family ? Numbers.of(Numbers::FAMILY, family) : 0
-      @engine.run('send_to', [@file.number, ''], [0, data], numbers: [port, number, flags], data: bytes)
+    # As `send_to`, but without the copy of the kernel, as for `send_zero_copy`.
+    def send_to_zero_copy(data, address = nil)
+      send_datagram('send_to_zero_copy', data, address)
     end
 
     # Receives up to `size` bytes, at least 1, of one datagram. The value is a `Datagram`.
@@ -207,6 +215,14 @@ module Charon
     end
 
     private
+
+    def send_datagram(name, data, address)
+      family, port, number, bytes = address ? address.numbers : [nil, 0, 0, '']
+      raise Error, :invalid_input unless [port, number].all? { |given| (0..0xffff_ffff).cover?(given) }
+
+      flags = family ? Numbers.of(Numbers::FAMILY, family) : 0
+      @engine.run(name, [@file.number, ''], [0, data], numbers: [port, number, flags], data: bytes)
+    end
 
     def with_address(name, address)
       family, port, number, bytes = address.numbers

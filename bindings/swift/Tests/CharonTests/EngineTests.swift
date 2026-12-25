@@ -121,6 +121,23 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func zeroCopySends() async throws {
+        var config = Config()
+        config.quirks = [.copyZeroCopySend]
+        let engine = try Engine(config)
+        let socket = try await engine.socket(.ipv4, .datagram)
+        try await socket.bind(to: .ipv4([127, 0, 0, 1], port: 0))
+        let own = try socket.localAddress()
+        let bytes = Array("hello".utf8)
+        try await socket.sendZeroCopy(bytes, to: own)
+        #expect(try await socket.receiveDatagram(9).data == bytes)
+        try await socket.connect(to: own)
+        try await socket.sendZeroCopy(bytes, to: nil)
+        #expect(try await socket.receiveDatagram(9).data == bytes)
+        #expect(try await socket.sendZeroCopy(bytes) == 5)
+        #expect(try await socket.receiveDatagram(9).data == bytes)
+    }
+
     @Test func datagramsNamesAndOptions() async throws {
         var config = Config()
         config.quirks = .dnsMayBlock

@@ -107,6 +107,17 @@ public final class Socket implements AutoCloseable {
                 (api, tag) -> api.send(file.number, data, tag), Native.Completion::transferred);
     }
 
+    /**
+     * As {@link #send}, but the kernel reads the library's copy in place, and the operation ends once
+     * it has let go of that. It needs io_uring, or {@link Quirk#COPY_ZERO_COPY_SEND}, which allows an
+     * ordinary send.
+     */
+    public Operation<Integer> sendZeroCopy(byte[] data) {
+        return engine.run(
+                (api, tag) -> api.sendZeroCopy(file.number, data, tag),
+                Native.Completion::transferred);
+    }
+
     /** Sends one datagram to an IPv4 or IPv6 address. */
     public Operation<@Nullable Void> sendDatagram(byte[] data, Address to) {
         Native.Address raw = raw(to);
@@ -116,6 +127,17 @@ public final class Socket implements AutoCloseable {
     /** Sends one datagram to the peer of a connected socket. */
     public Operation<@Nullable Void> sendDatagram(byte[] data) {
         return engine.act((api, tag) -> api.sendTo(file.number, data, null, tag));
+    }
+
+    /** Sends one datagram to an address without the copy of the kernel: {@link #sendZeroCopy}. */
+    public Operation<@Nullable Void> sendDatagramZeroCopy(byte[] data, Address to) {
+        Native.Address raw = raw(to);
+        return engine.act((api, tag) -> api.sendToZeroCopy(file.number, data, raw, tag));
+    }
+
+    /** Sends one datagram to the peer without the copy of the kernel: {@link #sendZeroCopy}. */
+    public Operation<@Nullable Void> sendDatagramZeroCopy(byte[] data) {
+        return engine.act((api, tag) -> api.sendToZeroCopy(file.number, data, null, tag));
     }
 
     /** Receives up to {@code size} bytes, at least 1, of one datagram. */

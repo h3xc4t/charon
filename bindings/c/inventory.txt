@@ -1,4 +1,5 @@
 # Each operation of charon and the C function that runs it. `-` has none yet.
+# RecvZeroCopy stays without one until an engine runs it.
 Read charon_read
 Write charon_write
 Readv charon_read_vectored
@@ -45,8 +46,8 @@ Recv charon_receive
 RecvMsg charon_receive_from
 RecvMultishot charon_receive_stream
 ReadMultishot charon_read_stream
-SendZeroCopy -
-SendMsgZeroCopy -
+SendZeroCopy charon_send_zero_copy
+SendMsgZeroCopy charon_send_to_zero_copy
 SendHandles charon_send_files
 RecvHandles charon_receive_files
 RecvZeroCopy -

@@ -186,6 +186,24 @@ def test_datagrams_names_and_options() -> None:
         assert socket.receive_from(2).result(LIMIT).data == b""
 
 
+def test_zero_copy_sends() -> None:
+    with charon.Engine(quirks=["copy_zero_copy_send"]) as engine:
+        socket = engine.socket("ipv4", "datagram").result(LIMIT)
+        socket.bind(charon.IPAddress.of("127.0.0.1", 0)).result(LIMIT)
+        own = socket.local_address()
+        assert own is not None
+        if engine.supports("SendMsgZeroCopy"):
+            socket.send_to_zero_copy(b"to", own).result(LIMIT)
+            assert socket.receive_from(9).result(LIMIT).data == b"to"
+            socket.connect(own).result(LIMIT)
+            socket.send_to_zero_copy(b"peer").result(LIMIT)
+            assert socket.receive_from(9).result(LIMIT).data == b"peer"
+        if engine.supports("SendZeroCopy"):
+            socket.connect(own).result(LIMIT)
+            assert socket.send_zero_copy(b"hello").result(LIMIT) == 5
+            assert socket.receive_from(9).result(LIMIT).data == b"hello"
+
+
 def test_pipes() -> None:
     with charon.Engine(capacity=4, quirks=["pool_may_wait"]) as engine:
         # More often than there are places.

@@ -640,6 +640,28 @@ static void datagrams(const charon_engine *const engine)
         CHECK(sender.port == own.port && sender.family == CHARON_ADDRESS_IPV4);
         charon_completion_free(&done);
     }
+
+    /* The engine has CHARON_QUIRK_COPY_ZERO_COPY_SEND, but not every system sends like that. */
+    for (size_t index = 0; index < 2; index++) {
+        const uint8_t *const data = (const uint8_t *)"hello";
+        charon_error sent;
+        if (index == 0) {
+            sent = charon_send_to_zero_copy(engine, ends[1], data, 5, &address, TAG, &operation);
+        } else {
+            ok(charon_connect(engine, ends[1], &address, TAG, &operation));
+            (void)value(engine, operation);
+            sent = charon_send_zero_copy(engine, ends[1], data, 5, TAG, &operation);
+        }
+        if (sent.kind == CHARON_ERROR_UNSUPPORTED) {
+            continue;
+        }
+        ok(sent);
+        (void)value(engine, operation);
+        ok(charon_receive_from(engine, ends[0], 100, TAG, &operation));
+        done = take(engine, operation);
+        CHECK(done.data_len == 5 && memcmp(done.data, data, 5) == 0);
+        charon_completion_free(&done);
+    }
     ok(charon_file_close(engine, ends[0]));
     ok(charon_file_close(engine, ends[1]));
 }
@@ -749,6 +771,7 @@ int main(const int count, char *const *const arguments)
     const charon_config config = {.size = (uint32_t)sizeof config,
                                   .quirks = CHARON_QUIRK_OFFLOAD_MAY_BLOCK |
                                             CHARON_QUIRK_DNS_MAY_BLOCK |
+                                            CHARON_QUIRK_COPY_ZERO_COPY_SEND |
                                             CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&config, &engine));
     files(engine, arguments[1]);

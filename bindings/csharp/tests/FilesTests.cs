@@ -176,6 +176,27 @@ public sealed class FilesTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Zero_copy_sends()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new(new EngineOptions { Quirks = Quirks.CopyZeroCopySend });
+        using CharonSocket socket = await engine.CreateSocketAsync(
+            AddressKind.IPv4, SocketKind.Datagram, cancellationToken: token);
+        await socket.BindAsync(new IPEndPoint(IPAddress.Loopback, 0), token);
+        Address own = socket.LocalAddress();
+        byte[] buffer = new byte[9];
+        await socket.SendToZeroCopyAsync("to"u8.ToArray(), own, token);
+        Assert.AreEqual(2, (await socket.ReceiveFromAsync(buffer, token)).Length);
+        await socket.ConnectAsync(own, token);
+        await socket.SendToZeroCopyAsync("peer"u8.ToArray(), null, token);
+        Assert.AreEqual(4, (await socket.ReceiveFromAsync(buffer, token)).Length);
+        Assert.AreEqual(5, await socket.SendZeroCopyAsync("hello"u8.ToArray(), token));
+        Assert.AreEqual(5, (await socket.ReceiveFromAsync(buffer, token)).Length);
+        CollectionAssert.AreEqual("hello"u8.ToArray(), buffer[..5]);
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Datagrams_names_and_options()
     {
         CancellationToken token = TestContext.CancellationToken;

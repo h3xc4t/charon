@@ -31,6 +31,7 @@ n, err := file.ReadAt(ctx, buffer, 0)
 - `socket.SendFiles` and `ReceiveFiles` pass open files to another process over a Unix-domain socket.
   `file.Socket` makes a socket of such a file.
 - Reads and writes copy: the library never keeps a pointer to Go memory.
+  `SendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because a `go` statement does the same.
 
 It links to the shared library in `../c/target/release`:

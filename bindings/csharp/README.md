@@ -24,6 +24,7 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
 - `socket.SendFilesAsync` and `ReceiveFilesAsync` pass open files to another process over a
   Unix-domain socket. `file.AsSocket()` makes a socket of such a file.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
+  `SendZeroCopyAsync` saves only the copy of the kernel.
 - `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed
   of keeps its threads until the program ends.
 - There is no `offload`, because `Task.Run` does the same.

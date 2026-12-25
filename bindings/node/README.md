@@ -20,6 +20,7 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   `receiveStream` and `readStream` give data the same way. A slow loop stops the stream for a while.
   Leaving the loop ends the operation and closes the sockets that it did not get.
 - Reads and writes copy, so a buffer may be used again at once.
+  `sendZeroCopy` saves only the copy of the kernel.
 - A path is a string, or `directory.at("name")` for one that starts at an open directory. An aborted
   `open` leaves no file open.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain

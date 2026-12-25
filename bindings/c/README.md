@@ -23,7 +23,7 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Streams | `charon_accept_stream`, `charon_receive_stream` and `charon_read_stream` have several completions with one number and tag. All but the last have `more`. A stream waits once it has used up its credit, until `charon_stream_credit` adds to that |
 | Tags | A completion carries the tag that the caller gave the operation. A waiting thread can take it before the submitting call returns the operation's number, so find your own state by the tag |
 | Capacity | An operation keeps its place until its last completion is taken. A full engine refuses with `CHARON_ERROR_BUSY`: take a completion before you retry |
-| Memory | `charon_write` copies its input. A completion owns the bytes of a read until `charon_completion_free` |
+| Memory | `charon_write` copies its input, and so do the zero-copy sends, which save only the copy of the kernel. A completion owns the bytes of a read until `charon_completion_free` |
 | Numbers | Files and operations are numbers, not pointers. A file number stays invalid after its close. An operation number can return after 65,536 further uses of its slot |
 | Close | `charon_engine_shutdown` cancels what runs. `charon_engine_free` also waits for its end, so an offloaded function that never returns blocks it |
 | Passing files | `charon_send_files` sends copies of open files over a Unix-domain socket, and `charon_receive_files` opens them in the receiver. `charon_completion_file` gives their numbers, and the receiver closes each. Windows refuses both ([sockets](../../docs/sockets.md)) |

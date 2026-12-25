@@ -22,6 +22,7 @@ await engine.close()
   `receiveStream` and `readStream` give data the same way. A slow task stops the stream for a while.
   After leaving the loop early, call `end` on the stream before you close its socket.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
+  `sendZeroCopy` saves only the copy of the kernel.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
   `Socket(file)` makes a socket of such a file.

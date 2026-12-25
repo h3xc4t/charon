@@ -27,6 +27,7 @@ try (Engine engine = new Engine();
   nobody took.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - Reads and writes copy. Virtual threads may call every method.
+  `sendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because an executor does the same.
 
 Run a program with `--enable-native-access=io.github.h3xc4t.charon` (or `ALL-UNNAMED` from the

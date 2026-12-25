@@ -114,6 +114,10 @@ public final class Native {
     private static final MethodHandle PIPE = start("charon_pipe");
     private static final MethodHandle RESOLVE =
             start("charon_resolve", ADDRESS, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle SEND_ZERO_COPY =
+            start("charon_send_zero_copy", JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final MethodHandle SEND_TO_ZERO_COPY =
+            start("charon_send_to_zero_copy", JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle SEND_TO =
             start("charon_send_to", JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle RECEIVE_FROM =
@@ -739,6 +743,17 @@ public final class Native {
         });
     }
 
+    /** As {@link #sendTo}, without the copy of the kernel. */
+    public long sendToZeroCopy(long socket, byte[] data, @Nullable Address to, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
+            MemorySegment address = to == null ? MemorySegment.NULL : place(arena, to);
+            return (MemorySegment)
+                    SEND_TO_ZERO_COPY.invokeExact(
+                            (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, address, tag, operation);
+        });
+    }
+
     /** Starts to receive one datagram. */
     public long receiveFrom(long socket, long size, long tag) throws Refused {
         return start((arena, operation) ->
@@ -885,6 +900,16 @@ public final class Native {
             MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
             return (MemorySegment)
                         SEND.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, tag, operation);
+        });
+    }
+
+    /** As {@link #send}, without the copy of the kernel. */
+    public long sendZeroCopy(long socket, byte[] data, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
+            return (MemorySegment)
+                        SEND_ZERO_COPY.invokeExact(
                                 (SegmentAllocator) arena, engine, socket, bytes, (long) data.length, tag, operation);
         });
     }

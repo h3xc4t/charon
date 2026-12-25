@@ -295,9 +295,15 @@ impl FileRequest<'_> {
             "send" => SocketOperation::Send(socket, copy(data)?),
             "shutdown" => SocketOperation::Shutdown(socket, direction(flags)?),
             "poll" => SocketOperation::Poll(socket, interest(flags)?),
-            "send_to" => {
+            "send_zero_copy" => SocketOperation::SendZeroCopy(socket, copy(data)?),
+            "send_to" | "send_to_zero_copy" => {
                 let to = if flags == 0 { None } else { Some(ip(&address()?)?) };
-                SocketOperation::SendTo(socket, copy(self.second)?, to)
+                let bytes = copy(self.second)?;
+                if name == "send_to" {
+                    SocketOperation::SendTo(socket, bytes, to)
+                } else {
+                    SocketOperation::SendToZeroCopy(socket, bytes, to)
+                }
             }
             "receive_from" => {
                 SocketOperation::ReceiveFrom(socket, usize::try_from(len).map_err(|_| invalid())?)

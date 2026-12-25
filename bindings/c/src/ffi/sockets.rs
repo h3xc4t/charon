@@ -635,6 +635,36 @@ pub unsafe extern "C" fn charon_send(
     unsafe { submit(engine, tag, operation, start) }
 }
 
+/// As charon_send(), but the kernel reads the library's copy in place. The completion comes once
+/// the kernel has let go of it, which a slow peer can delay after the bytes were sent, also after
+/// a cancellation or charon_engine_shutdown(). See CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY.
+///
+/// This needs io_uring and an IPv4 or IPv6 socket. Otherwise it is refused, or fails, as
+/// unsupported, unless CHARON_QUIRK_COPY_ZERO_COPY_SEND allows an ordinary send. The bytes count
+/// towards the limit of locked memory of the process: CHARON_ERROR_LIMIT_REACHED.
+///
+/// # Safety
+///
+/// As for charon_send(), and `data` is readable for `len` bytes.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_send_zero_copy(
+    engine: *const charon_engine,
+    socket: u64,
+    data: *const u8,
+    len: usize,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let data = copy(unsafe { bytes(data, len) }?)?;
+        Ok(Operation::Socket(SocketOperation::SendZeroCopy(FileId(socket), data)))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
 /// Start to end one or both directions of a connection. `how` is one of CHARON_SHUTDOWN_*.
 ///
 /// # Safety
@@ -727,6 +757,34 @@ pub unsafe extern "C" fn charon_send_to(
         // SAFETY: as the caller promises.
         let to = if address.is_null() { None } else { Some(ip(&unsafe { name(address) }?)?) };
         Ok(Operation::Socket(SocketOperation::SendTo(FileId(socket), data, to)))
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// As charon_send_to(), but the kernel reads the library's copy in place, as for
+/// charon_send_zero_copy(). Past the limit of locked memory this may be CHARON_ERROR_OUT_OF_MEMORY.
+///
+/// # Safety
+///
+/// As for charon_write(), and `address` is null or readable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_send_to_zero_copy(
+    engine: *const charon_engine,
+    socket: u64,
+    data: *const u8,
+    len: usize,
+    address: *const charon_address,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let data = copy(unsafe { bytes(data, len) }?)?;
+        // SAFETY: as the caller promises.
+        let to = if address.is_null() { None } else { Some(ip(&unsafe { name(address) }?)?) };
+        Ok(Operation::Socket(SocketOperation::SendToZeroCopy(FileId(socket), data, to)))
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }

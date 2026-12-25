@@ -360,11 +360,22 @@ class Socket:
 
         macOS refuses it: use `file.write` there.
         """
+        return self._send("send", data)
+
+    def send_zero_copy(self, data: Buffer) -> Operation[int]:
+        """Send as `send`, but the kernel reads the library's copy in place.
+
+        The operation ends once the kernel has let go of it. This needs io_uring, or the quirk
+        `"copy_zero_copy_send"`, which allows an ordinary send.
+        """
+        return self._send("send_zero_copy", data)
+
+    def _send(self, name: str, data: Buffer) -> Operation[int]:
         copy = memoryview(data).tobytes()
         return Operation(
             self._inner,
             self._pending,
-            lambda tag: native.start(self._inner, "send", tag, file=self.file.number, data=copy),
+            lambda tag: native.start(self._inner, name, tag, file=self.file.number, data=copy),
             lambda completion: completion.transferred,
         )
 
@@ -373,6 +384,13 @@ class Socket:
 
         Without an address it goes to the peer of a connected socket.
         """
+        return self._send_to("send_to", data, address)
+
+    def send_to_zero_copy(self, data: Buffer, address: Address | None = None) -> Operation[None]:
+        """Send as `send_to`, but without the copy of the kernel, as for `send_zero_copy`."""
+        return self._send_to("send_to_zero_copy", data, address)
+
+    def _send_to(self, name: str, data: Buffer, address: Address | None) -> Operation[None]:
         family, port, number, raw = (0, 0, 0, b"") if address is None else _raw(address)
         copy = memoryview(data).tobytes()
         return Operation(
@@ -380,7 +398,7 @@ class Socket:
             self._pending,
             lambda tag: native.start(
                 self._inner,
-                "send_to",
+                name,
                 tag,
                 file=self.file.number,
                 offset=port,

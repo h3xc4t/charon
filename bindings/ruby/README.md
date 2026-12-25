@@ -23,6 +23,7 @@ end
 - `socket.send_files` and `receive_files` pass open files to another process over a Unix-domain
   socket. `file.socket` makes a socket of such a file.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
+  `send_zero_copy` saves only the copy of the kernel.
 - Close each engine. One that is not closed stays until the program ends.
 - There is no `offload`, because Ruby code cannot run on the engine's workers.
 

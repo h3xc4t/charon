@@ -234,9 +234,21 @@ func (s *Socket) Receive(ctx context.Context, p []byte) (int, error) {
 
 // Send sends p, and returns io.ErrShortWrite if only a part went out. macOS refuses it: use Write.
 func (s *Socket) Send(ctx context.Context, p []byte) (int, error) {
-	done, err := s.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+	return s.sent(ctx, p, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
 		return native.Send(s.number, p, tag)
 	})
+}
+
+// SendZeroCopy is Send, but the kernel reads the library's copy in place, and this returns once it
+// has let go of that. It needs io_uring, or QuirkCopyZeroCopySend, which allows an ordinary send.
+func (s *Socket) SendZeroCopy(ctx context.Context, p []byte) (int, error) {
+	return s.sent(ctx, p, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.SendZeroCopy(s.number, p, tag)
+	})
+}
+
+func (s *Socket) sent(ctx context.Context, p []byte, submit submission) (int, error) {
+	done, err := s.engine.run(ctx, submit)
 	n := int(done.Transferred)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite

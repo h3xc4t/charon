@@ -64,6 +64,10 @@ pub enum SocketOperation {
     Poll(FileId, PollInterest),
     /// Send a datagram to an address, or to the peer of a connected socket.
     SendTo(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
+    /// As `Send`, but the kernel reads the bytes in place. It ends once the kernel has let go of them.
+    SendZeroCopy(FileId, IoBuf<Heap, Unsubmitted>),
+    /// As `SendTo`, but the kernel reads the bytes in place, as for `SendZeroCopy`.
+    SendToZeroCopy(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
     /// Receive a datagram of up to this many bytes, and who sent it.
     ReceiveFrom(FileId, usize),
     /// Send a byte and copies of one to 16 open files over a connected Unix-domain socket.
@@ -156,6 +160,24 @@ impl Owner<'_, '_> {
                 // An empty datagram has no buffer.
                 let bufs = Some(buf).filter(|buf| !buf.is_empty()).into_iter().collect();
                 let op = SyscallOp::SendMsg {
+                    target,
+                    bufs,
+                    destination,
+                    packet_info: None,
+                    segmentation: SendSegmentation::Socket,
+                    transmit_time: None,
+                };
+                self.start(op, tag)
+            }
+            SocketOperation::SendZeroCopy(socket, buf) => {
+                let target = self.target(socket)?;
+                self.start(SyscallOp::SendZeroCopy { target, buf }, tag)
+            }
+            SocketOperation::SendToZeroCopy(socket, buf, destination) => {
+                let target = self.target(socket)?;
+                // An empty datagram has no buffer.
+                let bufs = Some(buf).filter(|buf| !buf.is_empty()).into_iter().collect();
+                let op = SyscallOp::SendMsgZeroCopy {
                     target,
                     bufs,
                     destination,

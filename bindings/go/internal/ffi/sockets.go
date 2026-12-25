@@ -105,6 +105,14 @@ func (e Engine) Send(socket uint64, data []byte, tag uint64) (uint64, Status) {
 	return uint64(operation), status(started)
 }
 
+// SendZeroCopy is Send without the copy of the kernel.
+func (e Engine) SendZeroCopy(socket uint64, data []byte, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_send_zero_copy(e.raw, C.uint64_t(socket), (*C.uint8_t)(unsafe.SliceData(data)),
+		C.size_t(len(data)), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
 // EndConnection starts to end one or both directions of a connection.
 func (e Engine) EndConnection(socket uint64, how uint32, tag uint64) (uint64, Status) {
 	var operation C.uint64_t
@@ -169,6 +177,20 @@ func (e Engine) SendTo(socket uint64, data []byte, to *Address, tag uint64) (uin
 	}
 	var operation C.uint64_t
 	started := C.charon_send_to(e.raw, C.uint64_t(socket), (*C.uint8_t)(unsafe.SliceData(data)),
+		C.size_t(len(data)), target, C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// SendToZeroCopy is SendTo without the copy of the kernel.
+func (e Engine) SendToZeroCopy(socket uint64, data []byte, to *Address, tag uint64) (uint64, Status) {
+	var raw C.charon_address
+	var target *C.charon_address
+	if to != nil {
+		raw = to.native()
+		target = &raw
+	}
+	var operation C.uint64_t
+	started := C.charon_send_to_zero_copy(e.raw, C.uint64_t(socket), (*C.uint8_t)(unsafe.SliceData(data)),
 		C.size_t(len(data)), target, C.uint64_t(tag), &operation)
 	return uint64(operation), status(started)
 }

@@ -1852,6 +1852,27 @@ charon_error charon_send(const charon_engine *engine,
                          uint64_t *operation);
 
 /**
+ * As charon_send(), but the kernel reads the library's copy in place. The completion comes once
+ * the kernel has let go of it, which a slow peer can delay after the bytes were sent, also after
+ * a cancellation or charon_engine_shutdown(). See CHARON_QUIRK_LEAK_UNRELEASED_ZERO_COPY.
+ *
+ * This needs io_uring and an IPv4 or IPv6 socket. Otherwise it is refused, or fails, as
+ * unsupported, unless CHARON_QUIRK_COPY_ZERO_COPY_SEND allows an ordinary send. The bytes count
+ * towards the limit of locked memory of the process: CHARON_ERROR_LIMIT_REACHED.
+ *
+ * # Safety
+ *
+ * As for charon_send(), and `data` is readable for `len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_send_zero_copy(const charon_engine *engine,
+                                   uint64_t socket,
+                                   const uint8_t *data,
+                                   size_t len,
+                                   uint64_t tag,
+                                   uint64_t *operation);
+
+/**
  * Start to end one or both directions of a connection. `how` is one of CHARON_SHUTDOWN_*.
  *
  * # Safety
@@ -1911,6 +1932,23 @@ charon_error charon_send_to(const charon_engine *engine,
                             const charon_address *address,
                             uint64_t tag,
                             uint64_t *operation);
+
+/**
+ * As charon_send_to(), but the kernel reads the library's copy in place, as for
+ * charon_send_zero_copy(). Past the limit of locked memory this may be CHARON_ERROR_OUT_OF_MEMORY.
+ *
+ * # Safety
+ *
+ * As for charon_write(), and `address` is null or readable.
+ */
+CHARON_NODISCARD
+charon_error charon_send_to_zero_copy(const charon_engine *engine,
+                                      uint64_t socket,
+                                      const uint8_t *data,
+                                      size_t len,
+                                      const charon_address *address,
+                                      uint64_t tag,
+                                      uint64_t *operation);
 
 /**
  * Start to receive one datagram of up to `len` bytes, which is not 0, on an IPv4 or IPv6

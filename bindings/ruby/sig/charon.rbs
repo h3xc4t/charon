@@ -222,7 +222,9 @@ module Charon
     def connect: (address address) -> Operation[nil]
     def receive: (Integer size) -> Operation[String]
     def send_data: (String data) -> Operation[Integer]
+    def send_zero_copy: (String data) -> Operation[Integer]
     def send_to: (String data, ?address? address) -> Operation[nil]
+    def send_to_zero_copy: (String data, ?address? address) -> Operation[nil]
     def receive_from: (Integer size) -> Operation[Datagram]
     def send_files: (Array[File] files, ?Integer marker) -> Operation[nil]
     def receive_files: (?Integer most) -> Operation[ReceivedFiles?]
@@ -234,6 +236,7 @@ module Charon
 
     private
 
+    def send_datagram: (String name, String data, address? address) -> Operation[nil]
     def with_address: (String name, address address) -> Operation[nil]
     def address: (bool peer) -> address?
     def run: (String name, ?offset: Integer, ?size: Integer, ?flags: Integer, ?data: String) -> Operation[nil]

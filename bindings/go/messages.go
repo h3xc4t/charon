@@ -61,6 +61,24 @@ func (s *Socket) SendDatagram(ctx context.Context, p []byte) error {
 	})
 }
 
+// SendToZeroCopy is SendTo without the copy of the kernel, as for SendZeroCopy.
+func (s *Socket) SendToZeroCopy(ctx context.Context, p []byte, to netip.AddrPort) error {
+	native, err := IPAddress(to).native()
+	if err != nil {
+		return err
+	}
+	return s.engine.do(ctx, func(engine ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return engine.SendToZeroCopy(s.number, p, &native, tag)
+	})
+}
+
+// SendDatagramZeroCopy is SendDatagram without the copy of the kernel, as for SendZeroCopy.
+func (s *Socket) SendDatagramZeroCopy(ctx context.Context, p []byte) error {
+	return s.engine.do(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.SendToZeroCopy(s.number, p, nil, tag)
+	})
+}
+
 // Received is a datagram.
 type Received struct {
 	// Len is its number of bytes.

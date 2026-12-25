@@ -289,6 +289,26 @@ public sealed class CharonSocket : IDisposable
         return (int)ended.Transferred;
     }
 
+    /// <summary>
+    /// As <see cref="SendAsync"/>, but the kernel reads the library's copy in place, and the task ends
+    /// once it has let go of that. This needs io_uring, or <see cref="Quirks.CopyZeroCopySend"/>,
+    /// which allows an ordinary send.
+    /// </summary>
+    /// <param name="data">What to send.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes sent, maybe fewer.</returns>
+    public async Task<int> SendZeroCopyAsync(
+        ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.SendZeroCopy(engine, File.Number, data.Span, (nuint)data.Length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
     /// <summary>Sends a copy of the data as one datagram.</summary>
     /// <param name="data">What to send.</param>
     /// <param name="address">
@@ -303,6 +323,27 @@ public sealed class CharonSocket : IDisposable
         RawAddress[]? raw = address is null ? null : [address.ToRaw()];
         return RunAsync(
             (EngineHandle engine, ulong tag, out ulong operation) => Native.SendTo(
+                engine, File.Number, data.Span, (nuint)data.Length, raw, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// As <see cref="SendToAsync"/>, but without the copy of the kernel, as for
+    /// <see cref="SendZeroCopyAsync"/>.
+    /// </summary>
+    /// <param name="data">What to send.</param>
+    /// <param name="address">
+    /// An IPv4 or IPv6 address, or null for the peer of a connected socket.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SendToZeroCopyAsync(
+        ReadOnlyMemory<byte> data, Address? address, CancellationToken cancellationToken = default)
+    {
+        RawAddress[]? raw = address is null ? null : [address.ToRaw()];
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SendToZeroCopy(
                 engine, File.Number, data.Span, (nuint)data.Length, raw, tag, out operation),
             cancellationToken);
     }
