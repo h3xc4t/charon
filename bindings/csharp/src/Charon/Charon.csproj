@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Charon.Interop/Charon.Interop.csproj" />
+  </ItemGroup>
+</Project>

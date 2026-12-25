@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The only project with unsafe code, which [LibraryImport] generates. -->
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The library lies next to the assembly, where only its installer can write.
+         The path sections of .editorconfig fail in a checkout behind a symbolic link. -->
+    <NoWarn>$(NoWarn);CA5393</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Charon" />
+    <None Include="../../../c/target/release/*charon_c.dylib;../../../c/target/release/*charon_c.so;../../../c/target/release/charon_c.dl?"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+</Project>

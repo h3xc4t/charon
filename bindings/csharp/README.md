@@ -1,0 +1,32 @@
+# C# binding
+
+A provisional binding of charon for .NET 10 and later. It is not published, and it may change. It
+calls the [C API](../c/README.md) and covers files, timers and cancellation.
+
+```csharp
+await using Engine engine = new();
+using CharonFile file = engine.Open("notes.txt");
+byte[] buffer = new byte[4096];
+int length = await file.ReadAsync(buffer, offset: 0);
+await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
+```
+
+- Operations are tasks. A `CancellationToken` cancels its operation, and the task ends once that
+  has ended, with an `OperationCanceledException`. Its inner exception tells what the operation did.
+- Failures are `CharonException`, with a kind, the system's code, and what the operation did before
+  it failed.
+- Reads and writes copy: the library never keeps a pointer to managed memory.
+- `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed
+  of keeps its threads until the program ends.
+- There is no `offload`, because `Task.Run` does the same.
+
+All native calls are in the project `Charon.Interop`, the only one that allows unsafe code. It
+copies the shared library from `../c/target/release` next to the assemblies.
+
+```sh
+(cd ../c && cargo build --release)
+dotnet build tests
+dotnet format tests --verify-no-changes
+dotnet run --no-build --project tests -f net10.0
+dotnet run --no-build --project tests -f net11.0
+```

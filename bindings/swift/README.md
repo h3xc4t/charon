@@ -33,5 +33,8 @@ swift test --sanitize address --scratch-path .build/address
 swift test --sanitize thread --scratch-path .build/thread   # macOS only
 ```
 
+On Linux, the build system of Swift 6.4 may stop with `Could not parse output of` `ld`. Add
+`--build-system native` then.
+
 On Linux the thread sanitizer does not know the locks of `Synchronization.Mutex`, and reports a
 race for any program that uses one.

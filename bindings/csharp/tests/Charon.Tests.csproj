@@ -1,0 +1,12 @@
+<Project Sdk="MSTest.Sdk/4.5.3">
+  <PropertyGroup>
+    <!-- Names of tests are sentences (CA1707), and tests have no other callers (CS1591).
+         A test runs without a synchronization context (CA2007), and the test framework finds
+         only public classes (CA1515). Disposing of an engine while its tasks run is what some
+         tests are about (CA2025). -->
+    <NoWarn>$(NoWarn);CA1707;CS1591;CA2007;CA1515;CA2025</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../src/Charon/Charon.csproj" />
+  </ItemGroup>
+</Project>
