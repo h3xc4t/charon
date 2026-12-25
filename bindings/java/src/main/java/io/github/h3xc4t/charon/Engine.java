@@ -8,6 +8,7 @@ import java.lang.foreign.Arena;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * An engine on a thread of its own. Any thread may use it. Close it, or its threads stay.
@@ -140,6 +142,13 @@ public final class Engine implements AutoCloseable {
     private record Pending(
             Function<Native.Completion, Runnable> finish, Consumer<CharonException> lose) {}
 
+    private record Chain(
+            Engine engine, Native steps, List<Long> tags, List<Operation<?>> operations) {
+        Chain(Engine engine, Native steps) {
+            this(engine, steps, new ArrayList<>(), new ArrayList<>());
+        }
+    }
+
     interface Call<T> {
         T on(Native engine) throws Native.Refused;
     }
@@ -158,6 +167,10 @@ public final class Engine implements AutoCloseable {
     private boolean released;
     private final ConcurrentHashMap<Long, Pending> pending = new ConcurrentHashMap<>();
     private final AtomicLong tags = new AtomicLong();
+
+    /** The chain that a thread collects. */
+    private static final ThreadLocal<@Nullable Chain> COLLECTING = new ThreadLocal<>();
+
     private final Thread delivery;
 
     /** Starts an engine with the defaults. */
@@ -239,6 +252,10 @@ public final class Engine implements AutoCloseable {
             Start start, Function<Native.Completion, T> result) {
         Operation<T> operation = new Operation<>(this, result);
         operation.started(start(start, new Pending(operation::finish, operation::lose)));
+        Chain chain = collected();
+        if (chain != null) {
+            var _ = chain.operations.add(operation);
+        }
         return operation;
     }
 
@@ -254,7 +271,11 @@ public final class Engine implements AutoCloseable {
         var _ = pending.put(tag, operation);
         boolean accepted = false;
         try {
-            long number = use(api -> start.on(api, tag));
+            Chain chain = collected();
+            long number = use(api -> start.on(chain == null ? api : chain.steps, tag));
+            if (chain != null) {
+                var _ = chain.tags.add(tag);
+            }
             accepted = true;
             return number;
         } finally {
@@ -277,6 +298,87 @@ public final class Engine implements AutoCloseable {
 
     boolean delivers() {
         return Thread.currentThread() == delivery;
+    }
+
+    /**
+     * Runs operations one after another. The function starts them, and must not wait for them.
+     *
+     * <pre>{@code
+     * var synced = engine.chain(() -> {
+     *     var _ = file.write(data, 0);
+     *     return file.sync();
+     * });
+     * }</pre>
+     *
+     * <p>They start when the function has returned. Each starts once the one before it has
+     * completed in full. If one fails, is canceled or moves less than asked, the later ones fail
+     * with {@link ErrorKind#CANCELED} and have no effect. If the engine refuses one, this throws
+     * and nothing starts. Before they start, {@link Operation#cancel} does nothing.
+     *
+     * <p>A chain has up to 64 operations on open files, sockets, devices, memory and words, or on
+     * paths. What opens, closes or passes a file cannot be in it, nor streams, processes and
+     * computing.
+     *
+     * @return what the function returned
+     */
+    public <T extends @Nullable Object> T chain(Supplier<T> start) {
+        if (COLLECTING.get() != null) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        Chain chain = new Chain(this, use(_ -> Native.chain()));
+        CharonException refusal = new CharonException(ErrorKind.CANCELED, 0);
+        boolean started = false;
+        try {
+            COLLECTING.set(chain);
+            T result = start.get();
+            submit(chain);
+            started = true;
+            return result;
+        } catch (CharonException refused) {
+            refusal = refused;
+            throw refused;
+        } finally {
+            COLLECTING.remove();
+            chain.steps.free();
+            if (!started) {
+                refuse(chain, refusal);
+            }
+        }
+    }
+
+    /** The chain of this engine that this thread collects. */
+    private @Nullable Chain collected() {
+        Chain chain = COLLECTING.get();
+        return chain != null && chain.engine == this ? chain : null;
+    }
+
+    private void submit(Chain chain) {
+        int count = chain.operations.size();
+        long[] numbers = use(api -> api.submit(chain.steps, count));
+        for (int step = 0; step < count; step++) {
+            chain.operations.get(step).started(numbers[step]);
+        }
+    }
+
+    private void refuse(Chain chain, CharonException refusal) {
+        for (long tag : chain.tags) {
+            Pending operation = pending.remove(tag);
+            if (operation != null) {
+                operation.lose.accept(refusal);
+            }
+        }
+    }
+
+    /**
+     * Cancels the operation before it in a chain of two, unless that ends within the time. This one
+     * completes if the time ran out, and fails with {@link ErrorKind#CANCELED} if not.
+     *
+     * <p>Only io_uring can do this, and not for each operation: {@link OpenFile#sync} is one that
+     * it refuses.
+     */
+    public Operation<@Nullable Void> deadline(Duration duration) {
+        long time = nanoseconds(duration);
+        return act((api, tag) -> api.deadline(time, tag));
     }
 
     /** Whether this engine can run an operation of charon, such as "Read". */
@@ -461,14 +563,16 @@ public final class Engine implements AutoCloseable {
 
     /** Ends after the duration. A negative one is zero. */
     public Operation<@Nullable Void> sleep(Duration duration) {
-        long nanoseconds;
-        try {
-            nanoseconds = Math.max(duration.toNanos(), 0);
-        } catch (ArithmeticException tooLong) {
-            nanoseconds = duration.isNegative() ? 0 : Long.MAX_VALUE;
-        }
-        long time = nanoseconds;
+        long time = nanoseconds(duration);
         return act((api, tag) -> api.sleep(time, tag));
+    }
+
+    private static long nanoseconds(Duration duration) {
+        try {
+            return Math.max(duration.toNanos(), 0);
+        } catch (ArithmeticException tooLong) {
+            return duration.isNegative() ? 0 : Long.MAX_VALUE;
+        }
     }
 
     Operation<@Nullable Void> act(Start start) {

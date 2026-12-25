@@ -291,6 +291,10 @@ public final class Native {
             start("charon_unlock", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle METADATA_OF =
             call("charon_completion_metadata", ADDRESS, ADDRESS);
+    private static final MethodHandle CHAIN_NEW = call("charon_chain_new", ADDRESS);
+    private static final MethodHandle CHAIN_SUBMIT =
+            call("charon_chain_submit", ADDRESS, ADDRESS, ADDRESS, JAVA_LONG);
+    private static final MethodHandle DEADLINE = start("charon_deadline", JAVA_LONG);
     private static final MethodHandle CANCEL = call("charon_cancel", ADDRESS, JAVA_LONG);
     private static final MethodHandle WAIT = call("charon_wait", ADDRESS, JAVA_LONG, ADDRESS);
     private static final MethodHandle ENGINE_FREE =
@@ -588,6 +592,47 @@ public final class Native {
         } catch (Throwable error) {
             throw unexpected(error);
         }
+    }
+
+    /** Creates a chain, which takes operations like an engine, but starts none. */
+    public static Native chain() throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment made = arena.allocate(ADDRESS);
+            check((MemorySegment) CHAIN_NEW.invokeExact((SegmentAllocator) arena, made));
+            return new Native(made.get(ADDRESS, 0));
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /** Starts the operations of a chain, which are this many, and gives their numbers. */
+    public long[] submit(Native chain, int count) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment numbers = arena.allocate(JAVA_LONG, count);
+            check(
+                    (MemorySegment)
+                            CHAIN_SUBMIT.invokeExact(
+                                    (SegmentAllocator) arena,
+                                    engine,
+                                    chain.engine,
+                                    numbers,
+                                    (long) count));
+            return numbers.toArray(JAVA_LONG);
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /** Bounds the operation before it in a chain. */
+    public long deadline(long nanoseconds, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        DEADLINE.invokeExact(
+                                (SegmentAllocator) arena, engine, nanoseconds, tag, operation));
     }
 
     /** Cancels what runs and accepts nothing more. */
