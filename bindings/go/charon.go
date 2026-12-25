@@ -38,6 +38,11 @@ type Config struct {
 	// ReleaseGrace is the longest wait of Close under QuirkLeakUnreleasedZeroCopy. 0 means 5
 	// seconds.
 	ReleaseGrace time.Duration
+	// StreamBuffers is the number of buffers for ReceiveStream and ReadStream, a power of two up to
+	// 32768. 0 means that the engine has no such streams.
+	StreamBuffers uint32
+	// StreamBufferSize is the size of each. 0 means 4096 bytes.
+	StreamBufferSize uint32
 }
 
 // milliseconds rounds up, so that a short time does not become the default.
@@ -56,7 +61,7 @@ type Engine struct {
 	closed bool
 
 	mu      sync.Mutex
-	pending map[uint64]chan ffi.Completion
+	pending map[uint64]receiver
 	next    uint64
 	// ended is set once no completion comes any more.
 	ended bool
@@ -74,26 +79,41 @@ func New(config Config) (*Engine, error) {
 		return nil, &Error{Kind: InvalidInput}
 	}
 	native, status := ffi.New(ffi.Config{
-		Capacity:       config.Capacity,
-		Workers:        config.Workers,
-		Quirks:         uint32(config.Quirks),
-		Backends:       uint32(config.Backends),
-		RingEntries:    config.RingEntries,
-		ElasticWorkers: config.ElasticWorkers,
-		ElasticIdleMS:  idle,
-		ReleaseGraceMS: grace,
+		Capacity:         config.Capacity,
+		StreamBuffers:    config.StreamBuffers,
+		StreamBufferSize: config.StreamBufferSize,
+		Workers:          config.Workers,
+		Quirks:           uint32(config.Quirks),
+		Backends:         uint32(config.Backends),
+		RingEntries:      config.RingEntries,
+		ElasticWorkers:   config.ElasticWorkers,
+		ElasticIdleMS:    idle,
+		ReleaseGraceMS:   grace,
 	})
 	if err := failure(status); err != nil {
 		return nil, err
 	}
 	e := &Engine{
 		native:  native,
-		pending: make(map[uint64]chan ffi.Completion),
+		pending: make(map[uint64]receiver),
 		done:    make(chan struct{}),
 	}
 	go e.deliver()
 	return e, nil
 }
+
+// receiver takes the completions of one operation. It must not block.
+type receiver interface {
+	give(completion ffi.Completion)
+	// end tells that the engine is gone and no completion comes.
+	end()
+}
+
+// single has room for the one completion of an operation.
+type single chan ffi.Completion
+
+func (s single) give(completion ffi.Completion) { s <- completion }
+func (s single) end()                           { close(s) }
 
 // deliver passes completions on until the engine is shut down.
 func (e *Engine) deliver() {
@@ -103,18 +123,28 @@ func (e *Engine) deliver() {
 		if status.Kind != 0 {
 			break
 		}
-		e.take(completion.Tag) <- completion
+		if completion.More {
+			e.find(completion.Tag).give(completion)
+		} else {
+			e.take(completion.Tag).give(completion)
+		}
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.ended = true
 	for _, waiting := range e.pending {
-		close(waiting)
+		waiting.end()
 	}
 	clear(e.pending)
 }
 
-func (e *Engine) take(tag uint64) chan ffi.Completion {
+func (e *Engine) find(tag uint64) receiver {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pending[tag]
+}
+
+func (e *Engine) take(tag uint64) receiver {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	waiting := e.pending[tag]
@@ -122,17 +152,15 @@ func (e *Engine) take(tag uint64) chan ffi.Completion {
 	return waiting
 }
 
-func (e *Engine) add() (uint64, chan ffi.Completion, error) {
+func (e *Engine) add(waiting receiver) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ended {
-		return 0, nil, &Error{Kind: Closed}
+		return 0, &Error{Kind: Closed}
 	}
 	e.next++
-	// With room for its one completion, so that deliver never waits.
-	waiting := make(chan ffi.Completion, 1)
 	e.pending[e.next] = waiting
-	return e.next, waiting, nil
+	return e.next, nil
 }
 
 // use calls the engine unless it is closed.
@@ -152,7 +180,8 @@ func (e *Engine) run(ctx context.Context, submit submission) (ffi.Completion, er
 	if ctx.Err() != nil {
 		return ffi.Completion{}, context.Cause(ctx) //nolint:wrapcheck // The caller's own error.
 	}
-	tag, waiting, err := e.add()
+	waiting := make(single, 1)
+	tag, err := e.add(waiting)
 	if err != nil {
 		return ffi.Completion{}, err
 	}

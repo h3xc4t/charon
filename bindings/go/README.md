@@ -2,7 +2,7 @@
 
 A provisional binding of charon for Go 1.27 and later. It is not published, and it may change.
 It calls the [C API](../c/README.md) through cgo and covers files, paths, sockets, pipes,
-timers and cancellation.
+streams, timers and cancellation.
 
 ```go
 engine, err := charon.New(charon.Config{})
@@ -25,6 +25,9 @@ n, err := file.ReadAt(ctx, buffer, 0)
   error then matches both the context's error and `charon.Canceled`.
 - `errors.Is` finds a kind such as `charon.NotFound`, and the system's error such as
   `fs.ErrNotExist`. `*charon.Error` also tells what the operation did before it failed.
+- `for socket, err := range listener.AcceptStream(ctx)` takes connections with one operation, and
+  `ReceiveStream` and `ReadStream` give data the same way. Leaving the loop ends the operation. A
+  slow loop stops it for a while, so little waits in memory.
 - Reads and writes copy: the library never keeps a pointer to Go memory.
 - There is no `offload`, because a `go` statement does the same.
 

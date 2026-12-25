@@ -56,6 +56,32 @@ func (e Engine) Accept(socket, tag uint64) (uint64, Status) {
 	return uint64(operation), status(started)
 }
 
+// AcceptStream starts to take connections.
+func (e Engine) AcceptStream(socket uint64, credit uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_accept_stream(e.raw, C.uint64_t(socket), C.uint32_t(credit), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// ReceiveStream starts to receive until the peer ends.
+func (e Engine) ReceiveStream(socket uint64, credit uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_receive_stream(e.raw, C.uint64_t(socket), C.uint32_t(credit), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// ReadStream starts to read a pipe or a device until its end.
+func (e Engine) ReadStream(file uint64, credit uint32, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_read_stream(e.raw, C.uint64_t(file), C.uint32_t(credit), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// StreamCredit lets a stream give more items.
+func (e Engine) StreamCredit(operation uint64, items uint32) Status {
+	return status(C.charon_stream_credit(e.raw, C.uint64_t(operation), C.uint32_t(items)))
+}
+
 // Connect starts to connect a socket.
 func (e Engine) Connect(socket uint64, address Address, tag uint64) (uint64, Status) {
 	raw := address.native()
