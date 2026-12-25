@@ -35,8 +35,8 @@ n, err := file.ReadAt(ctx, buffer, 0)
 - `engine.Encrypt`, `Hash`, `Sign`, `Seal`, `Compress`, `Checksum` and their like compute on the
   workers of the engine. The library wipes its copies of keys and plain text, but not Go's.
 - A file can also be a device: `file.ConfigureSerial` and `DrainSerial` are for serial lines, `TransferSMBus` for the
-  I2C adapters of Linux, and `WaitFence` for the fences of a GPU. `Watch` tells of changes to a file on macOS
-  and the BSDs.
+  I2C adapters of Linux, and `WaitFence` for the fences of a GPU. `Watch` tells of changes to a
+  file or directory.
 - `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Go.
 - Reads and writes copy: the library never keeps a pointer to Go memory.

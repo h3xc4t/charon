@@ -27,8 +27,8 @@ end
 - `engine.encrypt`, `digest`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
   workers of the engine. The library wipes its copies of keys and plain text, but not Ruby's.
 - A file can also be a device: `file.configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
-  I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a file on macOS
-  and the BSDs.
+  I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a
+  file or directory.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Ruby.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.

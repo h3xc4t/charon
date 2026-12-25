@@ -742,8 +742,10 @@ void devices(const std::string &path) {
         engine.open(path, Open::read | Open::write | Open::create | Open::truncate).value();
     const charon::Tag tag{1};
     const auto watch = engine.watch(file, Change::write | Change::delete_, tag);
-    CHECK(watch.has_value() == engine.supports("WatchVnode").value());
-    if (watch) {
+    if (!watch) {
+        // Windows watches only directories.
+        CHECK(watch.error().kind == CHARON_ERROR_UNSUPPORTED);
+    } else {
         const std::string text = "new";
         CHECK(engine.write(file, 0, std::as_bytes(std::span{text}), charon::Tag{2}));
         for (int index = 0; index < 2; index++) {

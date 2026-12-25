@@ -3,9 +3,10 @@
 module Charon
   # What a file has if it is a device, and changes of a file.
   class File
-    # Waits for :delete, :write, :extend, :attributes, :link or :rename of the file or directory. The
-    # value is an array of what happened. :revoke always ends it. Only macOS, the BSDs, illumos and
-    # Solaris have this.
+    # Waits for :delete, :write, :extend, :attributes, :link or :rename of the file or directory.
+    # The value is an array of what happened. :revoke always ends it. Linux needs io_uring, and
+    # illumos and Solaris need the quirk :watch_misses_truncation. Windows takes only a directory,
+    # and only changes of its entries and attributes.
     def watch(*changes)
       wait('watch', Numbers::CHANGE, changes)
     end

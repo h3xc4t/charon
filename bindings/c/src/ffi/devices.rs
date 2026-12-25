@@ -319,8 +319,9 @@ pub unsafe extern "C" fn charon_serial_wait(
 }
 
 /// Start to wait for one of the changes CHARON_CHANGE_* of a file or directory. The value of the
-/// completion has those that happened since the start. Only macOS, the BSDs, illumos and Solaris have
-/// this.
+/// completion has those that happened since the start. Linux needs io_uring, and illumos and
+/// Solaris need CHARON_QUIRK_WATCH_MISSES_TRUNCATION. Windows takes only a directory, and only
+/// changes of its entries and attributes.
 ///
 /// # Safety
 ///

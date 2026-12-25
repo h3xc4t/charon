@@ -115,8 +115,9 @@ public struct SerialSettings: Sendable {
 }
 
 extension File {
-    /// Waits for one of these changes of the file or directory, and returns what happened. Only
-    /// macOS, the BSDs, illumos and Solaris have this.
+    /// Waits for one of these changes of the file or directory, and returns what happened. Linux
+    /// needs io_uring, and illumos and Solaris need the quirk `watchMissesTruncation`. Windows
+    /// takes only a directory, and only changes of its entries and attributes.
     public func watch(for changes: Changes) async throws(CharonError) -> Changes {
         let ended = try await run { native, number, tag throws(CharonError) in
             try native.watch(number, changes.rawValue, tag: tag)

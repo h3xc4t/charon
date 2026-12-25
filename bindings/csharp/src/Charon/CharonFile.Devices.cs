@@ -6,8 +6,9 @@ namespace Charon;
 public sealed partial class CharonFile
 {
     /// <summary>
-    /// Waits for one of these changes of the file or directory. Only macOS, the BSDs, illumos
-    /// and Solaris have this.
+    /// Waits for one of these changes of the file or directory. Linux needs io_uring, and illumos
+    /// and Solaris need <see cref="Quirks.WatchMissesTruncation"/>. Windows takes only a directory,
+    /// and only changes of its entries and attributes.
     /// </summary>
     /// <param name="changes">What to wait for.</param>
     /// <param name="cancellationToken">

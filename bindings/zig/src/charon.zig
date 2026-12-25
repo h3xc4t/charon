@@ -1351,8 +1351,9 @@ pub const File = struct {
         }
     }
 
-    /// Waits for one of these changes of the file or directory, and returns what happened. Only
-    /// macOS, the BSDs, illumos and Solaris have this.
+    /// Waits for one of these changes of the file or directory, and returns what happened. Linux
+    /// needs io_uring, and illumos and Solaris need the quirk `watch_misses_truncation`. Windows
+    /// takes only a directory, and only changes of its entries and attributes.
     pub fn watch(file: File, io: Io, changes: Changes) Io.Cancelable!Outcome(Changes) {
         return switch (try file.engine.ask(io, "watch", .{ file.number, @as(u7, @bitCast(changes)) })) {
             .failed => |failed| .{ .failed = failed },

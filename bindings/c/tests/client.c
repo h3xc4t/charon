@@ -1043,13 +1043,45 @@ static void signals(const charon_engine *const engine) {
 }
 
 /* It was refused at once, or it failed. */
-static void
-refused(const charon_engine *const engine, const charon_error started, const uint64_t operation) {
+static void refused(
+    const charon_engine *const engine,
+    const charon_error started,
+    const uint64_t *const operation) {
     if (started.kind == CHARON_ERROR_NONE) {
-        charon_completion done = take(engine, operation);
+        charon_completion done = take(engine, *operation);
         CHECK(done.outcome == CHARON_FAILED);
         charon_completion_free(&done);
     }
+}
+
+/* A new entry changes a directory. */
+static void directory_changes(const charon_engine *const engine, const char *const base) {
+    char directory[512];
+    char path[520];
+    CHECK(snprintf(directory, sizeof directory, "%s.watched", base) < (int)sizeof directory);
+    CHECK(snprintf(path, sizeof path, "%s/new", directory) < (int)sizeof path);
+    uint64_t operation = 0;
+    uint64_t watched = 0;
+    ok(charon_create_directory(engine, 0, directory, strlen(directory), TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_file_open(engine, directory, strlen(directory), CHARON_OPEN_READ, &watched));
+    const charon_error started =
+        charon_watch(engine, watched, CHARON_CHANGE_WRITE, TAG, &operation);
+#if defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__)
+    ok(started);
+#endif
+    uint64_t file = 0;
+    ok(charon_file_open(engine, path, strlen(path), CHARON_OPEN_WRITE | CHARON_OPEN_CREATE, &file));
+    if (started.kind == CHARON_ERROR_NONE) {
+        CHECK(value(engine, operation) == CHARON_CHANGE_WRITE);
+    } else {
+        CHECK(started.kind == CHARON_ERROR_UNSUPPORTED);
+    }
+    ok(charon_file_close(engine, file));
+    ok(charon_file_close(engine, watched));
+    CHECK(remove(path) == 0);
+    ok(charon_remove_directory(engine, 0, directory, strlen(directory), TAG, &operation));
+    (void)value(engine, operation);
 }
 
 /* A change of a file, and what every system refuses. */
@@ -1104,9 +1136,9 @@ static void devices(const charon_engine *const engine, const char *const base) {
         charon_i2c_transfer(engine, file, CHARON_SMBUS_READ_BYTE, 1, 1, TAG, &operation).kind ==
         INVALID);
     /* A file is neither of them. The engine or the system says so. */
-    refused(engine, charon_serial_drain(engine, file, TAG, &operation), operation);
-    refused(engine, charon_i2c_functions(engine, file, TAG, &operation), operation);
-    refused(engine, charon_fence_wait(engine, file, TAG, &operation), operation);
+    refused(engine, charon_serial_drain(engine, file, TAG, &operation), &operation);
+    refused(engine, charon_i2c_functions(engine, file, TAG, &operation), &operation);
+    refused(engine, charon_fence_wait(engine, file, TAG, &operation), &operation);
     ok(charon_file_close(engine, file));
     CHECK(remove(path) == 0);
 
@@ -1173,6 +1205,7 @@ int main(const int count, char *const *const arguments) {
         .size = (uint32_t)sizeof waiting, .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
     ok(charon_engine_new(&waiting, &engine));
     pipes(engine);
+    directory_changes(engine, arguments[1]);
     devices(engine, arguments[1]);
     charon_engine_free(&engine);
 

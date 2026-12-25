@@ -295,8 +295,9 @@ public final class OpenFile implements AutoCloseable {
     }
 
     /**
-     * Waits for one of these changes of the file or directory, and tells what happened. Only macOS,
-     * the BSDs, illumos and Solaris have this.
+     * Waits for one of these changes of the file or directory, and tells what happened. Linux needs
+     * io_uring, and illumos and Solaris need {@link Quirk#WATCH_MISSES_TRUNCATION}. Windows takes
+     * only a directory, and only changes of its entries and attributes.
      */
     public Operation<Set<Change>> watch(Change first, Change... more) {
         int flags = first.flag;

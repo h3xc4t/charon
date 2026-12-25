@@ -450,8 +450,9 @@ export class File implements AsyncDisposable {
   }
 
   /**
-   * Waits for one of these changes of the file or directory, and returns what happened. Only macOS,
-   * the BSDs, illumos and Solaris have this.
+   * Waits for one of these changes of the file or directory, and returns what happened. Linux needs
+   * io_uring, and illumos and Solaris need the quirk "watchMissesTruncation". Windows takes only a
+   * directory, and only changes of its entries and attributes.
    */
   async watch(
     changes: readonly Change[],

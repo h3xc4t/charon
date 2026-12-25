@@ -1585,7 +1585,9 @@ class [[nodiscard]] Engine {
         });
     }
     /// Start to wait for one of these changes of a file or directory. Completion::changes() then
-    /// tells what happened. Only macOS, the BSDs, illumos and Solaris have this.
+    /// tells what happened. Linux needs io_uring, and illumos and Solaris need
+    /// Quirk::watch_misses_truncation. Windows takes only a directory, and only changes of its
+    /// entries and attributes.
     [[nodiscard]] Result<Operation>
     watch(const File file, const Change changes, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {

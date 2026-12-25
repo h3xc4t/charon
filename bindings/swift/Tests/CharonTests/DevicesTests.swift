@@ -13,7 +13,9 @@ private func withFile(_ body: (Engine, File) async throws -> Void) async throws 
 @Test(.timeLimit(.minutes(1))) func aChangeEndsAWatch() async throws {
     try await withFile { engine, file in
         guard try engine.supports("WatchVnode") else {
-            await #expect(throws: CharonError.self) { _ = try await file.watch(for: .write) }
+            await #expect(
+                performing: { _ = try await file.watch(for: .write) },
+                throws: { ($0 as? CharonError)?.kind == .unsupported })
             return
         }
         async let changes = file.watch(for: [.write, .delete])

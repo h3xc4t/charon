@@ -422,7 +422,9 @@ class File:
     def watch(self, *changes: Change) -> Operation[frozenset[Change]]:
         """Wait for one of these changes of the file or directory, and tell what happened.
 
-        `"revoke"` always ends it. Only macOS, the BSDs, illumos and Solaris have this.
+        `"revoke"` always ends it. Linux needs io_uring, and illumos and Solaris need the quirk
+        `"watch_misses_truncation"`. Windows takes only a directory, and only changes of its entries
+        and attributes.
         """
         return self._wait("watch", _CHANGES, changes)
 

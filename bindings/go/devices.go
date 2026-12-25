@@ -125,8 +125,9 @@ func (f *File) ask(ctx context.Context, function ffi.DeviceFunction, input uint3
 	return uint32(done.Value), err // #nosec G115 -- flags of 32 bits.
 }
 
-// Watch waits for one of these changes of the file or directory, and returns what happened. Only
-// macOS, the BSDs, illumos and Solaris have this.
+// Watch waits for one of these changes of the file or directory, and returns what happened. Linux
+// needs io_uring, and illumos and Solaris need QuirkWatchMissesTruncation. Windows takes only a
+// directory, and only changes of its entries and attributes.
 func (f *File) Watch(ctx context.Context, changes Changes) (Changes, error) {
 	seen, err := f.ask(ctx, ffi.Watch, uint32(changes))
 	return Changes(seen), err
