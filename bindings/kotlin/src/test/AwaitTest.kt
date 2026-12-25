@@ -1,10 +1,13 @@
 package io.github.h3xc4t.charon.kotlin
 
+import io.github.h3xc4t.charon.Address
 import io.github.h3xc4t.charon.CharonException
+import io.github.h3xc4t.charon.Direction
 import io.github.h3xc4t.charon.Engine
 import io.github.h3xc4t.charon.ErrorKind
 import io.github.h3xc4t.charon.Location
 import io.github.h3xc4t.charon.OpenMode
+import io.github.h3xc4t.charon.SocketKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +26,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
+import java.net.InetAddress
 import java.nio.file.Path
 import java.time.Duration
 
@@ -46,6 +50,33 @@ class AwaitTest {
                     val refused = failureOf { file.write(ByteArray(1), 0).await() }
                     assertTrue(refused.osCode() != 0)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun sockets() {
+        Engine().use { engine ->
+            runBlocking {
+                val listener = engine.socket(Address.Family.IPV6, SocketKind.STREAM).await()
+                listener.bind(Address.of(InetAddress.getByName("::1"), 0)).await()
+                listener.listen(8).await()
+                // A cancelled wait must not take the connection.
+                val abandoned =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        val _ = listener.accept().await()
+                    }
+                abandoned.cancelAndJoin()
+                val accepted = async { listener.accept().await() }
+                val client = engine.socket(Address.Family.IPV6, SocketKind.STREAM).await()
+                client.connect(listener.localAddress()).await()
+                val server = accepted.await()
+                val hello = "hello".encodeToByteArray()
+                assertEquals(5, client.file().write(hello).await())
+                assertArrayEquals(hello, server.receive(100).await())
+                client.shutdown(Direction.SEND).await()
+                assertEquals(0, server.receive(100).await().size)
+                listOf(server, client, listener).forEach { it.close() }
             }
         }
     }
