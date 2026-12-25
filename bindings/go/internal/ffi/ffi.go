@@ -31,7 +31,11 @@ type Status struct {
 
 // Completion is how one operation ended. Data is a copy in Go memory.
 type Completion struct {
-	Tag         uint64
+	Tag uint64
+	// Value is what the operation gave: the number of an opened file, or 0.
+	Value uint64
+	// Metadata is set for Stat.
+	Metadata    *Metadata
 	Data        []byte
 	Outcome     uint32
 	Effect      uint32
@@ -136,6 +140,8 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 	}
 	return Completion{
 		Tag:         uint64(raw.tag),
+		Value:       uint64(raw.value),
+		Metadata:    metadata(&raw),
 		Data:        data,
 		Outcome:     uint32(raw.outcome),
 		Effect:      uint32(raw.effect),

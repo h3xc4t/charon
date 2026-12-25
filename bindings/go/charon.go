@@ -7,7 +7,6 @@ package charon
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"time"
 
@@ -199,93 +198,4 @@ func (e *Engine) Close() error {
 		e.native.Free()
 	}
 	return err
-}
-
-// Mode tells how to open a file. Combine the modes with |.
-type Mode uint32
-
-// The modes.
-const (
-	ForReading Mode = 1 << iota
-	ForWriting
-	// Create the file if it does not exist. Needs ForWriting.
-	Create
-	// Truncate empties the file. Needs ForWriting.
-	Truncate
-	// Exclusive fails if the file exists. Needs Create.
-	Exclusive
-)
-
-// File is an open file of an engine, which closes it at the latest.
-type File struct {
-	engine *Engine
-	number uint64
-}
-
-// Open opens a file. It waits for the system to do so.
-func (e *Engine) Open(path string, mode Mode) (*File, error) {
-	file := &File{engine: e}
-	err := e.use(func(native ffi.Engine) (status ffi.Status) {
-		file.number, status = native.Open(path, uint32(mode))
-		return status
-	})
-	if err != nil {
-		return nil, err
-	}
-	return file, nil
-}
-
-// Close closes the file. Busy means that an operation still uses it.
-func (f *File) Close() error {
-	return f.engine.use(func(native ffi.Engine) ffi.Status { return native.Close(f.number) })
-}
-
-// ReadAt reads up to len(p) bytes at an offset. Unlike io.ReaderAt, it may read fewer without an
-// error. At the end of the file it returns io.EOF.
-func (f *File) ReadAt(ctx context.Context, p []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, &Error{Kind: InvalidInput}
-	}
-	return f.read(ctx, p, uint64(offset))
-}
-
-// Read reads at the file's own position. Windows refuses that for a file that has offsets.
-func (f *File) Read(ctx context.Context, p []byte) (int, error) {
-	return f.read(ctx, p, ffi.CurrentPosition)
-}
-
-func (f *File) read(ctx context.Context, p []byte, offset uint64) (int, error) {
-	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
-		return native.Read(f.number, offset, len(p), tag)
-	})
-	n := copy(p, done.Data)
-	if err == nil && n == 0 && len(p) != 0 {
-		return 0, io.EOF
-	}
-	return n, err
-}
-
-// WriteAt writes at an offset. It may write fewer bytes than len(p), and then returns
-// io.ErrShortWrite.
-func (f *File) WriteAt(ctx context.Context, p []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, &Error{Kind: InvalidInput}
-	}
-	return f.write(ctx, p, uint64(offset))
-}
-
-// Write writes at the file's own position. Windows refuses that for a file that has offsets.
-func (f *File) Write(ctx context.Context, p []byte) (int, error) {
-	return f.write(ctx, p, ffi.CurrentPosition)
-}
-
-func (f *File) write(ctx context.Context, p []byte, offset uint64) (int, error) {
-	done, err := f.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
-		return native.Write(f.number, offset, p, tag)
-	})
-	n := int(done.Transferred)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	return n, err
 }
