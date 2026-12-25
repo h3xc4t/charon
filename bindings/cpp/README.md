@@ -30,6 +30,8 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
   completions, which `co_await stream.next()` takes until one has no `more()`. A slow coroutine stops
   the stream for a while. Destroying the `Stream` ends the operation and closes the sockets that
   nobody took.
+- `Loop::spawn` starts a program with only the environment and files of its `Command`. If the
+  coroutine is gone, the loop ends the child.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
 

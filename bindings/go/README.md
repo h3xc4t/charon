@@ -2,7 +2,7 @@
 
 A provisional binding of charon for Go 1.27 and later. It is not published, and it may change.
 It calls the [C API](../c/README.md) through cgo and covers files, paths, sockets, pipes,
-streams, timers and cancellation.
+streams, processes, timers and cancellation.
 
 ```go
 engine, err := charon.New(charon.Config{})
@@ -30,6 +30,8 @@ n, err := file.ReadAt(ctx, buffer, 0)
   slow loop stops it for a while, so little waits in memory.
 - `socket.SendFiles` and `ReceiveFiles` pass open files to another process over a Unix-domain socket.
   `file.Socket` makes a socket of such a file.
+- `engine.Spawn` starts a program with only the environment and files of its `Command`, unlike
+  `os/exec`. `child.Wait` returns its exit code or signal.
 - Reads and writes copy: the library never keeps a pointer to Go memory.
   `SendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because a `go` statement does the same.

@@ -1,7 +1,7 @@
 # Python binding
 
 A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
-It covers files, paths, sockets, pipes, streams, timers, offloaded functions and cancellation, like the
+It covers files, paths, sockets, pipes, streams, processes, timers, offloaded functions and cancellation, like the
 [C API](../c/README.md).
 
 ```python
@@ -29,6 +29,8 @@ asyncio.run(main())
   stream for a while, so little waits in memory.
 - `socket.send_files` and `receive_files` pass open files to another process over a Unix-domain
   socket. `Socket.of` makes a socket of such a file.
+- `engine.spawn` starts a program with only the environment and files that it is given, unlike
+  `subprocess`. `child.wait()` gives its exit code or signal. After a timeout, `child.kill()` ends it.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
 - `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.

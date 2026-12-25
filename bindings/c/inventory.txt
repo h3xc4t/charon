@@ -68,8 +68,8 @@ Timeout charon_sleep
 LinkTimeout -
 SignalWait -
 Pipe charon_pipe
-WaitChild -
-Spawn -
+WaitChild charon_wait_child
+Spawn charon_spawn
 FutexWait -
 FutexWake -
 ResolveDns charon_resolve

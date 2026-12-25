@@ -16,6 +16,9 @@ module Charon
                      | :hop_limit | :type_of_service | :traffic_class
   type direction = :receive | :send | :both
   type address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
+  type signal = :kill | :hangup | :interrupt | :quit | :terminate | :user1 | :user2 | :pipe | :alarm
+              | :virtual_alarm | :profile | :child | :continue | :terminal_stop | :terminal_input
+              | :terminal_output | :window_change | :urgent | :io | :cpu_limit
   type file_kind = :file | :directory | :symlink | :fifo | :socket | :character_device
                  | :block_device | :other
   type location = _ToS | At
@@ -64,6 +67,7 @@ module Charon
 
     def abandon: () -> void
     def discard: () -> void
+    def end_child: (Integer number) -> void
     def received: (untyped data) -> Array[Integer]
   end
 
@@ -249,6 +253,38 @@ module Charon
     def socket: (family family, ?socket_kind kind, *socket_option options) -> Operation[Socket]
   end
 
+  class Exit < Data
+    attr_reader code: Integer?
+    attr_reader signal: Integer?
+
+    def self.new: (code: Integer?, signal: Integer?) -> instance
+  end
+
+  class Child
+    @engine: Engine
+    @number: Integer
+
+    attr_reader pid: Integer
+
+    def initialize: (Engine engine, Integer number, Integer pid) -> void
+    def wait: (?observe: bool) -> Operation[Exit]
+    def kill: () -> void
+    def signal: (signal signal) -> void
+    def release: () -> void
+  end
+
+  # In lib/charon/process.rb.
+  class Engine
+    def spawn: (_ToS program, *_ToS arguments, ?environment: Hash[String, String], ?inherit_environment: boolish, **untyped options) -> Operation[Child]
+    def signal_child: (Integer child, Integer signal) -> void
+
+    private
+
+    def options_of: (Hash[Symbol, untyped] options) -> Array[untyped]
+    def variables: (Hash[String, String] environment) -> Array[String]
+    def block: (Array[_ToS] texts) -> String
+  end
+
   # The operations on paths, in lib/charon/paths.rb.
   class Engine
     def open: (location path, *mode modes) -> File
@@ -290,6 +326,7 @@ module Charon
 
   # Private.
   module Numbers
+    SIGNAL: Hash[Symbol, Integer]
     OPEN: Hash[Symbol, Integer]
     SYNC: Hash[Symbol, Integer]
     ALLOCATE: Hash[Symbol, Integer]
@@ -367,6 +404,8 @@ module Charon
     def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer
     def close_file: (Integer file, Integer tag) -> answer
     def send_files: (Integer socket, Integer marker, Array[Integer] files, Integer tag) -> answer
+    def spawn: (String program, String directory, Array[String] texts, Array[Integer] files, Integer flags, Integer tag) -> answer
+    def signal_child: (Integer child, Integer signal) -> answer
     def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
     def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
     def read_vectored: (Integer file, Integer? offset, Array[Integer] sizes, Integer tag) -> answer

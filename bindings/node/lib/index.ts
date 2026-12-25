@@ -18,6 +18,7 @@ import {
   setAttribute,
 } from "./files.ts";
 import { NativeEngine, type Started } from "./native.ts";
+import { type Child, spawnChild, type SpawnOptions } from "./processes.ts";
 import { accepted, act, type OperationOptions, run } from "./run.ts";
 import { type EngineOptions, numbers } from "./settings.ts";
 import {
@@ -53,6 +54,7 @@ export {
   type SyncStep,
   type TransferOptions,
 } from "./files.ts";
+export type { Child, Exit, Signal, SpawnOptions, WaitOptions } from "./processes.ts";
 export type { OperationOptions } from "./run.ts";
 export type { Backend, EngineOptions, Quirk } from "./settings.ts";
 export type {
@@ -126,6 +128,23 @@ export class Engine implements AsyncDisposable {
       throw new CharonError({ kind: "Other", osCode: 0 });
     }
     return new Pipe(new File(this.#native, file), new File(this.#native, end));
+  }
+
+  /**
+   * Starts the program at a path, which is not looked up in `PATH`.
+   *
+   * The child gets only what is named here: without more, an empty environment and the null device.
+   * The engine closes the three files here once the operation has started. Use `pipe` to talk to the
+   * child. Closing the engine does not end it.
+   *
+   * An aborted call can still give the child if the program has started.
+   */
+  async spawn(
+    program: string,
+    programArguments: readonly string[] = [],
+    options: SpawnOptions = {},
+  ): Promise<Child> {
+    return spawnChild(this.#native, program, programArguments, options);
   }
 
   /**

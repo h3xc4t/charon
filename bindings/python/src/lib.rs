@@ -12,7 +12,8 @@ use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
 use charon::state::Unsubmitted;
 use charon_c::host::{
-    self, Address, FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings,
+    self, Address, ChildId, FileId, Finished, Host, HostError, Operation, OperationId, Output,
+    Settings,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
@@ -85,6 +86,8 @@ struct Completion {
     /// The addresses of a host, or the sender of a datagram.
     addresses: Vec<RawAddress>,
     metadata: Option<Py<Metadata>>,
+    /// The number of a child and that of the system, or its exit code and the signal that ended it.
+    child: Option<(u64, u64)>,
     /// The operation is a stream that goes on.
     more: bool,
 }
@@ -136,7 +139,9 @@ impl Completion {
             | Output::File(_)
             | Output::Pipe(..)
             | Output::Metadata(_)
-            | Output::Addresses(_) => None,
+            | Output::Addresses(_)
+            | Output::Child(..)
+            | Output::Exit(_) => None,
         };
         let addresses = finished.output.raw_addresses().map_err(|error| failure(py, error))?;
         let metadata = if let Output::Metadata(found) = &finished.output {
@@ -163,6 +168,7 @@ impl Completion {
             value,
             addresses: addresses.iter().map(|address| raw(py, address)).collect(),
             metadata,
+            child: finished.output.child(),
             more: finished.more,
         })
     }
@@ -265,6 +271,15 @@ impl Engine {
 
     fn close(&self, py: Python<'_>, file: u64) -> PyResult<()> {
         self.ask(py, |host| host.detach(FileId(file)))
+    }
+
+    /// Send the signal with this number of the C API to a child.
+    fn signal(&self, py: Python<'_>, child: u64, number: u32) -> PyResult<()> {
+        self.ask(py, |host| host.signal(ChildId(child), host::child_signal(number)?))
+    }
+
+    fn release(&self, py: Python<'_>, child: u64) -> PyResult<()> {
+        self.ask(py, |host| host.release(ChildId(child)))
     }
 
     /// Each of these returns the operation's number.

@@ -1,8 +1,8 @@
 # C# binding
 
 A provisional binding of charon for .NET 10 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams, timers
-and cancellation.
+calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
+processes, timers and cancellation.
 
 ```csharp
 await using Engine engine = new();
@@ -23,6 +23,8 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
   stream for a while. Leaving the loop ends the operation and closes the sockets that it did not get.
 - `socket.SendFilesAsync` and `ReceiveFilesAsync` pass open files to another process over a
   Unix-domain socket. `file.AsSocket()` makes a socket of such a file.
+- `engine.SpawnAsync` starts a program with only the environment and files of its `Command`, unlike
+  `Process`. `child.WaitAsync` returns its exit code or signal.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
   `SendZeroCopyAsync` saves only the copy of the kernel.
 - `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed

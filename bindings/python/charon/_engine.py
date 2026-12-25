@@ -14,15 +14,17 @@ from charon._files import File, attribute_mode, create_pipe, metadata, opened, p
 from charon._files import modes as mode_flags
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
+from charon._processes import spawn
 from charon._settings import milliseconds, positive
 from charon._sockets import create, look_up
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable
+    from collections.abc import Buffer, Callable, Iterable
     from datetime import timedelta
     from types import TracebackType
 
     from charon._files import AttributeMode, Metadata, Mode, OpenMode, Pipe, Place
+    from charon._processes import Child, Spawning
     from charon._settings import Settings
     from charon._sockets import Address, Family, Socket, SocketKind, SocketOption
 
@@ -103,6 +105,23 @@ class Engine:
     def pipe(self) -> Operation[Pipe]:
         """Create a pipe. If the operation is canceled, no end stays open."""
         return create_pipe(self._inner, self._pending)
+
+    def spawn(
+        self,
+        program: Path | str,
+        arguments: Iterable[Path | str] = (),
+        **options: Unpack[Spawning],
+    ) -> Operation[Child]:
+        """Start the program at a path, which is not looked up in `PATH`.
+
+        The child gets only what is named here: without more, an empty environment and the null
+        device. The engine closes the three files here once the operation has started. Use
+        `Engine.pipe` to talk to the child. `stdout` and `stderr` may be one file.
+
+        Closing the engine does not end the child. If the awaiting task is canceled, no child
+        stays.
+        """
+        return spawn(self._inner, self._pending, program, arguments, options)
 
     def resolve(
         self, host: str, port: int = 0, family: Literal["ipv4", "ipv6"] | None = None

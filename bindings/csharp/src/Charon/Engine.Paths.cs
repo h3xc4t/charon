@@ -57,6 +57,48 @@ public sealed partial class Engine
     }
 
     /// <summary>
+    /// Starts a program. Disposing of the engine does not end the child. If this is canceled once the
+    /// program runs, it still returns the child.
+    /// </summary>
+    /// <param name="command">What to start.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The child, which must be waited for or released.</returns>
+    public async Task<Child> SpawnAsync(
+        Command command, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        byte[] program = Encoding.UTF8.GetBytes(command.Program);
+        byte[] arguments = Command.Block(command.Arguments);
+        byte[] environment = Command.Block(command.Variables());
+        byte[] directory = Encoding.UTF8.GetBytes(command.Directory ?? "");
+        RawCommand raw = new()
+        {
+            Input = command.StandardInput?.Number ?? 0,
+            Output = command.StandardOutput?.Number ?? 0,
+            Error = command.StandardError?.Number ?? 0,
+            Flags = command.InheritEnvironment ? 1u : 0,
+        };
+        Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+            {
+                Status started = Native.Spawn(
+                    engine, raw, program, arguments, environment, directory, tag, out operation);
+                if (started.Kind == 0)
+                {
+                    command.StandardInput?.Forget();
+                    command.StandardOutput?.Forget();
+                    command.StandardError?.Forget();
+                }
+
+                return started;
+            },
+            cancellationToken).ConfigureAwait(false);
+        return new Child(this, ended.Value, (uint)ended.Second);
+    }
+
+    /// <summary>
     /// Finds up to 16 addresses of a host. Except on Windows this needs
     /// <see cref="Quirks.DnsMayBlock"/>: a lookup that runs cannot be canceled.
     /// </summary>

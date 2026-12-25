@@ -752,8 +752,80 @@ static void pipes(const charon_engine *const engine)
     }
 }
 
+/* The child is this program, which main() lets wait for its input. */
+static uint64_t spawned(const charon_engine *const engine, const char *const program,
+                        const uint64_t input)
+{
+    static const char arguments[] = "child\0two words";
+    static const char environment[] = "CHARON_CODE=9\0CHARON_CODE=7";
+    const charon_command command = {.program = program,
+                                    .program_len = strlen(program),
+                                    .arguments = arguments,
+                                    .arguments_len = sizeof arguments,
+                                    .environment = environment,
+                                    .environment_len = sizeof environment,
+                                    .input = input,
+                                    .flags = CHARON_SPAWN_INHERIT_ENVIRONMENT};
+    uint64_t operation = 0;
+    ok(charon_spawn(engine, &command, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.carries == CHARON_CARRIES_CHILD);
+    CHECK(done.second != 0);
+    const uint64_t child = done.value;
+    charon_completion_free(&done);
+    return child;
+}
+
+static void processes(const charon_engine *const engine, const char *const program)
+{
+    uint64_t operation = 0;
+    charon_command command = {.program = program,
+                              .program_len = strlen(program),
+                              .arguments = "no end",
+                              .arguments_len = 6};
+    CHECK(charon_spawn(engine, NULL, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_spawn(engine, &command, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    command.arguments_len = 0;
+    command.flags = 2;
+    CHECK(charon_spawn(engine, &command, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+
+    const uint64_t child = spawned(engine, program, 0);
+    CHECK(charon_child_signal(engine, child, 0).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_child_signal(engine, child, 99).kind == CHARON_ERROR_INVALID_INPUT);
+    for (uint32_t observe = CHARON_WAIT_OBSERVE + 1; observe-- > 0;) {
+        ok(charon_wait_child(engine, child, observe, TAG, &operation));
+        charon_completion done = take(engine, operation);
+        CHECK(done.outcome == CHARON_COMPLETED && done.carries == CHARON_CARRIES_EXIT);
+        CHECK(done.value == 7 && done.second == 0);
+        charon_completion_free(&done);
+    }
+    CHECK(charon_child_release(engine, child).kind == CHARON_ERROR_BAD_DESCRIPTOR);
+
+    ok(charon_pipe(engine, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    const uint64_t writer = done.second;
+    const uint64_t waiting = spawned(engine, program, done.value);
+    CHECK(charon_file_close(engine, done.value).kind == CHARON_ERROR_BAD_DESCRIPTOR);
+    charon_completion_free(&done);
+    ok(charon_child_signal(engine, waiting, CHARON_SIGNAL_KILL));
+    ok(charon_wait_child(engine, waiting, 0, TAG, &operation));
+    done = take(engine, operation);
+#ifdef _WIN32
+    CHECK(done.value == 1 && done.second == 0);
+#else
+    CHECK(done.value == 0 && done.second == 9);
+#endif
+    charon_completion_free(&done);
+    ok(charon_file_close(engine, writer));
+}
+
 int main(const int count, char *const *const arguments)
 {
+    if (count == 3 && strcmp(arguments[1], "child") == 0) {
+        const char *const code = getenv("CHARON_CODE");
+        CHECK(getchar() == EOF && strcmp(arguments[2], "two words") == 0 && code != NULL);
+        return (int)strtol(code, NULL, 10);
+    }
     CHECK(count == 2);
     CHECK(charon_abi_version() == CHARON_ABI_VERSION);
     charon_engine *engine = NULL;
@@ -782,6 +854,7 @@ int main(const int count, char *const *const arguments)
     passing(arguments[1]);
     datagrams(engine);
     names_and_options(engine);
+    processes(engine, arguments[0]);
 
     uint64_t operation = 0;
     ok(charon_sleep(engine, UINT64_C(3600000000000), TAG, &operation));

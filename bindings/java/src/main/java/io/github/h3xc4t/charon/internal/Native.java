@@ -112,6 +112,28 @@ public final class Native {
             start("charon_splice", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle TEE = start("charon_tee", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle PIPE = start("charon_pipe");
+    private static final StructLayout COMMAND =
+            MemoryLayout.structLayout(
+                    ADDRESS.withName("program"),
+                    JAVA_LONG.withName("program_len"),
+                    ADDRESS.withName("arguments"),
+                    JAVA_LONG.withName("arguments_len"),
+                    ADDRESS.withName("environment"),
+                    JAVA_LONG.withName("environment_len"),
+                    ADDRESS.withName("directory"),
+                    JAVA_LONG.withName("directory_len"),
+                    JAVA_LONG.withName("input"),
+                    JAVA_LONG.withName("output"),
+                    JAVA_LONG.withName("error"),
+                    JAVA_INT.withName("flags"),
+                    MemoryLayout.paddingLayout(4));
+    private static final MethodHandle SPAWN = start("charon_spawn", ADDRESS);
+    private static final MethodHandle WAIT_CHILD =
+            start("charon_wait_child", JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CHILD_SIGNAL =
+            call("charon_child_signal", ADDRESS, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CHILD_RELEASE =
+            call("charon_child_release", ADDRESS, JAVA_LONG);
     private static final MethodHandle RESOLVE =
             start("charon_resolve", ADDRESS, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle SEND_ZERO_COPY =
@@ -581,6 +603,68 @@ public final class Native {
     public void close(long file) throws Refused {
         try (Arena arena = Arena.ofConfined()) {
             check((MemorySegment) CLOSE.invokeExact((SegmentAllocator) arena, engine, file));
+        } catch (Refused refused) {
+            throw refused;
+        } catch (Throwable error) {
+            throw unexpected(error);
+        }
+    }
+
+    /**
+     * What to start. Each argument and variable ends with a zero byte.
+     *
+     * @param program a path
+     * @param arguments those after the program's own name
+     * @param environment each as NAME=value
+     * @param inherit whether the child gets the variables of this process too
+     * @param directory where it starts, or nothing
+     * @param files the standard input, output and error, or 0
+     */
+    @SuppressWarnings("ArrayRecordComponent") // It only carries the numbers here.
+    public record Command(
+            String program,
+            String arguments,
+            String environment,
+            boolean inherit,
+            String directory,
+            long[] files) {}
+
+    /** Starts to start a program. */
+    public long spawn(Command command, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment raw = arena.allocate(COMMAND);
+            String[] texts = {
+                command.program(), command.arguments(), command.environment(), command.directory()
+            };
+            for (int index = 0; index < texts.length; index++) {
+                MemorySegment text = text(arena, texts[index]);
+                raw.set(ADDRESS, index * 16L, text);
+                raw.set(JAVA_LONG, index * 16L + 8, text.byteSize());
+            }
+            MemorySegment.copy(command.files(), 0, raw, JAVA_LONG, 64, 3);
+            raw.set(JAVA_INT, 88, command.inherit() ? 1 : 0);
+            return (MemorySegment)
+                    SPAWN.invokeExact((SegmentAllocator) arena, engine, raw, tag, operation);
+        });
+    }
+
+    /** Starts to wait for a child. */
+    public long waitChild(long child, boolean observe, long tag) throws Refused {
+        int flags = observe ? 1 : 0;
+        return start((arena, operation) ->
+                (MemorySegment)
+                        WAIT_CHILD.invokeExact(
+                                (SegmentAllocator) arena, engine, child, flags, tag, operation));
+    }
+
+    /** Sends a signal to a child, or forgets the child for 0. */
+    public void signalChild(long child, int signal) throws Refused {
+        try (Arena arena = Arena.ofConfined()) {
+            SegmentAllocator room = arena;
+            check(
+                    signal == 0
+                            ? (MemorySegment) CHILD_RELEASE.invokeExact(room, engine, child)
+                            : (MemorySegment) CHILD_SIGNAL.invokeExact(room, engine, child, signal));
         } catch (Refused refused) {
             throw refused;
         } catch (Throwable error) {

@@ -25,23 +25,25 @@ use charon::error::{Error, ErrorKind};
 use charon::net::SocketName;
 use charon::offload::{OffloadPlaces, OffloadTicket};
 use charon::op::{
-    Done, FailureEffect, Metadata, OwnedDescriptor, SyscallOp, SyscallOpKind, TerminalOutcome,
-    Ticket,
+    Done, FailureEffect, Metadata, OwnedDescriptor, Signal, SyscallOp, SyscallOpKind,
+    TerminalOutcome, Ticket,
 };
 use charon::path::AddrBuf;
-use charon::process::{PipeSetup, ProcessControlBlock};
+use charon::process::{ChildHandle, ExitStatus, PipeSetup, ProcessControlBlock};
 use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod files;
+mod processes;
 pub(crate) mod request;
 mod settings;
 mod sockets;
 mod streams;
 mod transfer;
 
-pub use crate::ffi::Address;
+pub use crate::ffi::{Address, child_signal};
 pub use files::{AttributeOwner, FileOperation, PathAt};
+pub use processes::{ChildId, ProcessOperation, command};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
 pub use sockets::SocketOperation;
@@ -168,6 +170,8 @@ pub enum Operation {
     File(FileOperation),
     /// Work with sockets.
     Socket(SocketOperation),
+    /// Work with child processes.
+    Process(ProcessOperation),
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -198,6 +202,7 @@ impl core::fmt::Debug for Operation {
             Self::Pipe => "Pipe",
             Self::File(operation) => return operation.fmt(f),
             Self::Socket(operation) => return operation.fmt(f),
+            Self::Process(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -256,6 +261,10 @@ pub enum Output {
     },
     /// The addresses of a host.
     Addresses(AddrBuf),
+    /// A child process that started, which the host now holds, and its number in the system.
+    Child(ChildId, u32),
+    /// How a child process ended.
+    Exit(ExitStatus),
 }
 
 impl Output {
@@ -317,7 +326,9 @@ impl Output {
             | Self::Files { .. }
             | Self::Metadata(_)
             | Self::Datagram { .. }
-            | Self::Addresses(_) => (None, None),
+            | Self::Addresses(_)
+            | Self::Child(..)
+            | Self::Exit(_) => (None, None),
         }
     }
 
@@ -325,6 +336,26 @@ impl Output {
     #[must_use]
     pub fn parts(&self) -> &[IoBuf<Heap, Completed>] {
         if let Self::Parts(parts) = self { parts } else { &[] }
+    }
+
+    /// The two numbers of the C API for a child that started or ended.
+    #[must_use]
+    pub fn child(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Child(child, pid) => Some((child.0, (*pid).into())),
+            Self::Exit(status) => Some(crate::ffi::ended(*status)),
+            Self::None
+            | Self::Bytes(_)
+            | Self::Item(_)
+            | Self::Parts(_)
+            | Self::Value(_)
+            | Self::File(_)
+            | Self::Pipe(..)
+            | Self::Files { .. }
+            | Self::Metadata(_)
+            | Self::Datagram { .. }
+            | Self::Addresses(_) => None,
+        }
     }
 
     /// The number that an offloaded closure returned.
@@ -342,6 +373,9 @@ enum Request {
     /// Fill the place, or give it back.
     Attach(FileId, Option<File>, SyncSender<Result<(), Error>>),
     Detach(FileId, SyncSender<Result<(), Error>>),
+    /// Send a signal to a child process, or end it.
+    Signal(ChildId, Option<Signal>, SyncSender<Result<(), Error>>),
+    Release(ChildId, SyncSender<Result<(), Error>>),
     Name(FileId, bool, SyncSender<Result<SocketName, Error>>),
     Align(FileId, SyncSender<Result<Option<DirectAlign>, Error>>),
     /// Let a stream give more items.
@@ -547,6 +581,29 @@ impl Host {
         self.ask(|reply| Request::Detach(file, reply))
     }
 
+    /// Send `signal` to a child process, or end it at once without one. It must still be waited
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` while a wait holds the child: cancel the wait first, after which this waits for the
+    /// end of the wait. `BadDescriptor` for a child
+    /// that was reaped or released, `Unsupported` for a signal on Windows, illumos and Solaris,
+    /// and the system's error.
+    pub fn signal(&self, child: ChildId, signal: Option<Signal>) -> Result<(), HostError> {
+        self.ask(|reply| Request::Signal(child, signal, reply))
+    }
+
+    /// Forget a child process, which runs on. On Unix it stays a zombie once it ends, until this
+    /// process ends.
+    ///
+    /// # Errors
+    ///
+    /// As for [`signal`](Self::signal).
+    pub fn release(&self, child: ChildId) -> Result<(), HostError> {
+        self.ask(|reply| Request::Release(child, reply))
+    }
+
     /// The address of a socket, or that of its peer.
     ///
     /// # Errors
@@ -725,6 +782,10 @@ enum PlaceState<'env> {
     /// The engine lets only a socket that is not registered start to listen.
     Listening(OwnedDescriptor),
     Open(Resource<'env>),
+    /// A child process, which is no file.
+    Child(ChildHandle),
+    /// A wait holds the child.
+    Waiting,
 }
 
 impl Place<'_> {
@@ -743,6 +804,8 @@ struct Owner<'a, 'env> {
     pending: Vec<Option<Entry<'env>>>,
     files: Vec<Place<'env>>,
     streams: Streams<'env>,
+    /// Requests for a child whose wait is being canceled. They run once the engine gives it back.
+    held: Vec<Request>,
     stopping: bool,
 }
 
@@ -756,7 +819,16 @@ impl<'a, 'env> Owner<'a, 'env> {
         let files =
             fallible::vec(shared.capacity, || Place { generation: 1, state: PlaceState::Free })?;
         let streams = Streams::new(shared.capacity, engine.capacity())?;
-        Ok(Self { engine, shared, inbox, pending, files, streams, stopping: false })
+        Ok(Self {
+            engine,
+            shared,
+            inbox,
+            pending,
+            files,
+            streams,
+            held: Vec::new(),
+            stopping: false,
+        })
     }
 
     fn run(mut self) {
@@ -810,6 +882,7 @@ impl<'a, 'env> Owner<'a, 'env> {
     }
 
     fn handle(&mut self, request: Request) {
+        let Some(request) = self.hold(request) else { return };
         // The caller waits for each answer, so nothing here can be undelivered.
         match request {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
@@ -817,6 +890,8 @@ impl<'a, 'env> Owner<'a, 'env> {
             Request::Reserve(reply) => drop(reply.send(self.reserve())),
             Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
+            Request::Signal(child, by, reply) => drop(reply.send(self.signal(child, by))),
+            Request::Release(child, reply) => drop(reply.send(self.release(child))),
             Request::Name(socket, peer, reply) => drop(reply.send(self.name(socket, peer))),
             Request::Align(file, reply) => drop(reply.send(self.direct_align(file))),
             Request::Credit(id, items, reply) => drop(reply.send(self.credit(id, items))),
@@ -873,6 +948,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             Operation::Pipe => return self.submit_pipe(tag),
             Operation::File(operation) => return self.submit_file(operation, tag),
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
+            Operation::Process(operation) => return self.submit_process(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
@@ -1004,6 +1080,8 @@ impl<'a, 'env> Owner<'a, 'env> {
             },
             Done::RecvHandles(mut receipt) => self.received(files, receipt.take(), &mut outcome),
             Done::ResolveDns { buf, .. } => Output::Addresses(buf),
+            Done::Spawn { child, .. } => self.spawned(place, child),
+            Done::WaitChild { child, status } => self.waited(place, child, status, outcome),
             Done::Listen => {
                 if let Some(Err(error)) = place.map(|socket| self.listening(socket)) {
                     outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
@@ -1016,6 +1094,9 @@ impl<'a, 'env> Owner<'a, 'env> {
             _ => Output::None,
         };
         self.end(Finished { id: id(completion.cookie), tag, outcome, output, more: false });
+        for request in core::mem::take(&mut self.held) {
+            self.handle(request);
+        }
     }
 
     /// Queue the last completion of an operation, which `submit` left room for.
@@ -1127,19 +1208,27 @@ impl<'a, 'env> Owner<'a, 'env> {
         match self.place(file)?.state {
             PlaceState::Open(id) => Ok(id),
             PlaceState::Listening(_) => Err(Error::new(ErrorKind::Busy)),
-            PlaceState::Free | PlaceState::Reserved => Err(Error::new(ErrorKind::BadDescriptor)),
+            PlaceState::Free
+            | PlaceState::Reserved
+            | PlaceState::Child(_)
+            | PlaceState::Waiting => Err(Error::new(ErrorKind::BadDescriptor)),
         }
     }
 
     fn detach(&mut self, file: FileId) -> Result<(), Error> {
+        let descriptor = self.take(file)?;
+        self.place(file)?.free();
+        drop(descriptor);
+        Ok(())
+    }
+
+    /// Take a file back from the engine. The caller then frees its place or restores the file.
+    fn take(&mut self, file: FileId) -> Result<OwnedDescriptor, Error> {
         let id = self.file(file)?;
         if self.streams.holds(file) {
             return Err(Error::new(ErrorKind::Busy));
         }
-        let descriptor = self.engine.unregister(id)?;
-        self.place(file)?.free();
-        drop(descriptor);
-        Ok(())
+        self.engine.unregister(id)
     }
 }
 

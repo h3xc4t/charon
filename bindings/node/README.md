@@ -1,8 +1,8 @@
 # Node binding
 
 A provisional binding of charon for Node 24 and later, with types for TypeScript 5.9 and later. It
-is not published, and it may change. It covers files, paths, sockets, pipes, streams, timers and
-cancellation, like the [C API](../c/README.md).
+is not published, and it may change. It covers files, paths, sockets, pipes, streams, processes,
+timers and cancellation, like the [C API](../c/README.md).
 
 ```ts
 import { Engine } from "charon";
@@ -25,6 +25,8 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   `open` leaves no file open.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain
   socket. `engine.asSocket` makes a socket of such a file.
+- `engine.spawn` starts a program with only the environment and files that it is given, unlike
+  `node:child_process`. `child.wait()` gives its exit code or signal.
 - Files are closed on Node's pool. The event loop never waits for the disk.
 - A running operation keeps the process alive, an idle engine does not. A worker thread may end
   with operations in flight.

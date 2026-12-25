@@ -70,12 +70,19 @@ module Charon
       discard if done?
     end
 
-    # Closes the files that it gave. A second time does nothing.
+    # Closes the files that it gave, and ends the child. A second time does nothing.
     def discard
       file = @completion[1]
       data = @completion[7]
+      return end_child(data[1]) if data.is_a?(Array) && data[0] == 'child'
+
       files = file ? [file, data].grep(Integer) : received(data)
       files.each { |number| @native.close_file(number, 0) }
+    end
+
+    def end_child(number)
+      @native.signal_child(number, 1)
+      @native.file('wait_child', [number, ''], [0, ''], [0, 0, 0], '', 0)
     end
 
     # The files of a message, if that is what the data is.
