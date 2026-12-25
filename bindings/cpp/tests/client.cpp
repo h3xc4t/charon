@@ -45,7 +45,8 @@ class [[nodiscard]] Task {
 };
 
 charon::Loop make_loop() {
-    return charon::Loop{charon::Engine::start({.offload_may_block = true}).value()};
+    const charon::Config config{.offload_may_block = true, .open_may_modify_at_fd_limit = true};
+    return charon::Loop{charon::Engine::start(config).value()};
 }
 
 void finish(charon::Loop &loop, const Task &task) {
@@ -152,7 +153,9 @@ Task paths(const charon::Loop &loop, const std::string base) {
         const auto again = co_await loop.run([&](auto &e, auto tag) {
             return e.set_attribute(path, name, value, charon::AttributeMode::create, tag);
         });
-        CHECK(failure(again) == CHARON_ERROR_ALREADY_EXISTS);
+        // Windows and others cannot create an attribute and refuse to replace it in one step.
+        CHECK(failure(again) == CHARON_ERROR_ALREADY_EXISTS ||
+              failure(again) == CHARON_ERROR_UNSUPPORTED);
         const auto by_file = co_await loop.run(
             [=](auto &e, auto tag) { return e.get_attribute(file, name, 16, tag); });
         CHECK(std::ranges::equal(by_file.value().bytes(), value));
@@ -216,7 +219,8 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
 }
 
 void blocking() {
-    auto engine = charon::Engine::start({.capacity = 1}).value();
+    const charon::Config config{.capacity = 1, .open_may_modify_at_fd_limit = true};
+    auto engine = charon::Engine::start(config).value();
     CHECK(engine.supports("Read").value());
     CHECK(engine.offload(nullptr, nullptr, charon::Tag{0}).error().kind ==
           CHARON_ERROR_INVALID_INPUT);

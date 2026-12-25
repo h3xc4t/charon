@@ -190,12 +190,12 @@ pub struct FileRequest<'a> {
 impl FileRequest<'_> {
     fn at(&self) -> Result<PathAt, HostError> {
         let directory = (self.file != 0).then_some(FileId(self.file));
-        Ok(PathAt { directory, path: text(self.path)? })
+        Ok(PathAt::new(directory, text(self.path)?))
     }
 
     fn to(&self) -> Result<PathAt, HostError> {
         let directory = (self.directory != 0).then_some(FileId(self.directory));
-        Ok(PathAt { directory, path: text(self.second)? })
+        Ok(PathAt::new(directory, text(self.second)?))
     }
 
     fn owner(&self) -> Result<AttributeOwner, HostError> {

@@ -185,7 +185,7 @@ unsafe fn path_at(
 ) -> Result<PathAt, HostError> {
     // SAFETY: as the caller promises.
     let path = unsafe { text(path, path_len) }?;
-    Ok(PathAt { directory: (directory != 0).then_some(FileId(directory)), path })
+    Ok(PathAt::new((directory != 0).then_some(FileId(directory)), path))
 }
 
 /// # Safety
@@ -208,6 +208,9 @@ unsafe fn owner(
 /// `directory`, an open directory, or at the current directory if that is 0. The path is UTF-8 on
 /// Windows and any bytes elsewhere, without a zero byte. `flags` are CHARON_OPEN_*. The file takes
 /// its place now, so a full engine refuses with CHARON_ERROR_BUSY and creates nothing.
+///
+/// On Windows, here and in the other functions on paths, a path that starts at an open directory
+/// is one name. FreeBSD creates and truncates files only with CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
 ///
 /// An operation that was canceled can still have opened the file. If `value` is not 0, close it.
 ///

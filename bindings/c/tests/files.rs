@@ -15,6 +15,7 @@ use charon::op::{
 };
 use charon::options::OpenSetup;
 use charon::path::KernelPath;
+use charon::quirks::Quirks;
 use charon_c::host::{
     AttributeOwner, FileId, FileOperation, Finished, Host, HostError, Operation, Output, PathAt,
 };
@@ -35,13 +36,17 @@ impl Drop for Scratch {
     }
 }
 
+fn config() -> Config {
+    Config::default().with_quirks(Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT)
+}
+
 fn text(path: impl AsRef<Path>) -> KernelPath {
     let path = path.as_ref().to_str().expect("UTF-8").to_owned();
     CString::new(path).expect("no zero byte").into()
 }
 
 fn at(path: impl AsRef<Path>) -> PathAt {
-    PathAt { directory: None, path: text(path) }
+    PathAt::new(None, text(path))
 }
 
 fn run(host: &Host, operation: FileOperation) -> Finished {
@@ -88,7 +93,7 @@ fn metadata(host: &Host, at: PathAt, symlinks: Symlinks) -> Metadata {
 fn a_file_is_opened_changed_described_and_closed() {
     let scratch = Scratch::new("files");
     let path = scratch.0.join("one");
-    let host = Host::start(&Config::default()).expect("an engine");
+    let host = Host::start(&config()).expect("an engine");
     let file = open(&host, at(&path), FileAccess::ReadWrite, Disposition::CreateNew);
     let mut data = charon::buf::IoBuf::try_heap(5).expect("memory");
     data.fill_from(b"hello");
@@ -135,16 +140,13 @@ fn a_file_is_opened_changed_described_and_closed() {
 #[test]
 fn paths_start_at_an_open_directory() {
     let scratch = Scratch::new("paths");
-    let host = Host::start(&Config::default()).expect("an engine");
+    let host = Host::start(&config()).expect("an engine");
     let make = FileOperation::CreateDirectory(at(scratch.0.join("d")));
     done(&host, make);
     let mut reading = std::fs::OpenOptions::new();
     reading.read(true);
-    #[cfg(windows)]
-    let directory = open(&host, at(&scratch.0), FileAccess::Read, Disposition::OpenExisting);
-    #[cfg(not(windows))]
     let directory = host.open(&scratch.0, &mut reading).expect("a directory");
-    let here = |name: &str| PathAt { directory: Some(directory), path: text(name) };
+    let here = |name: &str| PathAt::new(Some(directory), text(name));
 
     let file = open(&host, here("a"), FileAccess::Write, Disposition::OpenOrCreate);
     let again = FileOperation::Open {
@@ -154,7 +156,7 @@ fn paths_start_at_an_open_directory() {
         setup: OpenSetup::new(),
     };
     assert_eq!(failure(&run(&host, again)), ErrorKind::AlreadyExists);
-    let wrong = PathAt { directory: Some(file), path: text("b") };
+    let wrong = PathAt::new(Some(file), text("b"));
     assert_eq!(refusal(&host, FileOperation::CreateDirectory(wrong)), ErrorKind::NotADirectory);
     done(&host, FileOperation::Close(file));
 
@@ -182,7 +184,7 @@ fn paths_start_at_an_open_directory() {
 #[test]
 fn locks_hold_until_they_are_released() {
     let scratch = Scratch::new("locks");
-    let host = Host::start(&Config::default()).expect("an engine");
+    let host = Host::start(&config()).expect("an engine");
     let path = scratch.0.join("locked");
     let one = open(&host, at(&path), FileAccess::ReadWrite, Disposition::CreateNew);
     let two = open(&host, at(&path), FileAccess::ReadWrite, Disposition::OpenExisting);
@@ -198,7 +200,7 @@ fn locks_hold_until_they_are_released() {
 #[test]
 fn attributes_belong_to_a_path_or_an_open_file() {
     let scratch = Scratch::new("attributes");
-    let host = Host::start(&Config::default()).expect("an engine");
+    let host = Host::start(&config()).expect("an engine");
     let path = scratch.0.join("one");
     let file = open(&host, at(&path), FileAccess::ReadWrite, Disposition::CreateNew);
     let owners = || [AttributeOwner::Path(text(&path)), AttributeOwner::File(file)];
@@ -229,7 +231,7 @@ fn attributes_belong_to_a_path_or_an_open_file() {
 #[test]
 fn an_open_without_a_place_creates_nothing() {
     let scratch = Scratch::new("full");
-    let host = Host::start(&Config::default().with_capacity(1)).expect("an engine");
+    let host = Host::start(&config().with_capacity(1)).expect("an engine");
     let create = |name: &str| FileOperation::Open {
         at: at(scratch.0.join(name)),
         access: FileAccess::Write,

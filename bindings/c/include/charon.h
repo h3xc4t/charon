@@ -38,6 +38,12 @@
 #define CHARON_CONFIG_OFFLOAD_MAY_BLOCK 1
 
 /**
+ * Allow charon_open() to create and truncate files on FreeBSD. There it can do so and then fail
+ * at the process's limit of open files, with CHARON_EFFECT_UNCERTAIN. No effect elsewhere.
+ */
+#define CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT 2
+
+/**
  * Open for reading.
  */
 #define CHARON_OPEN_READ 1
@@ -820,6 +826,9 @@ void charon_completion_free(charon_completion *completion);
  * `directory`, an open directory, or at the current directory if that is 0. The path is UTF-8 on
  * Windows and any bytes elsewhere, without a zero byte. `flags` are CHARON_OPEN_*. The file takes
  * its place now, so a full engine refuses with CHARON_ERROR_BUSY and creates nothing.
+ *
+ * On Windows, here and in the other functions on paths, a path that starts at an open directory
+ * is one name. FreeBSD creates and truncates files only with CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
  *
  * An operation that was canceled can still have opened the file. If `value` is not 0, close it.
  *

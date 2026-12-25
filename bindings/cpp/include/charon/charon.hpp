@@ -247,6 +247,8 @@ struct Config {
     std::uint32_t workers = 0;
     /// Allow offload, whose functions nothing bounds: CHARON_CONFIG_OFFLOAD_MAY_BLOCK.
     bool offload_may_block = false;
+    /// Allow opens that create or truncate on FreeBSD: CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT.
+    bool open_may_modify_at_fd_limit = false;
 };
 
 namespace detail {
@@ -288,7 +290,10 @@ class [[nodiscard]] Engine {
             return std::unexpected{Error{CHARON_ERROR_UNSUPPORTED, 0}};
         }
         const std::uint32_t flags =
-            config.offload_may_block ? std::uint32_t{CHARON_CONFIG_OFFLOAD_MAY_BLOCK} : 0U;
+            (config.offload_may_block ? std::uint32_t{CHARON_CONFIG_OFFLOAD_MAY_BLOCK} : 0U) |
+            (config.open_may_modify_at_fd_limit
+                 ? std::uint32_t{CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT}
+                 : 0U);
         const charon_config raw{std::uint32_t{sizeof(charon_config)}, config.capacity,
                                 config.workers, flags};
         charon_engine *engine = nullptr;

@@ -38,6 +38,9 @@ pub const CHARON_CURRENT_POSITION: u64 = u64::MAX;
 /// Allow charon_offload(). Nothing bounds a function: it can hold a worker for ever, delay the
 /// engine's other work there, and charon_engine_free() waits for it.
 pub const CHARON_CONFIG_OFFLOAD_MAY_BLOCK: u32 = 1;
+/// Allow charon_open() to create and truncate files on FreeBSD. There it can do so and then fail
+/// at the process's limit of open files, with CHARON_EFFECT_UNCERTAIN. No effect elsewhere.
+pub const CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT: u32 = 2;
 
 /// Open for reading.
 pub const CHARON_OPEN_READ: u32 = 1;
@@ -360,14 +363,18 @@ unsafe fn settings(config: *const charon_config) -> Result<Config, HostError> {
     let later = unsafe { config.cast::<u8>().add(KNOWN) };
     // SAFETY: the record is readable for `size` bytes.
     let later = unsafe { bytes(later, size.saturating_sub(KNOWN)) }?;
-    if known.flags & !CHARON_CONFIG_OFFLOAD_MAY_BLOCK != 0 || later.iter().any(|&byte| byte != 0) {
+    let flags = [
+        (CHARON_CONFIG_OFFLOAD_MAY_BLOCK, Quirks::OFFLOAD_MAY_BLOCK),
+        (CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT, Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT),
+    ];
+    let all = flags.iter().fold(0, |all, (flag, _)| all | flag);
+    if known.flags & !all != 0 || later.iter().any(|&byte| byte != 0) {
         // A newer client asks for what this library does not know.
         return Err(ErrorKind::Unsupported.into());
     }
     let mut config = Config::default();
-    if known.flags & CHARON_CONFIG_OFFLOAD_MAY_BLOCK != 0 {
-        config = config.with_quirks(Quirks::OFFLOAD_MAY_BLOCK);
-    }
+    let asked = flags.into_iter().filter(|(flag, _)| known.flags & flag != 0);
+    config = config.with_quirks(asked.map(|(_, quirk)| quirk).collect());
     if known.capacity != 0 {
         config = config.with_capacity(known.capacity);
     }

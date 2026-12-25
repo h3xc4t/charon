@@ -293,14 +293,15 @@ int main(const int count, char *const *const arguments)
     CHECK(charon_abi_version() == CHARON_ABI_VERSION);
     charon_engine *engine = NULL;
     ok(charon_engine_new(NULL, &engine));
-    files(engine, arguments[1]);
-    paths(engine, arguments[1]);
     refusals(engine);
     charon_engine_free(&engine);
 
     const charon_config config = {.size = (uint32_t)sizeof config,
-                                  .flags = CHARON_CONFIG_OFFLOAD_MAY_BLOCK};
+                                  .flags = CHARON_CONFIG_OFFLOAD_MAY_BLOCK |
+                                           CHARON_CONFIG_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&config, &engine));
+    files(engine, arguments[1]);
+    paths(engine, arguments[1]);
 
     uint64_t operation = 0;
     ok(charon_sleep(engine, UINT64_C(3600000000000), TAG, &operation));

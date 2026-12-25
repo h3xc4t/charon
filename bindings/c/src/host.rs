@@ -317,7 +317,9 @@ impl Host {
             use std::os::windows::fs::OpenOptionsExt as _;
             /// `FILE_FLAG_OVERLAPPED` in `winbase.h`.
             const OVERLAPPED: u32 = 0x4000_0000;
-            options.custom_flags(OVERLAPPED);
+            /// `FILE_FLAG_BACKUP_SEMANTICS` there: open directories too.
+            const BACKUP: u32 = 0x0200_0000;
+            options.custom_flags(OVERLAPPED | BACKUP);
         }
         let place = self.ask(Request::Reserve)?;
         match options.open(path) {
@@ -365,6 +367,14 @@ impl Host {
     /// `Busy` if as many operations as the capacity run or wait to be taken, or the
     /// engine's refusal.
     pub fn submit(&self, operation: Operation, tag: u64) -> Result<OperationId, HostError> {
+        #[cfg(windows)]
+        let operation = {
+            let mut operation = operation;
+            if let Operation::File(operation) = &mut operation {
+                operation.anchor()?;
+            }
+            operation
+        };
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
@@ -590,11 +600,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         self.start(op, tag)
     }
 
-    fn start(
-        &mut self,
-        op: SyscallOp<'env, 'static, Heap>,
-        tag: u64,
-    ) -> Result<OperationId, Error> {
+    fn start(&mut self, op: SyscallOp<'env, '_, Heap>, tag: u64) -> Result<OperationId, Error> {
         let ticket = self.engine.submit(op).map_err(|rejected| rejected.error)?;
         Ok(self.admitted(tag, Pending::Running(ticket), None))
     }
