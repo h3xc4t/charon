@@ -91,3 +91,7 @@ private_intra_doc_links = "deny"
 
 [dev-dependencies]
 cc = "1.14.0"
+
+# Creates the server end of a named pipe, for which the standard library has no function.
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }

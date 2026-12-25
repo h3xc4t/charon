@@ -1,4 +1,4 @@
-//! Serial lines, I²C adapters, changes of files, and fences.
+//! Serial lines, I²C adapters, changes of files, fences, and clients of named pipes.
 
 use charon::error::Error;
 use charon::op::{I2cControl, SerialControl, SerialEvents, SyscallOp, VnodeEvents};
@@ -20,6 +20,10 @@ pub enum DeviceOperation {
     Watch(FileId, VnodeEvents),
     /// Wait for the work behind a Linux `sync_file`.
     Fence(FileId),
+    /// Wait until a client opens a named pipe of Windows.
+    ConnectPipe(FileId),
+    /// Disconnect the client of a named pipe of Windows.
+    DisconnectPipe(FileId),
 }
 
 impl Owner<'_, '_, '_> {
@@ -43,6 +47,12 @@ impl Owner<'_, '_, '_> {
                 SyscallOp::WatchVnode { target: self.target(file)?, events }
             }
             DeviceOperation::Fence(file) => SyscallOp::FenceWait { target: self.target(file)? },
+            DeviceOperation::ConnectPipe(file) => {
+                SyscallOp::PipeConnect { target: self.target(file)? }
+            }
+            DeviceOperation::DisconnectPipe(file) => {
+                SyscallOp::PipeDisconnect { target: self.target(file)? }
+            }
         };
         self.start(op, tag)
     }

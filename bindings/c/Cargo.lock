@@ -261,6 +261,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "charon-io",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

@@ -1576,6 +1576,12 @@ typedef struct charon_buffer charon_buffer;
 typedef struct charon_engine charon_engine;
 
 /**
+ * A number of 32 bits that operations wait on. It belongs to no engine: any thread may use it, and
+ * the operations of several engines may wait on it.
+ */
+typedef struct charon_word charon_word;
+
+/**
  * What went wrong: one of CHARON_ERROR_*, and the code of the operating system, or 0 if it
  * gave none.
  */
@@ -3019,6 +3025,57 @@ charon_error charon_write_from_memory(const charon_engine *engine,
                                       uint64_t *operation);
 
 /**
+ * Create a server end of a named pipe and write its number to `*file`. It is read, written and
+ * closed like a file, at CHARON_CURRENT_POSITION. `name` is UTF-8 and starts with `\\.\pipe\`.
+ * `flags` are CHARON_OPEN_READ, CHARON_OPEN_WRITE or both, seen from the server, and
+ * CHARON_OPEN_EXCLUSIVE to fail if the pipe exists. Each server end serves one client at a time;
+ * create more of them to serve several. A client opens the name with charon_file_open().
+ *
+ * The pipe carries bytes and refuses clients of other computers. It has the default security of
+ * Windows: programs of the same user can use it, and every user of the computer can read from it.
+ * Windows only.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call. `name` is readable for
+ * `name_len` bytes. `file` is null or writable.
+ */
+CHARON_NODISCARD
+charon_error charon_pipe_server(const charon_engine *engine,
+                                const char *name,
+                                size_t name_len,
+                                uint32_t flags,
+                                uint64_t *file);
+
+/**
+ * Start to wait until a client opens the pipe of a server end. A client that came before ends the
+ * wait at once. Windows only.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_pipe_connect(const charon_engine *engine,
+                                 uint64_t file,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to disconnect the client of a server end, which can then wait for another. What the client
+ * did not read is lost. Windows only.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_pipe_disconnect(const charon_engine *engine,
+                                    uint64_t file,
+                                    uint64_t tag,
+                                    uint64_t *operation);
+
+/**
  * Start a program. The completion has the number of the child once the program runs, or the
  * error for which it could not. A child needs room like an open file.
  *
@@ -3684,6 +3741,91 @@ CHARON_NODISCARD
 const uint8_t *charon_completion_part(const charon_completion *completion,
                                       size_t index,
                                       size_t *len);
+
+/**
+ * Create a word with this value and write it to `*word`. Give it back with charon_word_free().
+ *
+ * # Safety
+ *
+ * `word` is null or writable.
+ */
+CHARON_NODISCARD charon_error charon_word_new(uint32_t value, charon_word **word);
+
+/**
+ * Release a word and set `*word` to null. Operations that wait on it keep its memory, but nobody
+ * can wake them any more. Null changes nothing.
+ *
+ * # Safety
+ *
+ * `word` is null, or points to null or to a word that no other thread uses.
+ */
+void charon_word_free(charon_word **word);
+
+/**
+ * Write the value of the word to `*value`. The caller sees all that another thread did before it
+ * stored that value.
+ *
+ * # Safety
+ *
+ * `word` is null, or a word that no thread frees during the call. `value` is null or writable.
+ */
+CHARON_NODISCARD charon_error charon_word_load(const charon_word *word, uint32_t *value);
+
+/**
+ * Change the value of the word. This wakes nobody: call charon_word_wake() after it.
+ *
+ * # Safety
+ *
+ * `word` is null, or a word that no thread frees during the call.
+ */
+CHARON_NODISCARD charon_error charon_word_store(const charon_word *word, uint32_t value);
+
+/**
+ * Add to the word in one step, and write what it was before to `*before`, which may be null. It
+ * starts again at 0 after the largest number, and wakes nobody.
+ *
+ * # Safety
+ *
+ * `word` is null, or a word that no thread frees during the call. `before` is null or writable.
+ */
+CHARON_NODISCARD
+charon_error charon_word_add(const charon_word *word,
+                             uint32_t number,
+                             uint32_t *before);
+
+/**
+ * Start to wait until charon_word_wake() wakes the operation. It fails with
+ * CHARON_ERROR_WOULD_BLOCK if the word is not `expected`, so a change just before the wait is not
+ * missed. Load the word again afterwards.
+ *
+ * Without io_uring this needs CHARON_QUIRK_POOL_MAY_WAIT. Then each wait occupies a worker, a
+ * cancellation cannot end it once it runs, and charon_engine_free() waits until somebody wakes it.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `word` is null, or a word that no thread frees during the call.
+ */
+CHARON_NODISCARD
+charon_error charon_word_wait(const charon_engine *engine,
+                              const charon_word *word,
+                              uint32_t expected,
+                              uint64_t tag,
+                              uint64_t *operation);
+
+/**
+ * Start to wake up to `most` operations that wait on the word, those that waited longest first. The
+ * completion's `value` is how many it woke.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `word` is null, or a word that no thread frees during the call.
+ */
+CHARON_NODISCARD
+charon_error charon_word_wake(const charon_engine *engine,
+                              const charon_word *word,
+                              uint32_t most,
+                              uint64_t tag,
+                              uint64_t *operation);
 
 #ifdef __cplusplus
 }  // extern "C"

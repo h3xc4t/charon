@@ -29,7 +29,7 @@ use charon::op::{
     SyscallOpKind, TerminalOutcome, Ticket,
 };
 use charon::path::AddrBuf;
-use charon::process::{ChildHandle, ExitStatus, PipeSetup, ProcessControlBlock};
+use charon::process::{ChildHandle, ExitStatus, FutexWord, PipeSetup, ProcessControlBlock};
 use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
@@ -38,6 +38,7 @@ mod compute;
 mod devices;
 mod files;
 mod memory;
+mod pipes;
 mod processes;
 pub(crate) mod request;
 mod settings;
@@ -51,6 +52,7 @@ pub use devices::DeviceOperation;
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use memory::{Backing, Granule, Granules, MAX_RESERVATIONS, MemoryOperation, ReservationId};
 use memory::{Buffers, Regions, Registered};
+pub use pipes::PipeServer;
 pub use processes::{ChildId, ProcessOperation, command};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
@@ -210,6 +212,20 @@ pub enum Operation {
     Device(DeviceOperation),
     /// Compute.
     Compute(Box<ComputeOperation>),
+    /// Wait for a wake of `word`, which fails with `WouldBlock` if it is not `expected`.
+    WaitWord {
+        /// The word.
+        word: FutexWord,
+        /// What it must be for the wait to begin.
+        expected: u32,
+    },
+    /// Wake waiters of `word`. The output is a [`Value`](Output::Value) with their number.
+    WakeWord {
+        /// The word.
+        word: FutexWord,
+        /// The most waiters to wake.
+        most: u32,
+    },
     /// Finish after this time.
     Sleep(Duration),
     /// Run a closure on a worker of the engine.
@@ -245,6 +261,8 @@ impl core::fmt::Debug for Operation {
             Self::Memory(operation) => return operation.fmt(f),
             Self::Device(operation) => return operation.fmt(f),
             Self::Compute(_) => "Compute",
+            Self::WaitWord { .. } => "WaitWord",
+            Self::WakeWord { .. } => "WakeWord",
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
         })
@@ -1055,6 +1073,8 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Memory(operation) => return self.submit_memory(operation, tag),
             Operation::Device(operation) => return self.submit_device(operation, tag),
             Operation::Compute(operation) => return self.submit_compute(*operation, tag),
+            Operation::WaitWord { word, expected } => SyscallOp::FutexWait { word, expected },
+            Operation::WakeWord { word, most } => SyscallOp::FutexWake { word, max_waiters: most },
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
                 let offload = self
@@ -1174,7 +1194,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Done::PollReady(Some(events)) => Output::Value(events.bits().into()),
             Done::WatchVnode(Some(events)) => Output::Value(events.bits().into()),
             Done::SerialWait(Some(events)) => Output::Value(events.bits().into()),
-            Done::I2cControl => match outcome {
+            Done::I2cControl | Done::FutexWake => match outcome {
                 TerminalOutcome::Completed(answer) => {
                     // It is no number of bytes.
                     outcome = TerminalOutcome::Completed(0);

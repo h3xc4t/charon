@@ -52,8 +52,8 @@ SendHandles charon_send_files
 RecvHandles charon_receive_files
 RecvZeroCopy -
 Shutdown charon_shutdown
-PipeConnect -
-PipeDisconnect -
+PipeConnect charon_pipe_connect
+PipeDisconnect charon_pipe_disconnect
 Splice charon_splice
 Tee charon_tee
 CopyFileRange charon_copy_range
@@ -70,8 +70,8 @@ SignalWait charon_wait_signal
 Pipe charon_pipe
 WaitChild charon_wait_child
 Spawn charon_spawn
-FutexWait -
-FutexWake -
+FutexWait charon_word_wait
+FutexWake charon_word_wake
 ResolveDns charon_resolve
 RawFcntl -
 RawIoctl -
