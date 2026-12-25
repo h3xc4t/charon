@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -10,10 +11,11 @@ use std::time::Instant;
 use charon::buf::{Heap, IoBuf};
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
+use charon::process::FutexWord;
 use charon::state::Unsubmitted;
 use charon_c::host::{
     self, Address, ChildId, FileId, Finished, Host, HostError, Operation, OperationId, Output,
-    Settings,
+    PipeServer, Settings,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
@@ -280,6 +282,18 @@ impl Engine {
         self.ask(py, move |host| host.open(&path, &mut options)).map(|file| file.0)
     }
 
+    fn pipe_server(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        read: bool,
+        write: bool,
+        first: bool,
+    ) -> PyResult<u64> {
+        let server = PipeServer { read, write, first };
+        self.ask(py, |host| host.pipe_server(name, server)).map(|file| file.0)
+    }
+
     fn close(&self, py: Python<'_>, file: u64) -> PyResult<()> {
         self.ask(py, |host| host.detach(FileId(file)))
     }
@@ -440,6 +454,16 @@ impl Engine {
         self.ask(py, |host| host.submit(Operation::Sleep(time), tag)).map(|id| id.0)
     }
 
+    fn word_wait(&self, py: Python<'_>, word: &Word, expected: u32, tag: u64) -> PyResult<u64> {
+        let wait = Operation::WaitWord { word: word.0.clone(), expected };
+        self.ask(py, |host| host.submit(wait, tag)).map(|id| id.0)
+    }
+
+    fn word_wake(&self, py: Python<'_>, word: &Word, most: u32, tag: u64) -> PyResult<u64> {
+        let wake = Operation::WakeWord { word: word.0.clone(), most };
+        self.ask(py, |host| host.submit(wake, tag)).map(|id| id.0)
+    }
+
     /// Call `function()` on a worker. It must keep its result and its exception itself.
     fn offload(&self, py: Python<'_>, function: Py<PyAny>, tag: u64) -> PyResult<u64> {
         let call = move || {
@@ -489,6 +513,34 @@ impl Engine {
     }
 }
 
+/// A number of 32 bits that operations wait on. It belongs to no engine: any thread may use it.
+#[pyclass(frozen, module = "charon")]
+struct Word(FutexWord);
+
+#[pymethods]
+impl Word {
+    #[new]
+    fn new(value: u32) -> Self {
+        Self(FutexWord::new(value))
+    }
+
+    /// The number. Changing it wakes nobody: call `Engine.wake_word` after it.
+    #[getter]
+    fn value(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[setter]
+    fn set_value(&self, value: u32) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    /// Add in one step, and return what it was before. After 2**32 - 1 comes 0.
+    fn add(&self, number: u32) -> u32 {
+        self.0.fetch_add(number, Ordering::AcqRel)
+    }
+}
+
 /// Keep the signals with these numbers of the C API for `wait_signal`.
 #[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
 #[pyfunction]
@@ -501,5 +553,5 @@ mod _native {
     #[pymodule_export]
     use super::files::{Metadata, compute, start};
     #[pymodule_export]
-    use super::{Completion, Engine, block_signals};
+    use super::{Completion, Engine, Word, block_signals};
 }

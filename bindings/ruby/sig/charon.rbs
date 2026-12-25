@@ -159,6 +159,8 @@ module Charon
   class File
     def watch: (*change changes) -> Operation[Array[change]]
     def wait_fence: () -> Operation[nil]
+    def connect_pipe: () -> Operation[nil]
+    def disconnect_pipe: () -> Operation[nil]
     def configure_serial: (Integer baud, ?data_bits: Integer, ?parity: parity, ?stop_bits: Integer, ?flow: flow) -> Operation[nil]
     def discard_serial: (*serial_queue queues) -> Operation[nil]
     def make_exclusive: (?exclusive: bool) -> Operation[nil]
@@ -407,6 +409,21 @@ module Charon
     def place: (location path) -> place
   end
 
+  # A number from 0 to 4294967295 that operations wait on.
+  class Word
+    def self.new: (Integer value) -> Word
+    def value: () -> Integer
+    def value=: (Integer value) -> void
+    def add: (Integer number) -> Integer
+  end
+
+  # The operations on words and named pipes, in lib/charon/words.rb.
+  class Engine
+    def wait_word: (Word word, Integer expected) -> Operation[nil]
+    def wake_word: (Word word, ?Integer most) -> Operation[Integer]
+    def pipe_server: (String name, *(:read | :write | :exclusive) modes) -> File
+  end
+
   # Private.
   module Settings
     NAMES: Array[Symbol]
@@ -509,6 +526,9 @@ module Charon
     def spawn: (String program, String directory, Array[String] texts, Array[Integer] files, Integer flags, Integer tag) -> answer
     def signal_child: (Integer child, Integer signal) -> answer
     def reserve: (Integer granule, Integer count, Integer kind) -> answer
+    def pipe_server: (String name, bool read, bool write, bool first) -> answer
+    def word_wait: (Word word, Integer expected, Integer tag) -> answer
+    def word_wake: (Word word, Integer most, Integer tag) -> answer
     def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
     def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
     def read_vectored: (Integer file, Integer? offset, Array[Integer] sizes, Integer tag) -> answer

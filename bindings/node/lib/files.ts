@@ -466,6 +466,16 @@ export class File implements AsyncDisposable {
     await act(this.#native, options.signal, "fence_wait", { file: this.#number });
   }
 
+  /** Waits until a client opens the pipe of this server end. Windows only. */
+  async connectPipe(options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "pipe_connect", { file: this.#number });
+  }
+
+  /** Disconnects the client of this server end. What it did not read is lost. Windows only. */
+  async disconnectPipe(options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "pipe_disconnect", { file: this.#number });
+  }
+
   /**
    * Puts a serial line in raw mode with these settings. If the system does not take all of them, it
    * gets the old ones back.

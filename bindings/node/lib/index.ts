@@ -21,7 +21,7 @@ import { Computing } from "./compute.ts";
 import { type Memory, reserveMemory, type ReserveOptions } from "./memory.ts";
 import { NativeEngine, type Started } from "./native.ts";
 import { type Child, spawnChild, type SpawnOptions } from "./processes.ts";
-import { accepted, act, type OperationOptions, run } from "./run.ts";
+import { accepted, act, type OperationOptions, run, U32, whole } from "./run.ts";
 import { type EngineOptions, numbers } from "./settings.ts";
 import {
   type Address,
@@ -32,6 +32,7 @@ import {
   Socket,
   type SocketOptions,
 } from "./sockets.ts";
+import { Word } from "./words.ts";
 
 export { CharonError, type Effect } from "./errors.ts";
 export {
@@ -84,6 +85,7 @@ export type { Memory, MemoryAdvice, ReserveOptions } from "./memory.ts";
 export type { Child, Exit, Signal, SpawnOptions, WaitOptions } from "./processes.ts";
 export type { OperationOptions } from "./run.ts";
 export type { Backend, EngineOptions, Quirk } from "./settings.ts";
+export { Word } from "./words.ts";
 export type {
   Address,
   Datagram,
@@ -105,6 +107,13 @@ function create(options: EngineOptions): NativeEngine {
     const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
     throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, { cause: error });
   }
+}
+
+export interface PipeServerOptions {
+  readonly read?: boolean;
+  readonly write?: boolean;
+  /** Fails if the pipe exists. */
+  readonly exclusive?: boolean;
 }
 
 /**
@@ -141,6 +150,44 @@ export class Engine extends Computing implements AsyncDisposable {
     const { file } = await run(this.#native, options.signal, start);
     if (file === undefined) throw new CharonError({ kind: "Other", osCode: 0 });
     return new File(this.#native, file);
+  }
+
+  /**
+   * Creates a server end of the named pipe `name`, such as `\\.\pipe\name`. Windows only.
+   *
+   * It reads, writes or by default both. Each server end serves one client at a time:
+   * `File.connectPipe` waits for one, and `File.disconnectPipe` ends it. Clients of other computers
+   * are refused, but every user of this one can read.
+   */
+  pipeServer(name: string, options: PipeServerOptions = {}): File {
+    const { read, write, exclusive = false } = options;
+    const both = read !== true && write !== true;
+    const made = this.#native.pipeServer(
+      name,
+      both || read === true,
+      both || write === true,
+      exclusive,
+    );
+    return new File(this.#native, accepted(made));
+  }
+
+  /**
+   * Waits until `wakeWord` wakes the operation. Look at the word again afterwards. It fails with
+   * "WouldBlock" if the word is not `expected`, so a change just before is not missed.
+   *
+   * Without io_uring this needs the quirk "poolMayWait". Then each wait occupies a worker, `signal`
+   * cannot end it once it runs, and `close` waits until it is woken.
+   */
+  async waitWord(word: Word, expected: number, options: OperationOptions = {}): Promise<void> {
+    const start = (): Started => this.#native.wordWait(Word.native(word), whole(expected, U32));
+    await run(this.#native, options.signal, start);
+  }
+
+  /** Wakes up to `most` waits for the word, the oldest first, and returns how many it woke. */
+  async wakeWord(word: Word, most = 1, options: OperationOptions = {}): Promise<number> {
+    const start = (): Started => this.#native.wordWake(Word.native(word), whole(most, U32));
+    const { value } = await run(this.#native, options.signal, start);
+    return Number(value ?? 0);
   }
 
   /**

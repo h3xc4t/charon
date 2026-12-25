@@ -302,6 +302,7 @@ name = "charon-c"
 version = "0.1.0"
 dependencies = [
  "charon-io",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

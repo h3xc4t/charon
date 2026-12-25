@@ -8,16 +8,18 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, TryReserveError, VecDeque};
 use alloc::sync::Arc;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
+use charon::process::FutexWord;
 use charon_c::ffi::{CHARON_ADDRESS_IPV4 as IPV4, CHARON_ADDRESS_IPV6 as IPV6};
 use charon_c::host::{
     self, Address, ChildId, Compute, FileId, FileRequest, Finished, Host, HostError, Input,
-    Operation, OperationId, Output, Settings, file_kind_name,
+    Operation, OperationId, Output, PipeServer, Settings, file_kind_name,
 };
 use napi::bindgen_prelude::{AsyncTask, BigInt, Either, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
@@ -859,6 +861,51 @@ impl NativeEngine {
         self.start(env, Ok(Operation::Sleep(time)))
     }
 
+    /// Create a server end of a named pipe of Windows.
+    #[napi]
+    pub fn pipe_server(
+        &self,
+        name: String,
+        read: bool,
+        write: bool,
+        first: bool,
+    ) -> Either<BigInt, Refusal> {
+        match self.handle.0.pipe_server(&name, PipeServer { read, write, first }) {
+            Ok(file) => Either::A(file.0.into()),
+            Err(error) => Either::B(error.into()),
+        }
+    }
+
+    /// Start to wait for a wake of a word.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn word_wait<'env>(
+        &self,
+        env: &'env Env,
+        word: &NativeWord,
+        expected: u32,
+    ) -> napi::Result<Started<'env>> {
+        self.start(env, Ok(Operation::WaitWord { word: word.0.clone(), expected }))
+    }
+
+    /// Start to wake waits for a word.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn word_wake<'env>(
+        &self,
+        env: &'env Env,
+        word: &NativeWord,
+        most: u32,
+    ) -> napi::Result<Started<'env>> {
+        self.start(env, Ok(Operation::WakeWord { word: word.0.clone(), most }))
+    }
+
     /// Ask to stop an operation. It may have ended already.
     #[napi]
     pub fn cancel(&self, operation: BigInt) {
@@ -955,6 +1002,40 @@ impl NativeEngine {
     #[napi(ts_return_type = "Promise<bigint | Refusal>")]
     pub fn close(&self) -> AsyncTask<Work> {
         AsyncTask::new(Work::End(Arc::clone(&self.handle), Arc::clone(&self.delivery)))
+    }
+}
+
+/// A number of 32 bits that operations wait on.
+#[napi]
+pub struct NativeWord(FutexWord);
+
+#[napi]
+impl NativeWord {
+    /// Create a word with this value.
+    #[napi(constructor)]
+    #[must_use]
+    pub fn new(value: u32) -> Self {
+        Self(FutexWord::new(value))
+    }
+
+    /// The value.
+    #[napi]
+    #[must_use]
+    pub fn load(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Change the value.
+    #[napi]
+    pub fn store(&self, value: u32) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    /// Add in one step, and give what the value was before.
+    #[napi]
+    #[must_use]
+    pub fn add(&self, number: u32) -> u32 {
+        self.0.fetch_add(number, Ordering::AcqRel)
     }
 }
 

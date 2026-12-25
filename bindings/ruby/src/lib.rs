@@ -10,6 +10,7 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::io::{PipeReader, PipeWriter, Write as _};
 use std::os::fd::IntoRawFd;
@@ -19,9 +20,10 @@ use std::thread::{Builder, JoinHandle};
 
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
+use charon::process::FutexWord;
 use charon_c::host::{
     self, Address, ChildId, Compute, FileId, FileRequest, Finished, Host, HostError, Input,
-    Operation, OperationId, Output, Settings, file_kind_name,
+    Operation, OperationId, Output, PipeServer, Settings, file_kind_name,
 };
 use magnus::{
     Class as _, Module as _, Object as _, RArray, RString, Ruby, TryConvert as _, function, method,
@@ -165,6 +167,28 @@ impl Running {
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = files.as_ref().is_some_and(|files| files.send((file, tag)).is_ok());
         answer(if sent { Ok(0) } else { Err(HostError::Closed) })
+    }
+}
+
+/// A number of 32 bits that operations wait on.
+#[magnus::wrap(class = "Charon::Word", free_immediately)]
+struct Word(FutexWord);
+
+impl Word {
+    fn new(value: u32) -> Self {
+        Self(FutexWord::new(value))
+    }
+
+    fn value(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set(&self, value: u32) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn add(&self, number: u32) -> u32 {
+        self.0.fetch_add(number, Ordering::AcqRel)
     }
 }
 
@@ -328,6 +352,21 @@ impl Native {
         let host = &self.0.host;
         let made = host::backing(kind).and_then(|kind| host.reserve_memory(granule, count, kind));
         answer(made.map(|id| id.0))
+    }
+
+    /// Create a server end of a named pipe of Windows.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn pipe_server(&self, name: String, read: bool, write: bool, first: bool) -> Answer {
+        let made = self.0.host.pipe_server(&name, PipeServer { read, write, first });
+        answer(made.map(|file| file.0))
+    }
+
+    fn word_wait(&self, word: &Word, expected: u32, tag: u64) -> Answer {
+        self.submit(Operation::WaitWord { word: word.0.clone(), expected }, tag)
+    }
+
+    fn word_wake(&self, word: &Word, most: u32, tag: u64) -> Answer {
+        self.submit(Operation::WakeWord { word: word.0.clone(), most }, tag)
     }
 
     fn submit(&self, operation: Operation, tag: u64) -> Answer {
@@ -591,6 +630,12 @@ fn described(ruby: &Ruby, found: &Metadata) -> Result<RArray, magnus::Error> {
 /// Ruby calls this when it loads the module.
 #[magnus::init(name = "native")]
 fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
+    let word = ruby.define_module("Charon")?.define_class("Word", ruby.class_object())?;
+    word.undef_default_alloc_func();
+    word.define_singleton_method("new", function!(Word::new, 1))?;
+    word.define_method("value", method!(Word::value, 0))?;
+    word.define_method("value=", method!(Word::set, 1))?;
+    word.define_method("add", method!(Word::add, 1))?;
     let class = ruby.define_module("Charon")?.define_class("Native", ruby.class_object())?;
     class.undef_default_alloc_func();
     class.define_singleton_method("start", function!(Native::start, 5))?;
@@ -603,6 +648,9 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("spawn", method!(Native::spawn, 6))?;
     class.define_method("signal_child", method!(Native::signal_child, 2))?;
     class.define_method("reserve", method!(Native::reserve, 3))?;
+    class.define_method("pipe_server", method!(Native::pipe_server, 4))?;
+    class.define_method("word_wait", method!(Native::word_wait, 3))?;
+    class.define_method("word_wake", method!(Native::word_wake, 3))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;

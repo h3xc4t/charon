@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from charon._files import AttributeMode, Metadata, Mode, OpenMode, Pipe, Place
+    from charon._native import Word
     from charon._processes import Child, Signal, Spawning
     from charon._settings import Settings
     from charon._signals import ReceivedSignal
@@ -244,6 +245,42 @@ class Engine(Computing):
             self._pending,
             lambda tag: self._inner.sleep(time, tag),
             lambda _: None,
+        )
+
+    def pipe_server(self, name: str, *modes: Literal["read", "write", "exclusive"]) -> File:
+        r"""Create a server end of the named pipe `name`, such as `\\.\pipe\name`. Windows only.
+
+        It reads, writes or by default both. "exclusive" fails if the pipe exists. Each server end
+        serves one client at a time: `File.connect_pipe` waits for one, and `File.disconnect_pipe`
+        ends it. Clients of other computers are refused, but every user of this one can read.
+        """
+        both = "read" not in modes and "write" not in modes
+        number = self._inner.pipe_server(
+            name, both or "read" in modes, both or "write" in modes, "exclusive" in modes
+        )
+        return File(self._inner, self._pending, number)
+
+    def wait_word(self, word: Word, expected: int) -> Operation[None]:
+        """Wait until `wake_word` wakes the operation, and then look at `word.value` again.
+
+        It fails with `WouldBlockError` if the word is not `expected`, so a change just before is
+        not missed. Without io_uring this needs the quirk "pool_may_wait". Then each wait occupies a
+        worker, a cancellation cannot end it once it runs, and `close` waits until it is woken.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.word_wait(word, expected, tag),
+            lambda _: None,
+        )
+
+    def wake_word(self, word: Word, most: int = 1) -> Operation[int]:
+        """Wake up to `most` waits for the word, the oldest first, and tell how many it woke."""
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.word_wake(word, most, tag),
+            lambda completion: completion.value or 0,
         )
 
     def offload[T](self, function: Callable[[], T]) -> Operation[T]:
