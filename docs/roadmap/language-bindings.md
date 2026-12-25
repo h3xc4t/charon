@@ -42,6 +42,10 @@ normalized errors and raw OS codes. Prevent Rust unwinding across the ABI.
 Use the [engine contract](../architecture.md#contract) and
 [backend coverage](../coverage.md) to order the rest.
 
+The settings of an engine have all quirks and backends of the Rust API. The numbers of registered
+buffers, reservations, graphs, streams and Registered I/O queues follow with the operations that
+need them. `local_workers` stays out, because it has no effect without a shared pool.
+
 Pin completeness by a test: each operation kind, option and opt-in is exposed in the C
 header and in every binding, or listed with the reason the language cannot express it.
 A new Rust operation then fails the test until the bindings follow. An operation the
