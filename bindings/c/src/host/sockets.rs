@@ -1,15 +1,17 @@
 //! Operations on sockets.
 
+use core::net::SocketAddr;
 use std::net::Shutdown;
 
 use charon::buf::{Heap, IoBuf};
 use charon::error::{Error, ErrorKind};
-use charon::net::{SocketAddress, SocketName};
+use charon::net::{ReceiveControl, SendSegmentation, SocketAddress, SocketName};
 use charon::op::{
-    BorrowedDescriptor, OwnedDescriptor, PollInterest, SocketDomain, SocketType, SyscallOp,
-    TargetDescriptor,
+    BorrowedDescriptor, IpFamily, OwnedDescriptor, PollInterest, SocketDomain, SocketType,
+    SyscallOp, TargetDescriptor,
 };
-use charon::options::SocketSetup;
+use charon::options::{SocketOption, SocketSetup};
+use charon::path::{AddrBuf, KernelPath};
 use charon::state::Unsubmitted;
 
 use super::{FileId, OperationId, Owner, Pending, PlaceState};
@@ -42,6 +44,21 @@ pub enum SocketOperation {
     Shutdown(FileId, Shutdown),
     /// Wait until a socket, pipe or device is ready.
     Poll(FileId, PollInterest),
+    /// Send a datagram to an address, or to the peer of a connected socket.
+    SendTo(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
+    /// Receive a datagram of up to this many bytes, and who sent it.
+    ReceiveFrom(FileId, usize),
+    /// Change an option of a socket.
+    SetOption(FileId, SocketOption),
+    /// Find the addresses of a host.
+    Resolve {
+        /// The name of the host, or an address.
+        host: KernelPath,
+        /// The port that each address gets.
+        port: u16,
+        /// Only addresses of this family.
+        family: Option<IpFamily>,
+    },
 }
 
 fn borrowed(descriptor: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
@@ -100,6 +117,36 @@ impl Owner<'_, '_> {
             SocketOperation::Poll(file, interest) => {
                 let target = self.target(file)?;
                 self.start(SyscallOp::PollReady { target, interest }, tag)
+            }
+            SocketOperation::SendTo(socket, buf, destination) => {
+                let target = self.target(socket)?;
+                // An empty datagram has no buffer.
+                let bufs = Some(buf).filter(|buf| !buf.is_empty()).into_iter().collect();
+                let op = SyscallOp::SendMsg {
+                    target,
+                    bufs,
+                    destination,
+                    packet_info: None,
+                    segmentation: SendSegmentation::Socket,
+                    transmit_time: None,
+                };
+                self.start(op, tag)
+            }
+            SocketOperation::ReceiveFrom(socket, len) => {
+                let target = self.target(socket)?;
+                let bufs = core::iter::once(IoBuf::try_heap(len)?).collect();
+                self.start(
+                    SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::Ignore },
+                    tag,
+                )
+            }
+            SocketOperation::SetOption(socket, option) => {
+                let target = self.target(socket)?;
+                self.start(SyscallOp::SetOption { target, option }, tag)
+            }
+            SocketOperation::Resolve { host, port, family } => {
+                let buf = AddrBuf::try_new()?;
+                self.start(SyscallOp::ResolveDns { host, port, family, buf }, tag)
             }
         }
     }

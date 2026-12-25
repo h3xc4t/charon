@@ -143,6 +143,78 @@ pub unsafe extern "C" fn charon_copy_range(
     unsafe { submit(engine, tag, operation, start) }
 }
 
+/// Start to create a pipe. The completion's `value` is the end to read and `second` the end to
+/// write. Each has a number like a file, and is closed like one. On Windows reading and writing
+/// them needs CHARON_QUIRK_POOL_MAY_WAIT.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_pipe(
+    engine: *const charon_engine,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, || Ok(Operation::Pipe)) }
+}
+
+/// Start to move up to `len` bytes from one file to another, one of which is a pipe, without
+/// moving them through the process. The offset of a pipe is CHARON_CURRENT_POSITION. It waits
+/// while the input is empty or the output is full. `transferred` tells how many were moved; 0 is
+/// the end of the input. Linux only.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_splice(
+    engine: *const charon_engine,
+    from: u64,
+    from_offset: u64,
+    to: u64,
+    to_offset: u64,
+    len: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        Ok(Operation::Splice {
+            from: FileId(from),
+            from_offset: position(from_offset),
+            to: FileId(to),
+            to_offset: position(to_offset),
+            len,
+        })
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to copy up to `len` bytes from one pipe to another. They stay in the first. Otherwise it
+/// is like charon_splice().
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_tee(
+    engine: *const charon_engine,
+    from: u64,
+    to: u64,
+    len: u32,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || Ok(Operation::Tee { from: FileId(from), to: FileId(to), len });
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
 /// Write to `*alignment` what direct I/O on a file needs. All of it is 0 for a file that was
 /// opened without CHARON_OPEN_DIRECT.
 ///

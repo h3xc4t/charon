@@ -25,7 +25,7 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    direction, interest, new_socket,
+    direction, interest, ip, new_socket, option, resolve,
 };
 
 fn invalid() -> HostError {
@@ -259,6 +259,7 @@ impl FileRequest<'_> {
                 FileOperation::Lock { file, mode, range: range(offset, len)?, wait }
             }
             "unlock" => FileOperation::Unlock { file, range: range(offset, len)? },
+            "pipe" => return Ok(Operation::Pipe),
             _ => return self.socket(name).map(Operation::Socket),
         }))
     }
@@ -282,6 +283,15 @@ impl FileRequest<'_> {
             "send" => SocketOperation::Send(socket, copy(data)?),
             "shutdown" => SocketOperation::Shutdown(socket, direction(flags)?),
             "poll" => SocketOperation::Poll(socket, interest(flags)?),
+            "send_to" => {
+                let to = if flags == 0 { None } else { Some(ip(&address()?)?) };
+                SocketOperation::SendTo(socket, copy(self.second)?, to)
+            }
+            "receive_from" => {
+                SocketOperation::ReceiveFrom(socket, usize::try_from(len).map_err(|_| invalid())?)
+            }
+            "set_option" => SocketOperation::SetOption(socket, option(flags, len)?),
+            "resolve" => resolve(self.path, small(offset)?, flags)?,
             _ => return Err(invalid()),
         })
     }

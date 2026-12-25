@@ -6,6 +6,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::fs::File;
@@ -27,7 +28,8 @@ use charon::op::{
     Done, FailureEffect, Metadata, OwnedDescriptor, SyscallOp, SyscallOpKind, TerminalOutcome,
     Ticket,
 };
-use charon::process::ProcessControlBlock;
+use charon::path::AddrBuf;
+use charon::process::{PipeSetup, ProcessControlBlock};
 use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
@@ -136,6 +138,30 @@ pub enum Operation {
         /// The most bytes to copy.
         len: u32,
     },
+    /// Move up to `len` bytes inside the system. One of the two is a pipe.
+    Splice {
+        /// The file to read.
+        from: FileId,
+        /// Where, or `None` for the file's own position and for a pipe.
+        from_offset: Option<u64>,
+        /// The file to write.
+        to: FileId,
+        /// Where, or `None` for the file's own position and for a pipe.
+        to_offset: Option<u64>,
+        /// The most bytes to move.
+        len: u32,
+    },
+    /// Copy up to `len` bytes from one pipe to another, and leave them in the first.
+    Tee {
+        /// The pipe to read.
+        from: FileId,
+        /// The pipe to write.
+        to: FileId,
+        /// The most bytes to copy.
+        len: u32,
+    },
+    /// Create a pipe. The completion has both ends.
+    Pipe,
     /// Work with files and paths.
     File(FileOperation),
     /// Work with sockets.
@@ -165,6 +191,9 @@ impl core::fmt::Debug for Operation {
             Self::ReadVectored { .. } => "ReadVectored",
             Self::WriteVectored { .. } => "WriteVectored",
             Self::CopyRange { .. } => "CopyRange",
+            Self::Splice { .. } => "Splice",
+            Self::Tee { .. } => "Tee",
+            Self::Pipe => "Pipe",
             Self::File(operation) => return operation.fmt(f),
             Self::Socket(operation) => return operation.fmt(f),
             Self::Sleep(_) => "Sleep",
@@ -199,15 +228,44 @@ pub enum Output {
     Value(u64),
     /// A file that was opened, which the host now owns.
     File(FileId),
+    /// The end of a new pipe to read, and the one to write, which the host now owns.
+    Pipe(FileId, FileId),
     /// The metadata of a file.
     Metadata(Metadata),
+    /// A datagram.
+    Datagram {
+        /// Its bytes.
+        bytes: IoBuf<Heap, Completed>,
+        /// Who sent it, if the system told.
+        source: Option<SocketAddr>,
+        /// There was no room for the rest of it, which is gone.
+        truncated: bool,
+    },
+    /// The addresses of a host.
+    Addresses(AddrBuf),
 }
 
 impl Output {
     /// The bytes that were read, or none.
     #[must_use]
     pub fn bytes(&self) -> Option<&[u8]> {
-        if let Self::Bytes(bytes) = self { Some(bytes.as_slice()) } else { None }
+        if let Self::Bytes(bytes) | Self::Datagram { bytes, .. } = self {
+            Some(bytes.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// The addresses of a host, or the sender of a datagram.
+    #[must_use]
+    pub fn addresses(&self) -> &[SocketAddr] {
+        if let Self::Addresses(found) = self {
+            found.addresses()
+        } else if let Self::Datagram { source, .. } = self {
+            source.as_slice()
+        } else {
+            &[]
+        }
     }
 
     /// The parts of a vectored read, or none.
@@ -557,6 +615,8 @@ struct Entry<'env> {
     pending: Pending<'env>,
     /// Reserved for the file that the operation opens.
     place: Option<FileId>,
+    /// Reserved for the end of a pipe to write.
+    writer: Option<FileId>,
     /// Room for the parts of a vectored read.
     parts: Vec<IoBuf<Heap, Completed>>,
 }
@@ -700,6 +760,14 @@ impl<'a, 'env> Owner<'a, 'env> {
                 let (from, to) = (self.target(from)?, self.target(to)?);
                 SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len }
             }
+            Operation::Splice { from, from_offset, to, to_offset, len } => {
+                let (from, to) = (self.target(from)?, self.target(to)?);
+                SyscallOp::Splice { from, from_offset, to, to_offset, len }
+            }
+            Operation::Tee { from, to, len } => {
+                SyscallOp::Tee { from: self.target(from)?, to: self.target(to)?, len }
+            }
+            Operation::Pipe => return self.submit_pipe(tag),
             Operation::File(operation) => return self.submit_file(operation, tag),
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
@@ -712,6 +780,22 @@ impl<'a, 'env> Owner<'a, 'env> {
             }
         };
         self.start(op, tag)
+    }
+
+    fn submit_pipe(&mut self, tag: u64) -> Result<OperationId, Error> {
+        let writer = self.reserve()?;
+        match self.submit_opening(SyscallOp::Pipe { setup: PipeSetup::new() }, tag) {
+            Ok(id) => {
+                if let Some(Some(entry)) = self.pending.get_mut(slot(id)) {
+                    entry.writer = Some(writer);
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                self.place(writer)?.free();
+                Err(error)
+            }
+        }
     }
 
     fn start(&mut self, op: SyscallOp<'env, '_, Heap>, tag: u64) -> Result<OperationId, Error> {
@@ -732,7 +816,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         drop(queue);
         // The engine gives out no slot at or above its capacity.
         if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
-            *place = Some(Entry { tag, pending, place: opened, parts: Vec::new() });
+            *place = Some(Entry { tag, pending, place: opened, writer: None, parts: Vec::new() });
         }
         id(cookie)
     }
@@ -763,9 +847,11 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     fn finish(&mut self, completion: charon::op::Completion<Heap>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
-        let (tag, pending, place, mut parts) = match entry {
-            Some(Entry { tag, pending, place, parts }) => (tag, Some(pending), place, parts),
-            None => (0, None, None, Vec::new()),
+        let (tag, pending, place, writer, mut parts) = match entry {
+            Some(Entry { tag, pending, place, writer, parts }) => {
+                (tag, Some(pending), place, writer, parts)
+            }
+            None => (0, None, None, None, Vec::new()),
         };
         let offloaded = match pending {
             Some(Pending::Offload(offload)) => Some(offload.output),
@@ -793,6 +879,21 @@ impl<'a, 'env> Owner<'a, 'env> {
             Done::Socket(file) | Done::Accept(file) | Done::OpenAt { file, .. } => {
                 self.opened(place, file, &mut outcome)
             }
+            Done::Pipe(ends) => {
+                let (reader, end) = ends.unzip();
+                let reader = self.opened(place, reader, &mut outcome);
+                let end = self.opened(writer, end, &mut outcome);
+                self.both(reader, end)
+            }
+            Done::RecvMsg { bufs, message } => match (bufs.into_iter().next(), message) {
+                (Some(bytes), Some(message)) => Output::Datagram {
+                    bytes,
+                    source: message.source,
+                    truncated: message.payload_truncated,
+                },
+                _ => Output::None,
+            },
+            Done::ResolveDns { buf, .. } => Output::Addresses(buf),
             Done::Listen => {
                 if let Some(Err(error)) = place.map(|socket| self.listening(socket)) {
                     outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
@@ -832,6 +933,19 @@ impl<'a, 'env> Owner<'a, 'env> {
         }
         place.free();
         Output::None
+    }
+
+    /// The two ends of a pipe. One without the other is closed.
+    fn both(&mut self, reader: Output, writer: Output) -> Output {
+        match (reader, writer) {
+            (Output::File(reader), Output::File(writer)) => Output::Pipe(reader, writer),
+            (Output::File(end), _) | (_, Output::File(end)) => {
+                // It was registered just now, and nothing uses it.
+                self.detach(end).ok();
+                Output::None
+            }
+            _ => Output::None,
+        }
     }
 
     /// Register a file again under its number. If that fails, the file is closed.

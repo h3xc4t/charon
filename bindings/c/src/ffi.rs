@@ -126,10 +126,12 @@ pub struct charon_completion {
     pub operation: u64,
     /// The tag that the caller gave it.
     pub tag: u64,
-    /// The result of an offloaded function, the number of a file or socket that was opened, or
-    /// what charon_poll() found. 0 if there is none.
+    /// The result of an offloaded function, the number of a file or socket that was opened, the
+    /// end of a pipe to read, what charon_poll() found, or 1 for a datagram that was cut short. 0
+    /// if there is none.
     pub value: u64,
-    /// The number of parts of a vectored read, for charon_completion_part(), or 0.
+    /// The number of parts of a vectored read, for charon_completion_part(), or of addresses, for
+    /// charon_completion_address(), or the end of a pipe to write, or 0.
     pub second: u64,
     /// The bytes that a read returned, valid until the completion is released.
     pub data: *const u8,
@@ -765,6 +767,10 @@ const fn describe(outcome: TerminalOutcome) -> (u32, u32, u32, u32) {
     }
 }
 
+fn count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
 fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> charon_completion {
     let (outcome, effect, transferred, lost) = describe(finished.outcome);
     let error = match finished.outcome {
@@ -772,12 +778,27 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => SUCCESS,
     };
     let value = match finished.output {
-        Output::Value(value) | Output::File(FileId(value)) => value,
-        Output::None | Output::Bytes(_) | Output::Parts(_) | Output::Metadata(_) => 0,
+        Output::Value(value) | Output::File(FileId(value)) | Output::Pipe(FileId(value), _) => {
+            value
+        }
+        Output::Datagram { truncated, .. } => truncated.into(),
+        Output::None
+        | Output::Bytes(_)
+        | Output::Parts(_)
+        | Output::Metadata(_)
+        | Output::Addresses(_) => 0,
     };
-    let second = u64::try_from(finished.output.parts().len()).unwrap_or(u64::MAX);
-    let owned =
-        matches!(finished.output, Output::Bytes(_) | Output::Parts(_) | Output::Metadata(_));
+    let second = if let Output::Pipe(_, FileId(writer)) = finished.output {
+        writer
+    } else if let Output::Addresses(found) = &finished.output {
+        count(found.addresses().len())
+    } else {
+        count(finished.output.parts().len())
+    };
+    let owned = !matches!(
+        finished.output,
+        Output::None | Output::Value(_) | Output::File(_) | Output::Pipe(..)
+    );
     // Boxed first: the bytes then stay where they are.
     let buffer = owned.then(|| Box::write(room, charon_buffer(finished.output)));
     let (data, data_len) = buffer

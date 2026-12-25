@@ -795,6 +795,57 @@
 #define CHARON_READY_HANG_UP 16
 
 /**
+ * Send small amounts at once: 0 or 1.
+ */
+#define CHARON_OPTION_NO_DELAY 1
+
+/**
+ * Probe an idle connection: 0 or 1.
+ */
+#define CHARON_OPTION_KEEP_ALIVE 2
+
+/**
+ * How many seconds closing may wait to send what is left, up to 65535, or CHARON_LINGER_OFF. 0
+ * resets the connection.
+ */
+#define CHARON_OPTION_LINGER 3
+
+/**
+ * The size of the system's buffer for receiving, which it may change.
+ */
+#define CHARON_OPTION_RECEIVE_BUFFER 4
+
+/**
+ * The size of the system's buffer for sending, which it may change.
+ */
+#define CHARON_OPTION_SEND_BUFFER 5
+
+/**
+ * The time to live of IPv4 packets, up to 255.
+ */
+#define CHARON_OPTION_TTL 6
+
+/**
+ * The hop limit of IPv6 packets, up to 255.
+ */
+#define CHARON_OPTION_HOP_LIMIT 7
+
+/**
+ * The type of service of IPv4 packets, up to 255.
+ */
+#define CHARON_OPTION_TYPE_OF_SERVICE 8
+
+/**
+ * The traffic class of IPv6 packets, up to 255.
+ */
+#define CHARON_OPTION_TRAFFIC_CLASS 9
+
+/**
+ * Closing does not wait, and the system sends what is left.
+ */
+#define CHARON_LINGER_OFF UINT64_MAX
+
+/**
  * The most parts of one charon_read_vectored() or charon_write_vectored().
  */
 #define CHARON_MAX_PARTS 16
@@ -886,12 +937,14 @@ typedef struct {
      */
     uint64_t tag;
     /**
-     * The result of an offloaded function, the number of a file or socket that was opened, or
-     * what charon_poll() found. 0 if there is none.
+     * The result of an offloaded function, the number of a file or socket that was opened, the
+     * end of a pipe to read, what charon_poll() found, or 1 for a datagram that was cut short. 0
+     * if there is none.
      */
     uint64_t value;
     /**
-     * The number of parts of a vectored read, for charon_completion_part(), or 0.
+     * The number of parts of a vectored read, for charon_completion_part(), or of addresses, for
+     * charon_completion_address(), or the end of a pipe to write, or 0.
      */
     uint64_t second;
     /**
@@ -1561,7 +1614,7 @@ charon_error charon_completion_metadata(const charon_completion *completion,
 /**
  * Start to create a socket for addresses of `family`, one of CHARON_ADDRESS_*. `kind` is one of
  * CHARON_SOCKET_STREAM, CHARON_SOCKET_DATAGRAM and CHARON_SOCKET_SEQUENCED, and `flags` are the
- * constants after them. The completion's `value` is the socket. It has a number like a file, and
+ * constants after them. Windows has only streams of IPv4 and IPv6. The completion's `value` is the socket. It has a number like a file, and
  * charon_close() and charon_file_close() close it.
  *
  * # Safety
@@ -1711,6 +1764,89 @@ charon_error charon_socket_address(const charon_engine *engine,
                                    charon_address *address);
 
 /**
+ * Start to send a copy of one datagram on an IPv4 or IPv6 datagram socket, to `address`, or to
+ * the peer of a connected socket if that is null.
+ *
+ * # Safety
+ *
+ * As for charon_write(), and `address` is null or readable.
+ */
+CHARON_NODISCARD
+charon_error charon_send_to(const charon_engine *engine,
+                            uint64_t socket,
+                            const uint8_t *data,
+                            size_t len,
+                            const charon_address *address,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to receive one datagram of up to `len` bytes, which is not 0, on an IPv4 or IPv6
+ * datagram socket. charon_completion_address() gives the sender. The completion's `value` is 1 if
+ * the datagram was longer: the rest is gone.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_receive_from(const charon_engine *engine,
+                                 uint64_t socket,
+                                 size_t len,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_set_option(const charon_engine *engine,
+                               uint64_t socket,
+                               uint32_t option,
+                               uint64_t value,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to find the addresses of a host, whose name is `len` bytes at `host`. `family` is
+ * CHARON_ADDRESS_IPV4, CHARON_ADDRESS_IPV6 or 0 for both. The completion's `second` is the number
+ * of addresses, up to 16, for charon_completion_address(). Each has the port `port`.
+ *
+ * Except on Windows this needs CHARON_QUIRK_DNS_MAY_BLOCK: a lookup that runs cannot be canceled,
+ * and the end of the engine waits for it.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `host` is readable for `len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_resolve(const charon_engine *engine,
+                            const uint8_t *host,
+                            size_t len,
+                            uint32_t port,
+                            uint32_t family,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Write address `index` of a completion to `*address`: one that charon_resolve() found, or as
+ * number 0 the sender of a datagram. The error is CHARON_ERROR_NOT_FOUND if there is none.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `address` is null
+ * or writable.
+ */
+CHARON_NODISCARD
+charon_error charon_completion_address(const charon_completion *completion,
+                                       size_t index,
+                                       charon_address *address);
+
+/**
  * Start to read into `count` parts, filled from first to last. `lens` has the most bytes of
  * each, which is not 0. `count` is 1 to CHARON_MAX_PARTS. charon_completion_part() gives the
  * parts.
@@ -1765,6 +1901,56 @@ charon_error charon_copy_range(const charon_engine *engine,
                                uint32_t len,
                                uint64_t tag,
                                uint64_t *operation);
+
+/**
+ * Start to create a pipe. The completion's `value` is the end to read and `second` the end to
+ * write. Each has a number like a file, and is closed like one. On Windows reading and writing
+ * them needs CHARON_QUIRK_POOL_MAY_WAIT.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_pipe(const charon_engine *engine,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to move up to `len` bytes from one file to another, one of which is a pipe, without
+ * moving them through the process. The offset of a pipe is CHARON_CURRENT_POSITION. It waits
+ * while the input is empty or the output is full. `transferred` tells how many were moved; 0 is
+ * the end of the input. Linux only.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_splice(const charon_engine *engine,
+                           uint64_t from,
+                           uint64_t from_offset,
+                           uint64_t to,
+                           uint64_t to_offset,
+                           uint32_t len,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to copy up to `len` bytes from one pipe to another. They stay in the first. Otherwise it
+ * is like charon_splice().
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_tee(const charon_engine *engine,
+                        uint64_t from,
+                        uint64_t to,
+                        uint32_t len,
+                        uint64_t tag,
+                        uint64_t *operation);
 
 /**
  * Write to `*alignment` what direct I/O on a file needs. All of it is 0 for a file that was
