@@ -49,5 +49,5 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Tests
 
-- [ ] Race conditions behind spurious failures
+- [ ] Undiagnosed bugs, such as races, and upstream bugs to report
   ([#154](https://github.com/h3xc4t/charon/issues/154)).

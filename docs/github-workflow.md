@@ -97,7 +97,7 @@ request stays an unstacked draft based on `main`.
 | Milestones | One milestone per planned release (`0.x.0`). Assign each pull request in the stack to the release it ships in; `docs/releasing.md` checks that the milestone is empty before tagging. |
 | Projects | A project board tracks the stack across agents: one item per pull request or issue, with Status (Planned, In progress, Needs native run, Ready, Merged) and Platform fields. Agents need the `project` token scope (`gh auth refresh -s project`). |
 | Issues and sub-issues | Record work that is not yet a branch, and bugs found during review, as issues. Split large plans into sub-issues and link blockers with issue dependencies (blocked by / blocking) instead of prose. |
-| Races and T4 findings | Class a spurious failure as a race condition until evidence shows otherwise. Record it in #154 with the test, platform, failure rate and message. Record every [T4](quirks.md) finding there too, and say for each whether an upstream fix is worth proposing. |
+| Undiagnosed and upstream bugs | Record both in #154. For a bug without a known cause, give the test, platform, failure rate and message, and class a spurious failure as a race condition until evidence shows otherwise. For a bug in a dependency or an operating system, give the version, evidence, workaround and whether a reproducer without Charon exists. Record every [T4](quirks.md) finding there too, and say for each whether an upstream fix is worth proposing. |
 | Waiting | Use `gh event listen --resource <pull request URL> --event com.github.pull_request.state.changed.v1` to wait for a merge or review instead of polling. |
 | CI | CI runs only when dispatched: `gh workflow run ci.yml --ref <branch>`. Link the run in the pull request body. |
 
