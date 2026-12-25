@@ -94,7 +94,7 @@ pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
 
 /// [`check`] for a receive. A stream may still hold messages of a peer that has closed. Linux
 /// goes on naming that peer, but the BSDs answer `ENOTCONN`, as for a socket that never had one,
-/// and Darwin `EINVAL`. A look at the next byte then tells the two apart.
+/// and Darwin and illumos `EINVAL`. A look at the next byte tells whether there was a peer.
 #[cfg(any(
     target_os = "linux",
     all(kqueue, not(target_vendor = "apple")),
