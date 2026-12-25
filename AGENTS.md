@@ -126,7 +126,7 @@ the commands above and CI do not reach. For
 `bindings/python`. For `bindings/go`, `bindings/swift` or
 `bindings/zig`, `bindings/java`, or the C header, run the commands of their READMEs
 ([Go](bindings/go/README.md), [Swift](bindings/swift/README.md), [Zig](bindings/zig/README.md),
-[Java](bindings/java/README.md)).
+[Java](bindings/java/README.md)). `bindings/kotlin/check.py` includes the Java checks.
 
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
 `cargo kani`, whose proofs need more memory than a hosted runner has. It
