@@ -18,14 +18,14 @@ test "files" {
     defer engine.deinit(io);
     try testing.expect(try engine.supports("Read"));
     try testing.expectError(error.NotFound, engine.supports("read"));
-    const missing = engine.open(path, .{ .read = true });
+    const missing = try engine.open(io, .of(path), .{ .read = true });
     try testing.expectError(error.NotFound, missing.get());
     try testing.expect(missing.failed.os_code != 0);
-    try testing.expectError(error.InvalidInput, engine.open("a\x00b", .{ .read = true }).get());
+    try testing.expectError(error.InvalidInput, (try engine.open(io, .of("a\x00b"), .{ .read = true })).get());
 
     const mode: charon.File.Mode = .{ .read = true, .write = true, .create = true, .exclusive = true };
-    const file = try engine.open(path, mode).get();
-    try testing.expectError(error.AlreadyExists, engine.open(path, mode).get());
+    const file = try (try engine.open(io, .of(path), mode)).get();
+    try testing.expectError(error.AlreadyExists, (try engine.open(io, .of(path), mode)).get());
     try testing.expectEqual(14, try (try file.write(io, "carried across", 0)).get());
     var buffer: [100]u8 = undefined;
     const len = try (try file.read(io, &buffer, 8)).get();
@@ -106,4 +106,99 @@ test "a full engine is busy" {
         try testing.expectEqual(error.Busy, failed);
     }
     try testing.expectError(error.Canceled, task.cancel(io));
+}
+
+test "paths start at an open directory" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const base = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+
+    const top = try (try engine.open(io, .of(base), .{ .read = true })).get();
+    try (try engine.createDirectory(io, top.at("d"))).get();
+    const mode: charon.File.Mode = .{ .write = true, .create = true, .exclusive = true };
+    const file = try (try engine.open(io, top.at("a"), mode)).get();
+    try testing.expectError(error.AlreadyExists, (try engine.open(io, top.at("a"), mode)).get());
+    try testing.expectError(error.NotADirectory, (try engine.createDirectory(io, file.at("b"))).get());
+    try (try file.truncate(io, 12)).get();
+    try (try file.syncData(io)).get();
+    try (try file.sync(io)).get();
+    const found = try (try engine.stat(io, top.at("a"), .follow)).get();
+    try testing.expectEqual(12, found.size.?);
+    try testing.expectEqual(.file, found.kind.?);
+    try testing.expect(found.modified != null);
+    try (try file.closeWait(io)).get();
+    try testing.expectError(error.BadDescriptor, (try file.closeWait(io)).get());
+
+    try (try engine.rename(io, top.at("a"), top.at("b"))).get();
+    try (try engine.link(io, top.at("b"), top.at("c"), .follow)).get();
+    if (@import("builtin").os.tag != .windows) {
+        try (try engine.symlink(io, "b", top.at("s"))).get();
+        const link = try (try engine.stat(io, top.at("s"), .no_follow)).get();
+        try testing.expectEqual(.symlink, link.kind.?);
+        try (try engine.removeFile(io, top.at("s"))).get();
+    }
+    for ([_][]const u8{ "b", "c" }) |name| try (try engine.removeFile(io, top.at(name))).get();
+    try (try engine.removeDirectory(io, top.at("d"))).get();
+    try testing.expectError(error.NotFound, (try engine.stat(io, top.at("b"), .follow)).get());
+    var left = tmp.dir.iterate();
+    try testing.expectEqual(null, try left.next(io));
+}
+
+/// Not every system and file system has each operation.
+fn optional(outcome: charon.Outcome(void)) !bool {
+    outcome.get() catch |failed| {
+        try testing.expectEqual(error.Unsupported, failed);
+        return false;
+    };
+    return true;
+}
+
+test "locks, attributes and space" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/file", .{&tmp.sub_path});
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+
+    const one = try (try engine.open(io, .of(path), .{ .read = true, .write = true, .create = true })).get();
+    const two = try (try engine.open(io, .of(path), .{ .read = true, .write = true })).get();
+    try (try one.lock(io, .{}, .{ .no_wait = true })).get();
+    const shared: charon.File.LockMode = .{ .shared = true, .no_wait = true };
+    try testing.expectError(error.WouldBlock, (try two.lock(io, .{}, shared)).get());
+    try (try one.unlock(io, .{})).get();
+    try (try two.lock(io, .{}, shared)).get();
+
+    _ = try optional(try one.syncRange(io, .{}, .{ .write = true }));
+    _ = try optional(try one.advise(io, .{}, .random));
+    _ = try optional(try one.allocate(io, .{ .len = 4096 }, .keep_size));
+    if (try optional(try one.setAttribute(io, "user.charon", "abc", .set))) {
+        var buffer: [16]u8 = undefined;
+        const len = try (try one.attribute(io, "user.charon", &buffer)).get();
+        try testing.expectEqualStrings("abc", buffer[0..len]);
+        const again = try (try engine.attribute(io, path, "user.charon", &buffer)).get();
+        try testing.expectEqualStrings("abc", buffer[0..again]);
+        const twice = try engine.setAttribute(io, path, "user.charon", "", .create);
+        try testing.expectError(error.AlreadyExists, twice.get());
+    }
+}
+
+test "a canceled open gives its place back" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .capacity = 1 });
+    defer engine.deinit(io);
+    for (0..200) |turn| {
+        var task = try io.concurrent(Engine.open, .{ &engine, io, .of("."), .{ .read = true } });
+        if (turn % 2 == 0) try std.Thread.yield();
+        const outcome = task.cancel(io) catch continue;
+        // It may have ended first.
+        if (outcome == .completed) try outcome.completed.close();
+    }
+    const file = try (try engine.open(io, .of("."), .{ .read = true })).get();
+    try file.close();
 }

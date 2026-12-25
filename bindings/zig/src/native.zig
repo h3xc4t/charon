@@ -53,12 +53,6 @@ pub const Native = struct {
         return outcome(status, yes != 0);
     }
 
-    pub fn open(native: Native, path: []const u8, flags: u32) Outcome(u64) {
-        var file: u64 = 0;
-        const status = c.charon_file_open(native.raw, path.ptr, path.len, flags, &file);
-        return outcome(status, file);
-    }
-
     pub fn close(native: Native, file: u64) ?Failure {
         return failed(c.charon_file_close(native.raw, file));
     }
@@ -82,6 +76,22 @@ pub const Native = struct {
         return outcome(status, operation);
     }
 
+    /// Starts an operation of the C API by its name without `charon_`. `args` are what comes after
+    /// the engine and before the tag.
+    pub fn start(native: Native, comptime name: []const u8, args: anytype, tag: u64) Outcome(u64) {
+        var operation: u64 = 0;
+        const function = @field(c, "charon_" ++ name);
+        const status = @call(.auto, function, .{native.raw} ++ args ++ .{ tag, &operation });
+        return outcome(status, operation);
+    }
+
+    /// Releases the completion of an operation that did not complete, and closes the file that a
+    /// canceled `open` can still have opened.
+    pub fn abandon(native: Native, completion: *Completion) void {
+        if (completion.value != 0) _ = native.close(completion.value);
+        release(completion);
+    }
+
     pub fn cancel(native: Native, operation: u64) ?Failure {
         return failed(c.charon_cancel(native.raw, operation));
     }
@@ -96,6 +106,18 @@ pub const Native = struct {
 
 pub fn release(completion: *Completion) void {
     c.charon_completion_free(completion);
+}
+
+/// Null if it is not of a `stat`.
+pub fn metadata(completion: *const Completion) ?c.charon_metadata {
+    var found: c.charon_metadata = undefined;
+    const status = c.charon_completion_metadata(completion, &found);
+    return if (failed(status) == null) found else null;
+}
+
+/// The value if the system told it.
+pub fn known(found: *const c.charon_metadata, comptime field: []const u8, value: anytype) ?@TypeOf(value) {
+    return if (found.known & @field(c, "CHARON_METADATA_" ++ field) != 0) value else null;
 }
 
 /// The bytes that were read. They live until `release`.
@@ -127,7 +149,36 @@ pub fn fromTag(comptime T: type, completion: *const Completion) *T {
     return @ptrFromInt(@as(usize, @intCast(completion.tag)));
 }
 
+fn constant(comptime prefix: []const u8, comptime name: []const u8) u32 {
+    return comptime value: {
+        var upper: [name.len]u8 = undefined;
+        break :value @field(c, prefix ++ std.ascii.upperString(&upper, name));
+    };
+}
+
+fn expectFlags(comptime Flags: type, comptime prefix: []const u8) !void {
+    inline for (@typeInfo(Flags).@"struct".field_names) |name| {
+        var flags: Flags = .{};
+        @field(flags, name) = true;
+        try std.testing.expectEqual(constant(prefix, name), @as(u32, @as(@typeInfo(Flags).@"struct".backing_integer.?, @bitCast(flags))));
+    }
+}
+
+fn expectEnum(comptime Enum: type, comptime prefix: []const u8) !void {
+    inline for (comptime std.enums.values(Enum)) |value| {
+        try std.testing.expectEqual(constant(prefix, @tagName(value)), @backingInt(value));
+    }
+}
+
 test "the constants match the header" {
+    const File = @import("charon.zig").File;
+    try expectFlags(File.Mode, "CHARON_OPEN_");
+    try expectFlags(File.SyncSteps, "CHARON_SYNC_");
+    try expectFlags(File.LockMode, "CHARON_LOCK_");
+    try expectEnum(File.Allocation, "CHARON_ALLOCATE_");
+    try expectEnum(File.Advice, "CHARON_ADVICE_");
+    try expectEnum(File.AttributeMode, "CHARON_ATTRIBUTE_");
+    try expectEnum(File.Metadata.Kind, "CHARON_KIND_");
     try std.testing.expectEqual(current_position, c.CHARON_CURRENT_POSITION);
     try std.testing.expectEqual(@backingInt(failure.Effect.uncertain), c.CHARON_EFFECT_UNCERTAIN);
     @setEvalBranchQuota(100_000);
