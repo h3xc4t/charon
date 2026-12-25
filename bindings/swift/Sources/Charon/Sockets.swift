@@ -77,6 +77,11 @@ public struct Socket: Sendable {
 
     public let file: File
 
+    /// Uses a file that is a socket, such as one that `receiveFiles` gave.
+    public init(_ file: File) {
+        self.file = file
+    }
+
     /// Closes the socket. `busy` means that an operation still uses it.
     public func close() async throws(CharonError) {
         try await file.close()
@@ -100,7 +105,7 @@ public struct Socket: Sendable {
     /// Takes a connection.
     public func accept() async throws(CharonError) -> Socket {
         Socket(
-            file: try await file.engine.opened { [file] tag throws(CharonError) in
+            try await file.engine.opened { [file] tag throws(CharonError) in
                 try file.engine.native.accept(file.number, tag: tag)
             })
     }
@@ -152,6 +157,38 @@ public struct Socket: Sendable {
         }
         return Datagram(
             data: ended.data, sender: ended.addresses.first, isTruncated: ended.value != 0)
+    }
+
+    /// Sends copies of 1 to 16 open files and a byte over a connected Unix-domain socket. The files
+    /// stay open here. Both sides then share the position of a file, and whether a socket or pipe
+    /// waits. Windows refuses it.
+    public func sendFiles(_ files: [File], marker: UInt8 = 0) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.sendFiles(number, marker, files.map(\.number), tag: tag)
+        }
+    }
+
+    public struct ReceivedFiles: Sendable {
+        /// The byte that came with them.
+        public let marker: UInt8
+        /// The files. `Socket.init` makes a socket of one.
+        public let files: [File]
+    }
+
+    /// Receives one byte and up to `most` files that were sent with it, at most 16. It returns nil at
+    /// the end of the connection.
+    ///
+    /// The engine needs room for `most` more files. If more of them come, all are closed:
+    /// `limitReached`. macOS needs the quirk `recvHandlesLateCloexec`. Windows refuses it.
+    public func receiveFiles(upTo most: Int = 16) async throws(CharonError) -> ReceivedFiles? {
+        guard most >= 0 else { throw CharonError(.invalidInput) }
+        let ended = try await file.run { native, number, tag throws(CharonError) in
+            try native.receiveFiles(number, most, tag: tag)
+        }
+        // From here on they close with their last references.
+        let files = ended.files.map { File(file.engine, $0) }
+        guard ended.transferred != 0 else { return nil }
+        return ReceivedFiles(marker: UInt8(truncatingIfNeeded: ended.value), files: files)
     }
 
     /// An option of an IPv4 or IPv6 stream socket.
@@ -208,7 +245,7 @@ extension Engine {
         _ family: SocketAddress.Family, _ kind: Socket.Kind = .stream, _ options: SocketOptions = []
     ) async throws(CharonError) -> Socket {
         Socket(
-            file: try await opened { [native] tag throws(CharonError) in
+            try await opened { [native] tag throws(CharonError) in
                 try native.socket(family.rawValue, kind.rawValue, options.rawValue, tag: tag)
             })
     }

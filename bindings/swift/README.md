@@ -23,6 +23,8 @@ await engine.close()
   After leaving the loop early, call `end` on the stream before you close its socket.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.
+- `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
+  `Socket(file)` makes a socket of such a file.
 - There is no `offload`, because tasks and threads do the same.
 
 The engine has a thread of its own, and the library allows calls from any thread, so there is no
