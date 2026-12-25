@@ -36,6 +36,21 @@ type Allocation = Literal["reserve", "reserve keep size", "punch hole", "zero"]
 type Advice = Literal["normal", "random", "sequential", "will need", "dont need", "no reuse"]
 type AttributeMode = Literal["set", "create", "replace"]
 type Readiness = Literal["read", "priority", "write", "error", "hang up"]
+type Parity = Literal["none", "even", "odd"]
+type FlowControl = Literal["none", "hardware", "software"]
+type SerialQueue = Literal["received", "unsent"]
+type LineEvent = Literal["input", "output empty", "cts", "dsr", "carrier", "break", "error", "ring"]
+type Change = Literal["delete", "write", "extend", "attributes", "link", "rename", "revoke"]
+type SmbusTransfer = Literal[
+    "quick read",
+    "quick write",
+    "receive byte",
+    "send byte",
+    "read byte",
+    "write byte",
+    "read word",
+    "write word",
+]
 type FileKind = Literal[
     "file", "directory", "symlink", "fifo", "socket", "character device", "block device", "other"
 ]
@@ -46,6 +61,38 @@ _READY: dict[Readiness, int] = {
     "write": 4,
     "error": 8,
     "hang up": 16,
+}
+_PARITIES: dict[Parity, int] = {"none": 0, "even": 1, "odd": 2}
+_FLOWS: dict[FlowControl, int] = {"none": 0, "hardware": 1, "software": 2}
+_QUEUES: dict[SerialQueue, int] = {"received": 1, "unsent": 2}
+_LINE_EVENTS: dict[LineEvent, int] = {
+    "input": 1 << 0,
+    "output empty": 1 << 2,
+    "cts": 1 << 3,
+    "dsr": 1 << 4,
+    "carrier": 1 << 5,
+    "break": 1 << 6,
+    "error": 1 << 7,
+    "ring": 1 << 8,
+}
+_CHANGES: dict[Change, int] = {
+    "delete": 1 << 0,
+    "write": 1 << 1,
+    "extend": 1 << 2,
+    "attributes": 1 << 3,
+    "link": 1 << 4,
+    "rename": 1 << 5,
+    "revoke": 1 << 6,
+}
+_SMBUS: dict[SmbusTransfer, int] = {
+    "quick read": 0,
+    "quick write": 1,
+    "receive byte": 2,
+    "send byte": 3,
+    "read byte": 4,
+    "write byte": 5,
+    "read word": 6,
+    "write word": 7,
 }
 _MODES: dict[str, int] = {
     "read": 1 << 0,
@@ -357,15 +404,111 @@ class File:
 
         `"error"` and `"hang up"` are only in results.
         """
-        flags = flags_of(_READY, interest)
+        return self._wait("poll", _READY, interest)
+
+    def _wait[Name: str](
+        self, name: str, numbers: Mapping[Name, int], wanted: Iterable[Name]
+    ) -> Operation[frozenset[Name]]:
+        flags = flags_of(numbers, wanted)
         return Operation(
             self._inner,
             self._pending,
-            lambda tag: native.start(self._inner, "poll", tag, file=self.number, flags=flags),
+            lambda tag: native.start(self._inner, name, tag, file=self.number, flags=flags),
             lambda completion: frozenset(
-                name for name, flag in _READY.items() if (completion.value or 0) & flag
+                name for name, flag in numbers.items() if (completion.value or 0) & flag
             ),
         )
+
+    def watch(self, *changes: Change) -> Operation[frozenset[Change]]:
+        """Wait for one of these changes of the file or directory, and tell what happened.
+
+        `"revoke"` always ends it. Only macOS, the BSDs, illumos and Solaris have this.
+        """
+        return self._wait("watch", _CHANGES, changes)
+
+    def wait_fence(self) -> Operation[None]:
+        """Wait for the work behind a `sync_file` of Linux, such as that of a GPU."""
+        return self._do("fence_wait")
+
+    def configure_serial(
+        self,
+        baud: int,
+        *,
+        data_bits: int = 8,
+        parity: Parity = "none",
+        stop_bits: int = 1,
+        flow: FlowControl = "none",
+    ) -> Operation[None]:
+        """Put a serial line in raw mode with these settings.
+
+        If the system does not take all of them, it gets the old ones back.
+        """
+        if not (0 <= data_bits <= 8 and 0 <= stop_bits <= 2):  # noqa: PLR2004 - as the line has them
+            raise InvalidInputError
+        numbers = (data_bits, number_of(_PARITIES, parity), stop_bits, number_of(_FLOWS, flow))
+        settings = bytes(numbers)
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "serial_configure", tag, file=self.number, offset=baud, data=settings
+            ),
+            lambda _: None,
+        )
+
+    def discard_serial(self, *queues: SerialQueue) -> Operation[None]:
+        """Discard bytes of a serial line that were not read, or not sent."""
+        return self._do("serial_discard", flags=flags_of(_QUEUES, queues))
+
+    def set_exclusive(self, *, exclusive: bool = True) -> Operation[None]:
+        """Refuse further opens of a serial line, or allow them again."""
+        return self._do("serial_exclusive", flags=int(exclusive))
+
+    def drain_serial(self) -> Operation[None]:
+        """Wait until a serial line has sent everything. This needs the quirk "pool_may_wait"."""
+        return self._do("serial_drain")
+
+    def wait_serial(self, *events: LineEvent) -> Operation[frozenset[LineEvent]]:
+        """Wait for one of these events of a serial line, and tell what happened.
+
+        Linux has `"cts"`, `"dsr"`, `"carrier"` and `"ring"`, and needs the quirk "pool_may_wait".
+        Windows has all, and other systems none.
+        """
+        return self._wait("serial_wait", _LINE_EVENTS, events)
+
+    def _i2c(self, name: str, *, offset: int = 0, size: int = 0, flags: int = 0) -> Operation[int]:
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                name,
+                tag,
+                file=self.number,
+                offset=offset,
+                size=size,
+                flags=flags,
+            ),
+            lambda completion: completion.value or 0,
+        )
+
+    def i2c_functions(self) -> Operation[int]:
+        """Ask an I2C adapter of Linux for its functions, the bits `I2C_FUNC_*`."""
+        return self._i2c("i2c_functions")
+
+    def select_i2c(self, address: int) -> Operation[None]:
+        """Select the device that later transfers go to, by its address from 0 to 127."""
+        return self._do("i2c_select", offset=address)
+
+    def transfer_smbus(
+        self, transfer: SmbusTransfer, command: int = 0, value: int = 0
+    ) -> Operation[int]:
+        """Run an SMBus transfer with the selected device, and give the byte or word it read.
+
+        `command` and `value` are 0 for a transfer that has none.
+        """
+        flags = number_of(_SMBUS, transfer)
+        return self._i2c("i2c_transfer", offset=command, size=value, flags=flags)
 
     def sync(self, *, data_only: bool = False) -> Operation[None]:
         """Write the file through to storage.

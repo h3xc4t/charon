@@ -147,12 +147,32 @@ impl TryFrom<charon_serial> for SerialConfig {
     }
 }
 
+/// Whether only one may open a serial line.
+pub(crate) fn serial_access(exclusive: u32) -> Result<SerialAccess, HostError> {
+    match exclusive {
+        0 => Ok(SerialAccess::Shared),
+        1 => Ok(SerialAccess::Exclusive),
+        _ => Err(invalid()),
+    }
+}
+
+/// `CHARON_LINE_*`.
+pub(crate) fn line_events(events: u32) -> Result<SerialEvents, HostError> {
+    SerialEvents::from_bits(events).ok_or_else(invalid)
+}
+
+/// `CHARON_CHANGE_*`.
+pub(crate) fn changes(changes: u32) -> Result<VnodeEvents, HostError> {
+    VnodeEvents::from_bits(changes).ok_or_else(invalid)
+}
+
+/// The address of a device.
+pub(crate) fn i2c_address(address: u8) -> Result<I2cAddress, HostError> {
+    I2cAddress::new(address).ok_or_else(invalid)
+}
+
 /// `CHARON_SERIAL_*`.
-///
-/// # Errors
-///
-/// `InvalidInput` for no flag or another one.
-pub fn serial_queue(queues: u32) -> Result<SerialQueue, HostError> {
+pub(crate) fn serial_queue(queues: u32) -> Result<SerialQueue, HostError> {
     const BOTH: u32 = CHARON_SERIAL_RECEIVED | CHARON_SERIAL_UNSENT;
     match queues {
         CHARON_SERIAL_RECEIVED => Ok(SerialQueue::Input),
@@ -163,11 +183,7 @@ pub fn serial_queue(queues: u32) -> Result<SerialQueue, HostError> {
 }
 
 /// `CHARON_SMBUS_*`. What the transfer does not use is 0.
-///
-/// # Errors
-///
-/// `InvalidInput` for another number, a byte above 255, or a value that is not used.
-pub fn smbus(transfer: u32, command: u8, value: u16) -> Result<Smbus, HostError> {
+pub(crate) fn smbus(transfer: u32, command: u8, value: u16) -> Result<Smbus, HostError> {
     let byte = || u8::try_from(value).map_err(|_| invalid());
     let (done, uses_command, uses_value) = match transfer {
         CHARON_SMBUS_QUICK_READ => (Smbus::Quick(SmbusBit::Read), false, false),
@@ -252,11 +268,7 @@ pub unsafe extern "C" fn charon_serial_exclusive(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let access = match exclusive {
-            0 => SerialAccess::Shared,
-            1 => SerialAccess::Exclusive,
-            _ => return Err(invalid()),
-        };
+        let access = serial_access(exclusive)?;
         Ok(Operation::Device(DeviceOperation::Serial(FileId(file), SerialControl::Access(access))))
     };
     // SAFETY: as the caller promises.
@@ -299,7 +311,7 @@ pub unsafe extern "C" fn charon_serial_wait(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let events = SerialEvents::from_bits(events).ok_or(ErrorKind::InvalidInput)?;
+        let events = line_events(events)?;
         Ok(Operation::Device(DeviceOperation::WaitSerial(FileId(file), events)))
     };
     // SAFETY: as the caller promises.
@@ -323,7 +335,7 @@ pub unsafe extern "C" fn charon_watch(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let changes = VnodeEvents::from_bits(changes).ok_or(ErrorKind::InvalidInput)?;
+        let changes = self::changes(changes)?;
         Ok(Operation::Device(DeviceOperation::Watch(FileId(file), changes)))
     };
     // SAFETY: as the caller promises.
@@ -384,7 +396,7 @@ pub unsafe extern "C" fn charon_i2c_select(
     operation: *mut u64,
 ) -> charon_error {
     let start = || {
-        let address = I2cAddress::new(address).ok_or(ErrorKind::InvalidInput)?;
+        let address = i2c_address(address)?;
         Ok(Operation::Device(DeviceOperation::I2c(FileId(file), I2cControl::Select(address))))
     };
     // SAFETY: as the caller promises.

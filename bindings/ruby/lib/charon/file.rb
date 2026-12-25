@@ -120,11 +120,7 @@ module Charon
     # Waits until a socket, pipe or device is ready for :read, :priority or :write. The value is an
     # array of what holds, which may also have :error and :hang_up.
     def poll(*interest)
-      flags = Numbers.flags(Numbers::READY, interest)
-      @engine.run('poll', [@number, ''], numbers: [0, 0, flags]) do |_, _, ready|
-        names = Numbers::READY.filter_map { |name, flag| name if ready.anybits?(flag) }
-        names #: Array[untyped]
-      end
+      wait('poll', Numbers::READY, interest)
     end
 
     # What direct I/O on the file needs, or nil if it was opened without :direct.

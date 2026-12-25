@@ -26,6 +26,9 @@ end
   `Process.spawn`. The value of `child.wait` has its exit code or signal.
 - `engine.encrypt`, `digest`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
   workers of the engine. The library wipes its copies of keys and plain text, but not Ruby's.
+- A file can also be a device: `file.configure_serial` and `drain_serial` are for serial lines, `transfer_smbus` for the
+  I2C adapters of Linux, and `wait_fence` for the fences of a GPU. `watch` tells of changes to a file on macOS
+  and the BSDs.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Ruby.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
@@ -47,6 +50,7 @@ bundle exec ruby -w test/passing_test.rb
 bundle exec ruby -w test/processes_test.rb
 bundle exec ruby -w test/memory_test.rb
 bundle exec ruby -w test/compute_test.rb
+bundle exec ruby -w test/devices_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

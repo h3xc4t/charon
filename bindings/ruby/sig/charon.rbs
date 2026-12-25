@@ -8,6 +8,13 @@ module Charon
   type advice = :normal | :random | :sequential | :will_need | :dont_need | :no_reuse
   type attribute_mode = :set | :create | :replace
   type readiness = :read | :priority | :write | :error | :hang_up
+  type change = :delete | :write | :extend | :attributes | :link | :rename | :revoke
+  type parity = :none | :even | :odd
+  type flow = :none | :hardware | :software
+  type serial_queue = :received | :unsent
+  type line_event = :input | :output_empty | :cts | :dsr | :carrier | :break | :error | :ring
+  type smbus_transfer = :quick_read | :quick_write | :receive_byte | :send_byte | :read_byte
+                      | :write_byte | :read_word | :write_word
   type family = :ipv4 | :ipv6 | :unix | :unix_abstract | :vsock
   type socket_kind = :stream | :datagram | :sequenced
   type socket_option = :no_delay | :keep_alive | :broadcast | :reuse_address | :share_port
@@ -147,6 +154,23 @@ module Charon
     private
 
     def run: (String name, ?Integer offset, ?Integer size, ?flags: Integer) -> Operation[nil]
+  end
+
+  class File
+    def watch: (*change changes) -> Operation[Array[change]]
+    def wait_fence: () -> Operation[nil]
+    def configure_serial: (Integer baud, ?data_bits: Integer, ?parity: parity, ?stop_bits: Integer, ?flow: flow) -> Operation[nil]
+    def discard_serial: (*serial_queue queues) -> Operation[nil]
+    def make_exclusive: (?exclusive: bool) -> Operation[nil]
+    def drain_serial: () -> Operation[nil]
+    def wait_serial: (*line_event events) -> Operation[Array[line_event]]
+    def i2c_functions: () -> Operation[Integer]
+    def select_i2c: (Integer address) -> Operation[nil]
+    def transfer_smbus: (smbus_transfer transfer, ?Integer command, ?Integer value) -> Operation[Integer]
+
+    private
+
+    def wait: (String name, Hash[Symbol, Integer] numbers, Array[Symbol] wanted) -> Operation[Array[untyped]]
   end
 
   class Pipe < Data
@@ -404,6 +428,12 @@ module Charon
     MEMORY_ADVICE: Hash[Symbol, Integer]
     ATTRIBUTE: Hash[Symbol, Integer]
     READY: Hash[Symbol, Integer]
+    PARITY: Hash[Symbol, Integer]
+    FLOW: Hash[Symbol, Integer]
+    SERIAL_QUEUE: Hash[Symbol, Integer]
+    LINE_EVENT: Hash[Symbol, Integer]
+    CHANGE: Hash[Symbol, Integer]
+    SMBUS: Hash[Symbol, Integer]
     FAMILY: Hash[Symbol, Integer]
     SOCKET: Hash[Symbol, Integer]
     SOCKET_OPTION: Hash[Symbol, Integer]

@@ -75,6 +75,24 @@ export type SyncStep = keyof typeof STEPS;
 export type Allocation = keyof typeof ALLOCATIONS;
 export type Advice = keyof typeof ADVICE;
 export type Readiness = keyof typeof READY;
+export type LineEvent = keyof typeof LINE_EVENTS;
+export type SerialQueue = keyof typeof QUEUES;
+/** What can happen to a file or directory. "revoke" ends each watch. */
+export type Change = keyof typeof CHANGES;
+/** An SMBus transfer: only the address with a bit, or a byte or word with or without a command. */
+export type SmbusTransfer = keyof typeof SMBUS;
+
+export interface SerialSettings {
+  /** Bits per second. */
+  readonly baud: number;
+  /** 5 to 8, and 8 if left out. */
+  readonly dataBits?: number;
+  readonly parity?: keyof typeof PARITIES;
+  /** 1 or 2, and 1 if left out. */
+  readonly stopBits?: number;
+  /** The RTS and CTS lines, or the characters XON and XOFF. */
+  readonly flow?: keyof typeof FLOWS;
+}
 export type FileKind = (typeof KINDS)[number];
 
 /** What the system told about a file. What it did not tell is undefined. */
@@ -114,8 +132,39 @@ const ADVICE = {
   dontNeed: 4,
   noReuse: 5,
 } as const;
+const PARITIES = { none: 0, even: 1, odd: 2 } as const;
+const FLOWS = { none: 0, hardware: 1, software: 2 } as const;
+const QUEUES = { received: 1, unsent: 2 } as const;
+const LINE_EVENTS = {
+  input: 1 << 0,
+  outputEmpty: 1 << 2,
+  cts: 1 << 3,
+  dsr: 1 << 4,
+  carrier: 1 << 5,
+  break: 1 << 6,
+  error: 1 << 7,
+  ring: 1 << 8,
+} as const;
+const CHANGES = {
+  delete: 1 << 0,
+  write: 1 << 1,
+  extend: 1 << 2,
+  attributes: 1 << 3,
+  link: 1 << 4,
+  rename: 1 << 5,
+  revoke: 1 << 6,
+} as const;
+const SMBUS = {
+  quickRead: 0,
+  quickWrite: 1,
+  receiveByte: 2,
+  sendByte: 3,
+  readByte: 4,
+  writeByte: 5,
+  readWord: 6,
+  writeWord: 7,
+} as const;
 const READY = { read: 1, priority: 2, write: 4, error: 8, hangUp: 16 } as const;
-const READINESS = ["read", "priority", "write", "error", "hangUp"] as const;
 const ATTRIBUTE_MODES = { set: 0, create: 1, replace: 2 } as const;
 const KINDS = [
   "file",
@@ -127,6 +176,14 @@ const KINDS = [
   "block device",
   "other",
 ] as const;
+
+/** The flags of all these names. */
+function all<Name extends string>(
+  numbers: Readonly<Record<Name, number>>,
+  names: readonly Name[],
+): number {
+  return names.reduce((flags, name) => flags | numbered(numbers, name), 0);
+}
 
 /** The number of a name, which JavaScript may have wrong. */
 export function numbered<Name extends string>(
@@ -375,10 +432,119 @@ export class File implements AsyncDisposable {
     interest: readonly Readiness[],
     options: OperationOptions = {},
   ): Promise<ReadonlySet<Readiness>> {
-    const flags = interest.reduce((all, name) => all | numbered(READY, name), 0);
-    const start = (): Started => this.#native.file("poll", { file: this.#number, flags });
+    return this.#wait("poll", READY, interest, options);
+  }
+
+  async #wait<Name extends string>(
+    name: string,
+    numbers: Readonly<Record<Name, number>>,
+    wanted: readonly Name[],
+    options: OperationOptions,
+  ): Promise<ReadonlySet<Name>> {
+    const file = this.#number;
+    const start = (): Started => this.#native.file(name, { file, flags: all(numbers, wanted) });
     const { ready = 0 } = await run(this.#native, options.signal, start);
-    return new Set(READINESS.filter((name) => (ready & READY[name]) !== 0));
+    const found = new Set<Name>();
+    for (const one in numbers) if ((ready & numbers[one]) !== 0) found.add(one);
+    return found;
+  }
+
+  /**
+   * Waits for one of these changes of the file or directory, and returns what happened. Only macOS,
+   * the BSDs, illumos and Solaris have this.
+   */
+  async watch(
+    changes: readonly Change[],
+    options: OperationOptions = {},
+  ): Promise<ReadonlySet<Change>> {
+    return this.#wait("watch", CHANGES, changes, options);
+  }
+
+  /** Waits for the work behind a `sync_file` of Linux, such as that of a GPU. */
+  async waitFence(options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "fence_wait", { file: this.#number });
+  }
+
+  /**
+   * Puts a serial line in raw mode with these settings. If the system does not take all of them, it
+   * gets the old ones back.
+   */
+  async configureSerial(settings: SerialSettings, options: OperationOptions = {}): Promise<void> {
+    const { baud, dataBits = 8, parity = "none", stopBits = 1, flow = "none" } = settings;
+    await act(this.#native, options.signal, "serial_configure", {
+      file: this.#number,
+      offset: BigInt(whole(baud, U32)),
+      data: Uint8Array.of(
+        whole(dataBits, 8),
+        numbered(PARITIES, parity),
+        whole(stopBits, 2),
+        numbered(FLOWS, flow),
+      ),
+    });
+  }
+
+  /** Discards bytes of a serial line that were not read, or not sent. */
+  async discardSerial(
+    queues: readonly SerialQueue[],
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const flags = all(QUEUES, queues);
+    await act(this.#native, options.signal, "serial_discard", { file: this.#number, flags });
+  }
+
+  /** Refuses further opens of a serial line, or allows them again. */
+  async setExclusive(exclusive: boolean, options: OperationOptions = {}): Promise<void> {
+    const flags = exclusive ? 1 : 0;
+    await act(this.#native, options.signal, "serial_exclusive", { file: this.#number, flags });
+  }
+
+  /** Waits until a serial line has sent everything. This needs the quirk "poolMayWait". */
+  async drainSerial(options: OperationOptions = {}): Promise<void> {
+    await act(this.#native, options.signal, "serial_drain", { file: this.#number });
+  }
+
+  /**
+   * Waits for one of these events of a serial line, and returns what happened. Linux has "cts",
+   * "dsr", "carrier" and "ring", and needs the quirk "poolMayWait". Windows has all, and other
+   * systems none.
+   */
+  async waitSerial(
+    events: readonly LineEvent[],
+    options: OperationOptions = {},
+  ): Promise<ReadonlySet<LineEvent>> {
+    return this.#wait("serial_wait", LINE_EVENTS, events, options);
+  }
+
+  /** Asks an I2C adapter of Linux for its functions, the bits `I2C_FUNC_*`. */
+  async i2cFunctions(options: OperationOptions = {}): Promise<number> {
+    const start = (): Started => this.#native.file("i2c_functions", { file: this.#number });
+    return (await run(this.#native, options.signal, start)).ready ?? 0;
+  }
+
+  /** Selects the device that later transfers go to, by its address from 0 to 127. */
+  async selectI2c(address: number, options: OperationOptions = {}): Promise<void> {
+    const offset = BigInt(whole(address, 127));
+    await act(this.#native, options.signal, "i2c_select", { file: this.#number, offset });
+  }
+
+  /**
+   * Runs an SMBus transfer with the selected device, and returns the byte or word that it read.
+   * `command` and `value` are 0 for a transfer that has none.
+   */
+  async transferSmbus(
+    transfer: SmbusTransfer,
+    command = 0,
+    value = 0,
+    options: OperationOptions = {},
+  ): Promise<number> {
+    const request = {
+      file: this.#number,
+      flags: numbered(SMBUS, transfer),
+      offset: BigInt(whole(command, 0xff)),
+      size: BigInt(whole(value, 0xffff)),
+    };
+    const start = (): Started => this.#native.file("i2c_transfer", request);
+    return (await run(this.#native, options.signal, start)).ready ?? 0;
   }
 
   /** What direct I/O on the file needs. Undefined if it was opened without "direct". */

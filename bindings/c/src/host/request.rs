@@ -6,8 +6,8 @@ use core::num::{NonZeroU32, NonZeroU64};
 use charon::buf::{Heap, IoBuf};
 use charon::error::ErrorKind;
 use charon::op::{
-    Allocation, Disposition, FileAccess, FileAdvice, FileKind, LockMode, LockRange, LockWait,
-    Symlinks, SyncRangeFlags, UnlinkKind, XattrFlags,
+    Allocation, Disposition, FileAccess, FileAdvice, FileKind, I2cControl, LockMode, LockRange,
+    LockWait, SerialControl, Symlinks, SyncRangeFlags, UnlinkKind, XattrFlags,
 };
 use charon::options::{AccessPattern, CacheMode, OpenResolve, OpenSetup};
 use charon::path::KernelPath;
@@ -15,8 +15,9 @@ use charon::state::Unsubmitted;
 use charon::stream::StreamKind;
 
 use super::{
-    AttributeOwner, ChildId, FileId, FileOperation, Granule, HostError, MemoryOperation, Operation,
-    PathAt, ProcessOperation, ReservationId, SocketOperation, command, copy,
+    AttributeOwner, ChildId, DeviceOperation, FileId, FileOperation, Granule, HostError,
+    MemoryOperation, Operation, PathAt, ProcessOperation, ReservationId, SocketOperation, command,
+    copy,
 };
 use crate::fallible;
 use crate::ffi::{
@@ -28,8 +29,9 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    advice as memory_advice, direction, granules, inherits, interest, ip, new_socket, option,
-    position, resolve, send_files, signal_set, standard_files, wait_mode,
+    advice as memory_advice, changes, charon_serial, direction, granules, i2c_address, inherits,
+    interest, ip, line_events, new_socket, option, position, resolve, send_files, serial_access,
+    serial_queue, signal_set, smbus, standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -282,6 +284,9 @@ impl FileRequest<'_> {
                 let wait = ProcessOperation::Wait(ChildId(self.file), wait_mode(flags)?);
                 return Ok(Operation::Process(wait));
             }
+            "serial_configure" | "serial_discard" | "serial_exclusive" | "serial_drain"
+            | "serial_wait" | "watch" | "fence_wait" | "i2c_functions" | "i2c_select"
+            | "i2c_transfer" => return self.device(name).map(Operation::Device),
             "commit" | "decommit" | "map" | "unmap" | "advise_memory" | "write_memory"
             | "read_memory" | "read_to_memory" | "write_from_memory" => {
                 return self.memory(name).map(Operation::Memory);
@@ -295,6 +300,46 @@ impl FileRequest<'_> {
             }
             _ => return self.socket(name).map(Operation::Socket),
         }))
+    }
+
+    /// `offset` is the baud rate, whose `data` has the data bits, parity, stop bits and flow control
+    /// as a byte each, or the address or command of a device, and `len` the value for it.
+    fn device(&self, name: &str) -> Result<DeviceOperation, HostError> {
+        let &Self { offset, len, flags, .. } = self;
+        let file = FileId(self.file);
+        let byte = || u8::try_from(offset).map_err(|_| invalid());
+        Ok(match name {
+            "serial_configure" => {
+                let &[data_bits, parity, stop_bits, flow] = self.data else {
+                    return Err(invalid());
+                };
+                let settings = charon_serial {
+                    baud: u32::try_from(offset).map_err(|_| invalid())?,
+                    data_bits: data_bits.into(),
+                    parity: parity.into(),
+                    stop_bits: stop_bits.into(),
+                    flow: flow.into(),
+                };
+                DeviceOperation::Serial(file, SerialControl::Configure(settings.try_into()?))
+            }
+            "serial_discard" => {
+                DeviceOperation::Serial(file, SerialControl::Discard(serial_queue(flags)?))
+            }
+            "serial_exclusive" => {
+                DeviceOperation::Serial(file, SerialControl::Access(serial_access(flags)?))
+            }
+            "serial_drain" => DeviceOperation::Drain(file),
+            "serial_wait" => DeviceOperation::WaitSerial(file, line_events(flags)?),
+            "watch" => DeviceOperation::Watch(file, changes(flags)?),
+            "fence_wait" => DeviceOperation::Fence(file),
+            "i2c_functions" => DeviceOperation::I2c(file, I2cControl::Functions),
+            "i2c_select" => DeviceOperation::I2c(file, I2cControl::Select(i2c_address(byte()?)?)),
+            "i2c_transfer" => {
+                let value = u16::try_from(len).map_err(|_| invalid())?;
+                DeviceOperation::I2c(file, I2cControl::Smbus(smbus(flags, byte()?, value)?))
+            }
+            _ => return Err(invalid()),
+        })
     }
 
     /// `directory` is the reservation, `flags` the first or only granule, and `len` the number of
