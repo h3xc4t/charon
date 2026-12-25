@@ -74,6 +74,7 @@ export interface LinkOptions extends OperationOptions {
 export type SyncStep = keyof typeof STEPS;
 export type Allocation = keyof typeof ALLOCATIONS;
 export type Advice = keyof typeof ADVICE;
+export type Readiness = keyof typeof READY;
 export type FileKind = (typeof KINDS)[number];
 
 /** What the system told about a file. What it did not tell is undefined. */
@@ -113,6 +114,8 @@ const ADVICE = {
   dontNeed: 4,
   noReuse: 5,
 } as const;
+const READY = { read: 1, priority: 2, write: 4, error: 8, hangUp: 16 } as const;
+const READINESS = ["read", "priority", "write", "error", "hangUp"] as const;
 const ATTRIBUTE_MODES = { set: 0, create: 1, replace: 2 } as const;
 const KINDS = [
   "file",
@@ -126,7 +129,7 @@ const KINDS = [
 ] as const;
 
 /** The number of a name, which JavaScript may have wrong. */
-function numbered<Name extends string>(numbers: Readonly<Record<Name, number>>, name: Name): number {
+export function numbered<Name extends string>(numbers: Readonly<Record<Name, number>>, name: Name): number {
   if (!Object.hasOwn(numbers, name)) throw invalid();
   return numbers[name];
 }
@@ -214,7 +217,6 @@ export async function setAttribute(
   await act(native, options.signal, "set_attribute", { ...owner, second: name, data: value, flags });
 }
 
-/** An open file or directory. Close it. The engine closes it at the latest. */
 export interface CopyOptions extends TransferOptions {
   /** Where to read. Without it the source's own position is used. */
   readonly sourceOffset?: number;
@@ -230,6 +232,7 @@ export interface Alignment {
   readonly limit?: number;
 }
 
+/** An open file or directory. Close it. The engine closes it at the latest. */
 export class File implements AsyncDisposable {
   readonly #native: NativeEngine;
   readonly #number: bigint;
@@ -296,6 +299,20 @@ export class File implements AsyncDisposable {
     const start = (): Started =>
       this.#native.copyRange(source.#number, from, this.#number, to, size);
     return (await run(this.#native, options.signal, start)).transferred;
+  }
+
+  /**
+   * Waits until a socket, pipe or device is ready for one of these, and returns what holds. "error"
+   * and "hangUp" are only in results.
+   */
+  async poll(
+    interest: readonly Readiness[],
+    options: OperationOptions = {},
+  ): Promise<ReadonlySet<Readiness>> {
+    const flags = interest.reduce((all, name) => all | numbered(READY, name), 0);
+    const start = (): Started => this.#native.file("poll", { file: this.#number, flags });
+    const { ready = 0 } = await run(this.#native, options.signal, start);
+    return new Set(READINESS.filter((name) => (ready & READY[name]) !== 0));
   }
 
   /** What direct I/O on the file needs. Undefined if it was opened without "direct". */

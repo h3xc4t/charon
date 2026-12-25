@@ -121,6 +121,36 @@ void suite("files", { timeout: 60_000 }, () => {
     });
   });
 
+  void test("sockets", async () => {
+    await using engine = new Engine();
+    await using listener = await engine.socket("ipv6", { reuseAddress: true, ipv6Only: true });
+    await listener.bind({ family: "ipv6", address: "::1", port: 0 });
+    await listener.listen(8);
+    const address = listener.localAddress();
+    assert.ok(address?.family === "ipv6" && address.address === "::1" && address.port !== 0);
+    await using client = await engine.socket("ipv6", { noDelay: true });
+    assert.throws(() => client.peerAddress(), { code: "NotConnected" });
+    await client.connect(address);
+    await using server = await listener.accept();
+    assert.deepEqual(server.peerAddress(), client.localAddress());
+
+    const hello = new TextEncoder().encode("hello");
+    const sent = engine.supports("Send") ? client.send(hello) : client.file.write(hello);
+    assert.equal(await sent, 5);
+    if (engine.supports("PollReady")) assert.ok((await server.file.poll(["read"])).has("read"));
+    assert.deepEqual(await server.receive(100), hello);
+    await client.shutdown("send");
+    assert.equal((await server.receive(100)).length, 0);
+
+    const controller = new AbortController();
+    const waiting = listener.accept(controller);
+    controller.abort();
+    await fails("Canceled", waiting);
+    await fails("InvalidInput", client.connect({ family: "unix", path: "a".repeat(109) }));
+    await fails("InvalidInput", client.connect({ family: "ipv4", address: "::1", port: 1 }));
+    await fails("InvalidInput", client.connect({ family: "ipv4", address: "one", port: 1 }));
+  });
+
   void test("an aborted open gives its place back", async () => {
     await using engine = new Engine({ capacity: 1 });
     for (let turn = 0; turn < 200; turn++) {
