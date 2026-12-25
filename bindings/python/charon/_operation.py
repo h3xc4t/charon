@@ -18,23 +18,27 @@ if TYPE_CHECKING:
     from charon._native import Engine as Native
 
 type _Finish = Callable[[Completion], None]
+type _Fail = Callable[[Exception], None]
 
 
 @final
 class Pending:
     """The operations of one engine that have not ended, by tag."""
 
-    __slots__ = ("_finish", "_lock", "_tags")
+    __slots__ = ("_fail", "_finish", "_lock", "_tags")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._tags = itertools.count()
         self._finish: dict[int, _Finish] = {}
+        self._fail: dict[int, _Fail] = {}
 
-    def add(self, finish: _Finish) -> int:
+    def add(self, finish: _Finish, fail: _Fail | None = None) -> int:
         with self._lock:
             tag = next(self._tags)
             self._finish[tag] = finish
+            if fail is not None:
+                self._fail[tag] = fail
         return tag
 
     def find(self, tag: int) -> _Finish:
@@ -43,7 +47,15 @@ class Pending:
 
     def take(self, tag: int) -> _Finish:
         with self._lock:
+            _ = self._fail.pop(tag, None)
             return self._finish.pop(tag)
+
+    def refuse(self, tag: int, error: Exception) -> None:
+        """End an operation of a chain that did not start."""
+        with self._lock:
+            del self._finish[tag]
+            fail = self._fail.pop(tag)
+        fail(error)
 
 
 def deliver(native: Native, pending: Pending) -> None:
@@ -65,7 +77,7 @@ def stop(native: Native, thread: threading.Thread) -> None:
 class Operation[T]:
     """An accepted operation. Wait for it with `result`, or `await` it."""
 
-    __slots__ = ("_discard", "_future", "_inner", "_number")
+    __slots__ = ("_discard", "_future", "_inner", "_number", "_tag")
 
     def __init__(
         self,
@@ -93,8 +105,9 @@ class Operation[T]:
         self._inner = native
         self._future = future
         # Before the submission, because the completion may come before it returns.
-        tag = pending.add(end)
+        self._tag = tag = pending.add(end, future.set_exception)
         try:
+            # It is 0 in a chain, whose operations get their numbers later.
             self._number = submit(tag)
         except BaseException:
             _ = pending.take(tag)
@@ -111,7 +124,10 @@ class Operation[T]:
     def cancel(self) -> None:
         """Ask to stop it. The result then tells what happened: it may have ended first."""
         with contextlib.suppress(NotFoundError, ClosedError):
-            self._inner.cancel(self._number)
+            if self._number:
+                self._inner.cancel(self._number)
+            else:
+                self._inner.cancel_tag(self._tag)
 
     def __await__(self) -> Generator[object, None, T]:
         return self._wait().__await__()
@@ -158,3 +174,22 @@ def checked[T](completion: Completion, finish: Callable[[Completion], T]) -> T:
         transferred=completion.transferred,
         lost=completion.lost,
     )
+
+
+@contextlib.contextmanager
+def chain(native: Native, pending: Pending) -> Generator[None]:
+    """Start what the block submits as one chain when it ends."""
+
+    native.begin_chain()
+    try:
+        yield
+    except BaseException:
+        tags, _ = native.end_chain(start=False)
+        for tag in tags:
+            pending.refuse(tag, make("Canceled", 0))
+        raise
+    tags, error = native.end_chain(start=True)
+    if error is not None:
+        for tag in tags:
+            pending.refuse(tag, error)
+        raise error

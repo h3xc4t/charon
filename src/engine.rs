@@ -5414,6 +5414,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// starts. The tickets come in node order; cancelling one that waits
     /// ends it at once with the operations after it, and cancelling one
     /// that runs ends those at once, and itself when its backend reports.
+    /// Where io_uring links them in the kernel, a waiting one ends only after
+    /// the one before it, and can still complete if it ends promptly then.
     ///
     /// An empty graph is accepted and yields no ticket.
     ///

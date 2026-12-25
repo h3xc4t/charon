@@ -29,6 +29,8 @@ public final class OperationStream<Element: Sendable>: AsyncSequence, Sendable {
         _ file: File, _ submit: (Native, UInt64, UInt64) throws(CharonError) -> UInt64,
         _ element: @escaping @Sendable (Engine, Completion) -> Element
     ) throws(CharonError) {
+        // A stream has no place in a chain, and must not start beside it.
+        if Step.current(of: file.engine) != nil { throw CharonError(.unsupported) }
         items = Items(file)
         self.element = element
         let pending = file.engine.pending

@@ -733,6 +733,52 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
     resumed = true;
 }
 
+bool canceled(const charon::Result<charon::Completion> &result) {
+    return result && std::holds_alternative<charon::Canceled>(result->outcome());
+}
+
+Task chains(const charon::Loop &loop, const std::string path) {
+    using charon::Open;
+    const auto &engine = loop.engine();
+    const auto how = Open::read | Open::write | Open::create | Open::truncate;
+    const charon::File file = engine.open(path, how).value();
+    const charon::File reader = engine.open(path, Open::read).value();
+    const auto write = [&](const charon::File to, const std::string_view text) {
+        return loop.write(to, 0, std::as_bytes(std::span{text}));
+    };
+    const auto sync = [=](auto &e, auto tag) { return e.sync(file, tag); };
+    const auto [first, later, synced, read] = co_await loop.chain(
+        write(file, "first"), write(file, "later"), loop.run(sync), loop.read(file, 0, 10));
+    CHECK(completed(first) && completed(later) && completed(synced) && completed(read));
+    CHECK(std::memcmp(read->bytes().data(), "later", 5) == 0);
+
+    const auto [refused, lost] = co_await loop.chain(write(reader, "no"), write(file, "no"));
+    CHECK(failure(refused) != CHARON_ERROR_NONE && canceled(lost));
+    const auto [before, piped] = co_await loop.chain(write(file, "no"), loop.pipe());
+    CHECK(failure(before) == CHARON_ERROR_UNSUPPORTED);
+    CHECK(failure(piped) == CHARON_ERROR_UNSUPPORTED);
+    const auto kept = co_await loop.read(file, 0, 10);
+    CHECK(std::memcmp(kept->bytes().data(), "later", 5) == 0);
+
+    const auto [slept, deadline] = co_await loop.chain(
+        loop.sleep(1h), loop.run([](auto &e, auto tag) { return e.deadline(5ms, tag); }));
+    if (engine.supports("LinkTimeout").value()) {
+        CHECK(canceled(slept) && completed(deadline));
+    } else {
+        CHECK(failure(slept) == CHARON_ERROR_UNSUPPORTED);
+        CHECK(failure(deadline) == CHARON_ERROR_UNSUPPORTED);
+    }
+    CHECK(engine.close(reader));
+    CHECK(engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+}
+
+/// Waits in a chain until its owner destroys it.
+Task chain_long(const charon::Loop &loop, bool &resumed) {
+    static_cast<void>(co_await loop.chain(loop.sleep(1h), loop.sleep(1h)));
+    resumed = true;
+}
+
 /// Waits for a word, and named pipes, which only Windows has.
 void words_and_pipes() {
     using charon::Open;
@@ -869,6 +915,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, datagrams);
         const Task work = offloads(loop);
         finish(loop, work);
+        const Task ordered = chains(loop, std::string{arguments[1]} + ".chains");
+        finish(loop, ordered);
     }
     bool resumed = false;
     {
@@ -877,6 +925,14 @@ int main(const int count, char *const *const arguments) {
         CHECK(!loop.run_once(1ms).value());
     }
     CHECK(loop.run_once(20s).value());
+    CHECK(!resumed);
+    {
+        const Task task = chain_long(loop, resumed);
+        CHECK(!loop.run_once(1ms).value());
+    }
+    for (int step = 0; step < 2; ++step) {
+        CHECK(loop.run_once(20s).value());
+    }
     CHECK(!resumed);
     {
         // A loop may go before a coroutine that waits on it.

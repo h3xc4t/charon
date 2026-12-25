@@ -34,6 +34,9 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
 - A `Word` is a number that operations wait on: `WaitWordAsync` waits until `WakeWordAsync` wakes
   it. Without io_uring a wait occupies a worker, and only a wake ends it. `CreatePipeServer` creates
   a server end of a named pipe of Windows.
+- `engine.Chain(() => (first, second))` runs the operations that the function starts one after
+  another. Each starts once the one before it has completed in full, and a failure cancels the later
+  ones. `DeadlineAsync` as the second of two bounds the first, only with io_uring.
 - `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in C#.
 - Reads and writes copy: the library never keeps a pointer to managed memory.

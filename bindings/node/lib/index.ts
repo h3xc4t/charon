@@ -143,6 +143,46 @@ export class Engine extends Computing implements AsyncDisposable {
     await run(this.#native, options.signal, () => this.#native.sleep(milliseconds));
   }
 
+  /**
+   * Runs operations one after another. `start` starts them and returns their promises, and nothing
+   * else, without waiting. The result is what each gave.
+   *
+   *     await engine.chain(() => [file.write(data, { offset: 0 }), file.sync()]);
+   *
+   * They start when `start` has returned. Each starts once the one before it has completed in full.
+   * If one fails, is canceled or moves less than asked, the later ones fail with the kind
+   * `Canceled` and have no effect. If the engine refuses one, nothing starts.
+   *
+   * A chain has up to 64 operations on open files, sockets, memory and words, or on paths. What
+   * opens, closes or passes a file cannot be in it, nor streams, processes and computing.
+   */
+  async chain<T extends readonly Promise<unknown>[]>(
+    start: () => readonly [...T],
+  ): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+    const refusal = this.#native.beginChain();
+    if (refusal !== null) throw new CharonError(refusal);
+    let count: number | undefined;
+    let operations: readonly [...T];
+    try {
+      operations = start();
+      count = operations.length;
+    } finally {
+      this.#native.endChain(count);
+    }
+    return Promise.all(operations);
+  }
+
+  /**
+   * Cancels the operation before it in a chain of two, unless that ends within the time.
+   *
+   * This one completes if the time ran out, and fails with the kind `Canceled` if not. Only io_uring
+   * can do this, and not for each operation: `sync` is one that it refuses.
+   */
+  async deadline(milliseconds: number): Promise<void> {
+    if (!(milliseconds >= 0)) throw invalid();
+    await run(this.#native, undefined, () => this.#native.deadline(milliseconds));
+  }
+
   /** Opens a file. An aborted call leaves no file open. */
   async open(path: Location, options: OpenOptions = {}): Promise<File> {
     const request = { ...first(path), flags: openFlags(options) };

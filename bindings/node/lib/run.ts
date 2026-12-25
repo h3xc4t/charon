@@ -40,9 +40,11 @@ export async function run(
   if (signal?.aborted === true) {
     throw new CharonError({ kind: "Canceled", osCode: 0 }, undefined, cause(signal));
   }
-  const { operation, ended } = start();
+  const { operation, tag, ended } = start();
   const cancel = (): void => {
-    if (operation !== undefined) native.cancel(operation);
+    // An operation of a chain has no number yet when it is collected.
+    if (operation === 0n) native.cancelTag(tag);
+    else if (operation !== undefined) native.cancel(operation);
   };
   signal?.addEventListener("abort", cancel, { once: true });
   try {

@@ -82,6 +82,7 @@ export interface NativeAddress {
 
 export interface Started {
   readonly operation?: bigint;
+  readonly tag: bigint;
   readonly ended: Promise<Completion>;
 }
 
@@ -129,6 +130,10 @@ export interface NativeEngine {
   next(tag: bigint): Promise<Completion>;
   streamCredit(operation: bigint, items: number): void;
   cancel(operation: bigint): void;
+  cancelTag(tag: bigint): void;
+  deadline(milliseconds: number): Started;
+  beginChain(): Refusal | null;
+  endChain(count?: number): void;
   file(name: string, options: FileArguments): Started;
   compute(name: string, algorithm: number, input: ComputeArguments): Started;
   closeFile(file: bigint): Promise<bigint | Refusal>;

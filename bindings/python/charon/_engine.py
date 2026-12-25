@@ -15,7 +15,7 @@ from charon._files import File, attribute_mode, create_pipe, metadata, opened, p
 from charon._files import modes as mode_flags
 from charon._memory import Memory
 from charon._native import Engine as Native
-from charon._operation import Operation, Pending, deliver, stop
+from charon._operation import Operation, Pending, chain, deliver, stop
 from charon._processes import spawn
 from charon._settings import milliseconds, positive
 from charon._signals import wait_signal
@@ -23,6 +23,7 @@ from charon._sockets import create, look_up
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable, Iterable
+    from contextlib import AbstractContextManager
     from datetime import timedelta
     from types import TracebackType
 
@@ -259,6 +260,33 @@ class Engine(Computing):
             name, both or "read" in modes, both or "write" in modes, "exclusive" in modes
         )
         return File(self._inner, self._pending, number)
+
+    def chain(self) -> AbstractContextManager[None]:
+        """Run the operations that the `with` block starts one after another.
+
+        They start when the block ends, so do not wait for one inside it. Each starts once the one
+        before it has completed in full. If one fails, is canceled or moves less than asked, the
+        later ones fail with `CanceledError` and have no effect. If the engine refuses one, the
+        block raises and nothing starts.
+
+        A chain has up to 64 operations on open files, sockets, devices, memory and words, or on
+        paths. What opens, closes or passes a file cannot be in it, nor streams, processes and
+        computing.
+        """
+        return chain(self._inner, self._pending)
+
+    def deadline(self, time: timedelta) -> Operation[None]:
+        """Cancel the operation before it in a chain of two, unless that ends within the time.
+
+        This one completes if the time ran out, and fails with `CanceledError` if not. Only io_uring
+        can do this, and not for each operation: `sync` is one that it refuses.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: self._inner.deadline(time, tag),
+            lambda _: None,
+        )
 
     def wait_word(self, word: Word, expected: int) -> Operation[None]:
         """Wait until `wake_word` wakes the operation, and then look at `word.value` again.

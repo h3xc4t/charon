@@ -739,7 +739,9 @@ A branded builder produces a bounded DAG. Separate its topological shape from
 operands. Sealed ports describe handoff types. Admission reserves slots and
 handoff buffers before any node starts. Start a node only after successful
 predecessors, except where a verified kernel link enforces the same condition. No link
-follows a `FenceWait`, whose failure the kernel cannot see.
+follows a `FenceWait`, whose failure the kernel cannot see. The kernel does not find a linked
+operation that has not started, so the io_uring driver repeats its cancellation once the operation
+before it has ended, until the kernel finds it or it ends.
 Failed or cancelled nodes end their descendants. Release a buffer only when
 no holder can run. The planner uses actual engine capabilities and descriptor
 properties for copy/splice fusion and compatible vectored chains. Map fused

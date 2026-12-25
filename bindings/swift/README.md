@@ -31,6 +31,9 @@ await engine.close()
 - A `Word` is a number that operations wait on: `wait(for:while:)` waits until `wake(_:most:)` wakes
   it. Without io_uring a wait occupies a worker, and only a wake ends it. `pipeServer` creates a
   server end of a named pipe of Windows.
+- `engine.chain({ … }, { … })` runs the operation of each closure once the one before it has
+  completed in full. A failure cancels the later ones. `deadline(after:)` as the second of two
+  bounds the first, only with io_uring.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Swift.
 - `blockSignals` before any task or engine starts keeps signals for `engine.waitSignal`. On Linux

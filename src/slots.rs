@@ -271,6 +271,16 @@ impl<T> BySlot<T> {
         }
     }
 
+    /// The operation in this slot, if it is of this generation, and its state.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only io_uring looks an operation up without its kind")
+    )]
+    pub(crate) fn at(&self, slot: usize, generation: u16) -> Option<(CompletionCookie, &T)> {
+        let (cookie, value) = self.entries.get(slot)?.as_ref()?;
+        (cookie.generation() == generation).then_some((*cookie, value))
+    }
+
     /// Takes the state stored for exactly this cookie.
     pub(crate) fn remove(&mut self, cookie: CompletionCookie) -> Option<T> {
         let entry = self.entries.get_mut(Self::slot(cookie))?;

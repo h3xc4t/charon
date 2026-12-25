@@ -71,7 +71,11 @@ struct Completion: Sendable {
 /// Unchecked, because the pointer never changes and the library allows any thread to call each
 /// function but `charon_engine_free`. That one runs in `deinit`, when no call can run.
 @safe final class Native: @unchecked Sendable {
-    private let raw: OpaquePointer
+    /// The chain that takes the operation which this task is starting, instead of the engine.
+    @TaskLocal static var chain: Native?
+
+    private let own: OpaquePointer
+    private var raw: OpaquePointer { unsafe Native.chain?.own ?? own }
 
     init(_ settings: Config) throws(CharonError) {
         guard charon_abi_version() == UInt32(CHARON_ABI_VERSION) else {
@@ -92,12 +96,34 @@ struct Completion: Sendable {
         var made: OpaquePointer?
         try check(unsafe charon_engine_new(&config, &made))
         guard let made = unsafe made else { throw CharonError(.other) }
-        unsafe raw = made
+        unsafe own = made
+    }
+
+    /// Creates a chain, which takes operations like an engine, but starts none.
+    init(chain _: Void) throws(CharonError) {
+        var made: OpaquePointer?
+        try check(unsafe charon_chain_new(&made))
+        guard let made = unsafe made else { throw CharonError(.other) }
+        unsafe own = made
     }
 
     deinit {
-        var raw: OpaquePointer? = unsafe raw
+        var raw: OpaquePointer? = unsafe own
         unsafe charon_engine_free(&raw)
+    }
+
+    /// Starts the operations of a chain, which are this many, and returns their numbers.
+    func submit(_ chain: Native, count: Int) throws(CharonError) -> [UInt64] {
+        var numbers = [UInt64](repeating: 0, count: count)
+        let submitted = numbers.withUnsafeMutableBufferPointer {
+            unsafe charon_chain_submit(own, chain.own, $0.baseAddress, $0.count)
+        }
+        try check(submitted)
+        return numbers
+    }
+
+    func deadline(_ nanoseconds: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_deadline($0, nanoseconds, tag, $1) }
     }
 
     func shutdown() throws(CharonError) {

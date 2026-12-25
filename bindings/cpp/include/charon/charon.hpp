@@ -2485,6 +2485,53 @@ class [[nodiscard]] Engine {
     [[nodiscard]] Result<void> cancel(const Operation operation) const noexcept {
         return detail::check(charon_cancel(raw_.get(), std::to_underlying(operation)));
     }
+    /// As cancel(), for every operation with this tag. Streams go on.
+    [[nodiscard]] Result<void> cancel_tag(const Tag tag) const noexcept {
+        return detail::check(charon_cancel_tag(raw_.get(), std::to_underlying(tag)));
+    }
+
+    /// Create a chain, which collects operations that then run one after another. The functions
+    /// that start an operation take their data and the tag, and give Operation{0}. Every other
+    /// function fails with CHARON_ERROR_INVALID_INPUT. Loop::chain() does all of this.
+    [[nodiscard]] static Result<Engine> chain() noexcept {
+        charon_engine *raw = nullptr;
+        return detail::check(charon_chain_new(&raw)).transform([&raw] { return Engine{raw}; });
+    }
+    /// Start the operations of a chain, and give a number for each. `operations` has room for
+    /// exactly as many, at most 64. Each starts once the one before it has completed in full. If
+    /// one fails, is canceled or moves less than asked, the later ones end as canceled, without
+    /// effect.
+    ///
+    /// Either all are accepted, or none is and nothing starts. The chain is empty after both. It
+    /// refuses with CHARON_ERROR_UNSUPPORTED what opens, closes or passes a file, streams, child
+    /// processes, signals, computing, read_vectored(), offload(), addresses of Unix sockets, and on
+    /// Windows what has a path.
+    [[nodiscard]] Result<void>
+    submit_chain(const Engine &chain, const std::span<Operation> operations) const noexcept {
+        std::array<std::uint64_t, 64> numbers{};
+        if (operations.size() > numbers.size()) {
+            return std::unexpected{Error{CHARON_ERROR_INVALID_INPUT, 0}};
+        }
+        return detail::check(charon_chain_submit(
+                                 raw_.get(), chain.raw_.get(), numbers.data(), operations.size()))
+            .transform([&] {
+                std::ranges::transform(
+                    std::span{numbers}.first(operations.size()),
+                    operations.begin(),
+                    [](const std::uint64_t number) { return Operation{number}; });
+            });
+    }
+    /// Bound the operation before it in a chain of these two: cancel it unless it ends within the
+    /// time. This one completes if the time ran out, and is canceled if not. Only io_uring can do
+    /// this, and not for some operations, such as sync() and stat().
+    template <class Rep, class Period>
+    [[nodiscard]] Result<Operation>
+    deadline(const std::chrono::duration<Rep, Period> time, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_deadline(
+                raw_.get(), detail::nanoseconds(time), std::to_underlying(tag), operation);
+        });
+    }
 
     /// Take the next completion, however long it takes.
     [[nodiscard]] Result<Completion> wait() const noexcept {
@@ -2579,6 +2626,8 @@ struct State {
     const Engine *engine = nullptr;
     /// Only for a stream.
     std::unique_ptr<Items> items;
+    /// Only in a chain: how many of its operations have not ended.
+    std::shared_ptr<std::size_t> left;
 };
 
 /// An offloaded callable and what came of it.
@@ -2631,11 +2680,7 @@ template <class Start> class [[nodiscard]] Awaitable {
         return false;
     }
     [[nodiscard]] bool await_suspend(const std::coroutine_handle<> waiting) {
-        state_ = std::make_shared<detail::State>();
-        state_->waiting = waiting;
-        state_->engine = engine_;
-        // The completion's tag owns one reference.
-        auto reference = std::make_unique<std::shared_ptr<detail::State>>(state_);
+        auto reference = prepare(waiting);
         const Tag tag{std::bit_cast<std::uintptr_t>(reference.get())};
         const Result<Operation> started = start_(*engine_, *state_, tag);
         if (!started) {
@@ -2654,10 +2699,77 @@ template <class Start> class [[nodiscard]] Awaitable {
     }
 
   private:
+    template <class... Starts> friend class Chain;
+
+    /// The reference that the completion's tag will own.
+    [[nodiscard]] std::unique_ptr<std::shared_ptr<detail::State>>
+    prepare(const std::coroutine_handle<> waiting) {
+        state_ = std::make_shared<detail::State>();
+        state_->waiting = waiting;
+        state_->engine = engine_;
+        return std::make_unique<std::shared_ptr<detail::State>>(state_);
+    }
+
     const Engine *engine_;
     Start start_;
     std::shared_ptr<detail::State> state_;
     std::optional<Error> refused_;
+};
+
+/// Operations to `co_await` at once, which run one after another. See Loop::chain().
+template <class... Starts> class [[nodiscard]] Chain {
+  public:
+    Chain(const Engine &engine, Awaitable<Starts> &...steps) : engine_{&engine}, steps_{steps...} {}
+
+    [[nodiscard]] static bool await_ready() noexcept {
+        return false;
+    }
+    [[nodiscard]] bool await_suspend(const std::coroutine_handle<> waiting) {
+        const Result<void> started = start(waiting, std::index_sequence_for<Starts...>{});
+        if (!started) {
+            std::apply([&](auto &...step) { ((step.refused_ = started.error()), ...); }, steps_);
+        }
+        return started.has_value();
+    }
+    [[nodiscard]] auto await_resume() noexcept {
+        return std::apply([](auto &...step) { return std::tuple{step.await_resume()...}; }, steps_);
+    }
+
+  private:
+    static constexpr std::size_t count = sizeof...(Starts);
+
+    template <std::size_t... Index>
+    [[nodiscard]] Result<void>
+    start(const std::coroutine_handle<> waiting, const std::index_sequence<Index...>) {
+        const Result<Engine> chain = Engine::chain();
+        if (!chain) {
+            return std::unexpected{chain.error()};
+        }
+        const auto left = std::make_shared<std::size_t>(count);
+        std::array references{std::get<Index>(steps_).prepare(waiting)...};
+        Result<void> collected{};
+        const auto collect = [&](auto &step, const auto &reference) {
+            step.state_->left = left;
+            const Tag tag{std::bit_cast<std::uintptr_t>(reference.get())};
+            const Result<Operation> one = step.start_(*chain, *step.state_, tag);
+            if (!one) {
+                collected = std::unexpected{one.error()};
+            }
+            return one.has_value();
+        };
+        static_cast<void>((collect(std::get<Index>(steps_), references[Index]) && ...));
+        std::array<Operation, count> operations{};
+        const Result<void> started =
+            collected.and_then([&] { return engine_->submit_chain(*chain, operations); });
+        if (started) {
+            ((std::get<Index>(steps_).state_->running = operations[Index]), ...);
+            (static_cast<void>(references[Index].release()), ...);
+        }
+        return started;
+    }
+
+    const Engine *engine_;
+    std::tuple<Awaitable<Starts> &...> steps_;
 };
 
 /// An operation of a Loop with several completions, for one coroutine at a time.
@@ -2799,6 +2911,10 @@ class [[nodiscard]] Loop {
             return true;
         }
         state->completion = std::move(*completion);
+        if (state->left && --*state->left != 0) {
+            // The last one resumes the coroutine.
+            return true;
+        }
         if (const auto waiting = std::exchange(state->waiting, nullptr)) {
             waiting.resume();
         } else if (state->pipes && state->completion) {
@@ -2914,6 +3030,22 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &, const Tag tag) {
             return engine.sleep(time, tag);
         });
+    }
+
+    /// `co_await` these operations of this loop, which run one after another, and get a tuple of
+    /// their results:
+    ///
+    ///     auto [written, synced] = co_await loop.chain(
+    ///         loop.write(file, 0, data),
+    ///         loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); }));
+    ///
+    /// Engine::submit_chain() tells how they depend on each other, and what cannot be in a chain.
+    /// If the engine refuses one, nothing starts and each has the error. run() with
+    /// Engine::deadline() as the second of two bounds the first.
+    template <class... Starts>
+        requires(sizeof...(Starts) > 0 && sizeof...(Starts) <= 64)
+    [[nodiscard]] auto chain(Awaitable<Starts> &&...steps) const {
+        return Chain<Starts...>{*engine_, steps...};
     }
 
     /// Call `function` on a worker and give its result, or an error if it never ran. An exception

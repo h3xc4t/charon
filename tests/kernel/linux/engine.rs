@@ -4109,6 +4109,44 @@ fn transfer_bounce_via_queue_and_graph() {
     });
 }
 
+/// The kernel does not find a linked operation that has not started, so its cancellation must
+/// reach it later. Here it would otherwise wait for ever.
+#[test]
+fn cancelling_a_waiting_link_ends_it_after_its_predecessor() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    each(&POLLERS, |engine| {
+        let (first, mut first_peer) = UnixStream::pair().expect("pair");
+        let (second, _second_peer) = UnixStream::pair().expect("pair");
+        let first = engine.register(OwnedFd::from(first)).expect("first");
+        let second = engine.register(OwnedFd::from(second)).expect("second");
+        let byte = || IoBuf::try_heap(1).expect("heap");
+        let [head, tail] = engine
+            .submit_portable_chain([
+                SyscallOp::Recv { target: first.into(), buf: byte() },
+                SyscallOp::Recv { target: second.into(), buf: byte() },
+            ])
+            .expect("chain");
+        let head = head.cookie();
+        let tail = engine.cancel(tail).cookie();
+        first_peer.write_all(b"x").expect("write");
+        let guard = SyscallOp::Timeout { duration: Duration::from_secs(5) };
+        let guard = engine.submit(guard).expect("guard");
+        let mut ended = Vec::new();
+        while ended.len() < 2 {
+            let done = engine.wait().expect("wait").expect("completion");
+            assert_ne!(done.cookie, guard.cookie(), "the cancellation was lost: {ended:?}");
+            ended.push((done.cookie, done.outcome));
+        }
+        ended.sort_by_key(|&(cookie, _)| cookie != head);
+        assert_eq!(ended[0], (head, TerminalOutcome::Completed(1)));
+        assert_eq!(ended[1].0, tail);
+        core::assert_matches!(ended[1].1, TerminalOutcome::Canceled(_));
+        let _canceling = engine.cancel(guard);
+        while engine.wait().expect("wait").is_some() {}
+    });
+}
+
 #[test]
 fn graph_handoff_cancel_and_teardown_release_buffers() {
     use crate::resource::{Seekable, Sequential};

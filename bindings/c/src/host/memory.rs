@@ -13,7 +13,7 @@ use charon::slab::GranuleOrder;
 use charon::state::{KernelOnly, Unsubmitted};
 use charon::vm::{Reservation, VmId, VmRange, VmSlice};
 
-use super::{FileId, OperationId, Owner};
+use super::{FileId, Owner};
 
 /// What the operations of the engine have as buffers.
 pub(super) type Buffers<'r> = charon::buffer_set![Heap, VmSlice<'r>, VmSlice<'r, KernelOnly>];
@@ -167,12 +167,12 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
         self.region(granule.reservation)?.region.take(granule.index, Some(granule.len))
     }
 
-    pub(super) fn submit_memory(
+    /// The operation of the engine, without any effect yet.
+    pub(super) fn memory_op(
         &mut self,
         operation: MemoryOperation,
-        tag: u64,
-    ) -> Result<OperationId, Error> {
-        let op = match operation {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        Ok(match operation {
             MemoryOperation::Commit(granules) => {
                 SyscallOp::VmCommit { range: self.range(granules)? }
             }
@@ -211,8 +211,7 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
                 let buf = self.granule(granule)?;
                 self.write_from(file, offset, buf, direct)?
             }
-        };
-        self.start(op, tag)
+        })
     }
 }
 

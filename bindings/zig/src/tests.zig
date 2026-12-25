@@ -813,3 +813,103 @@ test "other systems have no named pipes" {
     try testing.expectError(error.Unsupported, (try file.disconnectPipe(io)).get());
     try file.close();
 }
+
+fn length(file: charon.File) !usize {
+    var buffer: [10]u8 = undefined;
+    return (try file.read(io, &buffer, 0)).get();
+}
+
+test "a chain runs in order" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var path: [200]u8 = undefined;
+    const file = try openNew(&engine, &path, &scratch);
+    var buffer: [10]u8 = undefined;
+    const first, const later, const synced, const read = try engine.chain(io, .{
+        .{ charon.File.write, .{ file, io, "first", 0 } },
+        .{ charon.File.write, .{ file, io, "later", 0 } },
+        .{ charon.File.sync, .{ file, io } },
+        .{ charon.File.read, .{ file, io, &buffer, 0 } },
+    });
+    try testing.expectEqual(5, try first.get());
+    try testing.expectEqual(5, try later.get());
+    try synced.get();
+    try testing.expectEqualStrings("later", buffer[0..try read.get()]);
+    try file.close();
+}
+
+test "a failed or refused step ends the others of its chain" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var path: [200]u8 = undefined;
+    const file = try openNew(&engine, &path, &scratch);
+    const pipe = try (try engine.pipe(io)).get();
+    // A pipe has no size.
+    const kept, const failed, const lost = try engine.chain(io, .{
+        .{ charon.File.write, .{ file, io, "kept", 0 } },
+        .{ charon.File.truncate, .{ pipe.writer, io, 1 } },
+        .{ charon.File.write, .{ file, io, "too long", 0 } },
+    });
+    try testing.expectEqual(4, try kept.get());
+    try testing.expect(failed.failed.kind != .canceled);
+    try testing.expectError(error.Canceled, lost.get());
+    try testing.expectEqual(4, try length(file));
+
+    const before, const refused, const after = try engine.chain(io, .{
+        .{ charon.File.write, .{ file, io, "too long", 0 } },
+        .{ Engine.pipe, .{ &engine, io } },
+        .{ charon.File.write, .{ file, io, "too long", 0 } },
+    });
+    try testing.expectError(error.Unsupported, before.get());
+    try testing.expectError(error.Unsupported, refused.get());
+    try testing.expectError(error.Unsupported, after.get());
+    try testing.expectEqual(4, try length(file));
+    try pipe.reader.close();
+    try pipe.writer.close();
+    try file.close();
+}
+
+fn chainOfSleep(engine: *Engine, file: charon.File) !void {
+    _ = try engine.chain(io, .{
+        .{ Engine.sleep, .{ engine, io, hour } },
+        .{ charon.File.write, .{ file, io, "no", 0 } },
+    });
+}
+
+test "canceling a task cancels its chain" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var path: [200]u8 = undefined;
+    const file = try openNew(&engine, &path, &scratch);
+    for (0..50) |turn| {
+        var task = try io.concurrent(chainOfSleep, .{ &engine, file });
+        // Before, during and after the submission.
+        if (turn % 2 == 0) try std.Thread.yield();
+        if (turn % 10 == 0) try io.sleep(.fromMilliseconds(1), .awake);
+        try testing.expectError(error.Canceled, task.cancel(io));
+    }
+    try testing.expectEqual(0, try length(file));
+    try file.close();
+}
+
+test "a deadline bounds one operation" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const bounded = try engine.supports("LinkTimeout");
+    const sleep, const deadline = try engine.chain(io, .{
+        .{ Engine.sleep, .{ &engine, io, hour } },
+        .{ Engine.deadline, .{ &engine, io, Io.Duration.fromMilliseconds(5) } },
+    });
+    try testing.expectError(if (bounded) error.Canceled else error.Unsupported, sleep.get());
+    if (bounded) try deadline.get() else try testing.expectError(error.Unsupported, deadline.get());
+}

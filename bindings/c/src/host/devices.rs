@@ -3,7 +3,8 @@
 use charon::error::Error;
 use charon::op::{I2cControl, SerialControl, SerialEvents, SyscallOp, VnodeEvents};
 
-use super::{FileId, OperationId, Owner};
+use super::memory::Buffers;
+use super::{FileId, Owner};
 
 /// An operation on a device, or on what tells of a change.
 #[derive(Debug, Clone, Copy)]
@@ -26,13 +27,13 @@ pub enum DeviceOperation {
     DisconnectPipe(FileId),
 }
 
-impl Owner<'_, '_, '_> {
-    pub(super) fn submit_device(
+impl<'env, 'r> Owner<'_, 'env, 'r> {
+    /// The operation of the engine, without any effect yet.
+    pub(super) fn device_op(
         &mut self,
         operation: DeviceOperation,
-        tag: u64,
-    ) -> Result<OperationId, Error> {
-        let op = match operation {
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        Ok(match operation {
             DeviceOperation::Serial(file, control) => {
                 SyscallOp::SerialControl { target: self.target(file)?, control }
             }
@@ -53,7 +54,6 @@ impl Owner<'_, '_, '_> {
             DeviceOperation::DisconnectPipe(file) => {
                 SyscallOp::PipeDisconnect { target: self.target(file)? }
             }
-        };
-        self.start(op, tag)
+        })
     }
 }

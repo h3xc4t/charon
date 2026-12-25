@@ -25,15 +25,101 @@ const Waiting = struct {
     listed: bool = true,
     /// Null if the engine ended without it.
     completion: ?Completion = null,
+    /// Why its chain did not start.
+    refused: ?Failure = null,
     ended: Io.Event = .unset,
     items: ?*Items = null,
 };
+
+/// One operation of a chain. `Engine.chain` keeps it until its function has returned.
+const Step = struct {
+    chain: *Chain,
+    /// What the function gets instead of its engine: it submits to the chain.
+    engine: Engine,
+    /// Whether the function has started an operation.
+    claimed: bool = false,
+    /// Set once the operation is collected, or the function has returned.
+    recorded: Io.Event = .unset,
+    returned: Io.Event = .unset,
+    waiting: ?*Waiting = null,
+    /// The fields below are under the mutex of the chain.
+    operation: ?u64 = null,
+    canceled: bool = false,
+
+    fn call(comptime function: anytype, args: anytype, step: *Step, io: Io, result: anytype) void {
+        defer step.returned.set(io);
+        defer step.recorded.set(io);
+        result.* = @call(.auto, function, args);
+    }
+
+    fn cancel(step: *Step, io: Io) void {
+        step.chain.mutex.lockUncancelable(io);
+        defer step.chain.mutex.unlock(io);
+        step.canceled = true;
+        // It fails if the operation has ended: its completion is on its way.
+        if (step.operation) |operation| _ = step.chain.engine.native.cancel(operation);
+    }
+};
+
+const Chain = struct {
+    engine: *Engine,
+    mutex: Io.Mutex = .init,
+
+    /// Starts what the steps collected, or ends all of it.
+    fn submit(chain: *Chain, io: Io, native: Native, steps: []Step, operations: []u64) void {
+        const refused: Failure = why: {
+            for (steps) |*step| if (step.waiting == null) break :why .{ .kind = .canceled };
+            chain.mutex.lockUncancelable(io);
+            defer chain.mutex.unlock(io);
+            if (chain.engine.native.submit(native, operations)) |failed| break :why failed;
+            for (steps, operations) |*step, operation| {
+                step.operation = operation;
+                if (step.canceled) _ = chain.engine.native.cancel(operation);
+            }
+            return;
+        };
+        for (steps) |*step| {
+            const waiting = step.waiting orelse continue;
+            // Else the engine broke, and has ended it.
+            if (!chain.engine.take(io, waiting)) continue;
+            waiting.refused = refused;
+            waiting.ended.set(io);
+        }
+    }
+};
+
+/// The same value, but every engine in it is that of the step.
+fn rebound(value: anytype, step: *Step) @TypeOf(value) {
+    const T = @TypeOf(value);
+    if (T == *Engine) return if (value == step.chain.engine) &step.engine else value;
+    if (T == File or T == Memory or T == Socket or T == Path or T == File.Pipe) {
+        var copy = value;
+        inline for (@typeInfo(T).@"struct".field_names) |name|
+            @field(copy, name) = rebound(@field(value, name), step);
+        return copy;
+    }
+    if (T == ?File) return if (value) |file| rebound(file, step) else null;
+    return value;
+}
+
+/// The tuple of what the functions of the steps give, without `error.Canceled`.
+fn Results(comptime Steps: type) type {
+    const names = @typeInfo(Steps).@"struct".field_names;
+    var types: [names.len]type = undefined;
+    for (&types, @typeInfo(Steps).@"struct".field_types) |*result, StepType| {
+        const Function = @typeInfo(StepType).@"struct".field_types[0];
+        const Return = @typeInfo(Function).@"fn".return_type.?;
+        result.* = @typeInfo(Return).error_union.payload;
+    }
+    return @Tuple(&types);
+}
 
 /// An engine on a thread of its own. It must not move after `init`. The fields are private.
 pub const Engine = struct {
     native: Native,
     mutex: Io.Mutex,
     waiting: std.DoublyLinkedList,
+    step: ?*Step = null,
     delivery: Io.Future(void),
 
     /// What an engine may do that it refuses by default. docs/quirks.md of charon explains each.
@@ -228,7 +314,12 @@ pub const Engine = struct {
 
     /// Runs one operation. `start` gets the arguments and then the tag. The caller releases the
     /// completion.
-    fn run(engine: *Engine, io: Io, start: anytype, args: anytype) Io.Cancelable!Outcome(Completion) {
+    fn run(called: *Engine, io: Io, start: anytype, args: anytype) Io.Cancelable!Outcome(Completion) {
+        const engine = if (called.step) |step| step.chain.engine else called;
+        if (called.step) |step| {
+            if (step.claimed) return .{ .failed = .{ .kind = .invalid_input } };
+            step.claimed = true;
+        }
         try io.checkCancel();
         var waiting: Waiting = .{};
         {
@@ -243,15 +334,21 @@ pub const Engine = struct {
                 return .{ .failed = refused };
             },
         };
+        if (called.step) |step| {
+            step.waiting = &waiting;
+            step.recorded.set(io);
+        }
         var canceled = false;
         waiting.ended.wait(io) catch {
             canceled = true;
             // It fails if the operation has ended: its completion is on its way.
-            _ = engine.native.cancel(operation);
+            if (called.step) |step| step.cancel(io) else _ = engine.native.cancel(operation);
             waiting.ended.waitUncancelable(io);
         };
-        var completion = waiting.completion orelse
-            return .{ .failed = .{ .kind = .closed, .effect = .uncertain } };
+        var completion = waiting.completion orelse {
+            if (canceled) io.recancel();
+            return .{ .failed = waiting.refused orelse .{ .kind = .closed, .effect = .uncertain } };
+        };
         const why = native_api.why(&completion);
         if (canceled) {
             if (why != null and why.?.effect == .none) {
@@ -267,6 +364,100 @@ pub const Engine = struct {
         return .{ .completed = completion };
     }
 
+    /// Runs operations one after another. Each step is a function of this module that runs one
+    /// operation, and its arguments:
+    ///
+    ///     const written, const synced = try engine.chain(io, .{
+    ///         .{ File.write, .{ file, io, "text", 0 } },
+    ///         .{ File.sync, .{ file, io } },
+    ///     });
+    ///
+    /// Each starts once the one before it has completed in full. If one fails, is canceled or moves
+    /// less than asked, the later ones fail with the kind `canceled` and have no effect. If the
+    /// engine refuses one, nothing starts. The result has what each function gives.
+    ///
+    /// A chain has up to 64 operations on open files, sockets, devices, memory and words, or on
+    /// paths. What opens, closes or passes a file cannot be in it, nor streams, processes and
+    /// computing. Each step occupies a task of `io` until it has ended.
+    pub fn chain(
+        engine: *Engine,
+        io: Io,
+        steps: anytype,
+    ) (Error || Io.ConcurrentError || Io.Cancelable)!Results(@TypeOf(steps)) {
+        try io.checkCancel();
+        const native = try Native.initChain().get();
+        defer native.free();
+        var shared: Chain = .{ .engine = engine };
+        var states: [steps.len]Step = undefined;
+        for (&states) |*state| state.* = .{
+            .chain = &shared,
+            .engine = .{
+                .native = native,
+                .mutex = .init,
+                .waiting = .{},
+                .delivery = undefined,
+                .step = state,
+            },
+        };
+        var results: Results(@TypeOf(steps)) = undefined;
+        var returned: @Tuple(&returns: {
+            var types: [steps.len]type = undefined;
+            for (&types, @typeInfo(@TypeOf(results)).@"struct".field_types) |*T, Payload|
+                T.* = Io.Cancelable!Payload;
+            break :returns types;
+        }) = undefined;
+        // No `Io.Group`: that of Zig 0.17.1 can lose the cancelation of who awaits it.
+        var tasks: [steps.len]?Io.Future(void) = @splat(null);
+        var spawned: Io.ConcurrentError!void = {};
+        var refused = false;
+        inline for (steps, 0..) |step, index| {
+            const state = &states[index];
+            returned[index] = .{ .failed = .{ .kind = .canceled } };
+            if (!refused) {
+                var args: std.meta.ArgsTuple(@TypeOf(step[0])) = step[1];
+                inline for (&args) |*arg| arg.* = rebound(arg.*, state);
+                const Args = @TypeOf(args);
+                const Task = struct {
+                    fn run(given: Args, of: *Step, on: Io, result: *@TypeOf(returned[index])) void {
+                        Step.call(step[0], given, of, on, result);
+                    }
+                };
+                if (io.concurrent(Task.run, .{ args, state, io, &returned[index] })) |task| {
+                    tasks[index] = task;
+                    state.recorded.waitUncancelable(io);
+                } else |failed| spawned = failed;
+                refused = state.waiting == null;
+            }
+        }
+        var operations: [steps.len]u64 = undefined;
+        shared.submit(io, native, &states, &operations);
+        var canceled = false;
+        for (&tasks, &states) |*place, *state| {
+            const task = if (place.*) |*task| task else continue;
+            if (!canceled) state.returned.wait(io) catch {
+                canceled = true;
+            };
+            if (canceled) task.cancel(io) else task.await(io);
+        }
+        try spawned;
+        inline for (&results, returned) |*result, given| result.* = try given;
+        if (canceled) io.recancel();
+        return results;
+    }
+
+    /// Cancels the operation before it in a chain of two, unless that ends within the time. This one
+    /// completes if the time ran out, and fails with the kind `canceled` if not.
+    ///
+    /// Only io_uring can do this, and not for each operation: `File.sync` is one that it refuses.
+    pub fn deadline(engine: *Engine, io: Io, duration: Io.Duration) Io.Cancelable!Outcome(void) {
+        return engine.do(io, "deadline", .{nanosecondsOf(duration)});
+    }
+
+    // One less than the largest number, which means no limit.
+    fn nanosecondsOf(duration: Io.Duration) u64 {
+        return @intCast(std.math.clamp(duration.toNanoseconds(), 0, std.math.maxInt(u64) - 1));
+    }
+
     /// Whether the engine can run an operation of charon, such as "Read".
     pub fn supports(engine: *Engine, operation: []const u8) Error!bool {
         return engine.native.supports(operation).get();
@@ -274,10 +465,7 @@ pub const Engine = struct {
 
     /// Returns after `duration`. A negative one is zero.
     pub fn sleep(engine: *Engine, io: Io, duration: Io.Duration) Io.Cancelable!Outcome(void) {
-        // One less than the largest number, which means no limit.
-        const most = std.math.maxInt(u64) - 1;
-        const nanoseconds: u64 = @intCast(std.math.clamp(duration.toNanoseconds(), 0, most));
-        switch (try engine.run(io, Native.sleep, .{ engine.native, nanoseconds })) {
+        switch (try engine.run(io, Native.sleep, .{ engine.native, nanosecondsOf(duration) })) {
             .failed => |failed| return .{ .failed = failed },
             .completed => |ended| {
                 var completion = ended;

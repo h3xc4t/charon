@@ -20,12 +20,13 @@ public sealed partial class Engine
         // No continuation runs on the thread that delivers: that is the default.
         Channel<Ended> items = Channel.CreateUnbounded<Ended>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        ulong operation = Begin(start, item => _ = items.Writer.TryWrite(item));
+        (ulong operation, ulong tag) = Begin(
+            start, item => _ = items.Writer.TryWrite(item), cancellationToken);
         bool running = true;
         try
         {
             CancellationTokenRegistration registration =
-                cancellationToken.UnsafeRegister(_ => Cancel(operation), null);
+                cancellationToken.UnsafeRegister(_ => Cancel(operation, tag), null);
             await using (registration.ConfigureAwait(false))
             {
                 uint taken = 0;
@@ -60,7 +61,7 @@ public sealed partial class Engine
         {
             if (running)
             {
-                Cancel(operation);
+                Cancel(operation, tag);
                 while (await items.Reader.ReadAsync(CancellationToken.None)
                     .ConfigureAwait(false) is { More: true } late)
                 {

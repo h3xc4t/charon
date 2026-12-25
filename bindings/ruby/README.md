@@ -32,6 +32,9 @@ end
 - A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
   Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
   end of a named pipe of Windows.
+- `engine.chain { … }` runs the operations that the block starts one after another. Each starts once
+  the one before it has completed in full, and a failure cancels the later ones. `deadline` as the
+  second of two bounds the first, only with io_uring.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Ruby.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
@@ -54,6 +57,8 @@ bundle exec ruby -w test/processes_test.rb
 bundle exec ruby -w test/memory_test.rb
 bundle exec ruby -w test/compute_test.rb
 bundle exec ruby -w test/devices_test.rb
+bundle exec ruby -w test/words_test.rb
+bundle exec ruby -w test/chains_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

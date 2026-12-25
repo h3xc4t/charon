@@ -701,6 +701,15 @@ const POLLIN: u32 = 0x1;
 /// `POLLOUT`.
 const POLLOUT: u32 = 0x4;
 
+/// A member of a linked chain in flight.
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    next: Option<CompletionCookie>,
+    /// The one before it has not ended, so the kernel does not find this one to cancel it.
+    waits: bool,
+    canceled: bool,
+}
+
 /// The io_uring driver.
 #[derive(Debug)]
 pub(crate) struct Driver<'env> {
@@ -754,6 +763,8 @@ pub(crate) struct Driver<'env> {
     /// Signal waits in flight, to submit again when the kernel gives up
     /// on one (`terminal`).
     waits: BySlot<SignalRead>,
+    /// The members of linked chains in flight (`Link`).
+    links: BySlot<Link>,
     /// VM-socket connects in flight (`vsock_connected`).
     connects: BySlot<VsockConnect>,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
@@ -857,6 +868,7 @@ impl<'env> Driver<'env> {
             sent: BySlot::new(usize_from(capacity))?,
             unreleased: 0,
             waits: BySlot::new(usize_from(capacity))?,
+            links: BySlot::new(usize_from(capacity))?,
             connects: BySlot::new(usize_from(capacity))?,
             fixed_files,
             fixed_buffers: None,
@@ -2120,7 +2132,52 @@ impl<'env> Driver<'env> {
                 self.linked_chains = self.linked_chains.saturating_add(1);
             }
         }
+        if count >= 2 {
+            let next = chain.clone().skip(1).map(|(cookie, _)| Some(cookie)).chain([None]);
+            for (position, ((cookie, _), next)) in chain.zip(next).enumerate() {
+                let link = Link { next, waits: position > 0, canceled: false };
+                self.links.insert(cookie, link).ok();
+            }
+        }
         Start::Accepted
+    }
+
+    /// Asks the kernel to cancel an operation. The answer names its slot and generation.
+    fn push_cancel(&mut self, cookie: CompletionCookie) {
+        let mut sqe = io_uring_sqe { opcode: IoringOp::AsyncCancel, fd: -1, ..Default::default() };
+        sqe.addr_or_splice_off_in.user_data = io_uring_user_data::from_u64(cookie.raw_value());
+        sqe.op_flags.cancel_flags = IoringAsyncCancelFlags::empty();
+        let answer = CompletionCookie::internal(CANCEL)
+            .with_slot(cookie.slot())
+            .with_generation(cookie.generation());
+        sqe.user_data = io_uring_user_data::from_u64(answer.raw_value());
+        // SAFETY: the SQE contains no pointers.
+        let queued = unsafe { self.ring.push(sqe) };
+        // If it cannot be queued the operation runs to its natural end.
+        queued.ok();
+    }
+
+    /// A member of a chain ended, so the kernel starts or cancels the next one. If that was
+    /// canceled before, the kernel could not find it then.
+    fn link_ended(&mut self, cookie: CompletionCookie) {
+        let Some(next) = self.links.remove(cookie).and_then(|link| link.next) else { return };
+        let Some(link) = self.links.get_mut(next) else { return };
+        link.waits = false;
+        if link.canceled {
+            self.push_cancel(next);
+        }
+    }
+
+    /// The kernel can report the end of an operation before it starts the next one of the chain,
+    /// and then does not find that one yet. Ask again until it does, or until that one ended.
+    fn cancel_answered(&mut self, answer: CompletionCookie, res: i32) {
+        if res.checked_neg() != Some(Errno::NOENT.raw_os_error()) {
+            return;
+        }
+        let target = self.links.at(answer.slot_index(), answer.generation());
+        if let Some((cookie, Link { waits: false, canceled: true, .. })) = target {
+            self.push_cancel(cookie);
+        }
     }
 
     /// Takes back a chain the kernel did not consume: its entries from
@@ -2239,15 +2296,10 @@ impl DriverTrait for Driver<'_> {
         if let Some(connect) = self.connects.get_mut(cookie) {
             connect.canceled = true;
         }
-        let mut sqe = io_uring_sqe { opcode: IoringOp::AsyncCancel, fd: -1, ..Default::default() };
-        sqe.addr_or_splice_off_in.user_data = io_uring_user_data::from_u64(cookie.raw_value());
-        sqe.op_flags.cancel_flags = IoringAsyncCancelFlags::empty();
-        sqe.user_data =
-            io_uring_user_data::from_u64(CompletionCookie::internal(CANCEL).raw_value());
-        // SAFETY: the SQE contains no pointers.
-        let queued = unsafe { self.ring.push(sqe) };
-        // If it cannot be queued the operation runs to its natural end.
-        queued.ok();
+        if let Some(link) = self.links.get_mut(cookie) {
+            link.canceled = true;
+        }
+        self.push_cancel(cookie);
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
@@ -2321,7 +2373,12 @@ impl Driver<'_> {
     ) {
         let cookie = CompletionCookie::new_with_raw_value(user_data);
         if !cookie.is_internal() {
+            if !flags.contains(IoringCqeFlags::MORE) {
+                self.link_ended(cookie);
+            }
             out.extend(self.terminal(cookie, res, flags));
+        } else if cookie.kind_index() == CANCEL {
+            self.cancel_answered(cookie, res);
         } else if cookie.kind_index() == INOTIFY {
             self.inotify_armed = false;
             if let Some(inotify) = &mut self.inotify {
