@@ -71,6 +71,55 @@ private func withFile(_ body: (Engine, File) async throws -> Void) async throws 
     }
 }
 
+private func fails(_ kind: CharonError.Kind) -> (any Error) -> Bool {
+    { ($0 as? CharonError)?.kind == kind }
+}
+
+/// The library is built without `charon_hazmat`.
+@Test(.timeLimit(.minutes(1))) func commandsRunByNumber() async throws {
+    let getFlags: Int32 = 3
+    try await withFile { _, file in
+        #if os(Windows)
+            await #expect(
+                performing: { _ = try await file.fcntl(getFlags) }, throws: fails(.unsupported))
+        #else
+            let flags = try await file.fcntl(getFlags)
+            #expect(flags & 3 == 2)
+            let again = try await unsafe file.unsafeFcntl(getFlags)
+            #expect(again.value == flags && again.memory.isEmpty)
+            await #expect(
+                performing: { _ = try await file.fcntl(getFlags, 1) }, throws: fails(.invalidInput))
+        #endif
+        // F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+        #if os(Linux)
+            let (getLock, kind, shared): (Int32, Int, UInt8) = (5, 0, 0)
+        #elseif os(macOS)
+            let (getLock, kind, shared): (Int32, Int, UInt8) = (7, 20, 1)
+        #endif
+        #if os(Linux) || os(macOS)
+            var lock = [UInt8](repeating: 0, count: 32)
+            lock[kind] = shared
+            let unlocked = try await unsafe file.unsafeFcntl(getLock, .readWrite(lock))
+            #expect(unlocked.memory.count == 32 && unlocked.memory[kind] == 2)
+        #endif
+        for argument: RawArgument in [
+            .none, .integer(1), .read([1, 2]), .write(count: 4), .readWrite([1, 2]),
+        ] {
+            await #expect(
+                performing: { _ = try await unsafe file.unsafeIoctl(0, argument) },
+                throws: fails(.unsupported))
+        }
+        let payload = [UInt8](repeating: 0, count: 16)
+        await #expect(
+            performing: {
+                _ = try await unsafe file.unsafeUringCommand(0, payload: payload, data: [1])
+            }, throws: fails(.unsupported))
+        await #expect(
+            performing: { _ = try await unsafe file.unsafeUringCommand(0, payload: [1]) },
+            throws: fails(.invalidInput))
+    }
+}
+
 #if os(Linux)
     @Test(.timeLimit(.minutes(1))) func aTerminalIsConfigured() async throws {
         var config = Config()
