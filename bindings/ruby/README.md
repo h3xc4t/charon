@@ -1,0 +1,32 @@
+# Ruby binding
+
+A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is not published, and
+it may change. It covers files, timers and cancellation, like the [C API](../c/README.md).
+
+```ruby
+Charon::Engine.open do |engine|
+  engine.open('notes.txt') { |file| puts file.read(4096, offset: 0).value }
+  engine.sleep(1).value
+end
+```
+
+- Each call starts an operation at once. `value` waits for it, `wait(seconds)` waits up to a limit,
+  and `cancel` asks the engine to stop it.
+- Waiting suspends only the fiber if the thread has a `Fiber::Scheduler`, such as that of `async`.
+  If something else ends the wait, such as `Thread#kill`, that cancels the operation.
+- Failures are `Charon::Error`, with a `kind` such as `:not_found`, the system's code, and what the
+  operation did before it failed.
+- Reads and writes copy. No call holds the lock of the VM while it waits for the system.
+- Close each engine. One that is not closed stays until the program ends.
+- There is no `offload`, because Ruby code cannot run on the engine's workers.
+
+The native module links to the engine host of `../c` in Rust and has no unsafe code of its own. Its
+build needs libclang. There is no gem yet, and Windows is not supported.
+
+```sh
+bundle install
+ruby build.rb
+bundle exec ruby -w test/engine_test.rb
+bundle exec rubocop
+bundle exec steep check
+```

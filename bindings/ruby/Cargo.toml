@@ -1,0 +1,91 @@
+# The native module of the Ruby binding. A package of its own, like ../c.
+[package]
+name = "charon-ruby"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Ruby binding of charon"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/h3xc4t/charon"
+publish = false
+
+[lib]
+name = "charon_ruby"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+charon = { package = "charon-io", path = "../.." }
+# The engine host. The binding uses its Rust interface, not the C functions.
+charon-c = { path = "../c" }
+# Keeps unsafe code about Ruby objects out of this package. `bytes` copies a string safely.
+magnus = { version = "0.9.4", features = ["bytes"] }
+
+# The tables of the repository root.
+[lints.rust]
+unsafe_code = "deny"                    # boundary modules opt in with a reason
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+private_bounds = "deny"                 # keeps the sealed typestate pattern leak-free
+private_interfaces = "deny"
+unused_qualifications = "warn"
+trivial_numeric_casts = "warn"
+missing_copy_implementations = "warn"
+unexpected_cfgs = { level = "warn" }
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+missing_panics_doc = "deny"
+let_underscore_must_use = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+float_cmp = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
+large_stack_arrays = "warn"
+large_types_passed_by_value = "warn"
+rc_buffer = "warn"
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
+alloc_instead_of_core = "warn"
+manual_let_else = "warn"
+collapsible_if = "warn"
+excessive_nesting = "warn"
+wildcard_enum_match_arm = "warn"
+exit = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+missing_errors_doc = "warn"
+missing_const_for_fn = "warn"
+must_use_candidate = "warn"
+needless_pass_by_value = "warn"
+module_name_repetitions = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[workspace]

@@ -1,0 +1,94 @@
+module Charon
+  type kind = Symbol
+  type effect = Symbol
+  type mode = :read | :write | :create | :truncate | :exclusive
+
+  # Tag, number of the file, kind of error, system's code, effect, transferred, lost, data
+  type completion = [ Integer, Integer?, String?, Integer, String, Integer, Integer, String? ]
+  type answer = [ Integer?, String?, Integer ]
+
+  class Error < StandardError
+    attr_reader kind: kind
+    attr_reader os_code: Integer
+    attr_reader effect: effect
+    attr_reader transferred: Integer
+    attr_reader lost: Integer
+
+    def self.kind: (String name) -> kind
+    def initialize: (kind kind, ?os_code: Integer, ?effect: effect, ?transferred: Integer, ?lost: Integer) -> void
+  end
+
+  class Operation[T]
+    @native: Native
+    @result: ^(Integer?, Integer, String?) -> T
+    @ended: Thread::Queue
+    @number: Integer?
+    @completion: completion
+
+    def initialize: (Native native, Pending pending, ^(Integer?, Integer, String?) -> T result) { (Integer tag) -> answer } -> void
+    def done?: () -> bool
+    def cancel: () -> void
+    def wait: (?_ToF? timeout) -> bool
+    def value: () -> T
+    def finish: (completion completion) -> void
+  end
+
+  class File
+    @engine: Engine
+    @number: Integer
+
+    def initialize: (Engine engine, Integer number) -> void
+    def read: (Integer size, ?offset: Integer?) -> Operation[String]
+    def write: (String data, ?offset: Integer?) -> Operation[Integer]
+    def close: () -> void
+  end
+
+  class Engine
+    MODES: Hash[mode, Integer]
+
+    @native: Native
+    @pending: Pending
+    @delivery: Thread
+
+    def self.open: [T] (?capacity: Integer, ?workers: Integer) { (Engine engine) -> T } -> T
+    def initialize: (?capacity: Integer, ?workers: Integer) -> void
+    def supports?: (String operation) -> bool
+    def sleep: (Integer | Float | Rational seconds) -> Operation[nil]
+    def open: (_ToS path, *mode modes) -> File
+            | [T] (_ToS path, *mode modes) { (File file) -> T } -> T
+    def close: () -> void
+    def start: [T] (^(Integer?, Integer, String?) -> T result) { (Native native, Integer tag) -> answer } -> Operation[T]
+
+    private
+
+    def flags: (Array[mode] modes) -> Integer
+    def closing: [T] (File file) { (File file) -> T } -> T
+  end
+
+  # Private.
+  class Pending
+    @lock: Thread::Mutex
+    @next: Integer
+    @operations: Hash[Integer, Operation[untyped]]
+
+    def initialize: () -> void
+    def add: (Operation[untyped] operation) -> Integer
+    def remove: (Integer tag) -> Operation[untyped]?
+    def deliver: (Native native, IO pipe) -> void
+  end
+
+  # Private. The methods of src/lib.rs.
+  class Native
+    def self.start: (Integer capacity, Integer workers) -> [ Native?, String?, Integer ]
+    def take_pipe: () -> Integer
+    def supports: (String name) -> bool?
+    def open: (String path, Integer flags, Integer tag) -> answer
+    def close_file: (Integer file, Integer tag) -> answer
+    def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
+    def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
+    def sleep: (Float seconds, Integer tag) -> answer
+    def cancel: (Integer? operation) -> void
+    def shutdown: () -> void
+    def take: () -> completion?
+  end
+end

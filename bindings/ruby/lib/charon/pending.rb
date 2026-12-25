@@ -1,0 +1,38 @@
+# frozen_string_literal: true
+
+module Charon
+  # The operations of one engine that have not ended, by tag.
+  class Pending
+    def initialize
+      @lock = Mutex.new
+      @next = 0
+      @operations = {} #: Hash[Integer, Operation[untyped]]
+    end
+
+    def add(operation)
+      @lock.synchronize do
+        @next += 1
+        @operations[@next] = operation
+        @next
+      end
+    end
+
+    def remove(tag)
+      @lock.synchronize { @operations.delete(tag) }
+    end
+
+    # Passes completions on until the engine has ended. This is all that its thread does.
+    def deliver(native, pipe)
+      while pipe.read(1)
+        while (completion = native.take)
+          remove(completion[0])&.finish(completion)
+        end
+      end
+      pipe.close
+      left = @lock.synchronize { @operations.values.tap { @operations = {} } }
+      # Nothing is left here, unless the engine broke.
+      left.each { |operation| operation.finish([0, nil, 'Closed', 0, 'uncertain', 0, 0, nil]) }
+    end
+  end
+  private_constant :Pending
+end

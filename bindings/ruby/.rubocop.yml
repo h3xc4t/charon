@@ -1,0 +1,12 @@
+AllCops:
+  TargetRubyVersion: 3.4
+  NewCops: enable
+  Exclude:
+    - target/**/*
+Layout/LeadingCommentSpace:
+  AllowRBSInlineAnnotation: true
+Metrics:
+  Exclude:
+    - test/**/*
+Style/Documentation:
+  Enabled: false
