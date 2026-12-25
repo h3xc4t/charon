@@ -2621,13 +2621,21 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// | `Sequential` | `Recv` from a socket, else `Read` | `Splice` from a pipe | `Splice` where either end is a pipe and neither a device |
     ///
     /// Completes with the bytes moved, zero at end of input, with the
-    /// outcome, errors and limits of the operation it lowered to. A cell
-    /// with no single-operation route (between a file or socket and a
-    /// socket or file with no pipe between them; splices that would
-    /// involve a device) is rejected with [`ErrorKind::Unsupported`] until
-    /// the routes through a bounce buffer or a pipe are built, as is a
-    /// cell whose operation no active backend runs. A buffer end comes back
-    /// in [`Done::Transfer`].
+    /// outcome, errors and limits of the operation it lowered to. A buffer
+    /// end comes back in [`Done::Transfer`].
+    ///
+    /// Two descriptors with no single operation between them, or whose
+    /// operation no active backend runs, take two steps through one of the
+    /// engine's [`handoff_buffers`](crate::engine::Config::handoff_buffers):
+    /// a read or receive, then writes or sends until it is empty. Such a
+    /// transfer moves at most
+    /// [`handoff_buffer_size`](crate::engine::Config::handoff_buffer_size)
+    /// bytes, is [`ErrorKind::Busy`] while every buffer is in use, and is
+    /// refused for files opened for direct I/O. If the second step is
+    /// cancelled or fails, bytes that the first took from a sequential
+    /// source are lost ([`FailureEffect::PartialLoss`],
+    /// [`CancelEffect::PartialLoss`]). It is [`ErrorKind::Unsupported`] if no
+    /// active backend runs either step.
     ///
     /// Between two buffers the CPU copies exactly `len` bytes: during
     /// `submit` up to `INLINE_COPY_MAX` (4 KiB), else on `CpuBound`, rayon's
