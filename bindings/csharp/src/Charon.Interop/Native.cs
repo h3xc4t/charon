@@ -29,6 +29,8 @@ internal struct Config
     public uint ElasticWorkers;
     public uint ElasticIdleMs;
     public uint ReleaseGraceMs;
+    public uint StreamBuffers;
+    public uint StreamBufferSize;
 }
 
 /// <summary>The structure <c>charon_part</c>.</summary>
@@ -75,6 +77,8 @@ internal readonly struct Completion
     public readonly uint Transferred;
     public readonly uint Lost;
     public readonly Status Error;
+    public readonly uint Carries;
+    public readonly uint More;
 }
 
 /// <summary>The structure <c>charon_metadata</c>.</summary>
@@ -109,11 +113,12 @@ internal sealed class EngineHandle() : SafeHandle(nint.Zero, ownsHandle: true)
 /// <summary>The functions of <c>charon.h</c>.</summary>
 internal static partial class Native
 {
-    public const uint AbiVersion = 2;
+    public const uint AbiVersion = 3;
     public const ulong Forever = ulong.MaxValue;
     public const ulong CurrentPosition = ulong.MaxValue;
     public const uint Completed = 1;
     public const uint Canceled = 2;
+    private const uint CarriesParts = 5;
 
     private const string Library = "charon_c";
 
@@ -343,6 +348,21 @@ internal static partial class Native
     internal static partial Status Accept(
         EngineHandle engine, ulong socket, ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_accept_stream")]
+    internal static partial Status AcceptStream(
+        EngineHandle engine, ulong socket, uint credit, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_receive_stream")]
+    internal static partial Status ReceiveStream(
+        EngineHandle engine, ulong socket, uint credit, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_read_stream")]
+    internal static partial Status ReadStream(
+        EngineHandle engine, ulong file, uint credit, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_stream_credit")]
+    internal static partial Status StreamCredit(EngineHandle engine, ulong operation, uint items);
+
     [LibraryImport(Library, EntryPoint = "charon_connect")]
     internal static partial Status Connect(
         EngineHandle engine, ulong socket, in RawAddress address, ulong tag, out ulong operation);
@@ -385,7 +405,7 @@ internal static partial class Native
     internal static byte[][] Parts(in Completion completion)
     {
         // With a value, the second one is the end of a pipe.
-        byte[][] parts = new byte[completion.Value == 0 ? checked((int)completion.Second) : 0][];
+        byte[][] parts = new byte[completion.Carries == CarriesParts ? checked((int)completion.Second) : 0][];
         for (int index = 0; index < parts.Length; index++)
         {
             nint data = CompletionPart(completion, (nuint)index, out nuint length);

@@ -1,7 +1,7 @@
 # C# binding
 
 A provisional binding of charon for .NET 10 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, timers
+calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams, timers
 and cancellation.
 
 ```csharp
@@ -18,6 +18,9 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
   it failed.
 - `OpenAsync` and the operations on paths take a string, or `directory.At("name")` for a path that
   starts at an open directory. A canceled `OpenAsync` leaves no file open.
+- `await foreach (CharonSocket socket in listener.AcceptStreamAsync(token))` takes connections with one
+  operation. `ReceiveStreamAsync` and `ReadStreamAsync` give data the same way. A slow loop stops the
+  stream for a while. Leaving the loop ends the operation and closes the sockets that it did not get.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
 - `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed
   of keeps its threads until the program ends.

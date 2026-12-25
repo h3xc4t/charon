@@ -93,6 +93,21 @@ public sealed class CharonFile : IDisposable
         return ended.Data.Length;
     }
 
+    /// <summary>
+    /// Reads a pipe or a device with one operation until its end. It needs
+    /// <see cref="EngineOptions.StreamBuffers"/>.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The loop still gets what has arrived, and then the exception.
+    /// </param>
+    /// <returns>The data. Leaving the loop early loses what has arrived.</returns>
+    public IAsyncEnumerable<byte[]> ReadStreamAsync(
+        CancellationToken cancellationToken = default) =>
+        _engine.BytesAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.ReadStream(
+                engine, Number, Engine.StreamWindow, tag, out operation),
+            cancellationToken);
+
     /// <summary>Writes a copy of the data, which may change once this returns.</summary>
     /// <param name="data">What to write.</param>
     /// <param name="offset">

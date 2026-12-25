@@ -196,4 +196,14 @@ public sealed record EngineOptions
     /// The longest wait at the end under <see cref="Quirks.LeakUnreleasedZeroCopy"/>.
     /// </summary>
     public TimeSpan ReleaseGrace { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The buffers for <see cref="CharonSocket.ReceiveStreamAsync"/> and
+    /// <see cref="CharonFile.ReadStreamAsync"/>, a power of two up to 32768. With 0 the engine has
+    /// no such streams.
+    /// </summary>
+    public int StreamBuffers { get; init; }
+
+    /// <summary>The size of each.</summary>
+    public int StreamBufferSize { get; init; } = 4096;
 }

@@ -11,7 +11,7 @@ namespace Charon;
 public sealed partial class Engine : IDisposable, IAsyncDisposable
 {
     private readonly EngineHandle _handle;
-    private readonly ConcurrentDictionary<ulong, TaskCompletionSource<Ended>> _pending = new();
+    private readonly ConcurrentDictionary<ulong, Action<Ended>> _pending = new();
     private readonly TaskCompletionSource _delivered =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -33,6 +33,8 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Workers);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.RingEntries);
         ArgumentOutOfRangeException.ThrowIfNegative(options.ElasticWorkers);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.StreamBuffers);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.StreamBufferSize);
         if (Native.LibraryAbiVersion() != Native.AbiVersion)
         {
             throw new CharonException(ErrorKind.Unsupported);
@@ -49,6 +51,8 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
             ElasticWorkers = (uint)options.ElasticWorkers,
             ElasticIdleMs = Milliseconds(options.ElasticIdle),
             ReleaseGraceMs = Milliseconds(options.ReleaseGrace),
+            StreamBuffers = (uint)options.StreamBuffers,
+            StreamBufferSize = (uint)options.StreamBufferSize,
         };
         CharonException.ThrowIfRefused(Native.EngineNew(config, out _handle));
         new Thread(Deliver) { IsBackground = true, Name = "charon-dotnet" }.Start();
@@ -145,20 +149,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         // No continuation may run on the thread that delivers.
         TaskCompletionSource<Ended> source = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        ulong tag = Interlocked.Increment(ref _tags);
-        // Before the start, because the completion may come before it returns.
-        _pending[tag] = source;
-        ulong operation;
-        try
-        {
-            CharonException.ThrowIfRefused(start(_handle, tag, out operation));
-        }
-        catch
-        {
-            _ = _pending.TryRemove(tag, out _);
-            throw;
-        }
-
+        ulong operation = Begin(start, source.SetResult);
         Ended ended;
         CancellationTokenRegistration registration =
             cancellationToken.UnsafeRegister(_ => Cancel(operation), null);
@@ -177,13 +168,42 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
             }
         }
 
-        return ended.Failure switch
+        ThrowIfFailed(ended, cancellationToken);
+        return ended;
+    }
+
+    private static void ThrowIfFailed(Ended ended, CancellationToken cancellationToken)
+    {
+        if (ended.Failure is not { } failure)
         {
-            null => ended,
-            { Kind: ErrorKind.Canceled } failure when cancellationToken.IsCancellationRequested =>
-                throw new OperationCanceledException(failure.Message, failure, cancellationToken),
-            CharonException failure => throw failure,
-        };
+            return;
+        }
+
+        if (failure.Kind == ErrorKind.Canceled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(failure.Message, failure, cancellationToken);
+        }
+
+        throw failure;
+    }
+
+    /// <summary>Starts an operation, whose completions go to the action.</summary>
+    /// <returns>The number of the operation.</returns>
+    private ulong Begin(Start start, Action<Ended> take)
+    {
+        ulong tag = Interlocked.Increment(ref _tags);
+        // Before the start, because the completion may come before it returns.
+        _pending[tag] = take;
+        try
+        {
+            CharonException.ThrowIfRefused(start(_handle, tag, out ulong operation));
+            return operation;
+        }
+        catch
+        {
+            _ = _pending.TryRemove(tag, out _);
+            throw;
+        }
     }
 
     private void Cancel(ulong operation)
@@ -216,10 +236,12 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     {
         while (Native.Wait(_handle, Native.Forever, out Completion completion).Kind == 0)
         {
+            ulong tag = completion.Tag;
             Ended ended = Ended.From(ref completion);
-            if (_pending.TryRemove(completion.Tag, out TaskCompletionSource<Ended>? source))
+            if (ended.More ? _pending.TryGetValue(tag, out Action<Ended>? take)
+                : _pending.TryRemove(tag, out take))
             {
-                source.SetResult(ended);
+                take(ended);
             }
         }
 
@@ -228,9 +250,9 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
         // Nothing is left here, unless the engine broke.
         foreach (ulong tag in _pending.Keys)
         {
-            if (_pending.TryRemove(tag, out TaskCompletionSource<Ended>? source))
+            if (_pending.TryRemove(tag, out Action<Ended>? take))
             {
-                source.SetResult(new Ended(new CharonException(ErrorKind.Closed), 0, []));
+                take(new Ended(new CharonException(ErrorKind.Closed), 0, []));
             }
         }
 
@@ -242,7 +264,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     /// <summary>How one operation ended.</summary>
     internal sealed record Ended(
         CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null,
-        ulong Second = 0, RawAddress[]? Addresses = null)
+        ulong Second = 0, RawAddress[]? Addresses = null, bool More = false)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -255,12 +277,15 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
                     Native.CompletionMetadata(completion, out Found told).Kind == 0 ? told : null;
                 return new Ended(
                     failure, completion.Transferred, Native.Data(completion), completion.Value, found,
-                    Native.Parts(completion), completion.Second, Native.Addresses(completion));
+                    Native.Parts(completion), completion.Second, Native.Addresses(completion),
+                    completion.More != 0);
             }
             catch (OutOfMemoryException)
             {
                 // The other operations go on.
-                return new Ended(new CharonException(ErrorKind.OutOfMemory), 0, []);
+                return new Ended(
+                    new CharonException(ErrorKind.OutOfMemory), 0, [], completion.Value,
+                    More: completion.More != 0);
             }
             finally
             {
