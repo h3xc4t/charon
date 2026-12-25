@@ -23,7 +23,8 @@ await engine.close()
   After leaving the loop early, call `end` on the stream before you close its socket.
 - `engine.spawn` starts a program with only the environment and files of its `Command`, unlike
   `Process` of Foundation. `child.wait()` returns its exit code or signal.
-- `blockSignals` before any task or engine starts keeps signals for `engine.waitSignal`.
+- `blockSignals` before any task or engine starts keeps signals for `engine.waitSignal`. On Linux
+  this needs a synchronous `main`, as in `Tests/SignalCheck/main.swift`.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
   `sendZeroCopy` saves only the copy of the kernel.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.

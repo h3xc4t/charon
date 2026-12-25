@@ -29,6 +29,10 @@ public struct ReceivedSignal: Sendable, Equatable {
 /// This blocks them on this thread and on those that it starts later. A signal still ends the process
 /// if any other thread does not block it. So call this first in the main thread, before any task or
 /// engine starts.
+///
+/// On Linux an asynchronous `main` does not work: while it waits, Swift unblocks every signal on the
+/// main thread. Use a synchronous one that starts a detached task and waits for a semaphore. Nothing
+/// can run on the main actor then.
 public func blockSignals(_ signals: [Signal], realTime: [UInt8] = []) throws(CharonError) {
     try blockSignals(numbers: numbers(signals, realTime))
 }
