@@ -296,3 +296,63 @@ test "sockets" {
     try server.close();
     try listener.close();
 }
+
+test "datagrams, names and options" {
+    const Address = charon.Address;
+    const Socket = charon.Socket;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .dns_may_block = true } });
+    defer engine.deinit(io);
+    var room: [16]Address = undefined;
+    const found = try (try engine.resolve(io, "127.0.0.1", 7, null, &room)).get();
+    try testing.expectEqual(Address{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 7 } }, found[0]);
+    try testing.expectError(error.InvalidInput, (try engine.resolve(io, "a", 0, .unix, &room)).get());
+
+    const stream = try (try Socket.open(&engine, io, .ipv4, .stream, .{})).get();
+    try (try stream.setOption(io, .ttl, 9)).get();
+    try (try stream.setOption(io, .linger, Socket.linger_off)).get();
+    try testing.expectError(error.InvalidInput, (try stream.setOption(io, .ttl, 256)).get());
+    try stream.close();
+
+    const socket = try (try Socket.open(&engine, io, .ipv4, .datagram, .{})).get();
+    found[0].ipv4.port = 0;
+    try (try socket.bind(io, found[0])).get();
+    const own = try socket.localAddress();
+    try (try socket.sendTo(io, "hello", own)).get();
+    var buffer: [2]u8 = undefined;
+    const received = try (try socket.receiveFrom(io, &buffer)).get();
+    try testing.expectEqual(Socket.Received{ .len = 2, .from = own, .truncated = true }, received);
+    try (try socket.connect(io, own)).get();
+    try (try socket.sendTo(io, "", null)).get();
+    try testing.expectEqual(0, (try (try socket.receiveFrom(io, &buffer)).get()).len);
+    try socket.close();
+}
+
+test "pipes" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .capacity = 4, .quirks = .{ .pool_may_wait = true } });
+    defer engine.deinit(io);
+    // More often than there are places.
+    for (0..100) |_| {
+        var task = try io.concurrent(Engine.pipe, .{ &engine, io });
+        const ends = (task.cancel(io) catch continue).get() catch continue;
+        try ends.reader.close();
+        try ends.writer.close();
+    }
+    const one = try (try engine.pipe(io)).get();
+    const two = try (try engine.pipe(io)).get();
+    try testing.expectError(error.Busy, (try engine.pipe(io)).get());
+    _ = try (try one.writer.write(io, "pipe", null)).get();
+    var buffer: [100]u8 = undefined;
+    if (try engine.supports("Splice")) {
+        try testing.expectEqual(4, try (try two.writer.tee(io, one.reader, 100)).get());
+        try testing.expectEqual(4, try (try two.writer.splice(io, null, one.reader, null, 100)).get());
+        const len = try (try two.reader.read(io, &buffer, null)).get();
+        try testing.expectEqualStrings("pipepipe", buffer[0..len]);
+    } else {
+        try testing.expectError(error.Unsupported, (try two.writer.tee(io, one.reader, 100)).get());
+        const len = try (try one.reader.read(io, &buffer, null)).get();
+        try testing.expectEqualStrings("pipe", buffer[0..len]);
+    }
+    for ([_]charon.File{ one.reader, one.writer, two.reader, two.writer }) |end| try end.close();
+}
