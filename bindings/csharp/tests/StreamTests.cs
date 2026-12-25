@@ -114,6 +114,37 @@ public sealed class StreamTests
         await rest.DisposeAsync();
     }
 
+    /// <summary>More items than the loop takes before it gives new credit.</summary>
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task AnEndedEngineStillGivesWhatArrived()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        CharonSocket listener = await ListenAsync(engine, token);
+        for (int i = 0; i < 12; i++)
+        {
+            _ = await ConnectAsync(engine, listener, token);
+        }
+
+        int taken = 0;
+        CharonException ended = await Assert.ThrowsExactlyAsync<CharonException>(
+            async () =>
+            {
+                await foreach (CharonSocket server in listener.AcceptStreamAsync(token))
+                {
+                    if (++taken == 1)
+                    {
+                        // The others arrive.
+                        await Task.Delay(50, token);
+                        await engine.DisposeAsync();
+                    }
+                }
+            });
+        Assert.AreEqual(ErrorKind.Canceled, ended.Kind);
+        Assert.AreEqual(12, taken);
+    }
+
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
     public async Task LeavingTheLoopClosesWhatArrived()

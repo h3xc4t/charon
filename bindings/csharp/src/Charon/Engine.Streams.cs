@@ -35,6 +35,12 @@ public sealed partial class Engine
                     Ended item = await items.Reader.ReadAsync(CancellationToken.None)
                         .ConfigureAwait(false);
                     running = item.More;
+                    if (item is { Failure: not null, Value: not 0 })
+                    {
+                        // There was no memory for the rest of it.
+                        new CharonFile(this, item.Value).Dispose();
+                    }
+
                     ThrowIfFailed(item, cancellationToken);
                     if (!running)
                     {
@@ -45,8 +51,7 @@ public sealed partial class Engine
                     if (++taken == StreamWindow / 2)
                     {
                         taken = 0;
-                        // It fails if the stream has ended, and then it needs none.
-                        _ = Native.StreamCredit(_handle, operation, StreamWindow / 2);
+                        Credit(operation);
                     }
                 }
             }
@@ -65,6 +70,19 @@ public sealed partial class Engine
                     }
                 }
             }
+        }
+    }
+
+    private void Credit(ulong operation)
+    {
+        try
+        {
+            // It fails if the stream has ended, and then it needs none.
+            _ = Native.StreamCredit(_handle, operation, StreamWindow / 2);
+        }
+        catch (ObjectDisposedException)
+        {
+            // So has the engine. The items that arrived and the end are still there.
         }
     }
 

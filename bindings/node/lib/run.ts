@@ -100,6 +100,8 @@ export async function* stream(
       running = item.more;
       const { refusal } = item;
       if (refusal !== undefined) {
+        // There was no memory for the rest of it.
+        if (item.file !== undefined) await native.closeFile(item.file);
         throw new CharonError(refusal, item, refusal.kind === "Canceled" ? cause(signal) : {});
       }
       if (!running) return;
