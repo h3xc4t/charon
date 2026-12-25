@@ -1,196 +1,25 @@
-"""The engine, its files and its operations."""
+"""The engine and its operations."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import itertools
 import threading
 import weakref
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, final
+from typing import TYPE_CHECKING, Self, final
 
-from charon._native import Completion
+import charon._native as native
+from charon._files import File, metadata, opened, place
 from charon._native import Engine as Native
-from charon.errors import ClosedError, NotFoundError, make
+from charon._operation import Operation, Pending, deliver, stop
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable, Generator
+    from collections.abc import Buffer, Callable
     from datetime import timedelta
     from types import TracebackType
 
-type Mode = Literal["read", "write", "create", "truncate", "exclusive"]
-type _Finish = Callable[[Completion], None]
-
-
-@final
-class _Pending:
-    """The operations of one engine that have not ended, by tag."""
-
-    __slots__ = ("_finish", "_lock", "_tags")
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._tags = itertools.count()
-        self._finish: dict[int, _Finish] = {}
-
-    def add(self, finish: _Finish) -> int:
-        with self._lock:
-            tag = next(self._tags)
-            self._finish[tag] = finish
-        return tag
-
-    def take(self, tag: int) -> _Finish:
-        with self._lock:
-            return self._finish.pop(tag)
-
-
-def _deliver(native: Native, pending: _Pending) -> None:
-    """Pass completions on until the engine is closed. This is all that its thread does."""
-    with contextlib.suppress(ClosedError):
-        while (completion := native.wait(None)) is not None:
-            pending.take(completion.tag)(completion)
-
-
-def _stop(native: Native, thread: threading.Thread) -> None:
-    native.shutdown()
-    # The last reference to an engine may go away in a callback on this very thread.
-    if thread is not threading.current_thread():
-        thread.join()
-
-
-@final
-class Operation[T]:
-    """An accepted operation. Wait for it with `result`, or `await` it."""
-
-    __slots__ = ("_future", "_inner", "_number")
-
-    def __init__(
-        self,
-        native: Native,
-        pending: _Pending,
-        submit: Callable[[int], int],
-        finish: Callable[[Completion], T],
-    ) -> None:
-        future = Future[T]()
-
-        def end(completion: Completion) -> None:
-            try:
-                future.set_result(_checked(completion, finish))
-            except BaseException as error:  # noqa: BLE001 - whoever waits gets it
-                future.set_exception(error)
-
-        self._inner = native
-        self._future = future
-        # Before the submission, because the completion may come before it returns.
-        tag = pending.add(end)
-        try:
-            self._number = submit(tag)
-        except BaseException:
-            _ = pending.take(tag)
-            raise
-
-    def result(self, timeout: float | None = None) -> T:
-        """Wait for the result. A TimeoutError leaves the operation running."""
-        return self._future.result(timeout)
-
-    @property
-    def done(self) -> bool:
-        return self._future.done()
-
-    def cancel(self) -> None:
-        """Ask to stop it. The result then tells what happened: it may have ended first."""
-        with contextlib.suppress(NotFoundError, ClosedError):
-            self._inner.cancel(self._number)
-
-    def __await__(self) -> Generator[object, None, T]:
-        return self._wait().__await__()
-
-    async def _wait(self) -> T:
-        loop = asyncio.get_running_loop()
-        waiter = loop.create_future()
-
-        def wake() -> None:
-            if not waiter.done():
-                waiter.set_result(None)
-
-        def wake_from_thread(_future: Future[T]) -> None:
-            # The event loop may be closed already.
-            with contextlib.suppress(RuntimeError):
-                _ = loop.call_soon_threadsafe(wake)
-
-        self._future.add_done_callback(wake_from_thread)
-        try:
-            await waiter
-        except asyncio.CancelledError:
-            # The engine keeps the buffers until the operation has ended.
-            self.cancel()
-            raise
-        return self._future.result()
-
-
-def _checked[T](completion: Completion, finish: Callable[[Completion], T]) -> T:
-    if completion.outcome == "completed":
-        return finish(completion)
-    kind, os_code = completion.error or ("Canceled", 0)
-    raise make(
-        kind,
-        os_code,
-        effect=completion.effect,
-        transferred=completion.transferred,
-        lost=completion.lost,
-    )
-
-
-@final
-class File:
-    """An open file of one engine. Closing the engine closes it."""
-
-    __slots__ = ("_inner", "_number", "_pending")
-
-    def __init__(self, native: Native, pending: _Pending, number: int) -> None:
-        self._inner = native
-        self._pending = pending
-        self._number = number
-
-    def read(self, size: int, *, offset: int | None = None) -> Operation[bytes]:
-        """Read up to `size` bytes. No bytes mean the end of the file.
-
-        Without an offset this uses the file's own position, which Windows refuses for a file
-        that has offsets.
-        """
-        return Operation(
-            self._inner,
-            self._pending,
-            lambda tag: self._inner.read(self._number, offset, size, tag),
-            lambda completion: completion.data or b"",
-        )
-
-    def write(self, data: Buffer, *, offset: int | None = None) -> Operation[int]:
-        """Write a copy of `data`. The result is the number of bytes written, maybe fewer."""
-        return Operation(
-            self._inner,
-            self._pending,
-            lambda tag: self._inner.write(self._number, offset, data, tag),
-            lambda completion: completion.transferred,
-        )
-
-    def close(self) -> None:
-        """Close the file. BusyError means that an operation still uses it."""
-        self._inner.close(self._number)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        kind: type[BaseException] | None,
-        error: BaseException | None,
-        trace: TracebackType | None,
-    ) -> None:
-        with contextlib.suppress(ClosedError):
-            self.close()
+    from charon._files import AttributeMode, Metadata, Mode, OpenMode, Place
 
 
 @final
@@ -205,13 +34,13 @@ class Engine:
         self, *, capacity: int = 256, workers: int = 4, offload_may_block: bool = False
     ) -> None:
         self._inner = Native(capacity, workers, offload_may_block)
-        self._pending = _Pending()
+        self._pending = Pending()
         thread = threading.Thread(
-            target=_deliver, args=(self._inner, self._pending), name="charon-python", daemon=True
+            target=deliver, args=(self._inner, self._pending), name="charon-python", daemon=True
         )
         thread.start()
         # Also when the program ends without closing it.
-        self._stop = weakref.finalize(self, _stop, self._inner, thread)
+        self._stop = weakref.finalize(self, stop, self._inner, thread)
 
     def supports(self, operation: str) -> bool:
         """Whether this engine can run an operation of charon, such as "Read"."""
@@ -229,6 +58,75 @@ class Engine:
             "exclusive" in wanted,
         )
         return File(self._inner, self._pending, number)
+
+    def open_at(self, path: Place, *modes: Mode | OpenMode) -> Operation[File]:
+        """Open a file on the engine, by default for reading.
+
+        A canceled operation closes the file if it was open by then.
+        """
+        wanted = list(modes or ("read",))
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start_open(self._inner, place(path), wanted, tag),
+            lambda completion: opened(self._inner, self._pending, completion),
+            File.close,
+        )
+
+    def _do(self, submit: Callable[[int], int]) -> Operation[None]:
+        return Operation(self._inner, self._pending, submit, lambda _: None)
+
+    def metadata(self, path: Place, *, follow: bool = True) -> Operation[Metadata]:
+        """Read the metadata of a file, or with `follow=False` of a symbolic link itself."""
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.metadata(self._inner, place(path), follow, tag),
+            metadata,
+        )
+
+    def create_directory(self, path: Place) -> Operation[None]:
+        """Create a directory."""
+        return self._do(lambda tag: native.create_directory(self._inner, place(path), tag))
+
+    def remove_file(self, path: Place) -> Operation[None]:
+        """Remove a file, or a symbolic link itself."""
+        return self._do(lambda tag: native.remove(self._inner, place(path), False, tag))
+
+    def remove_directory(self, path: Place) -> Operation[None]:
+        """Remove an empty directory."""
+        return self._do(lambda tag: native.remove(self._inner, place(path), True, tag))
+
+    def rename(self, old: Place, new: Place) -> Operation[None]:
+        """Rename a file or directory. It replaces a file that has the new name."""
+        return self._do(lambda tag: native.rename(self._inner, place(old), place(new), tag))
+
+    def symlink(self, target: Path | str, link: Place) -> Operation[None]:
+        """Create a symbolic link that says `target`."""
+        return self._do(lambda tag: native.symlink(self._inner, Path(target), place(link), tag))
+
+    def link(self, old: Place, new: Place, *, follow: bool = True) -> Operation[None]:
+        """Give a file another name."""
+        return self._do(lambda tag: native.link(self._inner, place(old), place(new), follow, tag))
+
+    def get_attribute(self, path: Path | str, name: str, size: int) -> Operation[bytes]:
+        """Read an extended attribute of up to `size` bytes."""
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.get_attribute(self._inner, None, Path(path), Path(name), size, tag),
+            lambda completion: completion.data or b"",
+        )
+
+    def set_attribute(
+        self, path: Path | str, name: str, value: Buffer, *, mode: AttributeMode = "set"
+    ) -> Operation[None]:
+        """Write an extended attribute."""
+        return self._do(
+            lambda tag: native.set_attribute(
+                self._inner, None, Path(path), Path(name), value, mode, tag
+            )
+        )
 
     def sleep(self, time: timedelta) -> Operation[None]:
         """Finish after `time`."""
