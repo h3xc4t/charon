@@ -35,9 +35,10 @@ const NOTHING: &[u8] = &[];
 
 /// Start the operation with the C function's name and return its number.
 #[expect(clippy::too_many_arguments, reason = "the Python package names them")]
+#[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
 #[pyfunction]
 #[pyo3(signature = (engine, name, tag, *, file=0, directory=0, path=NOTHING, second=NOTHING,
-    offset=0, size=0, flags=0, data=NOTHING))]
+    offset=0, size=0, flags=0, data=NOTHING, files=Vec::new()))]
 pub(crate) fn start(
     py: Python<'_>,
     engine: &Bound<'_, Engine>,
@@ -51,8 +52,11 @@ pub(crate) fn start(
     size: u64,
     flags: u32,
     data: &[u8],
+    files: Vec<u64>,
 ) -> PyResult<u64> {
-    let request = FileRequest { file, directory, path, second, offset, len: size, flags, data };
+    let files = files.as_slice();
+    let request =
+        FileRequest { file, directory, path, second, offset, len: size, flags, data, files };
     let submit = |host: &Host| host.submit(request.operation(name)?, tag);
     engine.get().ask(py, submit).map(|id| id.0)
 }

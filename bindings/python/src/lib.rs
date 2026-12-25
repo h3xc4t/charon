@@ -78,7 +78,9 @@ struct Completion {
     file: Option<u64>,
     /// The number of the end of a pipe to write.
     second: Option<u64>,
-    /// What a file is ready for, or 1 if a datagram was longer.
+    /// The numbers of files that a message brought.
+    files: Vec<u64>,
+    /// What a file is ready for, 1 if a datagram was longer, or the byte that came with files.
     value: Option<u64>,
     /// The addresses of a host, or the sender of a datagram.
     addresses: Vec<RawAddress>,
@@ -126,6 +128,7 @@ impl Completion {
         let value = match finished.output {
             Output::Value(value) => Some(value),
             Output::Datagram { truncated, .. } => Some(u64::from(truncated)),
+            Output::Files { marker, .. } => marker.map(u64::from),
             Output::None
             | Output::Bytes(_)
             | Output::Item(_)
@@ -156,6 +159,7 @@ impl Completion {
             parts,
             file: file.map(|file| file.0),
             second: second.map(|file| file.0),
+            files: finished.output.received().iter().map(|file| file.0).collect(),
             value,
             addresses: addresses.iter().map(|address| raw(py, address)).collect(),
             metadata,
