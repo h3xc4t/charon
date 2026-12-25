@@ -53,6 +53,11 @@ pub enum CacheMode {
 bitflags! {
     /// Path resolution restrictions for [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt)
     /// (Linux `openat2(2)` `RESOLVE_*` flags).
+    ///
+    /// Apple systems have `BENEATH` (`O_RESOLVE_BENEATH`) and `NO_SYMLINKS`
+    /// (`O_NOFOLLOW_ANY`), and FreeBSD has `BENEATH`. A flag that the system lacks is
+    /// `Unsupported`. A path that leaves `dir` fails with `EXDEV` on Linux and with
+    /// `ENOTCAPABLE` on the others.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct OpenResolve: u64 {
         /// Refuse mount-point crossings (`RESOLVE_NO_XDEV`).
@@ -68,14 +73,24 @@ bitflags! {
     }
 }
 
+impl OpenResolve {
+    /// What this system's open call can restrict.
+    pub(crate) const SUPPORTED: Self = core::cfg_select! {
+        target_os = "linux" => Self::all(),
+        target_vendor = "apple" => Self::BENEATH.union(Self::NO_SYMLINKS),
+        target_os = "freebsd" => Self::BENEATH,
+        _ => Self::empty(),
+    };
+}
+
 /// Typed options applied when opening a file via
 /// [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpenSetup {
     /// Page-cache policy for the opened file descriptor.
     pub cache: CacheMode,
-    /// Path resolution restrictions (`openat2(2)` on Linux; non-empty sets
-    /// are rejected with [`ErrorKind::Unsupported`] on other platforms).
+    /// Path resolution restrictions. Those that the system lacks are rejected with
+    /// [`ErrorKind::Unsupported`].
     pub resolve: OpenResolve,
 }
 
@@ -721,7 +736,7 @@ pub mod unix {
         /// TCP congestion-control algorithm (`TCP_CONGESTION`; Linux and
         /// `FreeBSD`, `Unsupported` on `DragonFly`/Apple).
         pub congestion: Option<CongestionAlgorithm>,
-        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux only,
+        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux and Apple,
         /// `Unsupported` elsewhere).
         pub notsent_lowat: Option<u32>,
         /// Receive buffer low-water mark (`SO_RCVLOWAT`).
@@ -753,7 +768,7 @@ pub mod unix {
         /// TCP congestion-control algorithm (`TCP_CONGESTION`; Linux and
         /// `FreeBSD`).
         pub congestion: Option<CongestionAlgorithm>,
-        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux only).
+        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux and Apple).
         pub notsent_lowat: Option<u32>,
         /// Receive buffer low-water mark (`SO_RCVLOWAT`).
         pub rcvlowat: Option<NonZeroU32>,
@@ -780,7 +795,7 @@ pub mod unix {
         /// FreeBSD.
         Congestion(CongestionAlgorithm),
         /// Unsent bytes below which the socket is writable
-        /// (`TCP_NOTSENT_LOWAT`), on Linux.
+        /// (`TCP_NOTSENT_LOWAT`), on Linux and Apple systems.
         NotSentLowat(u32),
         /// Bytes that make the socket readable (`SO_RCVLOWAT`).
         RecvLowat(NonZeroU32),
@@ -797,7 +812,7 @@ pub mod unix {
         /// TCP congestion-control algorithm (`TCP_CONGESTION`; Linux and
         /// `FreeBSD`).
         pub congestion: Option<CongestionAlgorithm>,
-        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux only).
+        /// Unsent-data low-water mark (`TCP_NOTSENT_LOWAT`; Linux and Apple).
         pub notsent_lowat: Option<u32>,
         /// Receive buffer low-water mark (`SO_RCVLOWAT`).
         pub rcvlowat: Option<NonZeroU32>,
@@ -2028,7 +2043,60 @@ pub mod apple {
     pub enum AppleOption {
         /// Hold back partial segments (`TCP_NOPUSH`).
         NoPush(bool),
+        /// Seconds until the kernel gives up a connection attempt (`TCP_CONNECTIONTIMEOUT`).
+        /// Zero restores its default. Set it before [`SyscallOp::Connect`](crate::op::SyscallOp::Connect),
+        /// which then fails after that time with `ETIMEDOUT` or the last network error. The
+        /// kernel refuses very large values.
+        ConnectTimeout(u32),
+        /// What the traffic is for (`SO_NET_SERVICE_TYPE`). The kernel derives the queue on
+        /// the network interface from it.
+        ServiceType(NetworkServiceType),
     }
+
+    /// The purpose of a socket's traffic (`NET_SERVICE_TYPE_*` in `sys/socket.h`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum NetworkServiceType {
+        /// Ordinary traffic, the kernel's default.
+        BestEffort,
+        /// Transfers that nobody waits for.
+        Background,
+        /// Call signalling.
+        Signaling,
+        /// Video of a call.
+        InteractiveVideo,
+        /// Voice of a call.
+        InteractiveVoice,
+        /// Audio and video that reacts to the user, such as screen sharing.
+        ResponsiveMedia,
+        /// Audio and video that is streamed ahead.
+        StreamingMedia,
+        /// Operation and management of networks.
+        Management,
+        /// Data that a user waits for.
+        ResponsiveData,
+    }
+
+    impl NetworkServiceType {
+        pub(super) const fn raw(self) -> libc::c_int {
+            match self {
+                Self::BestEffort => 0,
+                Self::Background => 1,
+                Self::Signaling => 2,
+                Self::InteractiveVideo => 3,
+                Self::InteractiveVoice => 4,
+                Self::ResponsiveMedia => 5,
+                Self::StreamingMedia => 6,
+                Self::Management => 7,
+                Self::ResponsiveData => 8,
+            }
+        }
+    }
+
+    // `netinet/tcp.h` and `sys/socket.h`, absent from libc.
+    pub(crate) const TCP_CONNECTIONTIMEOUT: libc::c_int = 0x20;
+    pub(crate) const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+    pub(crate) const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
 
     /// Tier 3 Apple options for [`ConnectSetup`](super::ConnectSetup).
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2340,6 +2408,10 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
 }
 
 /// Verify that the registered socket belongs to the option's family.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(clippy::missing_const_for_fn, reason = "reads the socket on the other systems")
+)]
 pub(crate) fn validate_option(
     target: crate::sys::Target<'_>,
     option: SocketOption,
@@ -2926,9 +2998,7 @@ mod os {
             #[cfg(target_os = "freebsd")]
             super::SocketOption::FreeBsd(option) => return set_freebsd_option(fd, option),
             #[cfg(target_vendor = "apple")]
-            super::SocketOption::Apple(super::apple::AppleOption::NoPush(hold)) => {
-                return apply_apple_nopush(fd, hold);
-            }
+            super::SocketOption::Apple(option) => return set_apple_option(fd, option),
         }
         apply_shared_common(fd, opts)
     }
@@ -3222,17 +3292,21 @@ mod os {
     }
 
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::missing_const_for_fn, reason = "performs setsockopt on Linux")
+        not(any(target_os = "linux", target_vendor = "apple")),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt on Linux and Apple")
     )]
     fn apply_notsent_lowat(fd: BorrowedFd<'_>, bytes: u32) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
+            #[cfg(target_os = "linux")]
+            const LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+            #[cfg(target_vendor = "apple")]
+            const LOWAT: libc::c_int = super::apple::TCP_NOTSENT_LOWAT;
             let val =
                 libc::c_int::try_from(bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, val)
+            setsockopt_cint(fd, libc::IPPROTO_TCP, LOWAT, val)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         {
             let _ = (fd, bytes);
             Err(Error::new(ErrorKind::Unsupported))
@@ -3780,6 +3854,25 @@ mod os {
         _setup: super::dragonfly::DragonFlyConnectSetup,
     ) -> Result<(), Error> {
         Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn set_apple_option(
+        fd: BorrowedFd<'_>,
+        option: super::apple::AppleOption,
+    ) -> Result<(), Error> {
+        use super::apple::{self, AppleOption as O};
+        match option {
+            O::NoPush(hold) => apply_apple_nopush(fd, hold),
+            O::ConnectTimeout(seconds) => {
+                let seconds = libc::c_int::try_from(seconds)
+                    .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                setsockopt_cint(fd, libc::IPPROTO_TCP, apple::TCP_CONNECTIONTIMEOUT, seconds)
+            }
+            O::ServiceType(service) => {
+                setsockopt_cint(fd, libc::SOL_SOCKET, apple::SO_NET_SERVICE_TYPE, service.raw())
+            }
+        }
     }
 
     #[cfg(target_vendor = "apple")]

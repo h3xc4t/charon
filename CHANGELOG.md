@@ -13,6 +13,10 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Apple systems and FreeBSD: `OpenResolve::BENEATH` keeps an open inside its directory, and
+  on Apple systems `NO_SYMLINKS` refuses every symbolic link.
+- Apple systems: `AppleOption::ConnectTimeout`, `AppleOption::ServiceType` and the
+  `notsent_lowat` options.
 - Linux: `usb::UsbBulk` claims an interface of a USB device and runs bulk transfers.
 - Linux: `SetOption` takes options of VSOCK, netlink, TIPC, packet, raw CAN, ISO-TP, J1939,
   IEEE 802.15.4 and Bluetooth sockets.
