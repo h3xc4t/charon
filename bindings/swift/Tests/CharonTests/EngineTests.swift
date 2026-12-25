@@ -1,0 +1,116 @@
+import Foundation
+import Testing
+
+@testable import Charon
+
+private func expect<T>(
+    _ kind: CharonError.Kind, _ body: () async throws(CharonError) -> T,
+    at place: SourceLocation = #_sourceLocation
+) async {
+    do throws(CharonError) {
+        _ = try await body()
+        Issue.record("no error", sourceLocation: place)
+    } catch {
+        #expect(error.kind == kind, sourceLocation: place)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct EngineTests {
+    @Test func files() async throws {
+        let path = NSTemporaryDirectory() + "charon-swift-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let engine = try Engine()
+        #expect(try engine.supports("Read"))
+        await expect(.notFound) { () throws(CharonError) in try engine.supports("read") }
+        await expect(.notFound) { () throws(CharonError) in try engine.open(path) }
+        let file = try engine.open(path, [.read, .write, .create, .exclusive])
+        #expect(try await file.write(Array("carried across".utf8), at: 0) == 14)
+        #expect(try await file.read(100, at: 8) == Array("across".utf8))
+        #expect(try await file.read(100, at: 1000) == [])
+        #expect(try await file.write([], at: 0) == 0)
+        await expect(.invalidInput) { () async throws(CharonError) in try await file.read(-1, at: 0) }
+        try file.close()
+        await expect(.badDescriptor) { () async throws(CharonError) in try await file.read(1, at: 0) }
+        await expect(.alreadyExists) { () throws(CharonError) in
+            try engine.open(path, [.write, .create, .exclusive])
+        }
+        await expect(.invalidInput) { () throws(CharonError) in try engine.open("a\0b") }
+        await engine.close()
+    }
+
+    @Test func droppedFilesGiveTheirPlaceBack() async throws {
+        let engine = try Engine(capacity: 1)
+        for _ in 0..<10 { _ = try engine.open(#filePath) }
+        await engine.close()
+    }
+
+    @Test func cancellingATaskCancelsItsOperation() async throws {
+        let engine = try Engine()
+        for turn in 0..<200 {
+            let task = Task { try await engine.sleep(for: .seconds(3600)) }
+            // Before, during and after the submission.
+            if turn % 2 == 0 { await Task.yield() }
+            task.cancel()
+            let result = await task.result
+            #expect(throws: CharonError.self) { try result.get() }
+        }
+        // Nothing is left that holds a place.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<256 { group.addTask { try await engine.sleep(for: .zero) } }
+            try await group.waitForAll()
+        }
+        await engine.close()
+    }
+
+    @Test func closingEndsWhatRuns() async throws {
+        let engine = try Engine(capacity: 1)
+        let task = Task { () async -> CharonError.Kind? in
+            while true {
+                do throws(CharonError) {
+                    try await engine.sleep(for: .seconds(3600))
+                    return nil
+                } catch {
+                    // The short sleeps below may fill the engine first.
+                    if error.kind != .busy { return error.kind }
+                }
+            }
+        }
+        while (try? await engine.sleep(for: .zero)) != nil {}
+        async let first: Void = engine.close()
+        async let second: Void = engine.close()
+        _ = await (first, second)
+        #expect(await task.value == .canceled)
+        await expect(.closed) { () async throws(CharonError) in try await engine.sleep(for: .zero) }
+    }
+
+    @Test func theLastReferenceEndsTheThread() async throws {
+        var engine: Engine? = try Engine()
+        let pending = try #require(engine?.pending)
+        engine = nil
+        await pending.waitForEnd()
+    }
+
+    @Test func durations() async throws {
+        let engine = try Engine()
+        try await engine.sleep(for: .seconds(-5))
+        let start = ContinuousClock.now
+        try await engine.sleep(for: .milliseconds(20))
+        #expect(ContinuousClock.now - start >= .milliseconds(20))
+        let long = Task { try await engine.sleep(for: .seconds(Int64.max)) }
+        try await engine.sleep(for: .milliseconds(20))
+        await engine.close()
+        await #expect(throws: CharonError.self) { try await long.value }
+    }
+
+    @Test func everyKindOfTheHeaderHasAName() throws {
+        let bindings = URL(filePath: #filePath).appending(path: "../../../..").standardized
+        let header = try String(contentsOf: bindings.appending(path: "c/include/charon.h"), encoding: .utf8)
+        let source = try String(
+            contentsOf: bindings.appending(path: "swift/Sources/Charon/CharonError.swift"), encoding: .utf8)
+        let rows = header.matches(of: /#define CHARON_ERROR_\w+ (\d+)/)
+        #expect(rows.count > 20)
+        for row in rows where row.1 != "0" {
+            #expect(source.contains("Kind(rawValue: \(row.1))"))
+        }
+    }
+}

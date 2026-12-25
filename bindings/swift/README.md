@@ -1,0 +1,37 @@
+# Swift binding
+
+A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It is not
+published, and it may change. It calls the [C API](../c/README.md) and covers files, timers and
+cancellation.
+
+```swift
+let engine = try Engine()
+let file = try engine.open("notes.txt")
+let start = try await file.read(4096, at: 0)
+try await engine.sleep(for: .seconds(1))
+await engine.close()
+```
+
+- Cancelling a task cancels its operation. The call returns once that has ended, with the error
+  `canceled` or, if it ended first, its result.
+- Every call throws `CharonError`, which has the system's code and what the operation did before
+  it failed.
+- Reads and writes copy: the library never keeps a pointer to Swift memory.
+- An open file keeps its engine alive. Dropping the last reference to either one closes it.
+- There is no `offload`, because tasks and threads do the same.
+
+The engine has a thread of its own, and the library allows calls from any thread, so there is no
+actor. All unsafe code is in `Native.swift`, under strict memory safety.
+
+It links to the shared library in `../c/target/release`:
+
+```sh
+(cd ../c && cargo build --release)
+swift-format lint -s -r Sources Tests Package.swift
+swift test
+swift test --sanitize address --scratch-path .build/address
+swift test --sanitize thread --scratch-path .build/thread   # macOS only
+```
+
+On Linux the thread sanitizer does not know the locks of `Synchronization.Mutex`, and reports a
+race for any program that uses one.

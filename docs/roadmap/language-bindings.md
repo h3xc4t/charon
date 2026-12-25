@@ -13,6 +13,7 @@ and target matrix against the shipped code.
 | C++ | [`bindings/cpp`](../../bindings/cpp/README.md): the same operations, with coroutines |
 | Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
 | Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |
+| Swift | [`bindings/swift`](../../bindings/swift/README.md): the same operations without offload, as `async` functions |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI
