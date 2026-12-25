@@ -2,7 +2,7 @@
 
 A provisional binding of charon for Java 25 and later. It is not published, and it may change. It
 calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, pipes, streams,
-timers and cancellation.
+processes, timers and cancellation.
 
 ```java
 try (Engine engine = new Engine();
@@ -26,6 +26,8 @@ try (Engine engine = new Engine();
   the stream for a while. Closing the `ItemStream` ends the operation and closes the sockets that
   nobody took.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
+- `engine.spawn` starts a program with only the environment and files of its `Command`, unlike
+  `ProcessBuilder`. The result of `child.await()` is its exit code or signal.
 - Reads and writes copy. Virtual threads may call every method.
   `sendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because an executor does the same.

@@ -8,6 +8,7 @@ const Outcome = failure.Outcome;
 
 pub const Address = c.charon_address;
 pub const Completion = c.charon_completion;
+pub const Command = c.charon_command;
 pub const current_position: u64 = std.math.maxInt(u64);
 
 fn failed(status: c.charon_error) ?Failure {
@@ -129,6 +130,14 @@ pub const Native = struct {
         release(completion);
     }
 
+    pub fn signalChild(native: Native, child: u64, signal: u32) ?Failure {
+        return failed(c.charon_child_signal(native.raw, child, signal));
+    }
+
+    pub fn releaseChild(native: Native, child: u64) ?Failure {
+        return failed(c.charon_child_release(native.raw, child));
+    }
+
     pub fn cancel(native: Native, operation: u64) ?Failure {
         return failed(c.charon_cancel(native.raw, operation));
     }
@@ -238,6 +247,9 @@ test "the constants match the header" {
     try expectFlags(File.Mode, "CHARON_OPEN_");
     try expectFlags(File.SyncSteps, "CHARON_SYNC_");
     try expectFlags(File.LockMode, "CHARON_LOCK_");
+    try expectEnum(@import("charon.zig").Signal, "CHARON_SIGNAL_");
+    try std.testing.expectEqual(1, c.CHARON_SPAWN_INHERIT_ENVIRONMENT);
+    try std.testing.expectEqual(1, c.CHARON_WAIT_OBSERVE);
     try expectEnum(File.Allocation, "CHARON_ALLOCATE_");
     try expectEnum(File.Advice, "CHARON_ADVICE_");
     try expectEnum(File.AttributeMode, "CHARON_ATTRIBUTE_");

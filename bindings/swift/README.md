@@ -2,7 +2,7 @@
 
 A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It is not
 published, and it may change. It calls the [C API](../c/README.md) and covers files, paths,
-sockets, pipes, streams, timers and cancellation.
+sockets, pipes, streams, processes, timers and cancellation.
 
 ```swift
 let engine = try Engine()
@@ -21,6 +21,8 @@ await engine.close()
 - `for try await socket in try listener.acceptStream()` takes connections with one operation.
   `receiveStream` and `readStream` give data the same way. A slow task stops the stream for a while.
   After leaving the loop early, call `end` on the stream before you close its socket.
+- `engine.spawn` starts a program with only the environment and files of its `Command`, unlike
+  `Process` of Foundation. `child.wait()` returns its exit code or signal.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
   `sendZeroCopy` saves only the copy of the kernel.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.

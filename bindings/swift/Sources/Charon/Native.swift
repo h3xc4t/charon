@@ -197,6 +197,41 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_pipe($0, tag, $1) }
     }
 
+    func spawn(
+        _ command: Command, _ arguments: [UInt8], _ environment: [UInt8], tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let program = Array(command.program.utf8)
+        let directory = Array((command.directory ?? "").utf8)
+        return try unsafe start { engine, operation in
+            unsafe withTexts(program, arguments, environment, directory) { texts in
+                var raw = unsafe charon_command()
+                unsafe (raw.program, raw.program_len) = texts[0]
+                unsafe (raw.arguments, raw.arguments_len) = texts[1]
+                unsafe (raw.environment, raw.environment_len) = texts[2]
+                unsafe (raw.directory, raw.directory_len) = texts[3]
+                unsafe raw.input = command.standardInput?.number ?? 0
+                unsafe raw.output = command.standardOutput?.number ?? 0
+                unsafe raw.error = command.standardError?.number ?? 0
+                unsafe raw.flags =
+                    command.inheritEnvironment ? UInt32(CHARON_SPAWN_INHERIT_ENVIRONMENT) : 0
+                return unsafe charon_spawn(engine, &raw, tag, operation)
+            }
+        }
+    }
+
+    func waitChild(_ child: UInt64, observe: Bool, tag: UInt64) throws(CharonError) -> UInt64 {
+        let flags = observe ? UInt32(CHARON_WAIT_OBSERVE) : 0
+        return try unsafe start { unsafe charon_wait_child($0, child, flags, tag, $1) }
+    }
+
+    func signalChild(_ child: UInt64, _ signal: UInt32) throws(CharonError) {
+        try check(unsafe charon_child_signal(raw, child, signal))
+    }
+
+    func releaseChild(_ child: UInt64) throws(CharonError) {
+        try check(unsafe charon_child_release(raw, child))
+    }
+
     func resolve(
         _ host: String, _ port: UInt16, _ family: UInt32, tag: UInt64
     ) throws(CharonError) -> UInt64 {
@@ -482,6 +517,22 @@ let currentPosition = UInt64.max
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))
+}
+
+/// The addresses and lengths of texts, for one call.
+private func withTexts(
+    _ texts: [UInt8]..., call: ([(UnsafePointer<CChar>?, Int)]) -> charon_error
+) -> charon_error {
+    // One block for all, so that one closure is enough.
+    texts.flatMap(\.self).withUnsafeBytes { all in
+        var start = 0
+        return unsafe call(
+            texts.map { text in
+                defer { start += text.count }
+                let place = unsafe all.baseAddress.map { unsafe $0 + start }
+                return unsafe (place?.assumingMemoryBound(to: CChar.self), text.count)
+            })
+    }
 }
 
 private func record(of address: SocketAddress) throws(CharonError) -> charon_address {

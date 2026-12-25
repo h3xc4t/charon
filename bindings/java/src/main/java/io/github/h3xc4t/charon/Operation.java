@@ -63,6 +63,7 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
             case Socket socket -> socket.close();
             case Pipe pipe -> pipe.close();
             case ReceivedFiles received -> received.close();
+            case Child child -> child.end();
             case null, default -> {}
         }
     }

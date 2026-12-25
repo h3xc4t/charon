@@ -337,6 +337,17 @@ public final class Engine implements AutoCloseable {
     }
 
     /**
+     * Starts a program. Closing the engine does not end the child. If nobody takes the result, no
+     * child stays.
+     */
+    public Operation<Child> spawn(Command command) {
+        Native.Command numbers = command.numbers();
+        return run(
+                (api, tag) -> api.spawn(numbers, tag),
+                completion -> new Child(this, completion.value(), completion.second()));
+    }
+
+    /**
      * Finds up to 16 IPv4 and IPv6 addresses of a host. Each gets the port. Except on Windows it
      * needs {@link Quirk#DNS_MAY_BLOCK}: a lookup that runs cannot be canceled.
      */

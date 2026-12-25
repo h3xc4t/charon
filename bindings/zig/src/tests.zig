@@ -347,6 +347,53 @@ test "zero-copy sends" {
     try testing.expectEqualStrings("hello", buffer[0..5]);
 }
 
+test "child processes" {
+    // The children are shells.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    const input = try (try engine.pipe(io)).get();
+    const output = try (try engine.pipe(io)).get();
+    const script = "cat; echo \" $1 $2 $CHARON_TEST $PWD\"; exit 7";
+    const child = try (try engine.spawn(io, .{
+        .program = "/bin/sh",
+        .arguments = "-c\x00" ++ script ++ "\x00sh\x00\x00two words\x00",
+        .environment = "CHARON_TEST=a=b\x00PATH=/usr/bin:/bin\x00",
+        .directory = "/usr",
+        .stdin = input.reader,
+        .stdout = output.writer,
+        .stderr = output.writer,
+    })).get();
+    try testing.expect(child.id != 0);
+    try testing.expectError(error.BadDescriptor, input.reader.close());
+    try writeAll(input.writer, "hello");
+    var buffer: [100]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const part = try (try output.reader.read(io, buffer[len..], null)).get();
+        if (part == 0) break;
+        len += part;
+    }
+    try testing.expectEqualStrings("hello  two words a=b /usr\n", buffer[0..len]);
+    try testing.expectEqual(charon.Child.Exit{ .code = 7 }, try (try child.wait(io, .observe)).get());
+    try testing.expectEqual(charon.Child.Exit{ .code = 7 }, try (try child.wait(io, .reap)).get());
+    try testing.expectError(error.BadDescriptor, child.sendSignal(.kill));
+
+    const pipe = try (try engine.pipe(io)).get();
+    const sleeper = try (try engine.spawn(io, .{ .program = "/bin/cat", .stdin = pipe.reader })).get();
+    var waiting = try io.concurrent(charon.Child.wait, .{ sleeper, io, .reap });
+    try (try engine.sleep(io, .fromMilliseconds(10))).get();
+    try testing.expectError(error.Busy, sleeper.sendSignal(.kill));
+    try testing.expectError(error.Canceled, waiting.cancel(io));
+    try sleeper.sendSignal(.kill);
+    try testing.expectEqual(charon.Child.Exit{ .signal = 9 }, try (try sleeper.wait(io, .reap)).get());
+    try pipe.writer.close();
+
+    try testing.expectError(error.NotFound, (try engine.spawn(io, .{ .program = "/no such program" })).get());
+    try testing.expectError(error.InvalidInput, (try engine.spawn(io, .{ .program = "/bin/cat", .arguments = "no end" })).get());
+}
+
 test "pipes" {
     var engine: Engine = undefined;
     try engine.init(io, .{ .capacity = 4, .quirks = .{ .pool_may_wait = true } });

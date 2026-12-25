@@ -333,6 +333,39 @@ pub const Engine = struct {
         }
     }
 
+    /// Starts a program. `deinit` does not end the child. If the task is canceled once the program
+    /// runs, this still returns the child.
+    pub fn spawn(engine: *Engine, io: Io, command: Command) Io.Cancelable!Outcome(Child) {
+        const raw: native_api.Command = .{
+            .program = command.program.ptr,
+            .program_len = command.program.len,
+            .arguments = command.arguments.ptr,
+            .arguments_len = command.arguments.len,
+            .environment = command.environment.ptr,
+            .environment_len = command.environment.len,
+            .directory = command.directory.ptr,
+            .directory_len = command.directory.len,
+            .input = if (command.stdin) |file| file.number else 0,
+            .output = if (command.stdout) |file| file.number else 0,
+            .@"error" = if (command.stderr) |file| file.number else 0,
+            .flags = @intFromBool(command.inherit_environment),
+        };
+        // The library copies the command before it returns.
+        const pointer: *const native_api.Command = &raw;
+        switch (try engine.run(io, Native.start, .{ engine.native, "spawn", .{pointer} })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = .{
+                    .engine = engine,
+                    .number = completion.value,
+                    .id = @truncate(completion.second),
+                } };
+            },
+        }
+    }
+
     /// Finds addresses of a host, at most 16 and as many as `buffer` has room for. Without a family
     /// they are of IPv4 and IPv6. Each gets the port. Except on Windows this needs the quirk
     /// `dns_may_block`: a lookup that runs cannot be canceled.
@@ -452,6 +485,95 @@ pub const Engine = struct {
 };
 
 /// Whether to use the target of a symbolic link or the link itself.
+/// A signal for a child process. Windows has only `kill`, which ends a process at once.
+pub const Signal = enum(u32) {
+    kill = 1,
+    hangup,
+    interrupt,
+    quit,
+    terminate,
+    user1,
+    user2,
+    pipe,
+    alarm,
+    virtual_alarm,
+    profile,
+    child,
+    @"continue",
+    terminal_stop,
+    terminal_input,
+    terminal_output,
+    window_change,
+    urgent,
+    io,
+    cpu_limit,
+};
+
+/// A program to start. The child gets only what is named here, unlike with `std.process`.
+pub const Command = struct {
+    /// A path, which is not looked up in `PATH`.
+    program: []const u8,
+    /// Each argument after the program's own name, with a zero byte after it: `"-l\x00/tmp\x00"`.
+    arguments: []const u8 = "",
+    /// Each variable as `NAME=value`, with a zero byte after it. A later one replaces an earlier one.
+    environment: []const u8 = "",
+    /// Give the child the variables of this process too.
+    inherit_environment: bool = false,
+    /// Where the child starts. The program's path must then not be relative. Empty means the
+    /// directory of this process.
+    directory: []const u8 = "",
+    /// Null means the null device. The engine closes these files here once the operation has started.
+    /// `Engine.pipe` makes some.
+    stdin: ?File = null,
+    stdout: ?File = null,
+    /// May be the same file as `stdout`.
+    stderr: ?File = null,
+};
+
+/// A child process. Call `wait` or `release` once for each, or it stays a zombie on Unix.
+pub const Child = struct {
+    engine: *Engine,
+    number: u64,
+    /// Its number in the system.
+    id: u32,
+
+    pub const Exit = union(enum) {
+        code: u32,
+        /// The system's number of the signal that ended the child.
+        signal: u32,
+    };
+
+    /// `observe` lets the child be waited for again.
+    pub const Wait = enum(u32) { reap = 0, observe = 1 };
+
+    /// Returns once the child has ended. Meanwhile every other use of the child gives `error.Busy`:
+    /// cancel the wait first, for example to end the child after some time.
+    pub fn wait(child: Child, io: Io, mode: Wait) Io.Cancelable!Outcome(Exit) {
+        const args = .{ child.number, @backingInt(mode) };
+        switch (try child.engine.run(io, Native.start, .{ child.engine.native, "wait_child", args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = if (completion.second == 0)
+                    .{ .code = @truncate(completion.value) }
+                else
+                    .{ .signal = @truncate(completion.second) } };
+            },
+        }
+    }
+
+    /// The child must still be waited for, also after `.kill`.
+    pub fn sendSignal(child: Child, signal: Signal) Error!void {
+        if (child.engine.native.signalChild(child.number, @backingInt(signal))) |failed| return failed.kind.err();
+    }
+
+    /// Forgets the child, which runs on.
+    pub fn release(child: Child) Error!void {
+        if (child.engine.native.releaseChild(child.number)) |failed| return failed.kind.err();
+    }
+};
+
 pub const Links = enum(u32) { follow = 0, no_follow = 1 };
 
 /// A path, which starts at an open directory or at the current one.

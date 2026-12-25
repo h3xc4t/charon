@@ -2,7 +2,7 @@
 
 A provisional binding of charon for Zig 0.17.1. It is not published, and it may change. It calls
 the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
-timers and cancellation.
+processes, timers and cancellation.
 
 ```zig
 var engine: charon.Engine = undefined;
@@ -27,6 +27,8 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
   them. `receiveStream` and `readStream` give data the same way. A slow task stops the stream for a
   while. `deinit` ends the operation and closes the sockets that nobody took.
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
+- `engine.spawn` starts a program with only the environment and files of its `Command`. `child.wait`
+  returns its exit code or signal.
 - Only streams allocate, with the allocator that you pass. The library copies what is read and written.
 - There is no `offload`, because `io.concurrent` does the same.
 
