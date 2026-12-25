@@ -325,7 +325,7 @@ fn direct_files_need_only_aligned_offsets_and_lengths() {
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("direct-{}", std::process::id()));
     let host = Host::start(&config()).expect("a host");
     let file = opened(&host, &path, CacheMode::Direct);
-    let [offset, len, _] = host.alignment(file).expect("a file");
+    let [offset, len, most] = host.alignment(file).expect("a file");
     assert!(offset > 0 && len > 0, "{offset} {len}");
     // Pages are the most that any file system here asks for.
     let size = usize::try_from(offset.max(len).max(4096)).expect("small");
@@ -345,6 +345,14 @@ fn direct_files_need_only_aligned_offsets_and_lengths() {
     let finished = move_bytes(&host, read);
     let read: Vec<_> = finished.output.parts().iter().map(IoBuf::as_slice).collect();
     assert_eq!(read, [a.as_slice(), &b, &c]);
+
+    if cfg!(windows) {
+        // What the host reports as the limit is accepted, in parts of whole pages.
+        let half = b"d".repeat(usize::try_from(most / 2).expect("small"));
+        let parts = [half.as_slice(), &half].into_iter();
+        let write = write_vectored(file, Some(0), parts).expect("memory");
+        assert_eq!(u64::from(transferred(&move_bytes(&host, write))), most);
+    }
 
     let invalid = ErrorKind::InvalidInput;
     let position = Operation::Read { file, offset: None, len: size };

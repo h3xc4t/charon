@@ -21,7 +21,7 @@ after_includes = '''
 #endif'''
 
 [export]
-exclude = ["MAX_CAPACITY"] # of the Rust host, without the prefix
+exclude = ["MAX_CAPACITY", "MAX_PARTS"] # of the Rust host, without the prefix
 
 [fn]
 must_use = "CHARON_NODISCARD"

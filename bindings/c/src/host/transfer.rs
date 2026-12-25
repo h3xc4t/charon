@@ -14,7 +14,9 @@ use crate::fallible;
 
 /// Windows takes only whole pages for vectored direct I/O, whatever the file needs. Pages suit most
 /// other direct writes too, so that they need no second copy.
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
+/// The most pages of one vectored direct operation on Windows.
+pub(super) const WINDOWS_PAGES: usize = 128;
 /// The smallest length that a direct write can have.
 const SECTOR: usize = 512;
 

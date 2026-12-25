@@ -680,11 +680,6 @@
 #define CHARON_MAX_PARTS 16
 
 /**
- * The most parts of one vectored operation.
- */
-#define MAX_PARTS MAX_IOV
-
-/**
  * Memory of the library that a completion refers to.
  */
 typedef struct charon_buffer charon_buffer;
@@ -872,7 +867,8 @@ typedef struct {
 
 /**
  * What a file that was opened with CHARON_OPEN_DIRECT needs of each read and write. The library
- * aligns the memory itself.
+ * aligns the memory itself. On Windows these are the rules for vectored operations; others also
+ * take whole sectors and have no limit.
  */
 typedef struct {
     /**
@@ -880,8 +876,7 @@ typedef struct {
      */
     uint64_t offset;
     /**
-     * The length of each part is a multiple of this, or 0 as above. On Windows the parts of a
-     * vectored read or write are also whole pages of 4096 bytes.
+     * The length of each part is a multiple of this, or 0 as above.
      */
     uint64_t len;
     /**

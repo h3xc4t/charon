@@ -414,8 +414,15 @@ impl Host {
     /// `BadDescriptor` for a file that is not open.
     pub fn alignment(&self, file: FileId) -> Result<[u64; 3], HostError> {
         let Some(align) = self.direct_align(file)? else { return Ok([0; 3]) };
-        let most = align.max_io_bytes().map_or(0, NonZeroUsize::get);
-        let numbers = [align.offset_align().get(), align.len_align().get(), most];
+        let mut len = align.len_align().get();
+        let mut most = align.max_io_bytes().map_or(0, NonZeroUsize::get);
+        if cfg!(windows) {
+            // The file does not tell the stricter rules for vectored operations.
+            let limit = transfer::PAGE * transfer::WINDOWS_PAGES;
+            len = len.max(transfer::PAGE);
+            most = if most == 0 { limit } else { most.min(limit) };
+        }
+        let numbers = [align.offset_align().get(), len, most];
         Ok(numbers.map(|number| u64::try_from(number).unwrap_or(u64::MAX)))
     }
 

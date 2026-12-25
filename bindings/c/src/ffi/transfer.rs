@@ -25,15 +25,15 @@ pub struct charon_part {
 }
 
 /// What a file that was opened with CHARON_OPEN_DIRECT needs of each read and write. The library
-/// aligns the memory itself.
+/// aligns the memory itself. On Windows these are the rules for vectored operations; others also
+/// take whole sectors and have no limit.
 #[allow(non_camel_case_types)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct charon_alignment {
     /// Offsets are multiples of this. 0 if the file is not open for direct I/O.
     pub offset: u64,
-    /// The length of each part is a multiple of this, or 0 as above. On Windows the parts of a
-    /// vectored read or write are also whole pages of 4096 bytes.
+    /// The length of each part is a multiple of this, or 0 as above.
     pub len: u64,
     /// The most bytes of one operation, or 0 for no limit.
     pub max_len: u64,
