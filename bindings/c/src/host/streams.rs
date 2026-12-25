@@ -85,6 +85,8 @@ pub(super) struct Streams<'env> {
     running: Vec<usize>,
     /// Slots in use.
     count: usize,
+    /// A stream has credit, but the engine had no buffer or slot for it.
+    starved: bool,
 }
 
 impl<'env> Streams<'env> {
@@ -93,6 +95,7 @@ impl<'env> Streams<'env> {
             slots: crate::fallible::vec(streams, || Slot { generation: 1, stream: None })?,
             running: crate::fallible::vec(operations, || usize::MAX)?,
             count: 0,
+            starved: false,
         })
     }
 
@@ -124,7 +127,7 @@ impl<'env> Streams<'env> {
         }
     }
 
-    /// Whether a stream without credit reads this file. The engine does not know of it.
+    /// Whether a stream that is paused reads this file. The engine does not know of it.
     pub(super) fn holds(&self, file: FileId) -> bool {
         self.count != 0
             && self
@@ -218,6 +221,19 @@ impl<'env> Owner<'_, 'env> {
         self.streams.put(index, stream);
     }
 
+    /// Try again to run the streams that found the engine full. Call it before each wait: only an
+    /// end or a pause makes room, and both wake the host.
+    pub(super) fn resume_streams(&mut self) {
+        if !core::mem::take(&mut self.streams.starved) {
+            return;
+        }
+        for index in 0..self.streams.slots.len() {
+            if let Some(stream) = self.streams.take(index) {
+                self.settle(index, stream);
+            }
+        }
+    }
+
     /// Take what the streams have, up to a limit, so that they do not hold up all else.
     pub(super) fn take_streams(&mut self) {
         for _ in 0..QUEUED {
@@ -280,6 +296,10 @@ impl<'env> Owner<'_, 'env> {
             }
             State::Paused if stream.credit != 0 => match self.launch(stream.kind, stream.file) {
                 Ok(ticket) => State::Running(ticket),
+                Err(error) if error.kind() == ErrorKind::Busy => {
+                    self.streams.starved = true;
+                    State::Paused
+                }
                 Err(error) => {
                     let effect = FailureEffect::NoEffect;
                     let failed = TerminalOutcome::Failed { error, effect };

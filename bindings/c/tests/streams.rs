@@ -13,7 +13,8 @@ use charon::op::{SocketDomain, SocketType, TerminalOutcome};
 use charon::options::SocketSetup;
 use charon::stream::StreamKind;
 use charon_c::host::{
-    FileId, Finished, Host, HostError, Operation, OperationId, Output, SocketOperation,
+    FileId, FileOperation, Finished, Host, HostError, Operation, OperationId, Output,
+    SocketOperation,
 };
 
 const LIMIT: Option<Duration> = Some(Duration::from_secs(20));
@@ -229,6 +230,8 @@ fn a_stream_without_credit_waits() {
     assert!((CREDIT..=CREDIT + LATE).contains(&items), "{items} items");
     assert_eq!(kind(host.detach(socket)), ErrorKind::Busy);
     assert_eq!(kind(host.detach(listening)), ErrorKind::Busy);
+    let close = Operation::File(FileOperation::Close(socket));
+    assert_eq!(kind(host.submit(close, 2)), ErrorKind::Busy);
 
     host.cancel(receiving).expect("it waits");
     let end = next(&host);
@@ -241,4 +244,39 @@ fn a_stream_without_credit_waits() {
     drop(host);
     closed(peer);
     closed(waiting);
+}
+
+/// New credit does not end a stream because others have all buffers. It goes on once one is free.
+#[test]
+fn a_stream_with_credit_waits_for_a_buffer() {
+    let host = Host::start(&config().with_stream_buffers(1)).expect("an engine");
+    let (listening, address) = listener(&host);
+    start(&host, StreamKind::Accept, listening, 16);
+    let (mut peer, socket) = connection(&host, address);
+    let (_quiet, other) = connection(&host, address);
+
+    let slow = start(&host, StreamKind::Recv, socket, 1);
+    peer.write_all(b"one").expect("a write");
+    let item = next(&host);
+    assert_eq!((item.id, item.output.bytes()), (slow, Some(&b"one"[..])));
+    // Its buffer is free once its operation in the engine has ended.
+    let holder = loop {
+        match host.submit(stream(StreamKind::Recv, other, 1), 7) {
+            Ok(id) => break id,
+            Err(error) => assert_eq!(kind(Err::<(), _>(error)), ErrorKind::Busy),
+        }
+        std::thread::yield_now();
+    };
+    host.credit(slow, 1).expect("it waits");
+    peer.write_all(b"two").expect("a write");
+    host.submit(Operation::Sleep(Duration::from_millis(20)), 1).expect("a timer");
+    let mut item = next(&host);
+    // io_uring lends a buffer only for data, so there the item comes before the timer.
+    if item.tag == 1 {
+        host.cancel(holder).expect("it runs");
+        let end = next(&host);
+        assert_eq!((end.id, end.more), (holder, false));
+        item = next(&host);
+    }
+    assert_eq!((item.id, item.output.bytes()), (slow, Some(&b"two"[..])), "{item:?}");
 }

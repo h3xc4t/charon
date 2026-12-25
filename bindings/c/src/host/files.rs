@@ -408,6 +408,9 @@ impl<'env> Owner<'_, 'env> {
     /// Start to close a file. If the engine refuses, the file keeps its number.
     fn close(&mut self, file: FileId, tag: u64) -> Result<OperationId, Error> {
         let id = self.file(file)?.id();
+        if self.streams.holds(file) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
         let descriptor = self.engine.unregister(id)?;
         let rejected = match self.engine.submit(SyscallOp::Close { descriptor }) {
             Ok(ticket) => {

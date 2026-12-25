@@ -751,6 +751,7 @@ impl<'a, 'env> Owner<'a, 'env> {
             }
             // Operations that end all the time would otherwise keep the streams waiting.
             self.take_streams();
+            self.resume_streams();
             match self.engine.wait_event() {
                 Ok(Activity::Completion(completion)) => self.finish(completion),
                 Ok(Activity::Remote) => {}
