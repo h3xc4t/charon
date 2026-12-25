@@ -8,6 +8,9 @@
 //! CHARON_QUIC_LISTEN=0.0.0.0:4433 TESTS --ignored --nocapture quic_between_hosts
 //! CHARON_QUIC_CONNECT=192.0.2.1:4433 TESTS --ignored --nocapture quic_between_hosts
 //! ```
+//!
+//! `tests/interop/quic-go` can take either end, which shows that Charon works with a QUIC
+//! implementation that shares no code with it.
 #![expect(
     clippy::arithmetic_side_effects,
     clippy::panic,

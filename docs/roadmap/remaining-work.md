@@ -20,7 +20,7 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Sockets and packets
 
-- [ ] Remaining QUIC message contracts
+- [ ] `SendMsg` and `RecvMsg` for sockets other than UDP. Nothing waits for it
   ([QUIC datagram transports](quic-datagram-transports.md)).
 - [ ] `XdpSocket`: transmit time stamps (Linux 6.8 `XDP_TX_METADATA`). They need a network
   card whose driver gives them

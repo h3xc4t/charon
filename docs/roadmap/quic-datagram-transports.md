@@ -59,24 +59,19 @@ Multicast, broadcast and listen sockets need a distinct unicast peer path.
 - [x] Share packet processing, Retry, TLS, timers and application streams
   across registered UDP and fixed-peer carriers. Exercise connected Unix
   datagrams and framed pipes, lost Initial recovery and retained output.
-- [ ] Probe each candidate on Linux, macOS, Windows, FreeBSD, OpenBSD,
-  NetBSD, DragonFlyBSD, illumos, Solaris and Redox as applicable. Record
-  build support, native results and unavailable equipment separately in
+- [ ] Probe each candidate on every system in the carrier checklist. What is left
+  needs equipment and is listed in
   [native verification](../native-kernel-verification.md) and #42.
-- [ ] Generalize engine message I/O to retain typed destinations and return
-  source names, truncation status and ownership on terminal completion.
-  Test stale IDs, capacity refusal, cancellation, peer shutdown, scoped
-  teardown and descriptor counts. Keep path lookup off Inline. Never
-  silently adopt rights or expose synthetic addresses as native routes.
-- [ ] Bound peer admission before parsing. Isolate Retry and NEW_TOKEN
-  authority per endpoint and peer incarnation. Refuse spoofing, address
-  reuse and migration across paths. Use a connected channel when a name
-  cannot establish continuity. Preserve certificate checks, amplification
-  limits and pacing. Keep IP offloads and TCP kTLS out of private profiles.
-- [ ] Verify bidirectional streams, DATAGRAM frames, independent UDP
-  interoperability, simultaneous peers, loss, reordering, resets, malformed
-  envelopes, maximum payloads and one-byte-over limits. Exercise segmented
-  paths under fragment loss, duplicate delivery, exhaustion and expiry.
+- [ ] Let `SendMsg` and `RecvMsg` take destinations and sources other than UDP.
+  No carrier waits for it, as each does its own I/O. Until then they refuse
+  other sockets and return the operation intact.
+- [x] Bound peer admission. An endpoint has a connection limit and refuses
+  what exceeds it. Retry and address tokens belong to one endpoint, a
+  replaced peer's records are refused, and private profiles disable migration
+  and offloads.
+- [x] Verify streams, DATAGRAM frames, simultaneous peers, loss, reordering,
+  duplicates, expiry, malformed records and size limits. For interoperability
+  `tests/interop/quic-go` takes either end of `quic_between_hosts`.
 
 Sources include the [Linux CAN ABI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/can.h),
 [ISO-TP](https://docs.kernel.org/networking/iso15765-2.html),
