@@ -28,6 +28,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         "go",
         &[
             include_str!("../../go/internal/ffi/compute.go"),
+            include_str!("../../go/internal/ffi/devices.go"),
             include_str!("../../go/internal/ffi/ffi.go"),
             include_str!("../../go/internal/ffi/files.go"),
             include_str!("../../go/internal/ffi/memory.go"),
@@ -69,6 +70,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         &[
             include_str!("../../ruby/src/lib.rs"),
             include_str!("../../ruby/lib/charon/compute.rb"),
+            include_str!("../../ruby/lib/charon/devices.rb"),
             include_str!("../../ruby/lib/charon/file.rb"),
             include_str!("../../ruby/lib/charon/memory.rb"),
             include_str!("../../ruby/lib/charon/paths.rb"),
