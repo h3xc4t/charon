@@ -129,6 +129,61 @@ public struct Socket: Sendable {
         return Int(ended.transferred)
     }
 
+    /// Sends one datagram to an IPv4 or IPv6 address, or to the peer of a connected socket.
+    public func send(_ data: [UInt8], to address: SocketAddress?) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.send(number, data, to: address, tag: tag)
+        }
+    }
+
+    public struct Datagram: Sendable, Hashable {
+        public let data: [UInt8]
+        /// The sender, if the system told.
+        public let sender: SocketAddress?
+        /// The datagram was longer. The rest is gone.
+        public let isTruncated: Bool
+    }
+
+    /// Receives up to `count` bytes, at least 1, of one datagram.
+    public func receiveDatagram(_ count: Int) async throws(CharonError) -> Datagram {
+        guard count >= 0 else { throw CharonError(.invalidInput) }
+        let ended = try await file.run { native, number, tag throws(CharonError) in
+            try native.receiveFrom(number, count, tag: tag)
+        }
+        return Datagram(
+            data: ended.data, sender: ended.addresses.first, isTruncated: ended.value != 0)
+    }
+
+    /// An option of an IPv4 or IPv6 stream socket.
+    public enum Option: UInt32, Sendable {
+        /// Send small amounts at once: 0 or 1.
+        case noDelay = 1
+        /// Probe an idle connection: 0 or 1.
+        case keepAlive
+        /// How many seconds closing may wait to send what is left, or `lingerOff`. 0 resets the
+        /// connection.
+        case linger
+        case receiveBuffer
+        case sendBuffer
+        /// The time to live of IPv4 packets.
+        case ttl
+        /// The hop limit of IPv6 packets.
+        case hopLimit
+        /// Of IPv4 packets.
+        case typeOfService
+        /// Of IPv6 packets.
+        case trafficClass
+    }
+
+    /// The system sends what is left after closing.
+    public static let lingerOff = UInt64.max
+
+    public func set(_ option: Option, to value: UInt64) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.setOption(number, option.rawValue, value, tag: tag)
+        }
+    }
+
     /// Ends one or both directions of the connection.
     public func shutdown(_ direction: Direction) async throws(CharonError) {
         try await file.run { native, number, tag throws(CharonError) in

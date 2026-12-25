@@ -13,6 +13,10 @@ struct Completion: Sendable {
     let osCode: Int32
     /// The number of an opened file, or 0.
     let value: UInt64
+    /// The end of a pipe to write.
+    let second: UInt64
+    /// Those that a lookup found, or the sender of a datagram.
+    let addresses: [SocketAddress]
     let data: [UInt8]
     /// The parts of a vectored read.
     let parts: [[UInt8]]
@@ -166,6 +170,62 @@ struct Completion: Sendable {
         tag: UInt64
     ) throws(CharonError) -> UInt64 {
         try unsafe start { unsafe charon_copy_range($0, from, fromOffset, to, toOffset, count, tag, $1) }
+    }
+
+    func splice(
+        _ from: UInt64, _ fromOffset: UInt64, to: UInt64, _ toOffset: UInt64, _ count: UInt32,
+        tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_splice($0, from, fromOffset, to, toOffset, count, tag, $1) }
+    }
+
+    func tee(
+        _ from: UInt64, to: UInt64, _ count: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_tee($0, from, to, count, tag, $1) }
+    }
+
+    func pipe(tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_pipe($0, tag, $1) }
+    }
+
+    func resolve(
+        _ host: String, _ port: UInt16, _ family: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let bytes = Array(host.utf8)
+        return try unsafe start { engine, operation in
+            bytes.withUnsafeBufferPointer {
+                unsafe charon_resolve(
+                    engine, $0.baseAddress, $0.count, UInt32(port), family, tag, operation)
+            }
+        }
+    }
+
+    /// The library copies `data` before this returns. Without an address it goes to the peer.
+    func send(
+        _ socket: UInt64, _ data: [UInt8], to address: SocketAddress?, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let record = try address.map { address throws(CharonError) in try Charon.record(of: address) }
+        return try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer { data in
+                guard var target = record else {
+                    return unsafe charon_send_to(
+                        engine, socket, data.baseAddress, data.count, nil, tag, operation)
+                }
+                return unsafe charon_send_to(
+                    engine, socket, data.baseAddress, data.count, &target, tag, operation)
+            }
+        }
+    }
+
+    func receiveFrom(_ socket: UInt64, _ count: Int, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_receive_from($0, socket, count, tag, $1) }
+    }
+
+    func setOption(
+        _ socket: UInt64, _ option: UInt32, _ value: UInt64, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_set_option($0, socket, option, value, tag, $1) }
     }
 
     /// All 0 for a file that is not open for direct I/O.
@@ -344,7 +404,8 @@ struct Completion: Sendable {
         return unsafe Completion(
             tag: taken.tag, outcome: taken.outcome, effect: taken.effect,
             transferred: taken.transferred, lost: taken.lost, kind: taken.error.kind,
-            osCode: taken.error.os_code, value: taken.value,
+            osCode: taken.error.os_code, value: taken.value, second: taken.second,
+            addresses: addresses(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
             parts: parts(of: &taken), metadata: metadata(of: &taken))
     }
@@ -404,8 +465,20 @@ private func socketAddress(of record: charon_address) throws(CharonError) -> Soc
     }
 }
 
+private func addresses(of completion: inout charon_completion) -> [SocketAddress] {
+    var found: [SocketAddress] = []
+    var record = charon_address()
+    while unsafe charon_completion_address(&completion, found.count, &record).kind == 0,
+        let address = try? socketAddress(of: record)
+    {
+        found.append(address)
+    }
+    return found
+}
+
 private func parts(of completion: inout charon_completion) -> [[UInt8]] {
-    let count = unsafe Int(completion.second)
+    // With a value, `second` is the end of a pipe.
+    let count = unsafe completion.value == 0 ? Int(completion.second) : 0
     return (0..<count).map { index in
         var size = 0
         let data = unsafe charon_completion_part(&completion, index, &size)
