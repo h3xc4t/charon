@@ -123,9 +123,10 @@ require their own backend and packaging verification.
 
 ## 3. Verify the ABI, runtime behavior and artifacts
 
-- [ ] Review the C ownership, thread, error and version contracts against the
-  shipped engine. Check exported symbols, record layouts, and a client built
-  against the previous header once a baseline exists.
+- [x] Review the C ownership, thread, error and version contracts against the
+  shipped engine. Repeat this for each operation added to the header.
+- [ ] Check exported symbols, record layouts, and a client built against the
+  previous header once a baseline exists.
 - [ ] Run the same key lifecycle cases through C and every binding. Cover
   success, rejection with ownership intact, unsupported capabilities, stale
   handles, capacity exhaustion, cancel/complete races, partial outcomes where
