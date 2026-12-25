@@ -778,12 +778,13 @@ static void options_of_systems(const charon_engine *const engine, const uint64_t
         } else if ((options[index].systems & MAY_FAIL) == 0) {
             ok(started);
             (void)value(engine, operation);
-        } else {
+        } else if (started.kind == 0) {
             charon_completion done;
-            ok(started);
             ok(charon_wait(engine, LIMIT, &done));
             CHECK(done.tag == TAG);
             charon_completion_free(&done);
+        } else {
+            CHECK(started.kind == CHARON_ERROR_INVALID_INPUT);
         }
     }
     static const struct {
