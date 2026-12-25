@@ -196,6 +196,8 @@ summary checklist in the PR body to record sign-off.
   `ConnectEx`/`AcceptEx` capability refusal with a radio; Windows L2CAP and
   Bluetooth datagram sockets are intentionally unsupported. Record
   cross-target checks separately from native adapter evidence.
+- [ ] #42: check the two entries that [the option catalogue](options.md) marks *unverified*:
+  whether Windows honours `IP_TOS`, and what `TCP_FASTOPEN` means on each system.
 - [ ] #42: run the socket options that need hardware or a host
   ([native runs](native-runs.md) has the others): `hyperv_options_reach_the_provider` on a
   Hyper-V host, `SendMtu` of `bluetooth_options_reach_the_kernel` on a Linux kernel that
