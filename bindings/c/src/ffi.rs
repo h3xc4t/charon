@@ -448,8 +448,9 @@ pub unsafe extern "C" fn charon_engine_free(engine: *mut *mut charon_engine) {
 }
 
 /// Set `*supported` to 1 if the engine can run an operation of the charon library, such as
-/// "Read" or "Splice", and to 0 if not. Most operations have no C function yet. An unknown
-/// name is CHARON_ERROR_NOT_FOUND.
+/// "Read" or "Splice", and to 0 if not. Many operations have no C function yet. An engine can
+/// still refuse one form of an operation that it supports, with CHARON_ERROR_UNSUPPORTED. An
+/// unknown name is CHARON_ERROR_NOT_FOUND.
 ///
 /// # Safety
 ///

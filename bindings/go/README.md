@@ -1,7 +1,8 @@
 # Go binding
 
 A provisional binding of charon for Go 1.27 and later. It is not published, and it may change.
-It calls the [C API](../c/README.md) through cgo and covers files, timers and cancellation.
+It calls the [C API](../c/README.md) through cgo and covers files, paths, timers and
+cancellation.
 
 ```go
 engine, err := charon.New(charon.Config{})

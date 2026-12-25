@@ -1,7 +1,8 @@
 # Python binding
 
 A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
-It covers files, timers, offloaded functions and cancellation, like the [C API](../c/README.md).
+It covers files, paths, timers, offloaded functions and cancellation, like the
+[C API](../c/README.md).
 
 ```python
 import asyncio
