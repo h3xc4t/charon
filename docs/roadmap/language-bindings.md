@@ -14,6 +14,7 @@ and target matrix against the shipped code.
 | Python | [`bindings/python`](../../bindings/python/README.md): the same operations, blocking and with `asyncio` |
 | Go | [`bindings/go`](../../bindings/go/README.md): the same operations without offload, blocking with `context.Context` |
 | Swift | [`bindings/swift`](../../bindings/swift/README.md): the same operations without offload, as `async` functions |
+| Zig | [`bindings/zig`](../../bindings/zig/README.md): the same operations without offload, through `std.Io` |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI
