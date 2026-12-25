@@ -102,6 +102,8 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | --- | --- | --- |
   | `Unix(UnixOption)` | tier 2, Unix | `Congestion` (Linux, FreeBSD), `NotSentLowat` (Linux, Apple), `RecvLowat`, `MaxSegment` |
   | `Windows(WindowsOption)` | tier 2, Windows | `AckFrequency`, `KeepAliveVals`, each one `WSAIoctl` call |
+  | `Windows(WindowsOption::HyperV)` | tier 3, `AF_HYPERV` sockets | `ConnectTimeout`, `ConnectedSuspend` |
+  | `Windows(WindowsOption::Bluetooth)` | tier 3, `AF_BTH` RFCOMM sockets | `Authenticate`, `Encrypt`, `Mtu`, `MtuMin`, `MtuMax` |
   | `Linux(LinuxOption)` | tier 3 | `BusyPoll`, `PreferBusyPoll`, `BusyPollBudget`, `MaxPacingRate`, `Mark`, `Priority`, `QuickAck`, `UserTimeout`, `ThinLinearTimeouts`, `Cork` |
   | `Linux(LinuxOption::Vsock)` | tier 3, `AF_VSOCK` sockets | `BufferSize`, `BufferMin`, `BufferMax`, `ConnectTimeout` |
   | `Linux(LinuxOption::Netlink)` | tier 3, `AF_NETLINK` sockets | `Join`, `Leave`, `ExtendedAck`, `CapAck`, `StrictCheck` |
@@ -111,8 +113,9 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | `Linux(LinuxOption::IsoTp)` | tier 3, `AF_CAN` sockets | `FlowControl`, `Frames` |
   | `Linux(LinuxOption::J1939)` | tier 3, `AF_CAN` sockets | `SendPriority` |
   | `Linux(LinuxOption::Wpan)` | tier 3, `AF_IEEE802154` sockets | `RequestAck`, `Security`, `SecurityLevel` |
-  | `Linux(LinuxOption::Bluetooth)` | tier 3, `AF_BLUETOOTH` sockets | `Security`, `ReceiveMtu` |
+  | `Linux(LinuxOption::Bluetooth)` | tier 3, `AF_BLUETOOTH` sockets | `Security`, `ReceiveMtu`, `SendMtu`, `ClassicReceiveMtu`, `DeferSetup` |
   | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
+  | `FreeBsd(FreeBsdOption::L2cap)` | tier 3, `AF_BLUETOOTH` L2CAP sockets | `ReceiveMtu`, `FlushTimeout`, `Encrypted` |
   | `Apple(AppleOption)` | tier 3 | `NoPush`, `ConnectTimeout`, `ServiceType` |
 
   A `UnixOption` without a route on the system fails with `Unsupported`. A
@@ -123,9 +126,10 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   a failure part-way would leave some applied, so only `ConnectSetup` and
   `AcceptSetup`, which report that case above, set them. Linux,
   Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
-  checking the socket type, address family and TCP support. The Linux options for
-  another family admit a registered socket of that family (`SO_DOMAIN`). A stale
-  registration returns `BadDescriptor`. Borrowed sockets and incompatible
+  checking the socket type, address family and TCP support. The options for
+  another family admit a registered socket of that family. Those for RFCOMM on Windows
+  admit a borrowed one, because `Engine::register` takes no such socket. A stale
+  registration returns `BadDescriptor`. Other borrowed sockets and incompatible
   descriptors are refused before mutation. A failed option call returns
   its normalized OS error as a completion. Canceling after Inline ran
   leaves the original result. The operation does not wait for unrelated

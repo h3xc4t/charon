@@ -38,14 +38,14 @@ fn rfcomm_options_reach_the_provider() {
     use crate::options::SocketOption;
     use crate::options::windows::{BluetoothOption as O, WindowsOption};
 
-    fn set(id: ResourceId<'_>, option: O) -> SyscallOp<'_, '_, Heap> {
+    fn set<'e, 'fd>(target: TargetDescriptor<'e, 'fd>, option: O) -> SyscallOp<'e, 'fd, Heap> {
         let option = SocketOption::Windows(WindowsOption::Bluetooth(option));
-        SyscallOp::SetOption { target: id.into(), option }
+        SyscallOp::SetOption { target, option }
     }
     each(&IOCP_INLINE, |engine| {
         let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let tcp = engine.register(tcp).expect("register").id();
-        let rejected = engine.submit(set(tcp, O::Authenticate)).expect_err("TCP");
+        let rejected = engine.submit(set(tcp.into(), O::Authenticate)).expect_err("TCP");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
 
         let rfcomm = socket_op(SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm), None);
@@ -54,13 +54,13 @@ fn rfcomm_options_reach_the_provider() {
         if matches!(done.outcome, TerminalOutcome::Failed { .. }) {
             return;
         }
-        let socket = engine.register(created(done)).expect("register").id();
+        let socket = created(done);
         for option in [O::Mtu(500), O::MtuMin(23), O::MtuMax(1011), O::Authenticate, O::Encrypt] {
-            let _ticket = engine.submit(set(socket, option)).expect("admitted");
+            let _ticket = engine.submit(set(socket.as_handle().into(), option)).expect("admitted");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0), "{option:?}");
         }
         for option in [O::Mtu(22), O::MtuMin(0), O::MtuMax(1012)] {
-            let _ticket = engine.submit(set(socket, option)).expect("admitted");
+            let _ticket = engine.submit(set(socket.as_handle().into(), option)).expect("admitted");
             core::assert_matches!(
                 only(engine).outcome,
                 TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::InvalidInput

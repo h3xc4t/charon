@@ -979,7 +979,7 @@ pub mod windows {
         KeepAliveVals(KeepAliveVals),
         /// An option of a Hyper-V socket (`AF_HYPERV`).
         HyperV(HyperVOption),
-        /// An option of an RFCOMM socket (`AF_BTH`).
+        /// An option of an RFCOMM socket (`AF_BTH`), which is borrowed: an engine registers none.
         Bluetooth(BluetoothOption),
     }
 
@@ -2531,7 +2531,9 @@ pub(crate) fn validate_option(
         && let Some(domain) = option.domain()
     {
         let invalid = Error::new(ErrorKind::InvalidInput);
-        target.registered.is_some().ok_or(invalid)?;
+        // `Engine::register` takes no RFCOMM socket, so a borrowed one has to do.
+        let borrowed = matches!(option, windows::WindowsOption::Bluetooth(_));
+        (borrowed || target.registered.is_some()).ok_or(invalid)?;
         let found = crate::sys::windows::stream_domain(target.descriptor);
         return (found == Some(domain)).ok_or(invalid);
     }

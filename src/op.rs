@@ -1836,7 +1836,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Change one typed option on a registered IPv4 or IPv6 TCP stream. The Linux
     /// options `Vsock`, `Netlink`, `Tipc`, `Packet`, `CanRaw`, `IsoTp`, `J1939`, `Wpan` and
-    /// `Bluetooth` take a registered socket of that family.
+    /// `Bluetooth`, the Windows option `HyperV` and the FreeBSD option `L2cap` take a
+    /// registered socket of that family. The Windows option `Bluetooth` takes a borrowed one.
     /// Any other socket is rejected with `InvalidInput` before a change.
     /// Runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and
     /// Apple systems. It does not wait for unrelated in-flight operations. Use
