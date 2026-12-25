@@ -222,6 +222,8 @@ const NO_OPTION: &[(&str, &str)] = &[
     ("J1939", FAMILY),
     ("Wpan", FAMILY),
     ("Bluetooth", FAMILY),
+    ("L2cap", FAMILY),
+    ("HyperV", FAMILY),
 ];
 
 #[test]

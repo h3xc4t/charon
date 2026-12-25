@@ -15,7 +15,7 @@ gated by their acceptance criteria.
 
 | Order | Work | Pull requests |
 |---|---|---|
-| 1 | [Remaining work](remaining-work.md): planned coverage, options, sockets and processes | None open |
+| 1 | [Remaining work](remaining-work.md): planned coverage, sockets and processes | None open |
 
 ## Blocked work
 

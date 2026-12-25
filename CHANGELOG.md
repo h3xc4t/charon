@@ -13,6 +13,11 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Windows: `SetOption` takes options of Hyper-V sockets (`WindowsOption::HyperV`) and of RFCOMM
+  sockets (`WindowsOption::Bluetooth`).
+- FreeBSD: `SetOption` takes options of L2CAP sockets (`FreeBsdOption::L2cap`).
+- Linux: `BluetoothOption` has `SendMtu`, `ClassicReceiveMtu` and `DeferSetup`, and
+  `XdpSocket::set_transmit_budget` sets how many frames one send copies.
 - Windows: `OpenSetup::with_pattern` tells the system the order in which a file will be read.
 - `Engine::peer_identity` tells which process, user and group hold the other end of a
   Unix-domain stream.

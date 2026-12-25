@@ -8,7 +8,7 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: the options that the tables below mark *planned* or *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -139,8 +139,7 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
 **Source** says how the option's existence was checked here: `libc`
 0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
 definition in that crate's source, for that system), or *unverified*
-(from documentation; to be checked before it becomes a field). *Planned*
-marks a checked name that no Charon type sets yet. "Not in
+(from documentation; to be checked before it becomes a field). "Not in
 libc" (and "—" in the tables of other areas) means only that the
 crates checked lack it; the system may not. Tier
 placement is provisional until every cell of a row is settled: a row
@@ -163,7 +162,7 @@ verified by the tests that come with each field.
 | Hop limit, traffic class | `IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` | same | same | same | same | rustix, windows-sys (rustix leaves the traffic class out on Windows; whether Windows honours it is *unverified*) |
 | Broadcast, multicast membership, loop, TTL | `SO_BROADCAST`, `IP_ADD_MEMBERSHIP`, … | same | same | same | same | rustix, windows-sys |
 | Fast open | `TCP_FASTOPEN` | same | not in libc | `TCP_FASTOPEN` | `TCP_FASTOPEN` | libc, windows-sys; semantics differ per system (server queue length vs client flag): *unverified* |
-| Software receive time (`SocketFlags::RX_TIMESTAMP`) | `SO_TIMESTAMPNS` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `Unsupported`; `SIO_TIMESTAMPING` planned | libc |
+| Software receive time (`SocketFlags::RX_TIMESTAMP`) | `SO_TIMESTAMPNS` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `SO_TIMESTAMP` | `Unsupported`; `SIO_TIMESTAMPING` needs an adapter that stamps frames ([#161](https://github.com/h3xc4t/charon/issues/161)) | libc |
 | Received hop limit (`SocketFlags::RECV_HOP_LIMIT`) | `IP_RECVTTL`, `IPV6_RECVHOPLIMIT` | same | same | same | `IP_HOPLIMIT`, `IPV6_HOPLIMIT` | libc, windows-sys |
 | Received traffic class (`SocketFlags::RECV_TRAFFIC_CLASS`) | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only | same as Linux | same as Linux | libc, windows-sys |
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
@@ -215,10 +214,10 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `SO_RANDOMIZE_PORT`, `SO_REUSE_UNICASTPORT`, `SO_PORT_SCALABILITY` | Outbound port allocation | windows-sys |
 | `SIO_CPU_AFFINITY`, `SIO_QUERY_RSS_PROCESSOR_INFO` | Receive-side scaling: associate a socket with a processor (a different result from Linux's `SO_INCOMING_CPU`, which picks a listener of a group) | windows-sys |
 | `TCP_TIMESTAMPS` | TCP timestamp option | windows-sys |
-| `SIO_LOOPBACK_FAST_PATH` | Loopback fast path; deprecated by Microsoft *unverified* | windows-sys |
+| `SIO_LOOPBACK_FAST_PATH` | Loopback fast path; not offered, because Microsoft deprecated it | windows-sys |
 | `SIO_KEEPALIVE_VALS` | Older route for keepalive timing (tier 1 uses `TCP_KEEPIDLE` where present) | windows-sys |
-| `AF_BTH`: `SO_BTH_AUTHENTICATE`, `SO_BTH_ENCRYPT`, `SO_BTH_MTU` | Bluetooth RFCOMM authentication, encryption and MTU negotiation | windows-sys; *planned* |
-| `AF_HYPERV`: `HVSOCKET_CONNECT_TIMEOUT`, `HVSOCKET_CONNECTED_SUSPEND` | Hyper-V socket connect timeout and VM suspend behaviour | windows-sys; *planned* |
+| `AF_BTH`: `SO_BTH_AUTHENTICATE`, `SO_BTH_ENCRYPT`, `SO_BTH_MTU`, `SO_BTH_MTU_MIN`, `SO_BTH_MTU_MAX` | Bluetooth RFCOMM authentication, encryption and MTU negotiation: `SetOption` with `WindowsOption::Bluetooth` | windows-sys, [Bluetooth socket options](https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-socket-options) |
+| `AF_HYPERV`: `HVSOCKET_CONNECT_TIMEOUT`, `HVSOCKET_CONNECTED_SUSPEND` | Hyper-V socket connect timeout and VM suspend behaviour: `SetOption` with `WindowsOption::HyperV` | windows-sys |
 
 ### Tier 3: one system
 
@@ -236,7 +235,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_QDISC_BYPASS`, `PACKET_IGNORE_OUTGOING` | `SetOption` with `LinuxOption::Packet` |
 | `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PacketTransmitRing::open_skipping` sets `PACKET_LOSS` |
-| `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
+| `AF_XDP` options | `XDP_MAX_TX_SKB_BUDGET` (Linux 6.18) | `XdpSocket::set_transmit_budget`. The others set up the rings, which `XdpSocket` owns |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
 | ISO-TP options | `CAN_ISOTP_RECV_FC`, `CAN_ISOTP_LL_OPTS` | `SetOption` with `LinuxOption::IsoTp`. `CAN_ISOTP_OPTS` is left out: `CanLink::iso_tp` checks its one-way flags once |
@@ -244,7 +243,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK` | `SetOption` with `LinuxOption::Netlink`. `NETLINK_PKTINFO` and `NETLINK_NO_ENOBUFS`, which hides lost messages, are not offered |
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | `SetOption` with `LinuxOption::Vsock` |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_RCVMTU` | `SetOption` with `LinuxOption::Bluetooth` |
-| `AF_BLUETOOTH` set-up and size options | `BT_DEFER_SETUP`, `BT_SNDMTU`, `L2CAP_OPTIONS` | `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS`; the others are *unverified*, as libc lacks them |
+| `AF_BLUETOOTH` set-up and size options | `BT_DEFER_SETUP`, `BT_SNDMTU`, `L2CAP_OPTIONS` | `SetOption` with `LinuxOption::Bluetooth`. Of `L2CAP_OPTIONS` it sets the incoming MTU, and `Records::l2cap` reads the outgoing one |
 | `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | `SetOption` with `LinuxOption::Wpan` |
 | `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_CONN_TIMEOUT`; `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off) | `SetOption` with `LinuxOption::Tipc` |
 | `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | libc; not offered. An option value is copied and printed freely, so a key does not belong in one |
@@ -257,8 +256,8 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `TCP_FUNCTION_BLK` | Choose the TCP stack (e.g. RACK, BBR) | libc |
 | `SO_SETFIB` | Routing table | libc |
 | `SO_USER_COOKIE` | Tag for packet filters | libc |
-| `AF_BLUETOOTH` options | `SO_L2CAP_*`, `SO_RFCOMM_*` | *unverified* |
-| `AF_HYPERV` (guest) options | Hyper-V guest socket options (FreeBSD has no `AF_VSOCK`) | *unverified* |
+| `AF_BLUETOOTH` options | `SO_L2CAP_IMTU`, `SO_L2CAP_FLUSH`, `SO_L2CAP_ENCRYPTED` | `SetOption` with `FreeBsdOption::L2cap`, on L2CAP sockets only: an RFCOMM socket reports success and ignores them. `SO_L2CAP_OFLOW` is not offered, and the `SO_RFCOMM_*` can only be read (`ng_btsocket.h`) |
+| `AF_HYPERV` (guest) options | None: `hv_sock.c` handles no socket option | FreeBSD source |
 
 **DragonFly:** `SO_REUSEPORT` is the route of `SharedPort`;
 no option of its own catalogued yet.
@@ -493,7 +492,7 @@ operation or setup instead, in the tiers above:
 | Bytes not yet sent | `SIOCOUTQ` (`TIOCOUTQ`), `SOCKET_URING_OP_SIOCOUTQ` | `FIONWRITE` | `SO_NWRITE` | — | 2 (Unix) | libc (`TIOCOUTQ`, `FIONWRITE`), linux-raw-sys; `SO_NWRITE` in libc |
 | On stable storage | `fsync` | `fsync` | `F_FULLFSYNC` | `FlushFileBuffers` | 1 (`Sync`, "Durability") | libc |
 | Clone extents, no copy | `FICLONE`, `FICLONERANGE` | — | `fclonefileat` (whole file) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (ReFS) | 1; `Unsupported` where the file system refuses, a copy only behind the P10 flag | libc, linux-raw-sys, windows-sys |
-| Block device size | `BLKGETSIZE64` | `DIOCGMEDIASIZE` | `DKIOCGETBLOCKCOUNT` × `DKIOCGETBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO` | 1 | linux-raw-sys, windows-sys, macOS SDK `sys/disk.h`; FreeBSD *unverified* |
+| Block device size | `BLKGETSIZE64` | `DIOCGMEDIASIZE` | `DKIOCGETBLOCKCOUNT` × `DKIOCGETBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO` | 1 | linux-raw-sys, windows-sys, macOS SDK and FreeBSD `sys/disk.h` |
 | Preallocate | `fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInformation` | 1 ("Access advice and allocation") | libc, windows-sys |
 | Pipe buffer size | `F_SETPIPE_SZ` | — | — | — | 3 | libc |
 
