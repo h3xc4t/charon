@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, Self, Unpack, final
 import charon._native as native
 from charon._files import File, attribute_mode, create_pipe, metadata, opened, place
 from charon._files import modes as mode_flags
+from charon._memory import Memory
 from charon._native import Engine as Native
 from charon._operation import Operation, Pending, deliver, stop
 from charon._processes import spawn
@@ -124,6 +125,15 @@ class Engine:
         stays.
         """
         return spawn(self._inner, self._pending, program, arguments, options)
+
+    def reserve(self, granule: int, count: int, *, files: bool = False) -> Memory:
+        """Reserve address space for `count` granules of `granule` bytes. It takes no memory yet.
+
+        `granule` is a power of two and at least a page of the system; on Windows at least 65536 for
+        files. With `files` the granules are for `Memory.map`, and only the system reads and writes
+        them: `Memory.read` and `write` refuse them. An engine has at most 16 reservations.
+        """
+        return Memory(self._inner, self._pending, self._inner.reserve(granule, count, int(files)))
 
     def wait_signal(self, signals: Iterable[Signal | int]) -> Operation[ReceivedSignal]:
         """Wait for one of these signals, and take it.

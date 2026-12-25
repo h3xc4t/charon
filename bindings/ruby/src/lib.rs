@@ -293,6 +293,13 @@ impl Native {
         answer(done.map(|()| 0))
     }
 
+    /// Reserve address space. `kind` is a number of the C API.
+    fn reserve(&self, granule: usize, count: u32, kind: u32) -> Answer {
+        let host = &self.0.host;
+        let made = host::backing(kind).and_then(|kind| host.reserve_memory(granule, count, kind));
+        answer(made.map(|id| id.0))
+    }
+
     fn submit(&self, operation: Operation, tag: u64) -> Answer {
         answer(self.0.host.submit(operation, tag).map(|id| id.0))
     }
@@ -564,6 +571,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("send_files", method!(Native::send_files, 4))?;
     class.define_method("spawn", method!(Native::spawn, 6))?;
     class.define_method("signal_child", method!(Native::signal_child, 2))?;
+    class.define_method("reserve", method!(Native::reserve, 3))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;

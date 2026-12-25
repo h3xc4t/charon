@@ -261,6 +261,32 @@ module Charon
     def self.new: (code: Integer?, signal: Integer?) -> instance
   end
 
+  class Memory
+    CURRENT_POSITION: Integer
+
+    @engine: Engine
+    @number: Integer
+
+    def initialize: (Engine engine, Integer number) -> void
+    def commit: (Integer first, ?Integer count) -> Operation[nil]
+    def decommit: (Integer first, ?Integer count) -> Operation[nil]
+    def map: (File file, Integer offset, Integer first, ?Integer count) -> Operation[nil]
+    def unmap: (Integer first, ?Integer count) -> Operation[nil]
+    def advise: (Integer granule, Symbol advice) -> Operation[nil]
+    def write: (Integer granule, String data) -> Operation[Integer]
+    def read: (Integer granule, Integer size) -> Operation[String]
+    def read_file: (Integer granule, File file, ?offset: Integer?) -> Operation[Integer]
+    def write_file: (Integer granule, Integer size, File file, ?offset: Integer?) -> Operation[Integer]
+
+    private
+
+    def run: (String name, Integer granule, ?Integer size, ?from: [ Integer, Integer ], ?data: String) ?{ (*untyped) -> untyped } -> Operation[untyped]
+  end
+
+  class Engine
+    def reserve: (Integer granule, Integer count, ?files: bool) -> Memory
+  end
+
   class Child
     @engine: Engine
     @number: Integer
@@ -332,6 +358,7 @@ module Charon
     SYNC: Hash[Symbol, Integer]
     ALLOCATE: Hash[Symbol, Integer]
     ADVICE: Hash[Symbol, Integer]
+    MEMORY_ADVICE: Hash[Symbol, Integer]
     ATTRIBUTE: Hash[Symbol, Integer]
     READY: Hash[Symbol, Integer]
     FAMILY: Hash[Symbol, Integer]
@@ -407,6 +434,7 @@ module Charon
     def send_files: (Integer socket, Integer marker, Array[Integer] files, Integer tag) -> answer
     def spawn: (String program, String directory, Array[String] texts, Array[Integer] files, Integer flags, Integer tag) -> answer
     def signal_child: (Integer child, Integer signal) -> answer
+    def reserve: (Integer granule, Integer count, Integer kind) -> answer
     def read: (Integer file, Integer? offset, Integer size, Integer tag) -> answer
     def write: (Integer file, Integer? offset, String data, Integer tag) -> answer
     def read_vectored: (Integer file, Integer? offset, Array[Integer] sizes, Integer tag) -> answer

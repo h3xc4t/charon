@@ -24,6 +24,8 @@ end
   socket. `file.socket` makes a socket of such a file.
 - `engine.spawn` starts a program with only the environment and files that it is given, unlike
   `Process.spawn`. The value of `child.wait` has its exit code or signal.
+- `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
+  reads files into them and writes them out without a copy in Ruby.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
   `send_zero_copy` saves only the copy of the kernel.
 - Close each engine. One that is not closed stays until the program ends.
@@ -41,6 +43,7 @@ bundle exec ruby -w test/sockets_test.rb
 bundle exec ruby -w test/streams_test.rb
 bundle exec ruby -w test/passing_test.rb
 bundle exec ruby -w test/processes_test.rb
+bundle exec ruby -w test/memory_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

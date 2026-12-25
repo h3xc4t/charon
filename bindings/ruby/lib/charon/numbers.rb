@@ -13,6 +13,10 @@ module Charon
     ADVICE = {
       normal: 0, random: 1, sequential: 2, will_need: 3, dont_need: 4, no_reuse: 5
     }.freeze #: Hash[Symbol, Integer]
+    MEMORY_ADVICE = {
+      will_need: 1, dont_need: 2, cold: 3, page_out: 4, populate_read: 5, populate_write: 6,
+      huge_pages: 7, no_huge_pages: 8
+    }.freeze #: Hash[Symbol, Integer]
     ATTRIBUTE = { set: 0, create: 1, replace: 2 }.freeze #: Hash[Symbol, Integer]
     READY = { read: 1, priority: 2, write: 4, error: 8, hang_up: 16 }.freeze #: Hash[Symbol, Integer]
     FAMILY = { ipv4: 1, ipv6: 2, unix: 3, unix_abstract: 4, vsock: 5 }.freeze #: Hash[Symbol, Integer]

@@ -107,6 +107,7 @@ export interface NativeEngine {
   ): Started;
   tee(from: bigint, to: bigint, size: number): Started;
   directAlignment(file: bigint): [bigint, bigint, bigint] | Refusal;
+  reserve(granule: bigint, count: number, kind: number): bigint | Refusal;
   address(socket: bigint, peer: boolean): NativeAddress | Refusal;
   sleep(milliseconds: number): Started;
   stream(name: string, file: bigint, credit: number): StartedStream | Refusal;
