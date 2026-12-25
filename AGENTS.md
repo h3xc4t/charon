@@ -123,8 +123,9 @@ After changing `bindings/c`, `bindings/cpp`, or `SyscallOpKind`, run `cargo clip
 `cargo test` in `bindings/c` ([C API](bindings/c/README.md)). It is a package of its own, which
 the commands above and CI do not reach. For
 `bindings/python`, or the host in `bindings/c/src/host.rs`, also run `python3 check.py` in
-`bindings/python`. For `bindings/go`, or the C header, run the commands of its
-[README](bindings/go/README.md).
+`bindings/python`. For `bindings/go` or `bindings/swift`, or the C
+header, run the commands of their READMEs ([Go](bindings/go/README.md),
+[Swift](bindings/swift/README.md)).
 
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
 `cargo kani`, whose proofs need more memory than a hosted runner has. It
