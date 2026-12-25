@@ -127,14 +127,22 @@ fn a_wait_holds_the_child_until_it_is_canceled() {
     assert_eq!(kind(host.release(child)), ErrorKind::Busy);
     assert_eq!(kind(host.submit(wait(child, WaitMode::Reap), 2)), ErrorKind::Busy);
     host.cancel(waiting).expect("it runs");
-    let canceled = host.wait(LIMIT).expect("a completion");
-    assert!(matches!(canceled.outcome, TerminalOutcome::Canceled(_)), "{canceled:?}");
+    for tag in 2..50 {
+        // This waits for the end of the canceled wait.
+        let next = host.submit(wait(child, WaitMode::Reap), tag).expect("the child is back");
+        let canceled = host.wait(LIMIT).expect("a completion");
+        assert!(matches!(canceled.outcome, TerminalOutcome::Canceled(_)), "{canceled:?}");
+        assert_eq!(kind(host.signal(child, None)), ErrorKind::Busy);
+        host.cancel(next).expect("it runs");
+    }
     if cfg!(any(windows, target_os = "illumos", target_os = "solaris")) {
         assert_eq!(kind(host.signal(child, Some(Signal::Terminate))), ErrorKind::Unsupported);
         host.signal(child, None).expect("it runs");
+        host.wait(LIMIT).expect("the canceled wait");
         assert_eq!(status(&host, child, WaitMode::Reap), killed());
     } else {
         host.signal(child, Some(Signal::Terminate)).expect("it runs");
+        host.wait(LIMIT).expect("the canceled wait");
         let ended = run(&host, wait(child, WaitMode::Reap));
         assert_eq!(ended.output.child(), Some((0, 15)));
     }

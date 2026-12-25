@@ -38,7 +38,7 @@ const NOTHING: &[u8] = &[];
 #[expect(clippy::needless_pass_by_value, reason = "pyo3 extracts a list by value")]
 #[pyfunction]
 #[pyo3(signature = (engine, name, tag, *, file=0, directory=0, path=NOTHING, second=NOTHING,
-    offset=0, size=0, flags=0, data=NOTHING, files=Vec::new()))]
+    offset=0, size=0, flags=0, data=NOTHING, files=Vec::new(), environment=NOTHING))]
 pub(crate) fn start(
     py: Python<'_>,
     engine: &Bound<'_, Engine>,
@@ -53,10 +53,21 @@ pub(crate) fn start(
     flags: u32,
     data: &[u8],
     files: Vec<u64>,
+    environment: &[u8],
 ) -> PyResult<u64> {
     let files = files.as_slice();
-    let request =
-        FileRequest { file, directory, path, second, offset, len: size, flags, data, files };
+    let request = FileRequest {
+        file,
+        directory,
+        path,
+        second,
+        offset,
+        len: size,
+        flags,
+        data,
+        files,
+        environment,
+    };
     let submit = |host: &Host| host.submit(request.operation(name)?, tag);
     engine.get().ask(py, submit).map(|id| id.0)
 }

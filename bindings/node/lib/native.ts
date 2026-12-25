@@ -40,6 +40,7 @@ export interface FileArguments {
   readonly flags?: number;
   readonly data?: Uint8Array;
   readonly files?: bigint[];
+  readonly environment?: Uint8Array;
 }
 
 export interface Completion {
@@ -55,6 +56,7 @@ export interface Completion {
   readonly files?: bigint[];
   readonly ready?: number;
   readonly metadata?: Metadata;
+  readonly child?: bigint[];
   readonly more: boolean;
 }
 
@@ -106,6 +108,7 @@ export interface NativeEngine {
   cancel(operation: bigint): void;
   file(name: string, options: FileArguments): Started;
   closeFile(file: bigint): Promise<bigint | Refusal>;
+  signalChild(child: bigint, signal: number): Promise<bigint | Refusal>;
   close(): Promise<bigint | Refusal>;
 }
 

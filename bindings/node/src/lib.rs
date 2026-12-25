@@ -16,8 +16,8 @@ use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
 use charon_c::ffi::{CHARON_ADDRESS_IPV4 as IPV4, CHARON_ADDRESS_IPV6 as IPV6};
 use charon_c::host::{
-    self, Address, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output,
-    Settings, file_kind_name,
+    self, Address, ChildId, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId,
+    Output, Settings, file_kind_name,
 };
 use napi::bindgen_prelude::{AsyncTask, BigInt, Either, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
@@ -144,8 +144,10 @@ pub struct FileArguments {
     pub flags: Option<u32>,
     /// The value of an attribute.
     pub data: Option<Uint8Array>,
-    /// The files to send.
+    /// The files to send, or the standard files of a child.
     pub files: Option<Vec<BigInt>>,
+    /// The variables of a child.
+    pub environment: Option<Uint8Array>,
 }
 
 /// The address of a socket in the numbers of the C API.
@@ -209,6 +211,9 @@ pub struct Completion {
     pub ready: Option<u32>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
+    /// The number of a child and that of the system, or its exit code and the signal that ended
+    /// it.
+    pub child: Option<Vec<BigInt>>,
     /// The operation is a stream that goes on.
     pub more: bool,
 }
@@ -234,6 +239,7 @@ impl Completion {
             files: None,
             ready: None,
             metadata: None,
+            child: None,
             more: false,
         }
     }
@@ -276,7 +282,9 @@ impl Completion {
             | Output::File(_)
             | Output::Pipe(..)
             | Output::Metadata(_)
-            | Output::Addresses(_) => None,
+            | Output::Addresses(_)
+            | Output::Child(..)
+            | Output::Exit(_) => None,
         };
         let metadata =
             if let Output::Metadata(found) = &finished.output { Some(found.into()) } else { None };
@@ -295,6 +303,10 @@ impl Completion {
             files: Some(finished.output.received().iter().map(|file| file.0.into()).collect()),
             ready,
             metadata,
+            child: finished
+                .output
+                .child()
+                .map(|(one, other)| [one, other].map(BigInt::from).into()),
             more: finished.more,
         };
         let data = finished.output.bytes().map(copied).transpose();
@@ -819,6 +831,7 @@ impl NativeEngine {
         let files: Vec<u64> = arguments.files.iter().flatten().map(number).collect();
         let request = FileRequest {
             files: &files,
+            environment: arguments.environment.as_deref().unwrap_or_default(),
             file: long(&arguments.file),
             directory: long(&arguments.directory),
             path: arguments.path.as_deref().unwrap_or_default().as_bytes(),
@@ -837,6 +850,13 @@ impl NativeEngine {
         AsyncTask::new(Work::Close(Arc::clone(&self.handle), FileId(number(&file))))
     }
 
+    /// Send the signal with this number of the C API to a child, or forget the child for 0, on a
+    /// thread of Node's pool: it may wait for the end of a canceled wait.
+    #[napi(ts_return_type = "Promise<bigint | Refusal>")]
+    pub fn signal_child(&self, child: BigInt, signal: u32) -> AsyncTask<Work> {
+        AsyncTask::new(Work::Signal(Arc::clone(&self.handle), ChildId(number(&child)), signal))
+    }
+
     /// Cancel what runs, and wait for that on a thread of Node's pool.
     #[napi(ts_return_type = "Promise<bigint | Refusal>")]
     pub fn close(&self) -> AsyncTask<Work> {
@@ -848,6 +868,8 @@ impl NativeEngine {
 pub enum Work {
     /// Close a file.
     Close(Arc<Handle>, FileId),
+    /// Send a signal to a child, or forget it.
+    Signal(Arc<Handle>, ChildId, u32),
     /// End the engine.
     End(Arc<Handle>, Delivery),
 }
@@ -859,6 +881,10 @@ impl Task for Work {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(match self {
             Self::Close(handle, file) => handle.0.detach(*file).map(|()| 0),
+            Self::Signal(handle, child, 0) => handle.0.release(*child).map(|()| 0),
+            Self::Signal(handle, child, signal) => {
+                host::child_signal(*signal).and_then(|by| handle.0.signal(*child, by)).map(|()| 0)
+            }
             Self::End(handle, delivery) => {
                 handle.0.shutdown();
                 join(delivery);

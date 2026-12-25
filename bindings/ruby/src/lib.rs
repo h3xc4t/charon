@@ -20,8 +20,8 @@ use std::thread::{Builder, JoinHandle};
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata, SyscallOpKind, TerminalOutcome};
 use charon_c::host::{
-    self, Address, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId, Output,
-    Settings, file_kind_name,
+    self, Address, ChildId, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId,
+    Output, Settings, file_kind_name,
 };
 use magnus::{
     Class as _, Module as _, Object as _, RArray, RString, Ruby, TryConvert as _, function, method,
@@ -238,7 +238,7 @@ impl Native {
             len,
             flags,
             data: &data.to_bytes(),
-            files: &[],
+            ..FileRequest::default()
         };
         match request.operation(&name) {
             Ok(operation) => self.submit(operation, tag),
@@ -255,6 +255,42 @@ impl Native {
             Ok(operation) => self.submit(operation, tag),
             Err(error) => answer(Err(error)),
         }
+    }
+
+    /// Start a program with blocks of arguments and variables, and three files or 0.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn spawn(
+        &self,
+        program: RString,
+        directory: RString,
+        (arguments, environment): (RString, RString),
+        files: Vec<u64>,
+        flags: u32,
+        tag: u64,
+    ) -> Answer {
+        let request = FileRequest {
+            path: &program.to_bytes(),
+            second: &directory.to_bytes(),
+            data: &arguments.to_bytes(),
+            environment: &environment.to_bytes(),
+            files: &files,
+            flags,
+            ..FileRequest::default()
+        };
+        match request.operation("spawn") {
+            Ok(operation) => self.submit(operation, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
+    /// Send the signal with this number of the C API to a child, or forget the child for 0.
+    fn signal_child(&self, child: u64, signal: u32) -> Answer {
+        let (host, child) = (&self.0.host, ChildId(child));
+        let done = match signal {
+            0 => host.release(child),
+            signal => host::child_signal(signal).and_then(|by| host.signal(child, by)),
+        };
+        answer(done.map(|()| 0))
     }
 
     fn submit(&self, operation: Operation, tag: u64) -> Answer {
@@ -389,7 +425,8 @@ impl Native {
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
     /// transferred, lost and data. In place of data are metadata, a list of parts, the number of
     /// the end of a pipe to write, a list of addresses, the byte and the numbers of files, or a datagram: its data, whether it was
-    /// longer, and its sender. At last whether the operation is a stream that goes on.
+    /// longer, and its sender, or "child" with its number and that of the system, or "exit" with the
+    /// code and the signal. At last whether the operation is a stream that goes on.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
         let array = ruby.ary_new_capa(9);
@@ -448,6 +485,9 @@ impl Native {
             array.push(described(ruby, found)?)?;
         } else if let Output::Value(value) = finished.output {
             array.push(value)?;
+        } else if let Some((one, other)) = finished.output.child() {
+            let what = if let Output::Child(..) = finished.output { "child" } else { "exit" };
+            array.push((what, one, other))?;
         } else if let Some(writer) = writer {
             array.push(writer.0)?;
         } else if let Output::Datagram { bytes, truncated, .. } = &finished.output {
@@ -504,6 +544,8 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("file", method!(Native::file, 6))?;
     class.define_method("close_file", method!(Native::close_file, 2))?;
     class.define_method("send_files", method!(Native::send_files, 4))?;
+    class.define_method("spawn", method!(Native::spawn, 6))?;
+    class.define_method("signal_child", method!(Native::signal_child, 2))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;

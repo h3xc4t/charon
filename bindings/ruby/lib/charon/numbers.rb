@@ -28,6 +28,11 @@ module Charon
     LINGER_OFF = 0xffff_ffff_ffff_ffff
     SHUTDOWN = { receive: 1, send: 2, both: 3 }.freeze #: Hash[Symbol, Integer]
 
+    SIGNAL = %i[
+      kill hangup interrupt quit terminate user1 user2 pipe alarm virtual_alarm profile child continue
+      terminal_stop terminal_input terminal_output window_change urgent io cpu_limit
+    ].each.with_index(1).to_h.freeze
+
     def self.of(numbers, name)
       numbers.fetch(name) { raise Error, :invalid_input }
     end

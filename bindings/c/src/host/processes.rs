@@ -4,7 +4,10 @@ use charon::error::{Error, ErrorKind};
 use charon::op::{OwnedDescriptor, Signal, SyscallOp, TerminalOutcome};
 use charon::process::{ChildCommand, ChildHandle, ExitStatus, WaitMode};
 
-use super::{FileId, HostError, OperationId, Output, Owner, Pending, PlaceState, request};
+use super::{
+    Entry, FileId, HostError, Operation, OperationId, Output, Owner, Pending, PlaceState, Request,
+    request,
+};
 use crate::fallible;
 
 /// A child process that [`ProcessOperation::Spawn`] started.
@@ -135,6 +138,38 @@ impl Owner<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Keep a request for a child whose wait is being canceled, or give it back to run now.
+    pub(super) fn hold(&mut self, request: Request) -> Option<Request> {
+        let child = match &request {
+            Request::Signal(child, ..)
+            | Request::Release(child, _)
+            | Request::Submit(Operation::Process(ProcessOperation::Wait(child, _)), ..) => *child,
+            Request::Submit(..)
+            | Request::Cancel(..)
+            | Request::Reserve(_)
+            | Request::Attach(..)
+            | Request::Detach(..)
+            | Request::Name(..)
+            | Request::Align(..)
+            | Request::Credit(..)
+            | Request::Shutdown => return Some(request),
+        };
+        let id = FileId(child.0);
+        let waiting = self.place(id).is_ok_and(|place| matches!(place.state, PlaceState::Waiting));
+        let canceling = |entry: &Entry<'_>| {
+            entry.place == Some(id) && matches!(entry.pending, Pending::Canceling(..))
+        };
+        // Without memory the caller gets `Busy`.
+        if waiting
+            && self.pending.iter().flatten().any(canceling)
+            && self.held.try_reserve(1).is_ok()
+        {
+            self.held.push(request);
+            return None;
+        }
+        Some(request)
     }
 
     fn wait_child(

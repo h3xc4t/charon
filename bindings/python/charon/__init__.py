@@ -4,6 +4,7 @@ from charon import errors
 from charon._engine import Engine
 from charon._files import Alignment, At, File, Metadata, Pipe
 from charon._operation import Operation
+from charon._processes import Child, Exit
 from charon._sockets import (
     Datagram,
     IPAddress,
@@ -20,8 +21,10 @@ __all__ = [
     "Alignment",
     "At",
     "CharonError",
+    "Child",
     "Datagram",
     "Engine",
+    "Exit",
     "File",
     "IPAddress",
     "Metadata",

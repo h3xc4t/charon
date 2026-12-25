@@ -1879,7 +1879,8 @@ charon_error charon_spawn(const charon_engine *engine,
  * which the child's number is gone, or CHARON_WAIT_OBSERVE.
  *
  * While the wait runs, every other use of the child gives CHARON_ERROR_BUSY. To end a child then,
- * cancel the wait, take its completion, and wait again after the signal.
+ * cancel the wait, send the signal, and wait again. After charon_cancel(), these calls wait until
+ * the canceled one has ended.
  *
  * # Safety
  *

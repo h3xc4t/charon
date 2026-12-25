@@ -1,8 +1,8 @@
 # Ruby binding
 
 A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is not published, and
-it may change. It covers files, paths, sockets, pipes, streams, timers and cancellation,
-like the [C API](../c/README.md).
+it may change. It covers files, paths, sockets, pipes, streams, processes, timers and
+cancellation, like the [C API](../c/README.md).
 
 ```ruby
 Charon::Engine.open do |engine|
@@ -22,6 +22,8 @@ end
   ends the operation and closes the sockets that it did not get.
 - `socket.send_files` and `receive_files` pass open files to another process over a Unix-domain
   socket. `file.socket` makes a socket of such a file.
+- `engine.spawn` starts a program with only the environment and files that it is given, unlike
+  `Process.spawn`. The value of `child.wait` has its exit code or signal.
 - Reads and writes copy. No call holds the lock of the VM while it waits for the system.
   `send_zero_copy` saves only the copy of the kernel.
 - Close each engine. One that is not closed stays until the program ends.
@@ -38,6 +40,7 @@ bundle exec ruby -w test/files_test.rb
 bundle exec ruby -w test/sockets_test.rb
 bundle exec ruby -w test/streams_test.rb
 bundle exec ruby -w test/passing_test.rb
+bundle exec ruby -w test/processes_test.rb
 bundle exec rubocop
 bundle exec steep check
 ```

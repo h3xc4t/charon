@@ -41,7 +41,7 @@ mod sockets;
 mod streams;
 mod transfer;
 
-pub use crate::ffi::Address;
+pub use crate::ffi::{Address, child_signal};
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use processes::{ChildId, ProcessOperation, command};
 pub use request::{FileRequest, file_kind_name};
@@ -586,7 +586,8 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// `Busy` while a wait holds the child: cancel the wait first. `BadDescriptor` for a child
+    /// `Busy` while a wait holds the child: cancel the wait first, after which this waits for the
+    /// end of the wait. `BadDescriptor` for a child
     /// that was reaped or released, `Unsupported` for a signal on Windows, illumos and Solaris,
     /// and the system's error.
     pub fn signal(&self, child: ChildId, signal: Option<Signal>) -> Result<(), HostError> {
@@ -803,6 +804,8 @@ struct Owner<'a, 'env> {
     pending: Vec<Option<Entry<'env>>>,
     files: Vec<Place<'env>>,
     streams: Streams<'env>,
+    /// Requests for a child whose wait is being canceled. They run once the engine gives it back.
+    held: Vec<Request>,
     stopping: bool,
 }
 
@@ -816,7 +819,16 @@ impl<'a, 'env> Owner<'a, 'env> {
         let files =
             fallible::vec(shared.capacity, || Place { generation: 1, state: PlaceState::Free })?;
         let streams = Streams::new(shared.capacity, engine.capacity())?;
-        Ok(Self { engine, shared, inbox, pending, files, streams, stopping: false })
+        Ok(Self {
+            engine,
+            shared,
+            inbox,
+            pending,
+            files,
+            streams,
+            held: Vec::new(),
+            stopping: false,
+        })
     }
 
     fn run(mut self) {
@@ -870,6 +882,7 @@ impl<'a, 'env> Owner<'a, 'env> {
     }
 
     fn handle(&mut self, request: Request) {
+        let Some(request) = self.hold(request) else { return };
         // The caller waits for each answer, so nothing here can be undelivered.
         match request {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
@@ -1081,6 +1094,9 @@ impl<'a, 'env> Owner<'a, 'env> {
             _ => Output::None,
         };
         self.end(Finished { id: id(completion.cookie), tag, outcome, output, more: false });
+        for request in core::mem::take(&mut self.held) {
+            self.handle(request);
+        }
     }
 
     /// Queue the last completion of an operation, which `submit` left room for.

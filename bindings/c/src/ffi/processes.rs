@@ -87,8 +87,14 @@ pub struct charon_command {
     pub flags: u32,
 }
 
-pub(crate) fn signal(signal: u32) -> Result<Option<Signal>, HostError> {
-    Ok(match signal {
+/// The signal with a number of the C API, for [`Host::signal`](crate::host::Host::signal), or
+/// `None` to end the process.
+///
+/// # Errors
+///
+/// `InvalidInput` for another number.
+pub fn child_signal(number: u32) -> Result<Option<Signal>, HostError> {
+    Ok(match number {
         CHARON_SIGNAL_KILL => None,
         CHARON_SIGNAL_HANGUP => Some(Signal::Hangup),
         CHARON_SIGNAL_INTERRUPT => Some(Signal::Interrupt),
@@ -180,7 +186,8 @@ pub unsafe extern "C" fn charon_spawn(
 /// which the child's number is gone, or CHARON_WAIT_OBSERVE.
 ///
 /// While the wait runs, every other use of the child gives CHARON_ERROR_BUSY. To end a child then,
-/// cancel the wait, take its completion, and wait again after the signal.
+/// cancel the wait, send the signal, and wait again. After charon_cancel(), these calls wait until
+/// the canceled one has ended.
 ///
 /// # Safety
 ///
@@ -213,7 +220,7 @@ pub unsafe extern "C" fn charon_child_signal(
     number: u32,
 ) -> charon_error {
     // SAFETY: as the caller promises.
-    guarded(|| unsafe { host(engine) }?.signal(ChildId(child), signal(number)?))
+    guarded(|| unsafe { host(engine) }?.signal(ChildId(child), child_signal(number)?))
 }
 
 /// Forget a child, which runs on. On Unix it stays a zombie from its end to that of this process.
