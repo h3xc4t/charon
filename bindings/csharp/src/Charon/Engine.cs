@@ -264,7 +264,8 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     /// <summary>How one operation ended.</summary>
     internal sealed record Ended(
         CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null,
-        ulong Second = 0, RawAddress[]? Addresses = null, bool More = false)
+        ulong Second = 0, RawAddress[]? Addresses = null, ulong[]? Files = null,
+        bool More = false)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -278,13 +279,14 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
                 return new Ended(
                     failure, completion.Transferred, Native.Data(completion), completion.Value, found,
                     Native.Parts(completion), completion.Second, Native.Addresses(completion),
+                    Native.Files(completion),
                     completion.More != 0);
             }
             catch (OutOfMemoryException)
             {
                 // The other operations go on.
                 return new Ended(
-                    new CharonException(ErrorKind.OutOfMemory), 0, [], completion.Value,
+                    new CharonException(ErrorKind.OutOfMemory), 0, [], Native.Opened(completion),
                     More: completion.More != 0);
             }
             finally

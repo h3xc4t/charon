@@ -21,6 +21,8 @@ await engine.SleepAsync(TimeSpan.FromSeconds(1), cancellationToken);
 - `await foreach (CharonSocket socket in listener.AcceptStreamAsync(token))` takes connections with one
   operation. `ReceiveStreamAsync` and `ReadStreamAsync` give data the same way. A slow loop stops the
   stream for a while. Leaving the loop ends the operation and closes the sockets that it did not get.
+- `socket.SendFilesAsync` and `ReceiveFilesAsync` pass open files to another process over a
+  Unix-domain socket. `file.AsSocket()` makes a socket of such a file.
 - Reads and writes copy: the library never keeps a pointer to managed memory.
 - `Dispose` and `DisposeAsync` cancel what runs and wait for that. An engine that is not disposed
   of keeps its threads until the program ends.

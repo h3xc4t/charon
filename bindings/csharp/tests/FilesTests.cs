@@ -130,6 +130,51 @@ public sealed class FilesTests
     }
 
     [TestMethod]
+    [OSCondition(ConditionMode.Exclude, OperatingSystems.Windows)]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Files_and_sockets_arrive()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        // A relative path, because the system limits its length.
+        const string path = "passing.socket";
+        File.Delete(path);
+        await using Engine engine = new(new EngineOptions
+        {
+            Quirks = Quirks.RecvHandlesLateCloexec | Quirks.UnixPathConnectMayBlock,
+        });
+        using CharonSocket listener = await engine.CreateSocketAsync(AddressKind.Unix, cancellationToken: token);
+        using CharonSocket client = await engine.CreateSocketAsync(AddressKind.Unix, cancellationToken: token);
+        await listener.BindAsync(new UnixAddress(path), token);
+        await listener.ListenAsync(1, token);
+        await client.ConnectAsync(new UnixAddress(path), token);
+        File.Delete(path);
+        using CharonSocket server = await listener.AcceptAsync(token);
+        using CharonPipe pipe = await engine.CreatePipeAsync(token);
+        await client.SendFilesAsync(200, [pipe.Writer, client.File], token);
+        pipe.Writer.Dispose();
+        byte[] hello = "hello"u8.ToArray();
+        byte[] buffer = new byte[9];
+        using (ReceivedFiles? received = await server.ReceiveFilesAsync(cancellationToken: token))
+        {
+            Assert.IsNotNull(received);
+            Assert.AreEqual(200, received.Marker);
+            Assert.HasCount(2, received.Files);
+            Assert.AreEqual(5, await received.Files[0].WriteAsync(hello, null, token));
+            received.Files[0].Dispose();
+            Assert.AreEqual(5, await pipe.Reader.ReadAsync(buffer, null, token));
+            CollectionAssert.AreEqual(hello, buffer[..5]);
+            Assert.AreEqual(0, await pipe.Reader.ReadAsync(buffer, null, token));
+            await received.Files[1].AsSocket().ShutdownAsync(Directions.Send, token);
+        }
+
+        Assert.IsNull(await server.ReceiveFilesAsync(1, token));
+        await server.SendFilesAsync(0, [client.File, client.File], token);
+        await FailsAsync(ErrorKind.LimitReached, () => client.ReceiveFilesAsync(1, token));
+        await FailsAsync(ErrorKind.InvalidInput, () => client.ReceiveFilesAsync(17, token));
+        await FailsAsync(ErrorKind.InvalidInput, () => server.SendFilesAsync(0, [], token));
+    }
+
+    [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Datagrams_names_and_options()
     {
