@@ -1,0 +1,156 @@
+package io.github.h3xc4t.charon;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+
+@Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+final class FilesTest {
+    /** The kind of a refusal or a failure, or null. */
+    private static @Nullable ErrorKind failure(Supplier<? extends Operation<?>> start) {
+        try {
+            var _ = start.get().join();
+            return null;
+        } catch (CharonException refused) {
+            return refused.kind();
+        } catch (CompletionException failed) {
+            return assertInstanceOf(CharonException.class, failed.getCause()).kind();
+        }
+    }
+
+    private static void done(Supplier<? extends Operation<?>> start) {
+        assertEquals(null, failure(start));
+    }
+
+    /** Not every system and file system has each operation. */
+    private static boolean optional(Supplier<? extends Operation<?>> start) {
+        ErrorKind kind = failure(start);
+        assertTrue(kind == null || kind == ErrorKind.UNSUPPORTED, () -> "" + kind);
+        return kind == null;
+    }
+
+    @Test
+    void pathsStartAtAnOpenDirectory(@TempDir Path base) throws IOException {
+        try (Engine engine = new Engine()) {
+            OpenFile top = engine.openAt(Location.of(base), OpenMode.READ).join();
+            done(() -> engine.createDirectory(top.at("d")));
+            Supplier<Operation<OpenFile>> create =
+                    () ->
+                            engine.openAt(
+                                    top.at("a"),
+                                    OpenMode.WRITE,
+                                    OpenMode.CREATE,
+                                    OpenMode.EXCLUSIVE);
+            OpenFile file = create.get().join();
+            assertEquals(ErrorKind.ALREADY_EXISTS, failure(create));
+            assertEquals(
+                    ErrorKind.NOT_A_DIRECTORY, failure(() -> engine.createDirectory(file.at("b"))));
+            done(() -> file.truncate(12));
+            assertEquals(ErrorKind.INVALID_INPUT, failure(() -> file.truncate(-1)));
+            done(file::syncData);
+            done(file::sync);
+            Metadata found = engine.metadata(top.at("a")).join();
+            assertEquals(12, found.size());
+            assertEquals(FileKind.FILE, found.kind());
+            assertNotNull(found.modified());
+            done(file::closeAsync);
+            assertEquals(ErrorKind.BAD_DESCRIPTOR, failure(file::closeAsync));
+
+            done(() -> engine.rename(top.at("a"), top.at("b")));
+            done(() -> engine.link(top.at("b"), top.at("c")));
+            if (!System.getProperty("os.name", "").startsWith("Windows")) {
+                done(() -> engine.createSymlink(top.at("s"), Path.of("b")));
+                Metadata link = engine.metadata(top.at("s"), LinkOption.NOFOLLOW_LINKS).join();
+                assertEquals(FileKind.SYMLINK, link.kind());
+                done(() -> engine.removeFile(top.at("s")));
+            }
+            done(() -> engine.removeFile(top.at("b")));
+            done(() -> engine.removeFile(top.at("c")));
+            done(() -> engine.removeDirectory(top.at("d")));
+            assertEquals(ErrorKind.NOT_FOUND, failure(() -> engine.metadata(top.at("b"))));
+        }
+        try (Stream<Path> left = Files.list(base)) {
+            assertEquals(0, left.count());
+        }
+    }
+
+    @Test
+    void locksAttributesAndSpace(@TempDir Path directory) {
+        Path path = directory.resolve("file");
+        try (Engine engine = new Engine()) {
+            Location place = Location.of(path);
+            OpenFile one =
+                    engine.openAt(place, OpenMode.READ, OpenMode.WRITE, OpenMode.CREATE).join();
+            OpenFile two = engine.openAt(place, OpenMode.READ, OpenMode.WRITE).join();
+            Supplier<Operation<@Nullable Void>> share =
+                    () -> two.lock(ByteRange.ALL, LockMode.SHARED, LockMode.NO_WAIT);
+            done(() -> one.lock(ByteRange.ALL, LockMode.NO_WAIT));
+            assertEquals(ErrorKind.WOULD_BLOCK, failure(share));
+            done(() -> one.unlock(ByteRange.ALL));
+            done(share);
+
+            boolean _ = optional(() -> one.syncRange(ByteRange.ALL, SyncStep.WRITE));
+            boolean _ = optional(() -> one.advise(ByteRange.ALL, Advice.RANDOM));
+            boolean _ =
+                    optional(() ->
+                            one.allocate(new ByteRange(0, 4096), Allocation.RESERVE_KEEP_SIZE));
+            byte[] value = {1, 2, 3};
+            if (optional(() -> one.setAttribute("user.charon", value, AttributeMode.SET))) {
+                assertArrayEquals(value, one.attribute("user.charon", 16).join());
+                assertArrayEquals(value, engine.attribute(path, "user.charon", 16).join());
+                assertEquals(
+                        ErrorKind.ALREADY_EXISTS,
+                        failure(() ->
+                                engine.setAttribute(
+                                        path, "user.charon", value, AttributeMode.CREATE)));
+            }
+        }
+    }
+
+    @Test
+    void anOpenThatNobodyTakesGivesItsPlaceBack(@TempDir Path base) {
+        Location place = Location.of(base);
+        try (Engine engine = new Engine(new Engine.Config(1, 1))) {
+            for (int turn = 0; turn < 200; turn++) {
+                Operation<OpenFile> operation = engine.openAt(place, OpenMode.READ);
+                if (turn % 2 == 0) {
+                    boolean _ = operation.cancel(true);
+                } else {
+                    boolean _ = operation.completeExceptionally(new TimeoutException());
+                }
+                try {
+                    operation.join().close();
+                } catch (CompletionException dropped) {
+                    // Canceled, or completed by this test.
+                }
+                // The place is free once the completion was delivered.
+                while (failure(() -> engine.sleep(java.time.Duration.ZERO)) == ErrorKind.BUSY) {
+                    Thread.onSpinWait();
+                }
+            }
+            OpenFile file = engine.openAt(place, OpenMode.READ).join();
+            assertEquals(
+                    ErrorKind.BUSY,
+                    assertThrows(CharonException.class, () -> engine.open(base, OpenMode.READ))
+                            .kind());
+            file.close();
+        }
+    }
+}

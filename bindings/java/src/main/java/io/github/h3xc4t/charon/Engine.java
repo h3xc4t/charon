@@ -1,14 +1,17 @@
 package io.github.h3xc4t.charon;
 
 import io.github.h3xc4t.charon.internal.Native;
+
+import org.jspecify.annotations.Nullable;
+
 import java.lang.foreign.Arena;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
-import org.jspecify.annotations.Nullable;
 
 /**
  * An engine on a thread of its own. Any thread may use it. Close it, or its threads stay.
@@ -75,8 +78,7 @@ public final class Engine implements AutoCloseable {
             while (true) {
                 engine.await(completion);
                 Operation<?> operation = pending.remove(completion.tag());
-                Runnable handOver =
-                        operation == null ? () -> {} : operation.finish(completion);
+                Runnable handOver = operation == null ? () -> {} : operation.finish(completion);
                 completion.release();
                 handOver.run();
             }
@@ -115,16 +117,16 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    void act(Action action) {
+    void call(Action action) {
         boolean _ =
-                use(
-                        api -> {
-                            action.on(api);
-                            return true;
-                        });
+                use(api -> {
+                    action.on(api);
+                    return true;
+                });
     }
 
-    <T extends @Nullable Object> Operation<T> run(Start start, Function<Native.Completion, T> result) {
+    <T extends @Nullable Object> Operation<T> run(
+            Start start, Function<Native.Completion, T> result) {
         Operation<T> operation = new Operation<>(this, result);
         // Before the start, because the completion may come before it returns.
         long tag = tags.incrementAndGet();
@@ -143,7 +145,7 @@ public final class Engine implements AutoCloseable {
 
     void cancel(long number) {
         try {
-            act(api -> api.cancel(number));
+            call(api -> api.cancel(number));
         } catch (CharonException refused) {
             if (refused.kind() != ErrorKind.NOT_FOUND && refused.kind() != ErrorKind.CLOSED) {
                 throw refused;
@@ -166,17 +168,83 @@ public final class Engine implements AutoCloseable {
             nanoseconds = duration.isNegative() ? 0 : Long.MAX_VALUE;
         }
         long time = nanoseconds;
-        return run((api, tag) -> api.sleep(time, tag), _ -> null);
+        return act((api, tag) -> api.sleep(time, tag));
+    }
+
+    Operation<@Nullable Void> act(Start start) {
+        return run(start, _ -> null);
     }
 
     /** Opens a file. The calling thread waits for the system to do so. */
     public OpenFile open(Path path, OpenMode first, OpenMode... more) {
-        int flags = first.flag;
-        for (OpenMode mode : more) {
-            flags |= mode.flag;
+        int flags = OpenMode.flags(first, more);
+        return new OpenFile(this, use(api -> api.open(path.toString(), flags)));
+    }
+
+    /** Opens a file on the engine. If the operation is canceled, no file stays open. */
+    public Operation<OpenFile> openAt(Location path, OpenMode first, OpenMode... more) {
+        int flags = OpenMode.flags(first, more);
+        return run(
+                (api, tag) -> api.openAt(path.at(), flags, tag),
+                completion -> new OpenFile(this, completion.value()));
+    }
+
+    private static int flags(LinkOption... options) {
+        return options.length == 0 ? 0 : 1;
+    }
+
+    /** Reads the metadata of a file, or of a symbolic link itself. */
+    public Operation<Metadata> metadata(Location path, LinkOption... options) {
+        return run((api, tag) -> api.stat(path.at(), flags(options), tag), Metadata::of);
+    }
+
+    /** Creates a directory. */
+    public Operation<@Nullable Void> createDirectory(Location path) {
+        return act((api, tag) -> api.createDirectory(path.at(), tag));
+    }
+
+    /** Removes a file, or a symbolic link itself. */
+    public Operation<@Nullable Void> removeFile(Location path) {
+        return act((api, tag) -> api.removeFile(path.at(), tag));
+    }
+
+    /** Removes an empty directory. */
+    public Operation<@Nullable Void> removeDirectory(Location path) {
+        return act((api, tag) -> api.removeDirectory(path.at(), tag));
+    }
+
+    /** Renames a file or directory. It replaces a file that has the new name. */
+    public Operation<@Nullable Void> rename(Location from, Location to) {
+        return act((api, tag) -> api.rename(from.at(), to.at(), tag));
+    }
+
+    /** Creates a symbolic link that says {@code target}. */
+    public Operation<@Nullable Void> createSymlink(Location link, Path target) {
+        return act((api, tag) -> api.symlink(target.toString(), link.at(), tag));
+    }
+
+    /** Gives a file another name. */
+    public Operation<@Nullable Void> link(Location from, Location to, LinkOption... options) {
+        return act((api, tag) -> api.link(from.at(), to.at(), flags(options), tag));
+    }
+
+    /** Reads an extended attribute of up to {@code size} bytes. */
+    public Operation<byte[]> attribute(Path path, String name, int size) {
+        return attribute(new Native.At(0, path.toString()), name, size);
+    }
+
+    Operation<byte[]> attribute(Native.At owner, String name, int size) {
+        if (size < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
         }
-        int wanted = flags;
-        return new OpenFile(this, use(api -> api.open(path.toString(), wanted)));
+        return run((api, tag) -> api.getAttribute(owner, name, size, tag), Native.Completion::data);
+    }
+
+    /** Writes an extended attribute. */
+    public Operation<@Nullable Void> setAttribute(
+            Path path, String name, byte[] value, AttributeMode mode) {
+        Native.At owner = new Native.At(0, path.toString());
+        return act((api, tag) -> api.setAttribute(owner, name, value, mode.number, tag));
     }
 
     /**
@@ -188,7 +256,7 @@ public final class Engine implements AutoCloseable {
     @Override
     public void close() {
         try {
-            act(api -> api.shutdown());
+            call(api -> api.shutdown());
         } catch (CharonException refused) {
             if (refused.kind() != ErrorKind.CLOSED) {
                 throw refused;

@@ -1,9 +1,11 @@
 package io.github.h3xc4t.charon;
 
 import io.github.h3xc4t.charon.internal.Native;
+
+import org.jspecify.annotations.Nullable;
+
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
-import org.jspecify.annotations.Nullable;
 
 /**
  * An accepted operation. It fails with a {@link CharonException}.
@@ -46,7 +48,16 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
         try {
             if (completion.outcome() == Native.COMPLETED) {
                 T value = result.apply(completion);
-                return () -> { boolean _ = complete(value); };
+                return () -> {
+                    if (!complete(value) && value instanceof OpenFile file) {
+                        // Someone completed this future first, such as a timeout.
+                        file.close();
+                    }
+                };
+            }
+            if (completion.value() != 0) {
+                // A canceled operation can still have opened its file.
+                new OpenFile(engine, completion.value()).close();
             }
             ErrorKind kind =
                     completion.outcome() == Native.CANCELED
@@ -59,10 +70,14 @@ public final class Operation<T extends @Nullable Object> extends CompletableFutu
                             Effect.of(completion.effect()),
                             completion.transferred(),
                             completion.lost());
-            return () -> { boolean _ = completeExceptionally(failure); };
+            return () -> {
+                boolean _ = completeExceptionally(failure);
+            };
         } catch (Throwable error) {
             // Such as no memory for the data. The other operations go on.
-            return () -> { boolean _ = completeExceptionally(error); };
+            return () -> {
+                boolean _ = completeExceptionally(error);
+            };
         }
     }
 }
