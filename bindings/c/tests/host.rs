@@ -133,3 +133,35 @@ fn retries_on_a_full_host_do_not_starve_it() {
     });
     assert_eq!(done, 200);
 }
+
+#[test]
+fn a_refused_open_leaves_the_file_alone() {
+    let directory = std::env::temp_dir().join(format!("charon-host-{}", std::process::id()));
+    std::fs::create_dir(&directory).expect("a new directory");
+    let (kept, new) = (directory.join("kept"), directory.join("new"));
+    std::fs::write(&kept, "kept").expect("a file");
+    let mut reading = std::fs::OpenOptions::new();
+    reading.read(true);
+    let mut emptying = std::fs::OpenOptions::new();
+    emptying.write(true).create(true).truncate(true);
+
+    let host = Host::start(&Config::default().with_capacity(1)).expect("an engine");
+    // A failure gives the place back.
+    for _ in 0..3 {
+        let missing = host.open(&new, &mut reading).expect_err("no such file");
+        assert!(matches!(missing, HostError::Engine(error) if error.kind() == ErrorKind::NotFound));
+    }
+    let file = host.open(&kept, &mut reading).expect("a place");
+    for path in [&kept, &new] {
+        let full = host.open(path, &mut emptying).expect_err("a full host");
+        assert!(matches!(full, HostError::Engine(error) if error.kind() == ErrorKind::Busy));
+    }
+    host.detach(file).expect("an idle file");
+    host.shutdown();
+    for path in [&kept, &new] {
+        let _: HostError = host.open(path, &mut emptying).expect_err("a stopped host");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).expect("the file"), "kept");
+    assert!(!new.exists());
+    std::fs::remove_dir_all(&directory).expect("a directory of this test");
+}

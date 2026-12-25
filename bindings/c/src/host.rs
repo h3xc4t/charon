@@ -121,7 +121,10 @@ pub struct Finished {
 enum Request {
     Submit(Operation, u64, SyncSender<Result<OperationId, Error>>),
     Cancel(OperationId, SyncSender<Result<(), Error>>),
-    Attach(File, SyncSender<Result<FileId, Error>>),
+    /// Take a place for a file, before anything is opened.
+    Reserve(SyncSender<Result<FileId, Error>>),
+    /// Fill the place, or give it back.
+    Attach(FileId, Option<File>, SyncSender<Result<(), Error>>),
     Detach(FileId, SyncSender<Result<(), Error>>),
     Shutdown,
 }
@@ -252,7 +255,8 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// The system's error, or that of [`attach`](Self::attach).
+    /// The system's error, or that of [`attach`](Self::attach). A host that is full or shut
+    /// down refuses before the system does anything, so it creates and empties no file.
     pub fn open(
         &self,
         path: &Path,
@@ -265,7 +269,15 @@ impl Host {
             const OVERLAPPED: u32 = 0x4000_0000;
             options.custom_flags(OVERLAPPED);
         }
-        self.attach(options.open(path).map_err(Error::from)?)
+        let place = self.ask(Request::Reserve)?;
+        match options.open(path) {
+            Ok(file) => self.fill(place, Some(file)).map(|()| place),
+            Err(error) => {
+                // It fails only if the engine is gone, and the place with it.
+                self.fill(place, None).ok();
+                Err(HostError::Engine(error.into()))
+            }
+        }
     }
 
     /// Register an open file, which the engine then owns. On Windows it must be open for
@@ -276,7 +288,12 @@ impl Host {
     /// `Busy` if every place is taken, or the error of [`Engine::register`]. The file is
     /// then closed.
     pub fn attach(&self, file: File) -> Result<FileId, HostError> {
-        self.ask(|reply| Request::Attach(file, reply))
+        let place = self.ask(Request::Reserve)?;
+        self.fill(place, Some(file)).map(|()| place)
+    }
+
+    fn fill(&self, place: FileId, file: Option<File>) -> Result<(), HostError> {
+        self.ask(|reply| Request::Attach(place, file, reply))
     }
 
     /// Close a file.
@@ -381,7 +398,21 @@ impl Pending<'_> {
 /// A place for a file. The generation keeps an old id from naming a later file.
 struct Place<'env> {
     generation: u32,
-    file: Option<ResourceId<'env>>,
+    state: PlaceState<'env>,
+}
+
+enum PlaceState<'env> {
+    Free,
+    /// The file is being opened.
+    Reserved,
+    Open(ResourceId<'env>),
+}
+
+impl Place<'_> {
+    fn free(&mut self) {
+        self.state = PlaceState::Free;
+        self.generation = self.generation.checked_add(1).unwrap_or(1);
+    }
 }
 
 /// The engine thread's side.
@@ -402,7 +433,8 @@ impl<'a, 'env> Owner<'a, 'env> {
         inbox: &'a Receiver<Request>,
     ) -> Result<Self, Error> {
         let pending = fallible::vec(engine.capacity(), || None)?;
-        let files = fallible::vec(shared.capacity, || Place { generation: 1, file: None })?;
+        let files =
+            fallible::vec(shared.capacity, || Place { generation: 1, state: PlaceState::Free })?;
         Ok(Self { engine, shared, inbox, pending, files, stopping: false })
     }
 
@@ -456,7 +488,8 @@ impl<'a, 'env> Owner<'a, 'env> {
         match request {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
             Request::Cancel(id, reply) => drop(reply.send(self.cancel(id))),
-            Request::Attach(file, reply) => drop(reply.send(self.attach(file))),
+            Request::Reserve(reply) => drop(reply.send(self.reserve())),
+            Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
             Request::Detach(file, reply) => drop(reply.send(self.detach(file))),
             Request::Shutdown => self.stop(),
         }
@@ -556,20 +589,40 @@ impl<'a, 'env> Owner<'a, 'env> {
         self.shared.ready.notify_one();
     }
 
-    fn attach(&mut self, file: File) -> Result<FileId, Error> {
+    fn reserve(&mut self) -> Result<FileId, Error> {
         if self.stopping {
             return Err(Error::new(ErrorKind::Canceled));
         }
         let (index, place) = (0_u32..)
             .zip(&mut self.files)
-            .find(|(_, place)| place.file.is_none())
+            .find(|(_, place)| matches!(place.state, PlaceState::Free))
             .ok_or(Error::new(ErrorKind::Busy))?;
-        #[cfg(windows)]
-        let file = std::os::windows::io::OwnedHandle::from(file);
-        #[cfg(not(windows))]
-        let file = std::os::fd::OwnedFd::from(file);
-        place.file = Some(self.engine.register(file).map_err(|(error, _)| error)?.id());
+        place.state = PlaceState::Reserved;
         Ok(FileId(u64::from(place.generation) << 32 | u64::from(index)))
+    }
+
+    /// Fill a reserved place. Without a file, or if this fails, the place is free again.
+    fn attach(&mut self, reserved: FileId, file: Option<File>) -> Result<(), Error> {
+        let registered = file.map(|file| {
+            if self.stopping {
+                return Err(Error::new(ErrorKind::Canceled));
+            }
+            #[cfg(windows)]
+            let file = std::os::windows::io::OwnedHandle::from(file);
+            #[cfg(not(windows))]
+            let file = std::os::fd::OwnedFd::from(file);
+            Ok(self.engine.register(file).map_err(|(error, _)| error)?.id())
+        });
+        let place = self.place(reserved)?;
+        match registered.transpose() {
+            Ok(Some(id)) => place.state = PlaceState::Open(id),
+            Ok(None) => place.free(),
+            Err(error) => {
+                place.free();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn place(&mut self, file: FileId) -> Result<&mut Place<'env>, Error> {
@@ -582,15 +635,16 @@ impl<'a, 'env> Owner<'a, 'env> {
     }
 
     fn file(&mut self, file: FileId) -> Result<ResourceId<'env>, Error> {
-        self.place(file)?.file.ok_or_else(|| Error::new(ErrorKind::BadDescriptor))
+        match self.place(file)?.state {
+            PlaceState::Open(id) => Ok(id),
+            PlaceState::Free | PlaceState::Reserved => Err(Error::new(ErrorKind::BadDescriptor)),
+        }
     }
 
     fn detach(&mut self, file: FileId) -> Result<(), Error> {
         let id = self.file(file)?;
         let descriptor = self.engine.unregister(id)?;
-        let place = self.place(file)?;
-        place.file = None;
-        place.generation = place.generation.checked_add(1).unwrap_or(1);
+        self.place(file)?.free();
         drop(descriptor);
         Ok(())
     }
