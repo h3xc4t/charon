@@ -2,7 +2,7 @@
 
 from charon import errors
 from charon._engine import Engine
-from charon._files import Alignment, At, File, Metadata, Pipe
+from charon._files import Alignment, At, File, Metadata, Pipe, RawResult
 from charon._memory import Memory
 from charon._native import Word
 from charon._operation import Operation
@@ -34,6 +34,7 @@ __all__ = [
     "Metadata",
     "Operation",
     "Pipe",
+    "RawResult",
     "ReceivedFiles",
     "ReceivedSignal",
     "SignalOrigin",

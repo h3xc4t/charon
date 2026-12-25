@@ -62,6 +62,42 @@ def test_a_file_is_no_device(tmp_path: Path) -> None:
             _ = file.configure_serial(9600, data_bits=4).result(LIMIT)
 
 
+def test_commands_run_by_number(tmp_path: Path) -> None:
+    """The module is built without `charon_hazmat`."""
+    get_flags = 3
+    with (
+        charon.Engine() as engine,
+        engine.open(tmp_path / "file", "read", "write", "create") as file,
+    ):
+        if sys.platform == "win32":
+            with pytest.raises(errors.UnsupportedError):
+                _ = file.fcntl(get_flags).result(LIMIT)
+        else:
+            flags = file.fcntl(get_flags).result(LIMIT)
+            assert flags & 3 == 2
+            assert file.unsafe_fcntl(get_flags).result(LIMIT) == (flags, b"")
+            with pytest.raises(errors.InvalidInputError):
+                _ = file.fcntl(get_flags, 1).result(LIMIT)
+        if sys.platform in {"linux", "darwin"}:
+            # F_GETLK, and in struct flock the place of l_type with F_RDLCK, which becomes F_UNLCK.
+            get_lock, kind, shared = (5, 0, 0) if sys.platform == "linux" else (7, 20, 1)
+            lock = bytearray(32)
+            lock[kind] = shared
+            memory = file.unsafe_fcntl(get_lock, lock).result(LIMIT).memory
+            assert len(memory) == len(lock)
+            assert memory[kind] == 2
+        for command in (2147483648, -2147483649):
+            with pytest.raises(errors.InvalidInputError):
+                _ = file.fcntl(command).result(LIMIT)
+        for argument in (None, -1, b"new"):
+            with pytest.raises(errors.UnsupportedError):
+                _ = file.unsafe_ioctl(0, argument).result(LIMIT)
+        with pytest.raises(errors.UnsupportedError):
+            _ = file.unsafe_uring_command(0, bytes(16), b"new").result(LIMIT)
+        with pytest.raises(errors.InvalidInputError):
+            _ = file.unsafe_uring_command(0, b"short").result(LIMIT)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="other systems refuse the controlling end")
 def test_a_terminal_is_configured() -> None:
     with (
