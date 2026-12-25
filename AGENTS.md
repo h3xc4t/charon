@@ -119,8 +119,8 @@ run `clippy --all-targets`, `check-targets` and
 `test --lib -- raw_fcntl hazmat` once more: `charon::hazmat` (T3) is
 compiled only with that cfg; CI does.
 
-After changing `bindings/c`, or `SyscallOpKind`, run `cargo clippy --all-targets` and
-`cargo test` there ([C API](bindings/c/README.md)). It is a package of its own, which
+After changing `bindings/c`, `bindings/cpp`, or `SyscallOpKind`, run `cargo clippy --all-targets` and
+`cargo test` in `bindings/c` ([C API](bindings/c/README.md)). It is a package of its own, which
 the commands above and CI do not reach.
 
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except

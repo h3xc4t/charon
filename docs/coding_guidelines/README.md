@@ -2,7 +2,7 @@
 
 These guides carry the [Rust guidelines](../rust-guidelines.md) and their enforcement ladder over to the languages of the [bindings roadmap](../roadmap/language-bindings.md). The Rust guide owns the general rules and their reasons. This page owns what the bindings share. Each language guide says how to apply a rule there, which tool enforces it, and which rules nothing enforces.
 
-Only the [C API](../../bindings/c/README.md) exists, as a first step. The guides state the rules that each binding follows.
+The [C API](../../bindings/c/README.md) and the [C++ interface](../../bindings/cpp/README.md) exist, as a first step. The guides state the rules that each binding follows.
 
 Sections 1–18 of every guide have the same numbers and topics as the Rust guide.
 

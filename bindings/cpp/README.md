@@ -1,0 +1,30 @@
+# C++ interface
+
+A provisional header over the [C API](../c/README.md), for C++23. It is not published, and it may
+change. [`include/charon/charon.hpp`](include/charon/charon.hpp) documents each function, and
+[`tests/client.cpp`](tests/client.cpp) uses them.
+
+| Class | Use |
+| --- | --- |
+| `Engine` | Submit with a tag and take completions with `wait`, from any thread. Failures are `std::expected` |
+| `Loop` | `co_await` operations. The thread that calls `run_once` resumes the coroutines |
+
+```cpp
+Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
+    const auto read = co_await loop.read(from, 0, 4096);
+    if (read) {
+        const auto written = co_await loop.write(to, 0, read->bytes());
+    }
+}
+```
+
+`Task` is your coroutine type: the header brings only what can be awaited.
+
+- Use a `Loop`, and destroy the coroutines that wait on it, on one thread. Destroying a suspended
+  coroutine cancels its operation, whose buffers stay with the engine until it has ended.
+- A coroutine that still waits when its `Loop` is destroyed is never resumed.
+- `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
+  which must not throw.
+
+In CMake, build `../c` with `cargo build --release`, add this directory, and link
+`charon::charon`. `cargo test` in `../c` compiles and runs the test.
