@@ -35,7 +35,7 @@ public final class Native {
     public static final int CANCELED = 2;
 
     private static final long FOREVER = -1;
-    private static final int ABI_VERSION = 1;
+    private static final int ABI_VERSION = 2;
     private static final int KIND_UNSUPPORTED = 10;
 
     private static final StructLayout STATUS =
@@ -51,6 +51,7 @@ public final class Native {
                     JAVA_LONG.withName("operation"),
                     JAVA_LONG.withName("tag"),
                     JAVA_LONG.withName("value"),
+                    JAVA_LONG.withName("second"),
                     ADDRESS.withName("data"),
                     JAVA_LONG.withName("data_len"),
                     ADDRESS.withName("buffer"),

@@ -84,7 +84,7 @@ impl Completion {
             }
             TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => None,
         };
-        let data = finished.data.as_ref().map(|data| PyBytes::new(py, data.as_slice()).unbind());
+        let data = finished.output.bytes().map(|data| PyBytes::new(py, data).unbind());
         Self { tag: finished.tag, outcome, effect, transferred, lost, error, data }
     }
 }

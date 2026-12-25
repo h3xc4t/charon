@@ -31,6 +31,7 @@ internal readonly struct Completion
     public readonly ulong Operation;
     public readonly ulong Tag;
     public readonly ulong Value;
+    public readonly ulong Second;
     public readonly nint Data;
     public readonly nuint DataLength;
     public readonly nint Buffer;
@@ -58,7 +59,7 @@ internal sealed class EngineHandle() : SafeHandle(nint.Zero, ownsHandle: true)
 /// <summary>The functions of <c>charon.h</c>.</summary>
 internal static partial class Native
 {
-    public const uint AbiVersion = 1;
+    public const uint AbiVersion = 2;
     public const ulong Forever = ulong.MaxValue;
     public const ulong CurrentPosition = ulong.MaxValue;
     public const uint Completed = 1;

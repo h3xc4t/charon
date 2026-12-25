@@ -101,9 +101,9 @@ impl Completion {
             }
         };
         let done = Self { refusal, effect: effect.into(), transferred, lost, data: None };
-        let Some(read) = finished.data.as_ref() else { return done };
+        let Some(read) = finished.output.bytes() else { return done };
         let mut data = Vec::new();
-        if data.try_reserve_exact(read.as_slice().len()).is_err() {
+        if data.try_reserve_exact(read.len()).is_err() {
             let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
             return Self {
                 refusal,
@@ -112,7 +112,7 @@ impl Completion {
                 ..done
             };
         }
-        data.extend_from_slice(read.as_slice());
+        data.extend_from_slice(read);
         Self { data: Some(data.into()), ..done }
     }
 }

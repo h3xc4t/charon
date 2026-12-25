@@ -296,7 +296,7 @@ impl Native {
         array.push(effect)?;
         array.push(transferred)?;
         array.push(lost)?;
-        array.push(finished.data.map(|data| ruby.str_from_slice(data.as_slice())))?;
+        array.push(finished.output.bytes().map(|data| ruby.str_from_slice(data)))?;
         Ok(Some(array))
     }
 }
