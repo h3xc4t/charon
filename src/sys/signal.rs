@@ -14,7 +14,7 @@ mod kqueue;
 mod linux;
 
 #[cfg(kqueue)]
-pub(crate) use kqueue::{RECORD_LEN, Record, Taken, decode, ignored, take};
+pub(crate) use kqueue::{RECORD_LEN, Record, Taken, decode, ignored, take, take_from_process};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{RECORD_LEN, Record, decode, open};
 

@@ -71,26 +71,46 @@ pub(super) fn run() {
     .expect("engine");
 
     for (name, backends) in PRIMARIES {
-        Engine::scope(&PCB, &config(backends), |engine| {
-            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
-            sent_by_another_process(name, engine);
-        })
-        .expect("engine");
+        let check = || {
+            Engine::scope(&PCB, &config(backends), |engine| {
+                assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+                sent_by_another_process(name, engine, false);
+                sent_by_another_process(name, engine, true);
+                sent_by_another_process(name, engine, false);
+            })
+            .expect("engine");
+        };
+        check();
         println!("sigterm: process-directed SIGTERM on {name} ... ok");
+        // macOS keeps a blocked signal with the first thread of the process.
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().spawn_scoped(scope, check);
+            thread.expect("a thread").join().expect("the engine's thread");
+        });
+        println!("sigterm: the same with {name} on another thread ... ok");
     }
 }
 
-/// Waits for `SIGTERM` while a `kill` process sends it to this one.
-fn sent_by_another_process(name: &str, engine: &mut Engine<'_, Heap>) {
+/// Waits for `SIGTERM` that a `kill` process sends to this one, during the
+/// wait or, with `early`, before it.
+fn sent_by_another_process(name: &str, engine: &mut Engine<'_, Heap>, early: bool) {
+    // Another process sends it to this one, not to a thread.
+    let send = || {
+        Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .spawn()
+            .expect("spawn kill")
+    };
+    let finished = early.then(|| {
+        let mut kill = send();
+        assert!(kill.wait().expect("kill").success(), "kill succeeded");
+        kill
+    });
     let wait = engine.submit(terminate()).expect("submit");
     // A bound, so a wait that never ends fails instead of hanging.
     let watchdog =
         engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(10) }).expect("watchdog");
-    // Another process sends it to this one, not to a thread.
-    let mut kill = Command::new("kill")
-        .args(["-TERM", &std::process::id().to_string()])
-        .spawn()
-        .expect("spawn kill");
+    let mut kill = finished.unwrap_or_else(send);
     #[cfg(not(target_vendor = "apple"))]
     let sender = kill.id();
     let done = engine.wait().expect("wait").expect("in flight");

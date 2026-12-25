@@ -628,7 +628,7 @@ impl<'env> Driver<'env> {
             self.waiters.remove(cookie);
             return Start::Rejected(error);
         }
-        if let Some(event) = self.take(cookie) {
+        if let Some(event) = self.take(cookie, true) {
             self.ready.push_back(event);
         }
         Start::Accepted
@@ -684,10 +684,15 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// Ends the wait `cookie` with a signal of its set, if one is pending.
-    fn take(&mut self, cookie: CompletionCookie) -> Option<Event> {
+    /// Ends the wait `cookie` with a signal of its set, if one is pending
+    /// for this thread or, with `process`, for the process.
+    fn take(&mut self, cookie: CompletionCookie, process: bool) -> Option<Event> {
         let waiter = self.waiters.get(cookie)?;
-        let result = match signal::take(waiter.signals) {
+        let taken = match signal::take(waiter.signals) {
+            Ok(None) if process => signal::take_from_process(waiter.signals),
+            taken => taken,
+        };
+        let result = match taken {
             Ok(None) => return None,
             Ok(Some(Taken(info))) => Ok(write_record(waiter.out, info)),
             Err(error) => Err(error),
@@ -707,7 +712,7 @@ impl<'env> Driver<'env> {
             if woken.is_some_and(|woken| !waiter.signals.intersects(woken)) {
                 continue;
             }
-            if let Some(event) = self.take(cookie) {
+            if let Some(event) = self.take(cookie, woken.is_some()) {
                 out.push_back(event);
             }
         }
@@ -909,10 +914,11 @@ impl DriverTrait for Driver<'_> {
                 _ => {}
             }
         }
+        if !woken.is_empty() {
+            self.on_signals(Some(woken), out);
+        }
         if check_pending {
             self.on_signals(None, out);
-        } else if !woken.is_empty() {
-            self.on_signals(Some(woken), out);
         }
         Ok(())
     }
