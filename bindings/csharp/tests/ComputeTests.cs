@@ -114,7 +114,7 @@ public sealed class ComputeTests
     {
         CancellationToken token = TestContext.CancellationToken;
         string[] lines = await File.ReadAllLinesAsync("vectors.txt", token);
-        string[] vectors = [.. lines.Where(line => !line.StartsWith('#'))];
+        string[] vectors = [.. lines.Where(line => line is not ['#', ..])];
         Assert.IsGreaterThan(100, vectors.Length);
         await using Engine engine = new();
         foreach (string line in vectors)
