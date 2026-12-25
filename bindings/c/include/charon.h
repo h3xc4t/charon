@@ -17,7 +17,7 @@
 /**
  * Version of this interface. A library with another number is not compatible.
  */
-#define CHARON_ABI_VERSION 1
+#define CHARON_ABI_VERSION 2
 
 /**
  * Wait without a limit.
@@ -263,6 +263,212 @@
 #define CHARON_ERROR_PANIC 1001
 
 /**
+ * Bypass the page cache. Reads and writes then need aligned memory. For charon_open() only,
+ * as are the flags below.
+ */
+#define CHARON_OPEN_DIRECT (1 << 5)
+
+/**
+ * The file will be read from start to end.
+ */
+#define CHARON_OPEN_SEQUENTIAL (1 << 6)
+
+/**
+ * The file will be read in no order.
+ */
+#define CHARON_OPEN_RANDOM (1 << 7)
+
+/**
+ * Fail if the path leaves the file system where it starts.
+ */
+#define CHARON_OPEN_SAME_FILE_SYSTEM (1 << 8)
+
+/**
+ * Fail if the path goes through a link that the system makes up, such as those in /proc.
+ */
+#define CHARON_OPEN_NO_MAGIC_LINKS (1 << 9)
+
+/**
+ * Fail if any part of the path is a symbolic link.
+ */
+#define CHARON_OPEN_NO_SYMLINKS (1 << 10)
+
+/**
+ * Fail if the path leaves the directory where it starts.
+ */
+#define CHARON_OPEN_BENEATH (1 << 11)
+
+/**
+ * Treat the directory where the path starts as the root directory.
+ */
+#define CHARON_OPEN_IN_ROOT (1 << 12)
+
+/**
+ * Use a symbolic link itself, not its target.
+ */
+#define CHARON_NO_FOLLOW 1
+
+/**
+ * Reserve space, and make the file longer if the range ends after it.
+ */
+#define CHARON_ALLOCATE_RESERVE 0
+
+/**
+ * Reserve space and keep the file's length.
+ */
+#define CHARON_ALLOCATE_KEEP_SIZE 1
+
+/**
+ * Release the space of the range, which then reads as zeros.
+ */
+#define CHARON_ALLOCATE_PUNCH_HOLE 2
+
+/**
+ * Make the range read as zeros.
+ */
+#define CHARON_ALLOCATE_ZERO 3
+
+/**
+ * No particular use.
+ */
+#define CHARON_ADVICE_NORMAL 0
+
+/**
+ * Reads in no order.
+ */
+#define CHARON_ADVICE_RANDOM 1
+
+/**
+ * Reads from start to end.
+ */
+#define CHARON_ADVICE_SEQUENTIAL 2
+
+/**
+ * Reads soon.
+ */
+#define CHARON_ADVICE_WILL_NEED 3
+
+/**
+ * No more reads soon.
+ */
+#define CHARON_ADVICE_DONT_NEED 4
+
+/**
+ * One read only.
+ */
+#define CHARON_ADVICE_NO_REUSE 5
+
+/**
+ * First wait for writes of the range that already run.
+ */
+#define CHARON_SYNC_WAIT_BEFORE 1
+
+/**
+ * Start to write the range.
+ */
+#define CHARON_SYNC_WRITE 2
+
+/**
+ * Wait until the range is written.
+ */
+#define CHARON_SYNC_WAIT_AFTER 4
+
+/**
+ * Create the attribute or replace its value.
+ */
+#define CHARON_ATTRIBUTE_SET 0
+
+/**
+ * Fail if the attribute exists.
+ */
+#define CHARON_ATTRIBUTE_CREATE 1
+
+/**
+ * Fail if the attribute does not exist.
+ */
+#define CHARON_ATTRIBUTE_REPLACE 2
+
+/**
+ * Others may hold a shared lock too. Without it the lock is exclusive.
+ */
+#define CHARON_LOCK_SHARED 1
+
+/**
+ * Fail with CHARON_ERROR_WOULD_BLOCK if another holds the lock. Without it, wait.
+ */
+#define CHARON_LOCK_NO_WAIT 2
+
+/**
+ * `kind` is known.
+ */
+#define CHARON_METADATA_KIND 1
+
+/**
+ * `permissions` is known.
+ */
+#define CHARON_METADATA_PERMISSIONS 2
+
+/**
+ * `size` is known.
+ */
+#define CHARON_METADATA_SIZE 4
+
+/**
+ * `links` is known.
+ */
+#define CHARON_METADATA_LINKS 8
+
+/**
+ * `inode` is known.
+ */
+#define CHARON_METADATA_INODE 16
+
+/**
+ * `modified_seconds` and `modified_nanoseconds` are known.
+ */
+#define CHARON_METADATA_MODIFIED 32
+
+/**
+ * None of the kinds below.
+ */
+#define CHARON_KIND_OTHER 0
+
+/**
+ * A regular file.
+ */
+#define CHARON_KIND_FILE 1
+
+/**
+ * A directory.
+ */
+#define CHARON_KIND_DIRECTORY 2
+
+/**
+ * A symbolic link.
+ */
+#define CHARON_KIND_SYMLINK 3
+
+/**
+ * A named pipe.
+ */
+#define CHARON_KIND_FIFO 4
+
+/**
+ * A socket.
+ */
+#define CHARON_KIND_SOCKET 5
+
+/**
+ * A character device.
+ */
+#define CHARON_KIND_CHARACTER_DEVICE 6
+
+/**
+ * A block device.
+ */
+#define CHARON_KIND_BLOCK_DEVICE 7
+
+/**
  * Memory of the library that a completion refers to.
  */
 typedef struct charon_buffer charon_buffer;
@@ -328,9 +534,14 @@ typedef struct {
      */
     uint64_t tag;
     /**
-     * The result of an offloaded function.
+     * The result of an offloaded function, or the number of a file that was opened. 0 if
+     * there is none.
      */
     uint64_t value;
+    /**
+     * The second number of an operation that gives two, or 0.
+     */
+    uint64_t second;
     /**
      * The bytes that a read returned, valid until the completion is released.
      */
@@ -364,6 +575,49 @@ typedef struct {
      */
     charon_error error;
 } charon_completion;
+
+/**
+ * What the system told about a file. A field that it did not tell is 0 and has no bit in
+ * `known`.
+ */
+typedef struct {
+    /**
+     * CHARON_METADATA_* of each field that is known.
+     */
+    uint32_t known;
+    /**
+     * One of CHARON_KIND_*.
+     */
+    uint32_t kind;
+    /**
+     * The permission bits, with set-user-ID, set-group-ID and sticky.
+     */
+    uint32_t permissions;
+    /**
+     * Number of hard links.
+     */
+    uint32_t links;
+    /**
+     * Size in bytes.
+     */
+    uint64_t size;
+    /**
+     * The inode's number.
+     */
+    uint64_t inode;
+    /**
+     * The last change of the content, in seconds since 1970.
+     */
+    int64_t modified_seconds;
+    /**
+     * Nanoseconds to add to `modified_seconds`.
+     */
+    uint32_t modified_nanoseconds;
+    /**
+     * Always 0.
+     */
+    uint32_t reserved;
+} charon_metadata;
 
 #ifdef __cplusplus
 extern "C" {
@@ -559,6 +813,328 @@ charon_error charon_wait(const charon_engine *engine,
  * released.
  */
 void charon_completion_free(charon_completion *completion);
+
+/**
+ * Start to open a file. The completion has its number in `value`. A relative path starts at
+ * `directory`, an open directory, or at the current directory if that is 0. The path is UTF-8 on
+ * Windows and any bytes elsewhere, without a zero byte. `flags` are CHARON_OPEN_*. The file takes
+ * its place now, so a full engine refuses with CHARON_ERROR_BUSY and creates nothing.
+ *
+ * An operation that was canceled can still have opened the file. If `value` is not 0, close it.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` is readable for `path_len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_open(const charon_engine *engine,
+                         uint64_t directory,
+                         const char *path,
+                         size_t path_len,
+                         uint32_t flags,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to close a file, and learn of errors that the system reports only then. Its number is
+ * invalid once this succeeds. CHARON_ERROR_BUSY means that an operation still uses it.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_close(const charon_engine *engine,
+                          uint64_t file,
+                          uint64_t tag,
+                          uint64_t *operation);
+
+/**
+ * Start to read the metadata of a file. charon_completion_metadata() then gives it. `flags` are
+ * 0 or CHARON_NO_FOLLOW. For `directory` and `path` see charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` is readable for `path_len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_stat(const charon_engine *engine,
+                         uint64_t directory,
+                         const char *path,
+                         size_t path_len,
+                         uint32_t flags,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to write a file through to storage. If `data_only` is not 0, metadata that reading the
+ * data does not need may stay behind.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_sync(const charon_engine *engine,
+                         uint64_t file,
+                         uint32_t data_only,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to write a range of a file to storage. It covers no metadata, so the data may not
+ * survive a power failure: use charon_sync() for that. A `len` of 0 means up to the end. `flags`
+ * are CHARON_SYNC_*.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_sync_range(const charon_engine *engine,
+                               uint64_t file,
+                               uint64_t offset,
+                               uint64_t len,
+                               uint32_t flags,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to change the space of a range of a file. `mode` is one of CHARON_ALLOCATE_*. `len`
+ * is not 0.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_allocate(const charon_engine *engine,
+                             uint64_t file,
+                             uint64_t offset,
+                             uint64_t len,
+                             uint32_t mode,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
+ * Start to set the length of a file. What is added reads as zeros.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_truncate(const charon_engine *engine,
+                             uint64_t file,
+                             uint64_t len,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
+ * Start to tell the system how a range of a file will be used. A `len` of 0 means up to the
+ * end. `advice` is one of CHARON_ADVICE_*.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_advise(const charon_engine *engine,
+                           uint64_t file,
+                           uint64_t offset,
+                           uint64_t len,
+                           uint32_t advice,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to create a directory. For `directory` and `path` see charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` is readable for `path_len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_create_directory(const charon_engine *engine,
+                                     uint64_t directory,
+                                     const char *path,
+                                     size_t path_len,
+                                     uint64_t tag,
+                                     uint64_t *operation);
+
+/**
+ * Start to remove a file, or a symbolic link itself. For `directory` and `path` see
+ * charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` is readable for `path_len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_remove_file(const charon_engine *engine,
+                                uint64_t directory,
+                                const char *path,
+                                size_t path_len,
+                                uint64_t tag,
+                                uint64_t *operation);
+
+/**
+ * Start to remove an empty directory. For `directory` and `path` see
+ * charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` is readable for `path_len` bytes.
+ */
+CHARON_NODISCARD
+charon_error charon_remove_directory(const charon_engine *engine,
+                                     uint64_t directory,
+                                     const char *path,
+                                     size_t path_len,
+                                     uint64_t tag,
+                                     uint64_t *operation);
+
+/**
+ * Start to rename a file or directory. It replaces a file that has the new name. Each path has
+ * a directory of its own, as for charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `from` and `to` are readable for the lengths given.
+ */
+CHARON_NODISCARD
+charon_error charon_rename(const charon_engine *engine,
+                           uint64_t from_directory,
+                           const char *from,
+                           size_t from_len,
+                           uint64_t to_directory,
+                           const char *to,
+                           size_t to_len,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to create a symbolic link at `path` that says `target`. For `directory` and `path` see
+ * charon_open().
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `target` and `path` are readable for the lengths given.
+ */
+CHARON_NODISCARD
+charon_error charon_symlink(const charon_engine *engine,
+                            const char *target,
+                            size_t target_len,
+                            uint64_t directory,
+                            const char *path,
+                            size_t path_len,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to give the file `from` the further name `to`. Each path has a directory of its own, as
+ * for charon_open(). `flags` are 0 or CHARON_NO_FOLLOW.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `from` and `to` are readable for the lengths given.
+ */
+CHARON_NODISCARD
+charon_error charon_link(const charon_engine *engine,
+                         uint64_t from_directory,
+                         const char *from,
+                         size_t from_len,
+                         uint64_t to_directory,
+                         const char *to,
+                         size_t to_len,
+                         uint32_t flags,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to read an extended attribute of the open file `file`, or of the file at `path` if
+ * `file` is 0. The completion has up to `len` bytes of its value.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path` and `name` are readable for the lengths given.
+ */
+CHARON_NODISCARD
+charon_error charon_get_attribute(const charon_engine *engine,
+                                  uint64_t file,
+                                  const char *path,
+                                  size_t path_len,
+                                  const char *name,
+                                  size_t name_len,
+                                  size_t len,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to write an extended attribute of the open file `file`, or of the file at `path` if
+ * `file` is 0. The value is copied first. `mode` is one of CHARON_ATTRIBUTE_*.
+ *
+ * # Safety
+ *
+ * As for charon_read(), and `path`, `name` and `value` are readable for the lengths given.
+ */
+CHARON_NODISCARD
+charon_error charon_set_attribute(const charon_engine *engine,
+                                  uint64_t file,
+                                  const char *path,
+                                  size_t path_len,
+                                  const char *name,
+                                  size_t name_len,
+                                  const uint8_t *value,
+                                  size_t value_len,
+                                  uint32_t mode,
+                                  uint64_t tag,
+                                  uint64_t *operation);
+
+/**
+ * Start to lock a range of a file, or the whole file if `offset` and `len` are 0. `flags` are
+ * CHARON_LOCK_*. The lock ends with charon_unlock() or when the file is closed.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_lock(const charon_engine *engine,
+                         uint64_t file,
+                         uint64_t offset,
+                         uint64_t len,
+                         uint32_t flags,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to release a lock, given as for charon_lock().
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_unlock(const charon_engine *engine,
+                           uint64_t file,
+                           uint64_t offset,
+                           uint64_t len,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Write what charon_stat() found to `*metadata`. A completion without metadata is
+ * CHARON_ERROR_INVALID_INPUT.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `metadata` is
+ * null or writable.
+ */
+CHARON_NODISCARD
+charon_error charon_completion_metadata(const charon_completion *completion,
+                                        charon_metadata *metadata);
 
 #ifdef __cplusplus
 }  // extern "C"

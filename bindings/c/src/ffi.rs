@@ -17,13 +17,17 @@ use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
 use charon::quirks::Quirks;
-use charon::state::Completed;
+use charon::state::Unsubmitted;
 
 use crate::fallible;
-use crate::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use crate::host::{FileId, Finished, Host, HostError, Operation, OperationId, Output};
+
+mod files;
+
+pub use files::*;
 
 /// Version of this interface. A library with another number is not compatible.
-pub const CHARON_ABI_VERSION: u32 = 1;
+pub const CHARON_ABI_VERSION: u32 = 2;
 /// Wait without a limit.
 pub const CHARON_FOREVER: u64 = u64::MAX;
 /// Use and move the file's own position instead of an offset, which is at most INT64_MAX.
@@ -72,7 +76,7 @@ pub struct charon_engine(Host);
 /// Memory of the library that a completion refers to.
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
-pub struct charon_buffer(IoBuf<Heap, Completed>);
+pub struct charon_buffer(Output);
 
 /// What went wrong: one of CHARON_ERROR_*, and the code of the operating system, or 0 if it
 /// gave none.
@@ -110,8 +114,11 @@ pub struct charon_completion {
     pub operation: u64,
     /// The tag that the caller gave it.
     pub tag: u64,
-    /// The result of an offloaded function.
+    /// The result of an offloaded function, or the number of a file that was opened. 0 if
+    /// there is none.
     pub value: u64,
+    /// The second number of an operation that gives two, or 0.
+    pub second: u64,
     /// The bytes that a read returned, valid until the completion is released.
     pub data: *const u8,
     /// Number of bytes at `data`.
@@ -271,7 +278,7 @@ pub const extern "C" fn charon_error_name(kind: u32) -> *const c_char {
 const _: () = assert!(size_of::<charon_error>() == 8 && align_of::<charon_error>() == 4);
 const _: () = assert!(size_of::<charon_config>() == 16 && align_of::<charon_config>() == 4);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<charon_completion>() == 72 && align_of::<charon_completion>() == 8);
+const _: () = assert!(size_of::<charon_completion>() == 80 && align_of::<charon_completion>() == 8);
 
 const SUCCESS: charon_error = charon_error { kind: CHARON_ERROR_NONE, os_code: 0 };
 
@@ -589,6 +596,13 @@ unsafe fn submit(
     })
 }
 
+/// The bytes in memory of the library.
+fn copy(from: &[u8]) -> Result<IoBuf<Heap, Unsubmitted>, HostError> {
+    let mut data = IoBuf::try_heap(from.len())?;
+    data.fill_from(from);
+    Ok(data)
+}
+
 const fn position(offset: u64) -> Option<u64> {
     if offset == CHARON_CURRENT_POSITION { None } else { Some(offset) }
 }
@@ -637,9 +651,7 @@ pub unsafe extern "C" fn charon_write(
 ) -> charon_error {
     let write = || {
         // SAFETY: as the caller promises.
-        let bytes = unsafe { bytes(data, len) }?;
-        let mut data = IoBuf::try_heap(len)?;
-        data.fill_from(bytes);
+        let data = copy(unsafe { bytes(data, len) }?)?;
         Ok(Operation::Write { file: FileId(file), offset: position(offset), data })
     };
     // SAFETY: as the caller promises.
@@ -753,17 +765,23 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         TerminalOutcome::Failed { error, .. } => error.into(),
         TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => SUCCESS,
     };
+    let value = match finished.output {
+        Output::Value(value) | Output::File(FileId(value)) => value,
+        Output::None | Output::Bytes(_) | Output::Metadata(_) => 0,
+    };
+    let owned = matches!(finished.output, Output::Bytes(_) | Output::Metadata(_));
     // Boxed first: the bytes then stay where they are.
-    let buffer = finished.data.map(|data| Box::write(room, charon_buffer(data)));
+    let buffer = owned.then(|| Box::write(room, charon_buffer(finished.output)));
     let (data, data_len) = buffer
         .as_ref()
-        .map(|buffer| buffer.0.as_slice())
+        .and_then(|buffer| buffer.0.bytes())
         .filter(|data| !data.is_empty())
         .map_or((ptr::null(), 0), |data| (data.as_ptr(), data.len()));
     charon_completion {
         operation: finished.id.0,
         tag: finished.tag,
-        value: finished.value.unwrap_or(0),
+        value,
+        second: 0,
         data,
         data_len,
         buffer: buffer.map_or(ptr::null_mut(), Box::into_raw),
