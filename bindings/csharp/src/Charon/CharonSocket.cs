@@ -87,6 +87,49 @@ public enum ReadyStates
     HangUp = 16,
 }
 
+/// <summary>An option of an IPv4 or IPv6 stream socket.</summary>
+public enum StreamOption
+{
+    /// <summary>None. The engine refuses it.</summary>
+    None = 0,
+
+    /// <summary>Send small amounts at once: 0 or 1.</summary>
+    NoDelay = 1,
+
+    /// <summary>Probe an idle connection: 0 or 1.</summary>
+    KeepAlive = 2,
+
+    /// <summary>
+    /// How many seconds closing may wait to send what is left, or
+    /// <see cref="CharonSocket.LingerOff"/>. 0 resets the connection.
+    /// </summary>
+    Linger = 3,
+
+    /// <summary>The size of the receive buffer.</summary>
+    ReceiveBuffer = 4,
+
+    /// <summary>The size of the send buffer.</summary>
+    SendBuffer = 5,
+
+    /// <summary>The time to live of IPv4 packets.</summary>
+    TimeToLive = 6,
+
+    /// <summary>The hop limit of IPv6 packets.</summary>
+    HopLimit = 7,
+
+    /// <summary>The type of service of IPv4 packets.</summary>
+    TypeOfService = 8,
+
+    /// <summary>The traffic class of IPv6 packets.</summary>
+    TrafficClass = 9,
+}
+
+/// <summary>What <see cref="CharonSocket.ReceiveFromAsync"/> received.</summary>
+/// <param name="Length">The number of bytes in the buffer.</param>
+/// <param name="Sender">Who sent it, if the system told.</param>
+/// <param name="Truncated">Whether the datagram was longer, and the rest is gone.</param>
+public readonly record struct Datagram(int Length, Address? Sender, bool Truncated);
+
 /// <summary>A socket of an engine, which closes it at the latest.</summary>
 public sealed class CharonSocket : IDisposable
 {
@@ -205,6 +248,59 @@ public sealed class CharonSocket : IDisposable
             cancellationToken).ConfigureAwait(false);
         return (int)ended.Transferred;
     }
+
+    /// <summary>Sends a copy of the data as one datagram.</summary>
+    /// <param name="data">What to send.</param>
+    /// <param name="address">
+    /// An IPv4 or IPv6 address, or null for the peer of a connected socket.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SendToAsync(
+        ReadOnlyMemory<byte> data, Address? address, CancellationToken cancellationToken = default)
+    {
+        RawAddress[]? raw = address is null ? null : [address.ToRaw()];
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SendTo(
+                engine, File.Number, data.Span, (nuint)data.Length, raw, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Receives one datagram into the start of a buffer.</summary>
+    /// <param name="buffer">Where the bytes go once the operation has ended. Not empty.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<Datagram> ReceiveFromAsync(
+        Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.ReceiveFrom(engine, File.Number, (nuint)buffer.Length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        ended.Data.CopyTo(buffer);
+        Address? sender = ended.Addresses is [RawAddress first, ..] ? Address.From(first) : null;
+        return new Datagram(ended.Data.Length, sender, ended.Value != 0);
+    }
+
+    /// <summary>
+    /// For <see cref="StreamOption.Linger"/>: the system sends what is left after closing.
+    /// </summary>
+    public const ulong LingerOff = ulong.MaxValue;
+
+    /// <summary>Sets an option of an IPv4 or IPv6 stream socket.</summary>
+    /// <param name="option">Which.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SetOptionAsync(
+        StreamOption option, ulong value, CancellationToken cancellationToken = default) =>
+        RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.SetOption(engine, File.Number, (uint)option, value, tag, out operation),
+            cancellationToken);
 
     /// <summary>Ends one or both directions of the connection.</summary>
     /// <param name="directions">Which.</param>

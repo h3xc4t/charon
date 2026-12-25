@@ -46,6 +46,41 @@ public sealed partial class Engine
         return new CharonSocket(this, ended.Value);
     }
 
+    /// <summary>Creates a pipe. If this is canceled, no end stays open.</summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<CharonPipe> CreatePipeAsync(CancellationToken cancellationToken = default)
+    {
+        Ended ended = await RunAsync(Native.Pipe, cancellationToken).ConfigureAwait(false);
+        return new CharonPipe(new CharonFile(this, ended.Value), new CharonFile(this, ended.Second));
+    }
+
+    /// <summary>
+    /// Finds up to 16 addresses of a host. Except on Windows this needs
+    /// <see cref="Quirks.DnsMayBlock"/>: a lookup that runs cannot be canceled.
+    /// </summary>
+    /// <param name="host">The name of the host.</param>
+    /// <param name="port">The port that each address gets.</param>
+    /// <param name="kind">IPv4 or IPv6, or null for both.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<IReadOnlyList<Address>> ResolveAsync(
+        string host,
+        int port = 0,
+        AddressKind? kind = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(port);
+        byte[] name = Encoding.UTF8.GetBytes(host);
+        Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.Resolve(
+                engine, name, (nuint)name.Length, (uint)port, (uint)(kind ?? 0), tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return Array.ConvertAll(ended.Addresses ?? [], address => Address.From(address));
+    }
+
     /// <summary>Reads the metadata of a file.</summary>
     /// <param name="path">The file.</param>
     /// <param name="followLinks">Whether to use the target of a symbolic link or the link itself.</param>

@@ -217,6 +217,42 @@ internal static partial class Native
         EngineHandle engine, ulong from, ulong fromOffset, ulong to, ulong toOffset, uint length,
         ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_splice")]
+    internal static partial Status Splice(
+        EngineHandle engine, ulong from, ulong fromOffset, ulong to, ulong toOffset, uint length,
+        ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_tee")]
+    internal static partial Status Tee(
+        EngineHandle engine, ulong from, ulong to, uint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_pipe")]
+    internal static partial Status Pipe(EngineHandle engine, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_resolve")]
+    internal static partial Status Resolve(
+        EngineHandle engine, ReadOnlySpan<byte> host, nuint length, uint port, uint family, ulong tag, out ulong operation);
+
+    /// <summary>
+    /// The library copies the data before this returns. The address is one, or null for the peer.
+    /// </summary>
+    [LibraryImport(Library, EntryPoint = "charon_send_to")]
+    internal static partial Status SendTo(
+        EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length,
+        ReadOnlySpan<RawAddress> address, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_receive_from")]
+    internal static partial Status ReceiveFrom(
+        EngineHandle engine, ulong socket, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_set_option")]
+    internal static partial Status SetOption(
+        EngineHandle engine, ulong socket, uint option, ulong value, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_completion_address")]
+    private static partial Status CompletionAddress(
+        in Completion completion, nuint index, out RawAddress address);
+
     [LibraryImport(Library, EntryPoint = "charon_direct_alignment")]
     internal static partial Status DirectAlignment(
         EngineHandle engine, ulong file, out RawAlignment alignment);
@@ -348,7 +384,8 @@ internal static partial class Native
     /// <summary>A copy of the parts of a vectored read.</summary>
     internal static byte[][] Parts(in Completion completion)
     {
-        byte[][] parts = new byte[checked((int)completion.Second)][];
+        // With a value, the second one is the end of a pipe.
+        byte[][] parts = new byte[completion.Value == 0 ? checked((int)completion.Second) : 0][];
         for (int index = 0; index < parts.Length; index++)
         {
             nint data = CompletionPart(completion, (nuint)index, out nuint length);
@@ -356,6 +393,20 @@ internal static partial class Native
         }
 
         return parts;
+    }
+
+    /// <summary>
+    /// The addresses that a lookup found, or the sender of a datagram if the system told.
+    /// </summary>
+    internal static RawAddress[] Addresses(in Completion completion)
+    {
+        List<RawAddress> found = [];
+        while (CompletionAddress(completion, (nuint)found.Count, out RawAddress address).Kind == 0)
+        {
+            found.Add(address);
+        }
+
+        return [.. found];
     }
 
     private static byte[] Copy(nint from, nuint length)

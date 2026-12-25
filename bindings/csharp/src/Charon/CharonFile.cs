@@ -197,13 +197,7 @@ public sealed class CharonFile : IDisposable
         int length,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(source);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (source._engine != _engine)
-        {
-            throw new CharonException(ErrorKind.InvalidInput);
-        }
-
+        CheckSource(source, length);
         ulong to = Position(offset);
         ulong from = Position(sourceOffset);
         Engine.Ended ended = await _engine.RunAsync(
@@ -211,6 +205,66 @@ public sealed class CharonFile : IDisposable
                 engine, source.Number, from, Number, to, (uint)length, tag, out operation),
             cancellationToken).ConfigureAwait(false);
         return (int)ended.Transferred;
+    }
+
+    /// <summary>
+    /// Moves bytes from another file of the same engine inside the system. One of the two is a pipe.
+    /// It waits while the input is empty or the output is full. Linux only.
+    /// </summary>
+    /// <param name="offset">Where to write, or null for a pipe or the file's own position.</param>
+    /// <param name="source">The file to read.</param>
+    /// <param name="sourceOffset">Where to read, or null for a pipe or that file's own position.</param>
+    /// <param name="length">The most bytes to move.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes moved. 0 is the end of the source.</returns>
+    public async Task<int> SpliceAsync(
+        long? offset,
+        CharonFile source,
+        long? sourceOffset,
+        int length,
+        CancellationToken cancellationToken = default)
+    {
+        CheckSource(source, length);
+        ulong to = Position(offset);
+        ulong from = Position(sourceOffset);
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.Splice(
+                engine, source.Number, from, Number, to, (uint)length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>
+    /// Copies bytes from one pipe to this one. They stay in the first. Otherwise it is like
+    /// <see cref="SpliceAsync"/>.
+    /// </summary>
+    /// <param name="source">The pipe to read.</param>
+    /// <param name="length">The most bytes to copy.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes copied. 0 is the end of the source.</returns>
+    public async Task<int> TeeAsync(
+        CharonFile source, int length, CancellationToken cancellationToken = default)
+    {
+        CheckSource(source, length);
+        Engine.Ended ended = await _engine.RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.Tee(
+                engine, source.Number, Number, (uint)length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    private void CheckSource(CharonFile source, int length)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (source._engine != _engine)
+        {
+            throw new CharonException(ErrorKind.InvalidInput);
+        }
     }
 
     /// <summary>What direct I/O on this file needs.</summary>
