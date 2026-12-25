@@ -1812,6 +1812,8 @@ pub(crate) fn open_at(
         return open_at2(dir, path, access, disposition, setup);
     }
     let flags = open_flags(access, disposition, setup);
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    let flags = flags | confinement(setup.resolve)?;
     let fd = core::cfg_select! {
         target_os = "redox" => redox::open_at(base(dir), path, flags, open_mode())?,
         _ => rustix::fs::openat(base(dir), path, flags, open_mode())?,
@@ -1823,6 +1825,36 @@ pub(crate) fn open_at(
         rustix::fs::fcntl_nocache(fd.as_fd(), true)?;
     }
     Ok(release(fd))
+}
+
+/// The open flags that restrict how a path resolves.
+///
+/// `open` ignores flags it does not know, so an older kernel would follow the path out of the
+/// directory. An absolute path always leaves it: opening one proves whether the flag works.
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+fn confinement(resolve: crate::options::OpenResolve) -> Result<rustix::fs::OFlags, Error> {
+    use crate::options::OpenResolve;
+    use rustix::fs::{Mode, OFlags};
+
+    let mut flags = OFlags::empty();
+    #[cfg(target_vendor = "apple")]
+    if resolve.contains(OpenResolve::NO_SYMLINKS) {
+        flags |= OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY.cast_unsigned());
+    }
+    if resolve.contains(OpenResolve::BENEATH) {
+        // `O_RESOLVE_BENEATH` in Apple's `sys/fcntl.h`, absent from libc.
+        #[cfg(target_vendor = "apple")]
+        const BENEATH: OFlags = OFlags::from_bits_retain(0x1000);
+        #[cfg(target_os = "freebsd")]
+        const BENEATH: OFlags = OFlags::from_bits_retain(libc::O_RESOLVE_BENEATH.cast_unsigned());
+        let probe = BENEATH | OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        match rustix::fs::openat(rustix::fs::CWD, c"/", probe, Mode::empty()) {
+            Err(error) if error.raw_os_error() == libc::ENOTCAPABLE => flags |= BENEATH,
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(Error::new(ErrorKind::Unsupported)),
+        }
+    }
+    Ok(flags)
 }
 
 /// `<linux/openat2.h>` `struct open_how` layout.

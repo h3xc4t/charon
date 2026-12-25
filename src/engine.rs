@@ -13099,8 +13099,7 @@ const fn open_at<'a>(
     if disposition.truncates() && matches!(access, FileAccess::Read) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
-    #[cfg(not(target_os = "linux"))]
-    if !setup.resolve.is_empty() {
+    if !setup.resolve.difference(crate::options::OpenResolve::SUPPORTED).is_empty() {
         return Err(Error::new(ErrorKind::Unsupported));
     }
     Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition, setup })

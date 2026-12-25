@@ -1457,7 +1457,8 @@ fn set_option_reaches_the_options_of_its_own_system() {
         assert_eq!(int_option(&kernel, libc::SOL_SOCKET, libc::SO_RCVLOWAT), 100);
         assert_eq!(set(SocketOption::Unix(UnixOption::MaxSegment(some(1000)))), DONE);
         let linux = cfg!(target_os = "linux");
-        assert!(routed(set(SocketOption::Unix(UnixOption::NotSentLowat(4096))), linux));
+        let low_water = linux || cfg!(target_vendor = "apple");
+        assert!(routed(set(SocketOption::Unix(UnixOption::NotSentLowat(4096))), low_water));
         let congestion = |name: &str| {
             let algorithm = CongestionAlgorithm::new(name).expect("short name");
             SocketOption::Unix(UnixOption::Congestion(algorithm))
@@ -1485,12 +1486,45 @@ fn set_option_reaches_the_options_of_its_own_system() {
             assert_eq!(set(SocketOption::FreeBsd(FreeBsdOption::FunctionBlock(stack))), DONE);
         }
         #[cfg(target_vendor = "apple")]
-        for hold in [true, false] {
-            use crate::options::apple::AppleOption;
-            assert_eq!(set(SocketOption::Apple(AppleOption::NoPush(hold))), DONE);
-            assert_eq!(int_option(&kernel, libc::IPPROTO_TCP, libc::TCP_NOPUSH) != 0, hold);
-        }
+        apple_options(&mut set, &kernel);
     });
+}
+
+#[cfg(target_vendor = "apple")]
+fn apple_options(
+    set: &mut impl FnMut(crate::options::SocketOption) -> TerminalOutcome,
+    kernel: &std::net::TcpStream,
+) {
+    use crate::options::SocketOption::Apple;
+    use crate::options::apple::{self, AppleOption as O, NetworkServiceType as Service};
+    use libc::{IPPROTO_TCP as TCP, SOL_SOCKET as SOCKET};
+
+    const DONE: TerminalOutcome = TerminalOutcome::Completed(0);
+    assert_eq!(int_option(kernel, TCP, apple::TCP_NOTSENT_LOWAT), 4096);
+    for hold in [true, false] {
+        assert_eq!(set(Apple(O::NoPush(hold))), DONE);
+        assert_eq!(int_option(kernel, TCP, libc::TCP_NOPUSH) != 0, hold);
+    }
+    for seconds in [7, 0] {
+        assert_eq!(set(Apple(O::ConnectTimeout(seconds))), DONE);
+        let read = int_option(kernel, TCP, apple::TCP_CONNECTIONTIMEOUT);
+        assert_eq!(u32::try_from(read), Ok(seconds));
+    }
+    core::assert_matches!(set(Apple(O::ConnectTimeout(u32::MAX))), TerminalOutcome::Failed { .. });
+    for (raw, service) in (0..).zip([
+        Service::BestEffort,
+        Service::Background,
+        Service::Signaling,
+        Service::InteractiveVideo,
+        Service::InteractiveVoice,
+        Service::ResponsiveMedia,
+        Service::StreamingMedia,
+        Service::Management,
+        Service::ResponsiveData,
+    ]) {
+        assert_eq!(set(Apple(O::ServiceType(service))), DONE);
+        assert_eq!(int_option(kernel, SOCKET, apple::SO_NET_SERVICE_TYPE), raw);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5180,6 +5214,51 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
     });
 }
 
+/// `OpenResolve` keeps a path beneath its directory, or is refused before the open where the
+/// system has no such flag.
+fn confined_opens(
+    engine: &mut Engine<'_, Heap>,
+    dir: std::os::fd::BorrowedFd<'_>,
+    at: &std::path::Path,
+) {
+    use crate::op::{Disposition, FileAccess};
+    use crate::options::{OpenResolve, OpenSetup};
+
+    let linux = cfg!(target_os = "linux");
+    let apple = cfg!(target_vendor = "apple");
+    let beneath = linux || apple || cfg!(target_os = "freebsd");
+    std::os::unix::fs::symlink("..", at.join("out")).expect("escaping link");
+    let kpath = |s: &str| KernelPath::from(alloc::ffi::CString::new(s).expect("no NUL"));
+    let all = OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS;
+    for (path, resolve, here, opens) in [
+        ("../.", OpenResolve::BENEATH, beneath, false),
+        ("out", OpenResolve::BENEATH, beneath, false),
+        ("/", OpenResolve::BENEATH, beneath, false),
+        ("sym", OpenResolve::BENEATH, beneath, true),
+        ("sym", OpenResolve::NO_SYMLINKS, linux || apple, false),
+        ("data.bin", all, linux || apple, true),
+        ("data.bin", OpenResolve::NO_XDEV, linux, true),
+    ] {
+        let open = SyscallOp::OpenAt {
+            dir: Some(dir.into()),
+            path: kpath(path),
+            access: FileAccess::Read,
+            disposition: Disposition::OpenExisting,
+            setup: OpenSetup::cached().with_resolve(resolve),
+        };
+        if !here {
+            let rejected = engine.submit(open).expect_err("no such flag");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            continue;
+        }
+        let ticket = engine.submit(open).expect("admit a confined open");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome == TerminalOutcome::Completed(0), opens, "{path} {resolve:?}");
+        assert_eq!(matches!(done.done, Done::OpenAt { file: Some(_), .. }), opens);
+    }
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -5188,8 +5267,7 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
 fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
     use std::os::fd::AsFd as _;
 
-    use crate::op::{Disposition, FileAccess, FileAdvice, Symlinks, SyncRangeFlags, XattrFlags};
-    use crate::options::{OpenResolve, OpenSetup};
+    use crate::op::{FileAdvice, Symlinks, SyncRangeFlags, XattrFlags};
 
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
@@ -5260,52 +5338,7 @@ fn filesystem_parity_truncate_links_xattrs_advice_and_openat2() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         assert_eq!(std::fs::read(scratch.0.join("hard")).expect("read hard"), b"012345");
 
-        // OpenResolve: on Linux enforces BENEATH & NO_SYMLINKS; on non-Linux rejects Unsupported.
-        let escape = SyscallOp::OpenAt {
-            dir: Some(dir.as_fd().into()),
-            path: kpath("../."),
-            access: FileAccess::Read,
-            disposition: Disposition::OpenExisting,
-            setup: OpenSetup::cached().with_resolve(OpenResolve::BENEATH),
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let ticket = engine.submit(escape).expect("admit openat2 escape check");
-            let done = only(engine);
-            assert_eq!(done.cookie, ticket.cookie());
-            core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
-
-            let no_sym = SyscallOp::OpenAt {
-                dir: Some(dir.as_fd().into()),
-                path: kpath("sym"),
-                access: FileAccess::Read,
-                disposition: Disposition::OpenExisting,
-                setup: OpenSetup::cached().with_resolve(OpenResolve::NO_SYMLINKS),
-            };
-            let ticket = engine.submit(no_sym).expect("admit openat2 no_symlinks");
-            let done = only(engine);
-            assert_eq!(done.cookie, ticket.cookie());
-            core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
-
-            let inside = SyscallOp::OpenAt {
-                dir: Some(dir.as_fd().into()),
-                path: kpath("data.bin"),
-                access: FileAccess::Read,
-                disposition: Disposition::OpenExisting,
-                setup: OpenSetup::cached()
-                    .with_resolve(OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS),
-            };
-            let ticket = engine.submit(inside).expect("admit openat2 inside");
-            let done = only(engine);
-            assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            core::assert_matches!(done.done, Done::OpenAt { file: Some(_), .. });
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let rejected = engine.submit(escape).expect_err("openat2 unsupported off Linux");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        }
+        confined_opens(engine, dir.as_fd(), &scratch.0);
 
         // FileAdvise on Linux and FreeBSD.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

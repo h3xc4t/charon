@@ -8,7 +8,7 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned: the options that the tables below mark *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+Planned: the options that the tables below mark *planned* or *unverified*. Linux `Steering::Ebpf` in `SocketSetup` refuses a
 socket array or load map at socket creation; pass steering maps through
 `Engine::register_reuseport_listener` (verified with BPF privileges via
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
@@ -100,7 +100,7 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
 
   | Variant | Systems | Options |
   | --- | --- | --- |
-  | `Unix(UnixOption)` | tier 2, Unix | `Congestion` (Linux, FreeBSD), `NotSentLowat` (Linux), `RecvLowat`, `MaxSegment` |
+  | `Unix(UnixOption)` | tier 2, Unix | `Congestion` (Linux, FreeBSD), `NotSentLowat` (Linux, Apple), `RecvLowat`, `MaxSegment` |
   | `Windows(WindowsOption)` | tier 2, Windows | `AckFrequency`, `KeepAliveVals`, each one `WSAIoctl` call |
   | `Linux(LinuxOption)` | tier 3 | `BusyPoll`, `PreferBusyPoll`, `BusyPollBudget`, `MaxPacingRate`, `Mark`, `Priority`, `QuickAck`, `UserTimeout`, `ThinLinearTimeouts`, `Cork` |
   | `Linux(LinuxOption::Vsock)` | tier 3, `AF_VSOCK` sockets | `BufferSize`, `BufferMin`, `BufferMax`, `ConnectTimeout` |
@@ -113,7 +113,7 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   | `Linux(LinuxOption::Wpan)` | tier 3, `AF_IEEE802154` sockets | `RequestAck`, `Security`, `SecurityLevel` |
   | `Linux(LinuxOption::Bluetooth)` | tier 3, `AF_BLUETOOTH` sockets | `Security`, `ReceiveMtu` |
   | `FreeBsd(FreeBsdOption)` | tier 3 | `FunctionBlock`, `UserCookie` |
-  | `Apple(AppleOption)` | tier 3 | `NoPush` |
+  | `Apple(AppleOption)` | tier 3 | `NoPush`, `ConnectTimeout`, `ServiceType` |
 
   A `UnixOption` without a route on the system fails with `Unsupported`. A
   missing privilege fails with `PermissionDenied`. Options that choose the
@@ -139,7 +139,8 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
 **Source** says how the option's existence was checked here: `libc`
 0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
 definition in that crate's source, for that system), or *unverified*
-(from documentation; to be checked before it becomes a field). "Not in
+(from documentation; to be checked before it becomes a field). *Planned*
+marks a checked name that no Charon type sets yet. "Not in
 libc" (and "—" in the tables of other areas) means only that the
 crates checked lack it; the system may not. Tier
 placement is provisional until every cell of a row is settled: a row
@@ -167,7 +168,7 @@ verified by the tests that come with each field.
 | Received traffic class (`SocketFlags::RECV_TRAFFIC_CLASS`) | `IP_RECVTOS`, `IPV6_RECVTCLASS` | same | IPv6 only | same as Linux | same as Linux | libc, windows-sys |
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
-| `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `SIO_AF_UNIX_GETPEERPID` | *unverified* |
+| `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED`, `LOCAL_PEERPID` | `SIO_AF_UNIX_GETPEERPID` | libc, macOS SDK `sys/un.h`, windows-sys; *planned* |
 
 NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
 linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
@@ -197,12 +198,12 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 |---|---|---|---|---|---|
 | Accept once data arrived | `TCP_DEFER_ACCEPT` | `SO_ACCEPTFILTER` (`dataready`) | `SO_ACCEPTFILTER` | not in libc | libc |
 | Congestion control by name | `TCP_CONGESTION` | same | not in libc | not in libc | rustix, libc |
-| Unsent-data low-water mark | `TCP_NOTSENT_LOWAT` | not in libc | not in libc | `TCP_NOTSENT_LOWAT` *unverified* | libc (Linux) |
+| Unsent-data low-water mark | `TCP_NOTSENT_LOWAT` | not in libc | not in libc | `TCP_NOTSENT_LOWAT` | libc (Linux), macOS SDK `netinet/tcp.h` |
 | Receive low-water mark | `SO_RCVLOWAT` | same | same | same | libc |
 | Maximum segment size | `TCP_MAXSEG` | same | same | same | libc |
 | Bind to an address not (yet) local | `IP_FREEBIND`, `IP_TRANSPARENT` | `IP_BINDANY` | not in libc | not in libc | libc |
 | Received-on address | `IP_PKTINFO` | `IP_RECVDSTADDR` | `IP_RECVDSTADDR` | `IP_PKTINFO` | libc |
-| `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | *unverified* |
+| `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | libc (Linux, FreeBSD), DragonFly *unverified*; *planned* |
 | `AF_CAN` raw filters & loopback | `CAN_RAW_FILTER`, `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS` | — | — | — (limited NetBSD) | `SetOption` with `LinuxOption::CanRaw`; `CanLink` sets the filter |
 
 ### Tier 2: Windows
@@ -216,8 +217,8 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `TCP_TIMESTAMPS` | TCP timestamp option | windows-sys |
 | `SIO_LOOPBACK_FAST_PATH` | Loopback fast path; deprecated by Microsoft *unverified* | windows-sys |
 | `SIO_KEEPALIVE_VALS` | Older route for keepalive timing (tier 1 uses `TCP_KEEPIDLE` where present) | windows-sys |
-| `AF_BTH`: `SO_BTH_AUTHENTICATE`, `SO_BTH_ENCRYPT`, `SO_BTH_MTU` | Bluetooth RFCOMM authentication, encryption and MTU negotiation | *unverified* |
-| `AF_HYPERV`: `HVSOCKET_CONNECT_TIMEOUT`, `HVSOCKET_CONNECTED_SUSPEND` | Hyper-V socket connect timeout and VM suspend behaviour | *unverified* |
+| `AF_BTH`: `SO_BTH_AUTHENTICATE`, `SO_BTH_ENCRYPT`, `SO_BTH_MTU` | Bluetooth RFCOMM authentication, encryption and MTU negotiation | windows-sys; *planned* |
+| `AF_HYPERV`: `HVSOCKET_CONNECT_TIMEOUT`, `HVSOCKET_CONNECTED_SUSPEND` | Hyper-V socket connect timeout and VM suspend behaviour | windows-sys; *planned* |
 
 ### Tier 3: one system
 
@@ -234,7 +235,7 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
 | `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_QDISC_BYPASS`, `PACKET_IGNORE_OUTGOING` | `SetOption` with `LinuxOption::Packet` |
-| `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PACKET_LOSS` is *unverified* |
+| `AF_PACKET` ring and control options | `PACKET_VERSION`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | `PacketRing` sets the version, timestamp and fanout, `PacketSocket` the auxiliary data; `PACKET_LOSS` is *planned* |
 | `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
 | `AF_CAN` Linux formats and filter | `CAN_RAW_FILTER`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES` | set by `quic::CanLink::open` |
 | `AF_CAN` raw switches | `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS`, `CAN_RAW_FD_FRAMES`, `CAN_RAW_JOIN_FILTERS` | `SetOption` with `LinuxOption::CanRaw` |
@@ -243,10 +244,10 @@ segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 | `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK` | `SetOption` with `LinuxOption::Netlink`. `NETLINK_PKTINFO` and `NETLINK_NO_ENOBUFS`, which hides lost messages, are not offered |
 | `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | `SetOption` with `LinuxOption::Vsock` |
 | `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_RCVMTU` | `SetOption` with `LinuxOption::Bluetooth` |
-| `AF_BLUETOOTH` set-up and size options | `BT_DEFER_SETUP`, `BT_SNDMTU`, `L2CAP_OPTIONS` | `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS`; the others are *unverified* |
+| `AF_BLUETOOTH` set-up and size options | `BT_DEFER_SETUP`, `BT_SNDMTU`, `L2CAP_OPTIONS` | `Records::l2cap` reads the outgoing MTU from `L2CAP_OPTIONS`; the others are *unverified*, as libc lacks them |
 | `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | `SetOption` with `LinuxOption::Wpan` |
 | `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_CONN_TIMEOUT`; `TIPC_DEST_DROPPABLE` (only [`quic::Local::tipc`](quic.md#tipc) turns it off) | `SetOption` with `LinuxOption::Tipc` |
-| `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified*. An option value is copied and printed freely, so a key does not belong in one |
+| `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | libc; not offered. An option value is copied and printed freely, so a key does not belong in one |
 
 **FreeBSD**
 
@@ -266,11 +267,11 @@ no option of its own catalogued yet.
 
 | Option | Purpose | Source |
 |---|---|---|
-| `TCP_CONNECTIONTIMEOUT` | Connect timeout | *unverified* |
-| `SO_NET_SERVICE_TYPE` | Service class | *unverified* |
-| `AF_SYSTEM` options | `SYSPROTO_CONTROL` control-socket setup | *unverified* |
-| `AF_NDRV` options | `NDRV_SETDMXSPEC` demux filter setup | *unverified* |
-| `AF_VSOCK` options | Host/guest vsock options | *unverified* |
+| `TCP_CONNECTIONTIMEOUT` | Connect timeout, `AppleOption::ConnectTimeout` | macOS SDK `netinet/tcp.h` |
+| `SO_NET_SERVICE_TYPE` | Service class, `AppleOption::ServiceType` | macOS SDK `sys/socket.h` |
+| `AF_SYSTEM` options | `SYSPROTO_CONTROL` control-socket setup | `quic::Tunnel` connects its own control socket |
+| `AF_NDRV` options | `NDRV_SETDMXSPEC` demux filter setup | `quic::Ndrv` sets its own filter |
+| `AF_VSOCK` options | None: `sys/vsock.h` defines addresses and one `ioctl` | macOS SDK |
 
 ### Least-loaded steering (Linux, eBPF)
 
@@ -338,9 +339,15 @@ operation it belongs to is built.
 |---|---|---|---|---|---|---|
 | Bypass the page cache | `O_DIRECT` | `O_DIRECT` | `F_NOCACHE` (after open) | `FILE_FLAG_NO_BUFFERING` | 1 | libc, windows-sys |
 | Write through | `O_DSYNC` | `O_DSYNC` | `O_DSYNC` | `FILE_FLAG_WRITE_THROUGH` | 1 | libc, windows-sys |
-| Resolve beneath a directory | `openat2` `RESOLVE_BENEATH` | `O_RESOLVE_BENEATH` | *unverified* | — | 2 (Unix) | libc |
+| Resolve beneath a directory | `openat2` `RESOLVE_BENEATH` | `O_RESOLVE_BENEATH` | `O_RESOLVE_BENEATH` | — | 2 (Unix) | libc, macOS SDK `sys/fcntl.h` |
+| Follow no symbolic link | `openat2` `RESOLVE_NO_SYMLINKS` | — | `O_NOFOLLOW_ANY` | — | 2 (Unix) | libc |
 | Unnamed temporary file | `O_TMPFILE` | — | — | — | 3 | libc |
 | Open by descriptor alone | — | `O_EMPTY_PATH` | — | — | 3 | libc |
+
+A path restriction that the system lacks is `Unsupported` before the open.
+`open(2)` ignores a flag it does not know, so on Apple systems and FreeBSD
+each open with `BENEATH` first opens `/` with that flag. An older kernel
+that opens it gets `Unsupported` instead of an unconfined path.
 
 Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
 implemented across `src/options.md`/options & `src/direct.rs`) uses
@@ -378,8 +385,8 @@ requests that the drive flush its cache. Filesystem errors from
 
 | Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
 |---|---|---|---|---|---|---|
-| Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc; Windows *unverified* |
-| Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 | libc; Windows *unverified* |
+| Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc, windows-sys; Windows *planned* |
+| Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInformation` | 1 | libc, windows-sys |
 | Deallocate a range in place | `FALLOC_FL_PUNCH_HOLE` with `FALLOC_FL_KEEP_SIZE` | — | `F_PUNCHHOLE` | — | 1 | libc |
 | Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (`Transfer`) | libc, windows-sys |
 
@@ -391,11 +398,11 @@ The file system checks alignment and keeps the file's logical length.
 
 | Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
 |---|---|---|---|---|---|---|
-| Large pages | `MAP_HUGETLB`, `MADV_HUGEPAGE` | `MAP_ALIGNED_SUPER` | *unverified* | `MEM_LARGE_PAGES` (needs `SeLockMemoryPrivilege`) | 1 | libc, windows-sys |
+| Large pages | `MAP_HUGETLB`, `MADV_HUGEPAGE` | `MAP_ALIGNED_SUPER` | `VM_FLAGS_SUPERPAGE_SIZE_2MB` | `MEM_LARGE_PAGES` (needs `SeLockMemoryPrivilege`) | 1 | libc, windows-sys |
 | Prefetch hint | `MADV_WILLNEED` | `MADV_WILLNEED` | `MADV_WILLNEED` | `PrefetchVirtualMemory` | Default on whole pages | [Windows API](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) |
 | Populate now | `MAP_POPULATE`, `MADV_POPULATE_*` | `MAP_PREFAULT_READ` | — | — | 1 | libc |
 | Leave out of core dumps | `MADV_DONTDUMP` | `MAP_NOCORE` | — | — | 2 (Unix) | libc |
-| Free lazily | `MADV_FREE` | same | same | `MEM_RESET` *unverified* | 1 | libc |
+| Free lazily | `MADV_FREE` | same | same | `MEM_RESET` *planned* | 1 | libc, windows-sys |
 | Executable JIT memory | — | — | `MAP_JIT` | — | 3 | libc |
 
 ### Engine and backends (`Config`)
@@ -482,11 +489,11 @@ operation or setup instead, in the tiers above:
 | Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
 |---|---|---|---|---|---|---|
 | Bytes waiting to be read | `FIONREAD`, `SOCKET_URING_OP_SIOCINQ` | `FIONREAD` | `FIONREAD` | `FIONREAD` | 1 | libc, linux-raw-sys, windows-sys |
-| Bytes not yet sent | `SIOCOUTQ` (`TIOCOUTQ`), `SOCKET_URING_OP_SIOCOUTQ` | `FIONWRITE` | `SO_NWRITE` | — | 2 (Unix) | libc (`TIOCOUTQ`, `FIONWRITE`), linux-raw-sys; `SO_NWRITE` *unverified* |
+| Bytes not yet sent | `SIOCOUTQ` (`TIOCOUTQ`), `SOCKET_URING_OP_SIOCOUTQ` | `FIONWRITE` | `SO_NWRITE` | — | 2 (Unix) | libc (`TIOCOUTQ`, `FIONWRITE`), linux-raw-sys; `SO_NWRITE` in libc |
 | On stable storage | `fsync` | `fsync` | `F_FULLFSYNC` | `FlushFileBuffers` | 1 (`Sync`, "Durability") | libc |
 | Clone extents, no copy | `FICLONE`, `FICLONERANGE` | — | `fclonefileat` (whole file) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (ReFS) | 1; `Unsupported` where the file system refuses, a copy only behind the P10 flag | libc, linux-raw-sys, windows-sys |
-| Block device size | `BLKGETSIZE64` | `DIOCGMEDIASIZE` | `DKIOCGETBLOCKCOUNT` × `DKIOCGETBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO` | 1 | linux-raw-sys, windows-sys; FreeBSD, macOS *unverified* |
-| Preallocate | `fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 ("Access advice and allocation") | libc; Windows *unverified* |
+| Block device size | `BLKGETSIZE64` | `DIOCGMEDIASIZE` | `DKIOCGETBLOCKCOUNT` × `DKIOCGETBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO` | 1 | linux-raw-sys, windows-sys, macOS SDK `sys/disk.h`; FreeBSD *unverified* |
+| Preallocate | `fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInformation` | 1 ("Access advice and allocation") | libc, windows-sys |
 | Pipe buffer size | `F_SETPIPE_SZ` | — | — | — | 3 | libc |
 
 FreeBSD's `copy_file_range` may share blocks on ZFS (block cloning) but
