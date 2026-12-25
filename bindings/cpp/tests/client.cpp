@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 
@@ -48,6 +49,8 @@ class [[nodiscard]] Task {
 charon::Loop make_loop() {
     const charon::Config config{.quirks = charon::Quirk::offload_may_block |
                                           charon::Quirk::dns_may_block |
+                                          charon::Quirk::recv_handles_late_cloexec |
+                                          charon::Quirk::unix_path_connect_may_block |
                                           charon::Quirk::open_may_modify_at_fd_limit,
                                 .stream_buffers = 8,
                                 .stream_buffer_size = 1024};
@@ -264,6 +267,58 @@ Task messages(const charon::Loop &loop) {
         return e.splice(ends.reader, std::nullopt, ends.writer, std::nullopt, 1, tag);
     });
     CHECK(!splice && splice.error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
+}
+
+Task passing(const charon::Loop &loop) {
+    const auto &engine = loop.engine();
+    const auto pipe = co_await loop.pipe();
+    const auto ends = pipe.value().pipe().value();
+    const std::array files{ends.writer, ends.writer};
+#ifdef _WIN32
+    const auto refused = co_await loop.receive_files(ends.reader, 1);
+    CHECK(!refused && refused.error().kind == CHARON_ERROR_UNSUPPORTED);
+#else
+    // A relative path, because the system limits its length.
+    const std::string path = "cpp.socket";
+    std::filesystem::remove(path);
+    const auto address = charon::Address::unix_path(path);
+    const auto stream = charon::SocketKind::stream;
+    const auto listener =
+        (co_await loop.socket(charon::Family::unix_path, stream)).value().file().value();
+    const auto client =
+        (co_await loop.socket(charon::Family::unix_path, stream)).value().file().value();
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.bind(listener, address, tag); })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.listen(listener, 1, tag); })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.connect(client, address, tag); })));
+    std::filesystem::remove(path);
+    const auto server = (co_await loop.accept(listener)).value().file().value();
+    CHECK(completed(co_await loop.run(
+        [&](auto &e, auto tag) { return e.send_files(client, 200, files, tag); })));
+    CHECK(engine.close(client) && engine.close(ends.writer));
+
+    const auto received = co_await loop.receive_files(server, 16);
+    CHECK(completed(received) && received.value().marker() == 200 && received.value().files() == 2);
+    CHECK(received.value().file(2).error().kind == CHARON_ERROR_NOT_FOUND);
+    const std::string text = "hello";
+    const auto data = std::as_bytes(std::span{text});
+    CHECK(completed(co_await loop.write(received.value().file(1).value(), std::nullopt, data)));
+    CHECK(engine.close(received.value().file(0).value()));
+    CHECK(engine.close(received.value().file(1).value()));
+    const auto got = co_await loop.read(ends.reader, std::nullopt, 9);
+    CHECK(completed(got) && std::ranges::equal(got.value().bytes(), data));
+    const auto rest = co_await loop.read(ends.reader, std::nullopt, 9);
+    CHECK(completed(rest) && rest.value().bytes().empty());
+
+    const auto end = co_await loop.receive_files(server, 16);
+    CHECK(completed(end) && !end.value().marker() && end.value().files() == 0);
+    CHECK(engine.close(server) && engine.close(listener) && engine.close(ends.reader));
+#endif
+    const std::array<charon::File, 17> many{};
+    CHECK(engine.send_files(many[0], 0, many, charon::Tag{0}).error().kind ==
+          CHARON_ERROR_INVALID_INPUT);
 }
 
 Task sockets(const charon::Loop &loop) {
@@ -496,6 +551,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, connections);
         const Task several = streams(loop);
         finish(loop, several);
+        const Task passed = passing(loop);
+        finish(loop, passed);
         const Task datagrams = messages(loop);
         finish(loop, datagrams);
         const Task work = offloads(loop);
