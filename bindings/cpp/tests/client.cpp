@@ -48,13 +48,13 @@ class [[nodiscard]] Task {
 };
 
 charon::Loop make_loop() {
-    const charon::Config config{.quirks = charon::Quirk::offload_may_block |
-                                          charon::Quirk::dns_may_block |
-                                          charon::Quirk::recv_handles_late_cloexec |
-                                          charon::Quirk::unix_path_connect_may_block |
-                                          charon::Quirk::open_may_modify_at_fd_limit,
-                                .stream_buffers = 8,
-                                .stream_buffer_size = 1024};
+    const charon::Config config{
+        .quirks = charon::Quirk::offload_may_block | charon::Quirk::dns_may_block |
+                  charon::Quirk::copy_zero_copy_send | charon::Quirk::recv_handles_late_cloexec |
+                  charon::Quirk::unix_path_connect_may_block |
+                  charon::Quirk::open_may_modify_at_fd_limit,
+        .stream_buffers = 8,
+        .stream_buffer_size = 1024};
     return charon::Loop{charon::Engine::start(config).value()};
 }
 
@@ -254,6 +254,18 @@ Task messages(const charon::Loop &loop) {
             co_await loop.run([=](auto &e, auto tag) { return e.receive_from(socket, 2, tag); });
         CHECK(completed(got) && got.value().truncated() && got.value().bytes().size() == 2);
         CHECK(got.value().address(0).value().port() == own.port());
+        for (const bool addressed : {true, false}) {
+            const auto sent = co_await loop.run([=](auto &e, auto tag) {
+                return addressed ? e.send_to_zero_copy(socket, data, own, tag)
+                                 : e.send_zero_copy(socket, data, tag);
+            });
+            CHECK(completed(sent));
+            const auto whole = co_await loop.run(
+                [=](auto &e, auto tag) { return e.receive_from(socket, 9, tag); });
+            CHECK(completed(whole) && std::ranges::equal(whole.value().bytes(), data));
+            CHECK(completed(
+                co_await loop.run([=](auto &e, auto tag) { return e.connect(socket, own, tag); })));
+        }
         CHECK(engine.close(socket));
     }
 

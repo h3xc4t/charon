@@ -134,10 +134,26 @@ public struct Socket: Sendable {
         return Int(ended.transferred)
     }
 
+    /// As `send`, but the kernel reads the library's copy in place, and this returns once it has let
+    /// go of that. It needs io_uring, or the quirk `copyZeroCopySend`, which allows an ordinary send.
+    public func sendZeroCopy(_ data: [UInt8]) async throws(CharonError) -> Int {
+        let ended = try await file.run { native, number, tag throws(CharonError) in
+            try native.sendZeroCopy(number, data, tag: tag)
+        }
+        return Int(ended.transferred)
+    }
+
     /// Sends one datagram to an IPv4 or IPv6 address, or to the peer of a connected socket.
     public func send(_ data: [UInt8], to address: SocketAddress?) async throws(CharonError) {
         try await file.run { native, number, tag throws(CharonError) in
             try native.send(number, data, to: address, tag: tag)
+        }
+    }
+
+    /// As `send(_:to:)`, but without the copy of the kernel, as for `sendZeroCopy(_:)`.
+    public func sendZeroCopy(_ data: [UInt8], to address: SocketAddress?) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.sendZeroCopy(number, data, to: address, tag: tag)
         }
     }
 

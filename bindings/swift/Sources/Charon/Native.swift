@@ -226,6 +226,23 @@ struct Completion: Sendable {
         }
     }
 
+    /// As `send(to:)`, without the copy of the kernel.
+    func sendZeroCopy(
+        _ socket: UInt64, _ data: [UInt8], to address: SocketAddress?, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let record = try address.map { address throws(CharonError) in try Charon.record(of: address) }
+        return try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer { data in
+                guard var target = record else {
+                    return unsafe charon_send_to_zero_copy(
+                        engine, socket, data.baseAddress, data.count, nil, tag, operation)
+                }
+                return unsafe charon_send_to_zero_copy(
+                    engine, socket, data.baseAddress, data.count, &target, tag, operation)
+            }
+        }
+    }
+
     func receiveFrom(_ socket: UInt64, _ count: Int, tag: UInt64) throws(CharonError) -> UInt64 {
         try unsafe start { unsafe charon_receive_from($0, socket, count, tag, $1) }
     }
@@ -397,6 +414,15 @@ struct Completion: Sendable {
         try unsafe start { engine, operation in
             data.withUnsafeBufferPointer {
                 unsafe charon_send(engine, socket, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    /// As `send`, without the copy of the kernel.
+    func sendZeroCopy(_ socket: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer {
+                unsafe charon_send_zero_copy(engine, socket, $0.baseAddress, $0.count, tag, operation)
             }
         }
     }

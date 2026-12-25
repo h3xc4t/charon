@@ -264,8 +264,21 @@ export class Socket implements AsyncDisposable {
    * `file.write` there.
    */
   async send(data: Uint8Array, options: OperationOptions = {}): Promise<number> {
+    return this.#send("send", data, options);
+  }
+
+  /**
+   * As `send`, but the kernel reads the library's copy in place, and the promise ends once it has
+   * let go of that. It needs io_uring, or the quirk "copyZeroCopySend", which allows an ordinary
+   * send.
+   */
+  async sendZeroCopy(data: Uint8Array, options: OperationOptions = {}): Promise<number> {
+    return this.#send("send_zero_copy", data, options);
+  }
+
+  async #send(name: string, data: Uint8Array, options: OperationOptions): Promise<number> {
     if (!(data instanceof Uint8Array)) throw invalid();
-    const start = (): Started => this.#native.file("send", { file: this.#number, data });
+    const start = (): Started => this.#native.file(name, { file: this.#number, data });
     return (await run(this.#native, options.signal, start)).transferred;
   }
 
@@ -278,11 +291,29 @@ export class Socket implements AsyncDisposable {
     address?: Address,
     options: OperationOptions = {},
   ): Promise<void> {
+    await this.#sendTo("send_to", data, address, options);
+  }
+
+  /** As `sendTo`, but without the copy of the kernel, as for `sendZeroCopy`. */
+  async sendToZeroCopy(
+    data: Uint8Array,
+    address?: Address,
+    options: OperationOptions = {},
+  ): Promise<void> {
+    await this.#sendTo("send_to_zero_copy", data, address, options);
+  }
+
+  async #sendTo(
+    name: string,
+    data: Uint8Array,
+    address: Address | undefined,
+    options: OperationOptions,
+  ): Promise<void> {
     if (!(data instanceof Uint8Array)) throw invalid();
     const family = address?.family ?? "ipv4";
     if (family !== "ipv4" && family !== "ipv6") throw invalid();
     const to = address === undefined ? {} : raw(address);
-    await act(this.#native, options.signal, "send_to", { ...to, file: this.#number, data });
+    await act(this.#native, options.signal, name, { ...to, file: this.#number, data });
   }
 
   /** Receives up to `size` bytes, at least 1, of one datagram. */

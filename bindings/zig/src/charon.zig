@@ -1104,11 +1104,26 @@ pub const Socket = struct {
         return File.transferred(try engine.run(io, Native.start, .{ engine.native, "send", args }));
     }
 
+    /// As `send`, but the kernel reads the library's copy in place, and this returns once it has let go
+    /// of that. It needs io_uring, or the quirk `copy_zero_copy_send`, which allows an ordinary send.
+    pub fn sendZeroCopy(socket: Socket, io: Io, data: []const u8) Io.Cancelable!Outcome(usize) {
+        const engine = socket.file.engine;
+        const args = .{ socket.file.number, data.ptr, data.len };
+        return File.transferred(try engine.run(io, Native.start, .{ engine.native, "send_zero_copy", args }));
+    }
+
     /// Sends one datagram to an IPv4 or IPv6 address, or to the peer of a connected socket.
     pub fn sendTo(socket: Socket, io: Io, data: []const u8, to: ?Address) Io.Cancelable!Outcome(void) {
         const raw: native_api.Address = if (to) |address| address.toNative() else undefined;
         const target: ?*const native_api.Address = if (to == null) null else &raw;
         return socket.file.engine.do(io, "send_to", .{ socket.file.number, data.ptr, data.len, target });
+    }
+
+    /// As `sendTo`, but without the copy of the kernel, as for `sendZeroCopy`.
+    pub fn sendToZeroCopy(socket: Socket, io: Io, data: []const u8, to: ?Address) Io.Cancelable!Outcome(void) {
+        const raw: native_api.Address = if (to) |address| address.toNative() else undefined;
+        const target: ?*const native_api.Address = if (to == null) null else &raw;
+        return socket.file.engine.do(io, "send_to_zero_copy", .{ socket.file.number, data.ptr, data.len, target });
     }
 
     pub const Received = struct {

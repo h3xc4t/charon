@@ -262,6 +262,24 @@ final class FilesTest {
     }
 
     @Test
+    void zeroCopySends() {
+        Engine.Config config = new Engine.Config().with(Quirk.COPY_ZERO_COPY_SEND);
+        try (Engine engine = new Engine(config);
+                Socket socket = engine.socket(Address.Family.IPV4, SocketKind.DATAGRAM).join()) {
+            done(() -> socket.bind(Address.of(InetAddress.ofLiteral("127.0.0.1"), 0)));
+            Address own = socket.localAddress();
+            byte[] hello = "hello".getBytes(UTF_8);
+            done(() -> socket.sendDatagramZeroCopy(hello, own));
+            assertArrayEquals(hello, socket.receiveDatagram(9).join().data());
+            done(() -> socket.connect(own));
+            done(() -> socket.sendDatagramZeroCopy(hello));
+            assertArrayEquals(hello, socket.receiveDatagram(9).join().data());
+            assertEquals(5, socket.sendZeroCopy(hello).join());
+            assertArrayEquals(hello, socket.receiveDatagram(9).join().data());
+        }
+    }
+
+    @Test
     void datagramsNamesAndOptions() {
         Engine.Config config = new Engine.Config().with(Quirk.DNS_MAY_BLOCK);
         try (Engine engine = new Engine(config);

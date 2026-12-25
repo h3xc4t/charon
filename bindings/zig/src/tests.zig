@@ -328,6 +328,25 @@ test "datagrams, names and options" {
     try socket.close();
 }
 
+test "zero-copy sends" {
+    const Socket = charon.Socket;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .copy_zero_copy_send = true } });
+    defer engine.deinit(io);
+    const socket = try (try Socket.open(&engine, io, .ipv4, .datagram, .{})).get();
+    try (try socket.bind(io, .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } })).get();
+    const own = try socket.localAddress();
+    var buffer: [9]u8 = undefined;
+    try (try socket.sendToZeroCopy(io, "to", own)).get();
+    try testing.expectEqual(2, (try (try socket.receiveFrom(io, &buffer)).get()).len);
+    try (try socket.connect(io, own)).get();
+    try (try socket.sendToZeroCopy(io, "peer", null)).get();
+    try testing.expectEqual(4, (try (try socket.receiveFrom(io, &buffer)).get()).len);
+    try testing.expectEqual(5, try (try socket.sendZeroCopy(io, "hello")).get());
+    try testing.expectEqual(5, (try (try socket.receiveFrom(io, &buffer)).get()).len);
+    try testing.expectEqualStrings("hello", buffer[0..5]);
+}
+
 test "pipes" {
     var engine: Engine = undefined;
     try engine.init(io, .{ .capacity = 4, .quirks = .{ .pool_may_wait = true } });

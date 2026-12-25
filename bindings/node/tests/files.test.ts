@@ -177,6 +177,22 @@ void suite("files", { timeout: 60_000 }, () => {
     assert.equal((await socket.receiveFrom(2)).data.length, 0);
   });
 
+  void test("zero-copy sends", async () => {
+    await using engine = new Engine({ quirks: ["copyZeroCopySend"] });
+    await using socket = await engine.socket("ipv4", { kind: "datagram" });
+    await socket.bind({ family: "ipv4", address: "127.0.0.1", port: 0 });
+    const own = socket.localAddress();
+    assert.ok(own !== undefined);
+    const bytes = new TextEncoder().encode("hello");
+    await socket.sendToZeroCopy(bytes, own);
+    assert.deepEqual((await socket.receiveFrom(9)).data, bytes);
+    await socket.connect(own);
+    await socket.sendToZeroCopy(bytes);
+    assert.deepEqual((await socket.receiveFrom(9)).data, bytes);
+    assert.equal(await socket.sendZeroCopy(bytes), 5);
+    assert.deepEqual((await socket.receiveFrom(9)).data, bytes);
+  });
+
   void test("pipes", async () => {
     await using engine = new Engine({ capacity: 4, quirks: ["poolMayWait"] });
     for (let turn = 0; turn < 200; turn++) {

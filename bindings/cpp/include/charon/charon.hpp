@@ -802,6 +802,18 @@ class [[nodiscard]] Engine {
                                data.size(), std::to_underlying(tag), operation);
         });
     }
+    /// As send(), but the kernel reads the library's copy in place. The completion comes once the
+    /// kernel has let go of it. This needs io_uring, or Quirk::copy_zero_copy_send, which allows an
+    /// ordinary send.
+    [[nodiscard]] Result<Operation> send_zero_copy(const File socket,
+                                                   const std::span<const std::byte> data,
+                                                   const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_send_zero_copy(raw_.get(), std::to_underlying(socket),
+                                         detail::octets(data), data.size(), std::to_underlying(tag),
+                                         operation);
+        });
+    }
     /// Start to send a copy of one datagram to an address, or to the peer of a connected socket.
     [[nodiscard]] Result<Operation> send_to(const File socket,
                                             const std::span<const std::byte> data,
@@ -811,6 +823,17 @@ class [[nodiscard]] Engine {
             return charon_send_to(raw_.get(), std::to_underlying(socket), detail::octets(data),
                                   data.size(), to ? &to->raw() : nullptr, std::to_underlying(tag),
                                   operation);
+        });
+    }
+    /// As send_to(), but without the copy of the kernel, as for send_zero_copy().
+    [[nodiscard]] Result<Operation> send_to_zero_copy(const File socket,
+                                                      const std::span<const std::byte> data,
+                                                      const std::optional<Address> &to,
+                                                      const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_send_to_zero_copy(
+                raw_.get(), std::to_underlying(socket), detail::octets(data), data.size(),
+                to ? &to->raw() : nullptr, std::to_underlying(tag), operation);
         });
     }
     /// Start to receive one datagram of up to `length` bytes, which is not 0. Completion::address()

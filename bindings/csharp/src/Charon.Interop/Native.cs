@@ -248,6 +248,15 @@ internal static partial class Native
         EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length,
         ReadOnlySpan<RawAddress> address, ulong tag, out ulong operation);
 
+    [LibraryImport(Library, EntryPoint = "charon_send_zero_copy")]
+    internal static partial Status SendZeroCopy(
+        EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_send_to_zero_copy")]
+    internal static partial Status SendToZeroCopy(
+        EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length,
+        ReadOnlySpan<RawAddress> address, ulong tag, out ulong operation);
+
     [LibraryImport(Library, EntryPoint = "charon_receive_from")]
     internal static partial Status ReceiveFrom(
         EngineHandle engine, ulong socket, nuint length, ulong tag, out ulong operation);

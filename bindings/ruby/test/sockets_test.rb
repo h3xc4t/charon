@@ -75,6 +75,21 @@ class SocketsTest < Minitest::Test
     end
   end
 
+  def test_zero_copy_sends
+    Charon::Engine.open(quirks: [:copy_zero_copy_send]) do |engine|
+      socket = engine.socket(:ipv4, :datagram).value
+      socket.bind(Charon::IPAddress.new('127.0.0.1', 0)).value
+      own = socket.local_address
+      socket.send_to_zero_copy('to', own).value
+      assert_equal 'to', socket.receive_from(9).value.data
+      socket.connect(own).value
+      socket.send_to_zero_copy('peer').value
+      assert_equal 'peer', socket.receive_from(9).value.data
+      assert_equal 5, socket.send_zero_copy('hello').value
+      assert_equal 'hello', socket.receive_from(9).value.data
+    end
+  end
+
   def test_refusals
     Charon::Engine.open do |engine|
       socket = engine.socket(:ipv6, :stream, :reuse_address, :ipv6_only).value

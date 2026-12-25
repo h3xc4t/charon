@@ -47,6 +47,33 @@ func TestDatagramsAndNames(t *testing.T) {
 	same(t, received, charon.Received{From: own[1]})
 }
 
+func TestZeroCopySends(t *testing.T) {
+	ctx := t.Context()
+	engine := start(t, charon.Config{Quirks: charon.QuirkCopyZeroCopySend})
+	socket, err := engine.Socket(ctx, charon.IPv4, charon.Datagram, 0)
+	want(t, err, nil)
+	want(t, socket.Bind(ctx, charon.IPAddress(netip.MustParseAddrPort("127.0.0.1:0"))), nil)
+	own, err := socket.LocalAddress()
+	want(t, err, nil)
+	buffer := make([]byte, 9)
+	arrives := func(text string) {
+		t.Helper()
+		received, failure := socket.ReceiveFrom(ctx, buffer)
+		want(t, failure, nil)
+		same(t, string(buffer[:received.Len]), text)
+	}
+	target := netip.AddrPortFrom(own.IP, uint16(own.Port)) // #nosec G115 -- a port.
+	want(t, socket.SendToZeroCopy(ctx, []byte("to"), target), nil)
+	arrives("to")
+	want(t, socket.Connect(ctx, own), nil)
+	want(t, socket.SendDatagramZeroCopy(ctx, []byte("peer")), nil)
+	arrives("peer")
+	size, err := socket.SendZeroCopy(ctx, []byte("hello"))
+	want(t, err, nil)
+	same(t, size, 5)
+	arrives("hello")
+}
+
 func TestPipes(t *testing.T) {
 	ctx := t.Context()
 	engine := start(t, charon.Config{Capacity: 4, Quirks: charon.QuirkPoolMayWait})

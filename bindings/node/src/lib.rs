@@ -801,7 +801,7 @@ impl NativeEngine {
         let long = |value: &Option<BigInt>| value.as_ref().map_or(0, number);
         let flags = arguments.flags.unwrap_or(0);
         // The text of an IP address, which JavaScript has no way to parse.
-        let datagram = name == "send_to";
+        let datagram = matches!(name.as_str(), "send_to" | "send_to_zero_copy");
         let addressed = datagram || matches!(name.as_str(), "bind" | "connect");
         let ip = if addressed && matches!(flags, IPV4 | IPV6) {
             arguments.path.as_deref().and_then(|text| text.parse::<IpAddr>().ok())
