@@ -469,6 +469,72 @@ static void sockets(const charon_engine *const engine)
     ok(charon_file_close(engine, listener));
 }
 
+static void streams(void)
+{
+    const charon_config config = {
+        .size = (uint32_t)sizeof config, .stream_buffers = 4, .stream_buffer_size = 1024};
+    charon_engine *engine = NULL;
+    ok(charon_engine_new(&config, &engine));
+    uint64_t operation = 0;
+    charon_address address = {.family = CHARON_ADDRESS_IPV4, .bytes = {127, 0, 0, 1}};
+    ok(charon_socket(engine, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 0, TAG, &operation));
+    const uint64_t listener = opened(engine, operation);
+    ok(charon_bind(engine, listener, &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_listen(engine, listener, 8, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_socket_address(engine, listener, 0, &address));
+
+    uint64_t accepting = 0;
+    ok(charon_accept_stream(engine, listener, 1, TAG, &accepting));
+    uint64_t servers[2];
+    for (size_t index = 0; index < 2; index++) {
+        /* On an engine of its own, so that each engine has one kind of completion to take. */
+        charon_engine *other = NULL;
+        ok(charon_engine_new(NULL, &other));
+        ok(charon_socket(other, CHARON_ADDRESS_IPV4, CHARON_SOCKET_STREAM, 0, TAG, &operation));
+        const uint64_t client = opened(other, operation);
+        ok(charon_connect(other, client, &address, TAG, &operation));
+        (void)value(other, operation);
+        charon_completion taken = take(engine, accepting);
+        CHECK(taken.outcome == CHARON_COMPLETED && taken.more != 0 && taken.value != 0);
+        servers[index] = taken.value;
+        charon_completion_free(&taken);
+        ok(charon_stream_credit(engine, accepting, 1));
+        ok(charon_write(other, client, CHARON_CURRENT_POSITION, (const uint8_t *)"hello", 5,
+                        TAG, &operation));
+        (void)value(other, operation);
+        charon_engine_free(&other);
+    }
+    ok(charon_cancel(engine, accepting));
+    charon_completion done = take(engine, accepting);
+    CHECK(done.outcome == CHARON_CANCELED && done.more == 0 && done.value == 0);
+    charon_completion_free(&done);
+    CHECK(charon_stream_credit(engine, accepting, 1).kind == CHARON_ERROR_NOT_FOUND);
+
+    for (size_t index = 0; index < 2; index++) {
+        ok(charon_receive_stream(engine, servers[index], 8, TAG, &operation));
+        size_t received = 0;
+        done = take(engine, operation);
+        while (done.more != 0) {
+            CHECK(done.data_len <= 5 - received &&
+                  memcmp(done.data, "hello" + received, done.data_len) == 0);
+            received += done.data_len;
+            charon_completion_free(&done);
+            done = take(engine, operation);
+        }
+        CHECK(done.outcome == CHARON_COMPLETED && done.data_len == 0 && received == 5);
+        charon_completion_free(&done);
+        ok(charon_file_close(engine, servers[index]));
+    }
+    CHECK(charon_accept_stream(engine, listener, 0, TAG, &operation).kind ==
+          CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_read_stream(engine, servers[0], 1, TAG, &operation).kind ==
+          CHARON_ERROR_BAD_DESCRIPTOR);
+    ok(charon_file_close(engine, listener));
+    charon_engine_free(&engine);
+}
+
 static void datagrams(const charon_engine *const engine)
 {
     uint64_t operation = 0;
@@ -622,6 +688,7 @@ int main(const int count, char *const *const arguments)
     paths(engine, arguments[1]);
     vectored(engine, arguments[1]);
     sockets(engine);
+    streams();
     datagrams(engine);
     names_and_options(engine);
 
