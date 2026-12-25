@@ -248,6 +248,13 @@ final class FilesTest {
 
             done(() -> server.sendFiles((byte) 0, List.of(client.file(), client.file())));
             assertEquals(ErrorKind.LIMIT_REACHED, failure(() -> client.receiveFiles(1)));
+            // A result that comes too late is closed.
+            Pipe late = engine.pipe().join();
+            Operation<@Nullable ReceivedFiles> receiving = client.receiveFiles(1);
+            assertTrue(receiving.complete(null));
+            done(() -> server.sendFiles((byte) 0, List.of(late.writer())));
+            late.writer().close();
+            assertEquals(0, late.reader().read(1).join().length);
             assertEquals(ErrorKind.INVALID_INPUT, failure(() -> client.receiveFiles(17)));
             assertEquals(
                     ErrorKind.INVALID_INPUT, failure(() -> client.sendFiles((byte) 0, List.of())));

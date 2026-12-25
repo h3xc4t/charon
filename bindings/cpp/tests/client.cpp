@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -269,6 +270,12 @@ Task messages(const charon::Loop &loop) {
     CHECK(!splice && splice.error().kind == CHARON_ERROR_BAD_DESCRIPTOR);
 }
 
+#ifndef _WIN32
+Task receive(const charon::Loop &loop, const charon::File socket) {
+    static_cast<void>(co_await loop.receive_files(socket, 1));
+}
+#endif
+
 Task passing(const charon::Loop &loop) {
     const auto &engine = loop.engine();
     const auto pipe = co_await loop.pipe();
@@ -295,6 +302,18 @@ Task passing(const charon::Loop &loop) {
         co_await loop.run([=](auto &e, auto tag) { return e.connect(client, address, tag); })));
     std::filesystem::remove(path);
     const auto server = (co_await loop.accept(listener)).value().file().value();
+
+    // The loop closes the file of a coroutine that is gone. Otherwise the pipe below never ends.
+    CHECK(completed(co_await loop.run([&](auto &e, auto tag) {
+        return e.send_files(server, 0, std::span{files}.first(1), tag);
+    })));
+    {
+        const Task lost = receive(loop, client);
+        std::this_thread::sleep_for(50ms);
+        CHECK(!lost.done());
+    }
+    CHECK(completed(co_await loop.sleep(1ms)));
+
     CHECK(completed(co_await loop.run(
         [&](auto &e, auto tag) { return e.send_files(client, 200, files, tag); })));
     CHECK(engine.close(client) && engine.close(ends.writer));
