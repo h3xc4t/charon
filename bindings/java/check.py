@@ -126,6 +126,7 @@ def main() -> None:
         run(
             java, *options, "--enable-native-access=ALL-UNNAMED",
             f"-Dcharon.header={HERE.parent / 'c/include/charon.h'}",
+            f"-Dcharon.vectors={HERE.parent / 'c/tests/vectors.txt'}",
             "-jar", jars["junit"], "execute", "--disable-banner", "--details=summary",
             "--fail-if-no-tests", "-cp", os.pathsep.join(map(str, (classes, tests))),
             "--scan-classpath", tests,

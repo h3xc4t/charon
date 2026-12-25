@@ -10,5 +10,8 @@ Metrics:
     - test/**/*
 Metrics/ClassLength:
   Max: 120
+# The names of algorithms are those of their standards.
+Naming/VariableNumber:
+  CheckSymbols: false
 Style/Documentation:
   Enabled: false

@@ -51,6 +51,39 @@ internal struct RawCommand
     public uint Flags;
 }
 
+/// <summary>The structure <c>charon_input</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RawInput
+{
+    public uint Algorithm;
+    public uint KeyFormat;
+    public ulong Number;
+    public Part Data;
+    public Part Key;
+    public Part Nonce;
+    public Part Associated;
+    public Part Info;
+    public Part Signature;
+}
+
+/// <summary>What <see cref="RawInput"/> points to.</summary>
+internal readonly record struct Input
+{
+    public uint Algorithm { get; init; }
+    public bool Der { get; init; }
+    public ulong Number { get; init; }
+    public ReadOnlyMemory<byte> Data { get; init; }
+    public ReadOnlyMemory<byte> Key { get; init; }
+    public ReadOnlyMemory<byte> Nonce { get; init; }
+    public ReadOnlyMemory<byte> Associated { get; init; }
+    public ReadOnlyMemory<byte> Info { get; init; }
+    public ReadOnlyMemory<byte> Signature { get; init; }
+}
+
+/// <summary>A function of the library that computes.</summary>
+internal delegate Status ComputeFunction(
+    EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
 /// <summary>The structure <c>charon_alignment</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct RawAlignment(ulong Offset, ulong Length, ulong MaxLength);
@@ -283,6 +316,82 @@ internal static partial class Native
 
     [LibraryImport(Library, EntryPoint = "charon_child_signal")]
     internal static partial Status SignalChild(EngineHandle engine, ulong child, uint signal);
+
+    [LibraryImport(Library, EntryPoint = "charon_encrypt")]
+    internal static partial Status Encrypt(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_decrypt")]
+    internal static partial Status Decrypt(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_hash")]
+    internal static partial Status Hash(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_mac")]
+    internal static partial Status Mac(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_derive_key")]
+    internal static partial Status DeriveKey(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_sign")]
+    internal static partial Status Sign(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_verify")]
+    internal static partial Status Verify(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_exchange_key")]
+    internal static partial Status ExchangeKey(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_seal")]
+    internal static partial Status Seal(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_unseal")]
+    internal static partial Status Unseal(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_compress")]
+    internal static partial Status Compress(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_decompress")]
+    internal static partial Status Decompress(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_checksum")]
+    internal static partial Status Checksum(
+        EngineHandle engine, in RawInput input, ulong tag, out ulong operation);
+
+    /// <summary>Starts a computation. The library copies the input before this returns.</summary>
+    internal static unsafe Status Compute(
+        ComputeFunction function, EngineHandle engine, in Input input, ulong tag, out ulong operation)
+    {
+        fixed (byte* data = input.Data.Span, key = input.Key.Span, nonce = input.Nonce.Span,
+            associated = input.Associated.Span, info = input.Info.Span,
+            signature = input.Signature.Span)
+        {
+            RawInput raw = new()
+            {
+                Algorithm = input.Algorithm,
+                KeyFormat = input.Der ? 1u : 0u,
+                Number = input.Number,
+                Data = new Part((nint)data, (nuint)input.Data.Length),
+                Key = new Part((nint)key, (nuint)input.Key.Length),
+                Nonce = new Part((nint)nonce, (nuint)input.Nonce.Length),
+                Associated = new Part((nint)associated, (nuint)input.Associated.Length),
+                Info = new Part((nint)info, (nuint)input.Info.Length),
+                Signature = new Part((nint)signature, (nuint)input.Signature.Length),
+            };
+            return function(engine, raw, tag, out operation);
+        }
+    }
 
     [LibraryImport(Library, EntryPoint = "charon_reserve")]
     internal static partial Status Reserve(

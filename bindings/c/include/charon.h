@@ -325,6 +325,326 @@
 #define CHARON_ERROR_PANIC 1001
 
 /**
+ * AES-128-GCM.
+ */
+#define CHARON_AES_128_GCM 257
+
+/**
+ * AES-256-GCM.
+ */
+#define CHARON_AES_256_GCM 258
+
+/**
+ * ChaCha20-Poly1305.
+ */
+#define CHARON_CHACHA20_POLY1305 259
+
+/**
+ * XChaCha20-Poly1305, whose nonce has 24 bytes.
+ */
+#define CHARON_XCHACHA20_POLY1305 260
+
+/**
+ * AES-128-GCM-SIV.
+ */
+#define CHARON_AES_128_GCM_SIV 261
+
+/**
+ * AES-256-GCM-SIV.
+ */
+#define CHARON_AES_256_GCM_SIV 262
+
+/**
+ * SHA-256.
+ */
+#define CHARON_SHA_256 513
+
+/**
+ * SHA-384.
+ */
+#define CHARON_SHA_384 514
+
+/**
+ * SHA-512.
+ */
+#define CHARON_SHA_512 515
+
+/**
+ * SHA3-256.
+ */
+#define CHARON_SHA3_256 516
+
+/**
+ * SHA3-384.
+ */
+#define CHARON_SHA3_384 517
+
+/**
+ * SHA3-512.
+ */
+#define CHARON_SHA3_512 518
+
+/**
+ * BLAKE2b with 32 bytes.
+ */
+#define CHARON_BLAKE2B_256 519
+
+/**
+ * BLAKE2b with 64 bytes.
+ */
+#define CHARON_BLAKE2B_512 520
+
+/**
+ * BLAKE2s with 32 bytes.
+ */
+#define CHARON_BLAKE2S_256 521
+
+/**
+ * BLAKE3 with 32 bytes.
+ */
+#define CHARON_BLAKE3 522
+
+/**
+ * BLAKE3 with 1 to 64 bytes, which `number` tells.
+ */
+#define CHARON_BLAKE3_XOF 523
+
+/**
+ * SHAKE128 with 1 to 64 bytes, which `number` tells.
+ */
+#define CHARON_SHAKE128 524
+
+/**
+ * SHAKE256 with 1 to 64 bytes, which `number` tells.
+ */
+#define CHARON_SHAKE256 525
+
+/**
+ * HMAC with SHA-256.
+ */
+#define CHARON_HMAC_SHA_256 769
+
+/**
+ * HMAC with SHA-384.
+ */
+#define CHARON_HMAC_SHA_384 770
+
+/**
+ * HMAC with SHA-512.
+ */
+#define CHARON_HMAC_SHA_512 771
+
+/**
+ * HMAC with SHA3-256.
+ */
+#define CHARON_HMAC_SHA3_256 772
+
+/**
+ * HMAC with SHA3-512.
+ */
+#define CHARON_HMAC_SHA3_512 773
+
+/**
+ * BLAKE2b with a key of 1 to 64 bytes.
+ */
+#define CHARON_BLAKE2B_MAC 774
+
+/**
+ * BLAKE2s with a key of 1 to 32 bytes.
+ */
+#define CHARON_BLAKE2S_MAC 775
+
+/**
+ * BLAKE3 with a key of 32 bytes.
+ */
+#define CHARON_BLAKE3_KEYED 776
+
+/**
+ * HKDF with SHA-256.
+ */
+#define CHARON_HKDF_SHA_256 1025
+
+/**
+ * HKDF with SHA-384.
+ */
+#define CHARON_HKDF_SHA_384 1026
+
+/**
+ * HKDF with SHA-512.
+ */
+#define CHARON_HKDF_SHA_512 1027
+
+/**
+ * BLAKE3 with a context in UTF-8 as `info`.
+ */
+#define CHARON_BLAKE3_DERIVE_KEY 1028
+
+/**
+ * Ed25519.
+ */
+#define CHARON_ED25519 1281
+
+/**
+ * ECDSA on P-256 with SHA-256.
+ */
+#define CHARON_ECDSA_P256_SHA_256 1282
+
+/**
+ * ECDSA on P-256 with SHA-384, only to verify.
+ */
+#define CHARON_ECDSA_P256_SHA_384 1283
+
+/**
+ * ECDSA on P-384 with SHA-256, only to verify.
+ */
+#define CHARON_ECDSA_P384_SHA_256 1284
+
+/**
+ * ECDSA on P-384 with SHA-384.
+ */
+#define CHARON_ECDSA_P384_SHA_384 1285
+
+/**
+ * RSA-PSS with SHA-256.
+ */
+#define CHARON_RSA_PSS_SHA_256 1286
+
+/**
+ * RSA-PSS with SHA-384.
+ */
+#define CHARON_RSA_PSS_SHA_384 1287
+
+/**
+ * RSA-PSS with SHA-512.
+ */
+#define CHARON_RSA_PSS_SHA_512 1288
+
+/**
+ * RSA of PKCS #1 1.5 with SHA-256, only to verify.
+ */
+#define CHARON_RSA_PKCS1_SHA_256 1289
+
+/**
+ * RSA of PKCS #1 1.5 with SHA-384, only to verify.
+ */
+#define CHARON_RSA_PKCS1_SHA_384 1290
+
+/**
+ * RSA of PKCS #1 1.5 with SHA-512, only to verify.
+ */
+#define CHARON_RSA_PKCS1_SHA_512 1291
+
+/**
+ * X25519.
+ */
+#define CHARON_X25519 1537
+
+/**
+ * ECDH on P-256. The key of the other side is an uncompressed point.
+ */
+#define CHARON_ECDH_P256 1538
+
+/**
+ * ECDH on P-384. The key of the other side is an uncompressed point.
+ */
+#define CHARON_ECDH_P384 1539
+
+/**
+ * ML-KEM-768. The key is the seed of 64 bytes, and `data` the encapsulated secret.
+ */
+#define CHARON_ML_KEM_768 1540
+
+/**
+ * HPKE with X25519, HKDF-SHA256 and AES-128-GCM.
+ */
+#define CHARON_HPKE_X25519_AES_128_GCM 1793
+
+/**
+ * HPKE with X25519, HKDF-SHA256 and ChaCha20-Poly1305.
+ */
+#define CHARON_HPKE_X25519_CHACHA20_POLY1305 1794
+
+/**
+ * HPKE with P-256, HKDF-SHA256 and AES-128-GCM.
+ */
+#define CHARON_HPKE_P256_AES_128_GCM 1795
+
+/**
+ * HPKE with P-384, HKDF-SHA384 and AES-256-GCM.
+ */
+#define CHARON_HPKE_P384_AES_256_GCM 1796
+
+/**
+ * HPKE with ML-KEM-768, HKDF-SHA256 and AES-128-GCM.
+ */
+#define CHARON_HPKE_ML_KEM_768_AES_128_GCM 1797
+
+/**
+ * Zstandard.
+ */
+#define CHARON_ZSTD 2049
+
+/**
+ * LZ4 without a frame.
+ */
+#define CHARON_LZ4_BLOCK 2050
+
+/**
+ * LZ4 with a frame.
+ */
+#define CHARON_LZ4_FRAME 2051
+
+/**
+ * DEFLATE without a header.
+ */
+#define CHARON_DEFLATE 2052
+
+/**
+ * gzip.
+ */
+#define CHARON_GZIP 2053
+
+/**
+ * zlib.
+ */
+#define CHARON_ZLIB 2054
+
+/**
+ * Brotli.
+ */
+#define CHARON_BROTLI 2055
+
+/**
+ * CRC-32 of IEEE 802.3.
+ */
+#define CHARON_CRC32 2305
+
+/**
+ * CRC-32C.
+ */
+#define CHARON_CRC32C 2306
+
+/**
+ * Adler-32.
+ */
+#define CHARON_ADLER32 2307
+
+/**
+ * xxHash64. `number` is the seed.
+ */
+#define CHARON_XXHASH64 2308
+
+/**
+ * XXH3 with 64 bits. `number` is the seed.
+ */
+#define CHARON_XXH3_64 2309
+
+/**
+ * The key is a DER record: PKCS #8 for a secret key, SPKI for a public one.
+ */
+#define CHARON_KEY_DER 1
+
+/**
  * Bypass the page cache. Offsets and lengths must then be as charon_direct_alignment() tells.
  * For charon_open() only, as are the flags below.
  */
@@ -1236,6 +1556,63 @@ typedef struct {
 } charon_completion;
 
 /**
+ * Memory of yours to write.
+ */
+typedef struct {
+    /**
+     * The bytes. May be null if `len` is 0.
+     */
+    const uint8_t *data;
+    /**
+     * Number of bytes.
+     */
+    size_t len;
+} charon_part;
+
+/**
+ * What the functions below take. Set what you do not use to 0. The library copies all of it before
+ * the function returns, and wipes its copies of keys, input and output of cryptography.
+ */
+typedef struct {
+    /**
+     * What to compute, one of the constants that go with the function.
+     */
+    uint32_t algorithm;
+    /**
+     * 0 for a key as the algorithm has it, or CHARON_KEY_DER.
+     */
+    uint32_t key_format;
+    /**
+     * What the function or the algorithm says, or 0.
+     */
+    uint64_t number;
+    /**
+     * The input.
+     */
+    charon_part data;
+    /**
+     * The key.
+     */
+    charon_part key;
+    /**
+     * The nonce, or the salt of charon_derive_key().
+     */
+    charon_part nonce;
+    /**
+     * Bytes that are protected but not encrypted.
+     */
+    charon_part associated;
+    /**
+     * What the result is for.
+     */
+    charon_part info;
+    /**
+     * The signature to verify.
+     */
+    charon_part signature;
+} charon_input;
+
+/**
  * What the system told about a file. A field that it did not tell is 0 and has no bit in
  * `known`.
  */
@@ -1397,20 +1774,6 @@ typedef struct {
      */
     uint8_t bytes[108];
 } charon_address;
-
-/**
- * Memory of yours to write.
- */
-typedef struct {
-    /**
-     * The bytes. May be null if `len` is 0.
-     */
-    const uint8_t *data;
-    /**
-     * Number of bytes.
-     */
-    size_t len;
-} charon_part;
 
 /**
  * What a file that was opened with CHARON_OPEN_DIRECT needs of each read and write. The library
@@ -1627,6 +1990,199 @@ charon_error charon_wait(const charon_engine *engine,
  * released.
  */
 void charon_completion_free(charon_completion *completion);
+
+/**
+ * Start to encrypt `data` with `key`, `nonce` and `associated`, at most 64 bytes that are only
+ * protected. The completion has the result, which is 16 bytes longer. Never use a nonce twice with
+ * one key.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_encrypt(const charon_engine *engine,
+                            const charon_input *input,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to decrypt what charon_encrypt() gave, with the same key, nonce and associated bytes. If any
+ * is wrong, it fails with CHARON_ERROR_INVALID_DATA and gives nothing.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_decrypt(const charon_engine *engine,
+                            const charon_input *input,
+                            uint64_t tag,
+                            uint64_t *operation);
+
+/**
+ * Start to hash `data`. The completion has the digest.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_hash(const charon_engine *engine,
+                         const charon_input *input,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to authenticate `data` with `key`. The completion has the tag. Compare tags in constant time.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_mac(const charon_engine *engine,
+                        const charon_input *input,
+                        uint64_t tag,
+                        uint64_t *operation);
+
+/**
+ * Start to derive `number` bytes from `key`, with `nonce` as the salt, at most 64 bytes, and `info`,
+ * at most 128. The completion has them.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_derive_key(const charon_engine *engine,
+                               const charon_input *input,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to sign `data`. `key` is as the algorithm has it, or PKCS #8 with CHARON_KEY_DER, which RSA
+ * always needs. The completion has the signature. ECDSA gives it in DER.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_sign(const charon_engine *engine,
+                         const charon_input *input,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to verify `signature` of `data`. `key` is the public key as the algorithm has it, or an SPKI
+ * record with CHARON_KEY_DER. It completes if the signature is right, and else fails.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_verify(const charon_engine *engine,
+                           const charon_input *input,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to agree on a secret from `key`, the own secret, and `data`, the public key of the other
+ * side. The completion has the shared secret. Derive keys from it.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_exchange_key(const charon_engine *engine,
+                                 const charon_input *input,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to encrypt `data` for the owner of a public key, `key`, with HPKE. `info`, at most 128 bytes,
+ * and `associated`, at most 64, are only bound to it. The completion has the result.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_seal(const charon_engine *engine,
+                         const charon_input *input,
+                         uint64_t tag,
+                         uint64_t *operation);
+
+/**
+ * Start to decrypt what charon_seal() gave, with the secret key and the same `info` and
+ * `associated`. If any is wrong, it fails and gives nothing.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_unseal(const charon_engine *engine,
+                           const charon_input *input,
+                           uint64_t tag,
+                           uint64_t *operation);
+
+/**
+ * Start to compress `data`. `number` is the level, or 0 for the usual one.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_compress(const charon_engine *engine,
+                             const charon_input *input,
+                             uint64_t tag,
+                             uint64_t *operation);
+
+/**
+ * Start to decompress `data` to at most `number` bytes, up to 64 MiB. With 0 it is at most 16 MiB and
+ * 100 times the input. More fails with CHARON_ERROR_LIMIT_REACHED.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_decompress(const charon_engine *engine,
+                               const charon_input *input,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Start to compute a checksum of `data`, which is the `value` of the completion. It protects from
+ * accidents, not from attackers.
+ *
+ * # Safety
+ *
+ * `input` is null or readable, and so is each of its parts for its length. The rest is as for
+ * charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_checksum(const charon_engine *engine,
+                             const charon_input *input,
+                             uint64_t tag,
+                             uint64_t *operation);
 
 /**
  * Start to open a file. The completion has its number in `value`. A relative path starts at

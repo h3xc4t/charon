@@ -3,7 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal, final
 
-__all__ = ["Completion", "Engine", "Metadata", "block_signals", "start"]
+__all__ = ["Completion", "Engine", "Metadata", "block_signals", "compute", "start"]
 
 @final
 class Metadata:
@@ -145,6 +145,21 @@ class Engine:
     def shutdown(self) -> None: ...
 
 def block_signals(numbers: list[int]) -> None: ...
+def compute(
+    engine: Engine,
+    name: str,
+    tag: int,
+    algorithm: int,
+    *,
+    der: bool,
+    number: int,
+    data: bytes,
+    key: bytes,
+    nonce: bytes,
+    associated: bytes,
+    info: bytes,
+    signature: bytes,
+) -> int: ...
 def start(
     engine: Engine,
     name: str,

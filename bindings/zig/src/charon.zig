@@ -299,6 +299,113 @@ pub const Engine = struct {
         }
     }
 
+    /// The library copies the input before it returns, and wipes its copies of keys, input and results of
+    /// cryptography.
+    fn compute(engine: *Engine, io: Io, comptime name: []const u8, algorithm: anytype, input: native_api.Input) Io.Cancelable!Outcome(Completion) {
+        const raw = input.raw(@backingInt(algorithm));
+        const pointer: *const @TypeOf(raw) = &raw;
+        return engine.run(io, Native.start, .{ engine.native, name, .{pointer} });
+    }
+
+    /// Copies what `compute` gave to the start of `out`. It fails if that is too short.
+    fn copyResult(ended: Outcome(Completion), out: []u8) Outcome([]u8) {
+        switch (ended) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |done| {
+                var completion = done;
+                defer native_api.release(&completion);
+                const data = native_api.bytes(&completion);
+                if (data.len > out.len) return .{ .failed = .{ .kind = .invalid_input } };
+                @memcpy(out[0..data.len], data);
+                return .{ .completed = out[0..data.len] };
+            },
+        }
+    }
+
+    /// Encrypts `data` to the start of `out`, which needs 16 bytes more. Never use a nonce twice
+    /// with one key. It has 12 bytes, and 24 for `xchacha20_poly1305`. The associated bytes, at
+    /// most 64, are only protected.
+    pub fn encrypt(engine: *Engine, io: Io, cipher: Cipher, key: []const u8, nonce: []const u8, data: []const u8, associated: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "encrypt", cipher, .{ .key = key, .nonce = nonce, .data = data, .associated = associated }), out);
+    }
+
+    /// Decrypts what `encrypt` gave to the start of `out`. If anything was changed, it fails with
+    /// `invalid_data`.
+    pub fn decrypt(engine: *Engine, io: Io, cipher: Cipher, key: []const u8, nonce: []const u8, data: []const u8, associated: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "decrypt", cipher, .{ .key = key, .nonce = nonce, .data = data, .associated = associated }), out);
+    }
+
+    /// Computes a digest. Hashes that have a choice, `blake3_xof`, `shake128` and `shake256`, fill
+    /// `out`, which then has 1 to 64 bytes.
+    pub fn hash(engine: *Engine, io: Io, function: Hash, data: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "hash", function, .{ .number = out.len, .data = data }), out);
+    }
+
+    /// Computes a tag. Compare tags with `std.crypto.timing_safe.eql`.
+    pub fn mac(engine: *Engine, io: Io, function: Mac, key: []const u8, data: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "mac", function, .{ .key = key, .data = data }), out);
+    }
+
+    /// Derives a key that fills `out`, at most 1024 bytes. The salt has at most 64 bytes and `info`
+    /// 128.
+    pub fn deriveKey(engine: *Engine, io: Io, function: KeyDerivation, key: []const u8, salt: []const u8, info: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "derive_key", function, .{ .number = out.len, .key = key, .nonce = salt, .info = info }), out);
+    }
+
+    /// Signs `data` with a secret key. ECDSA signatures are in DER. 1024 bytes are enough for each
+    /// signature.
+    pub fn sign(engine: *Engine, io: Io, scheme: SignatureScheme, key: Key, data: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "sign", scheme, .{ .key = key.bytes, .der = key.der, .data = data }), out);
+    }
+
+    /// Agrees on a secret from the own secret key and the public key of the other side. Derive keys
+    /// from it. For `ml_kem_768`, `peer` is what the other side encapsulated.
+    pub fn exchangeKey(engine: *Engine, io: Io, exchange: KeyExchange, secret: []const u8, peer: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "exchange_key", exchange, .{ .key = secret, .data = peer }), out);
+    }
+
+    /// Encrypts `data` for the owner of a public key.
+    pub fn seal(engine: *Engine, io: Io, suite: SealSuite, public_key: []const u8, data: []const u8, context: SealContext, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "seal", suite, .{ .key = public_key, .data = data, .info = context.info, .associated = context.associated }), out);
+    }
+
+    /// Decrypts what `seal` gave. If anything was changed, it fails.
+    pub fn unseal(engine: *Engine, io: Io, suite: SealSuite, secret_key: []const u8, data: []const u8, context: SealContext, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "unseal", suite, .{ .key = secret_key, .data = data, .info = context.info, .associated = context.associated }), out);
+    }
+
+    /// Compresses `data`. The level 0 is the usual one.
+    pub fn compress(engine: *Engine, io: Io, format: Compression, data: []const u8, level: u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "compress", format, .{ .number = level, .data = data }), out);
+    }
+
+    /// Decompresses `data`. It fails if the result is longer than `out`.
+    pub fn decompress(engine: *Engine, io: Io, format: Compression, data: []const u8, out: []u8) Io.Cancelable!Outcome([]u8) {
+        return copyResult(try engine.compute(io, "decompress", format, .{ .number = @min(out.len, 64 << 20), .data = data }), out);
+    }
+
+    /// Verifies a signature with a public key. It fails if the signature is wrong.
+    pub fn verify(engine: *Engine, io: Io, scheme: SignatureScheme, key: Key, data: []const u8, signature: []const u8) Io.Cancelable!Outcome(void) {
+        const input: native_api.Input = .{ .key = key.bytes, .der = key.der, .data = data, .signature = signature };
+        return switch (copyResult(try engine.compute(io, "verify", scheme, input), &.{})) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => .{ .completed = {} },
+        };
+    }
+
+    /// Computes a checksum. It protects from accidents, not from attackers. The seed is for `xxhash64`
+    /// and `xxh3_64`.
+    pub fn checksum(engine: *Engine, io: Io, function: Checksum, data: []const u8, seed: u64) Io.Cancelable!Outcome(u64) {
+        switch (try engine.compute(io, "checksum", function, .{ .number = seed, .data = data })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = completion.value };
+            },
+        }
+    }
+
     /// Reserves address space for `count` granules of `granule` bytes. It takes no memory yet.
     /// `granule` is a power of two and at least a page of the system; on Windows at least 65536 for
     /// files. An engine has at most 16 reservations.
@@ -520,6 +627,184 @@ pub const Engine = struct {
             },
         }
     }
+};
+
+/// A cipher that encrypts and authenticates.
+pub const Cipher = enum(u32) {
+    /// AES-128-GCM.
+    aes_128_gcm = 0x101,
+    /// AES-256-GCM.
+    aes_256_gcm = 0x102,
+    /// ChaCha20-Poly1305.
+    chacha20_poly1305 = 0x103,
+    /// XChaCha20-Poly1305, whose nonce has 24 bytes.
+    xchacha20_poly1305 = 0x104,
+    /// AES-128-GCM-SIV.
+    aes_128_gcm_siv = 0x105,
+    /// AES-256-GCM-SIV.
+    aes_256_gcm_siv = 0x106,
+};
+
+/// A hash function.
+pub const Hash = enum(u32) {
+    /// SHA-256.
+    sha_256 = 0x201,
+    /// SHA-384.
+    sha_384 = 0x202,
+    /// SHA-512.
+    sha_512 = 0x203,
+    /// SHA3-256.
+    sha3_256 = 0x204,
+    /// SHA3-384.
+    sha3_384 = 0x205,
+    /// SHA3-512.
+    sha3_512 = 0x206,
+    /// BLAKE2b with 32 bytes.
+    blake2b_256 = 0x207,
+    /// BLAKE2b with 64 bytes.
+    blake2b_512 = 0x208,
+    /// BLAKE2s with 32 bytes.
+    blake2s_256 = 0x209,
+    /// BLAKE3 with 32 bytes.
+    blake3 = 0x20a,
+    /// BLAKE3 with 1 to 64 bytes, which `out.len` tells.
+    blake3_xof = 0x20b,
+    /// SHAKE128 with 1 to 64 bytes, which `out.len` tells.
+    shake128 = 0x20c,
+    /// SHAKE256 with 1 to 64 bytes, which `out.len` tells.
+    shake256 = 0x20d,
+};
+
+/// A message authentication code.
+pub const Mac = enum(u32) {
+    /// HMAC with SHA-256.
+    hmac_sha_256 = 0x301,
+    /// HMAC with SHA-384.
+    hmac_sha_384 = 0x302,
+    /// HMAC with SHA-512.
+    hmac_sha_512 = 0x303,
+    /// HMAC with SHA3-256.
+    hmac_sha3_256 = 0x304,
+    /// HMAC with SHA3-512.
+    hmac_sha3_512 = 0x305,
+    /// BLAKE2b with a key of 1 to 64 bytes.
+    blake2b_mac = 0x306,
+    /// BLAKE2s with a key of 1 to 32 bytes.
+    blake2s_mac = 0x307,
+    /// BLAKE3 with a key of 32 bytes.
+    blake3_keyed = 0x308,
+};
+
+/// A function that derives keys.
+pub const KeyDerivation = enum(u32) {
+    /// HKDF with SHA-256.
+    hkdf_sha_256 = 0x401,
+    /// HKDF with SHA-384.
+    hkdf_sha_384 = 0x402,
+    /// HKDF with SHA-512.
+    hkdf_sha_512 = 0x403,
+    /// BLAKE3 with a context in UTF-8 as `info`.
+    blake3_derive_key = 0x404,
+};
+
+/// A signature scheme.
+pub const SignatureScheme = enum(u32) {
+    /// Ed25519.
+    ed25519 = 0x501,
+    /// ECDSA on P-256 with SHA-256.
+    ecdsa_p256_sha_256 = 0x502,
+    /// ECDSA on P-256 with SHA-384, only to verify.
+    ecdsa_p256_sha_384 = 0x503,
+    /// ECDSA on P-384 with SHA-256, only to verify.
+    ecdsa_p384_sha_256 = 0x504,
+    /// ECDSA on P-384 with SHA-384.
+    ecdsa_p384_sha_384 = 0x505,
+    /// RSA-PSS with SHA-256.
+    rsa_pss_sha_256 = 0x506,
+    /// RSA-PSS with SHA-384.
+    rsa_pss_sha_384 = 0x507,
+    /// RSA-PSS with SHA-512.
+    rsa_pss_sha_512 = 0x508,
+    /// RSA of PKCS #1 1.5 with SHA-256, only to verify.
+    rsa_pkcs1_sha_256 = 0x509,
+    /// RSA of PKCS #1 1.5 with SHA-384, only to verify.
+    rsa_pkcs1_sha_384 = 0x50a,
+    /// RSA of PKCS #1 1.5 with SHA-512, only to verify.
+    rsa_pkcs1_sha_512 = 0x50b,
+};
+
+/// A way to agree on a secret.
+pub const KeyExchange = enum(u32) {
+    /// X25519.
+    x25519 = 0x601,
+    /// ECDH on P-256. The key of the other side is an uncompressed point.
+    ecdh_p256 = 0x602,
+    /// ECDH on P-384. The key of the other side is an uncompressed point.
+    ecdh_p384 = 0x603,
+    /// ML-KEM-768. The key is the seed of 64 bytes, and `data` the encapsulated secret.
+    ml_kem_768 = 0x604,
+};
+
+/// What seals data for the owner of a key: HPKE with a key exchange and a cipher.
+pub const SealSuite = enum(u32) {
+    /// HPKE with X25519, HKDF-SHA256 and AES-128-GCM.
+    x25519_aes_128_gcm = 0x701,
+    /// HPKE with X25519, HKDF-SHA256 and ChaCha20-Poly1305.
+    x25519_chacha20_poly1305 = 0x702,
+    /// HPKE with P-256, HKDF-SHA256 and AES-128-GCM.
+    p256_aes_128_gcm = 0x703,
+    /// HPKE with P-384, HKDF-SHA384 and AES-256-GCM.
+    p384_aes_256_gcm = 0x704,
+    /// HPKE with ML-KEM-768, HKDF-SHA256 and AES-128-GCM.
+    ml_kem_768_aes_128_gcm = 0x705,
+};
+
+/// A compressed format.
+pub const Compression = enum(u32) {
+    /// Zstandard.
+    zstd = 0x801,
+    /// LZ4 without a frame.
+    lz4_block = 0x802,
+    /// LZ4 with a frame.
+    lz4_frame = 0x803,
+    /// DEFLATE without a header.
+    deflate = 0x804,
+    /// gzip.
+    gzip = 0x805,
+    /// zlib.
+    zlib = 0x806,
+    /// Brotli.
+    brotli = 0x807,
+};
+
+/// A checksum.
+pub const Checksum = enum(u32) {
+    /// CRC-32 of IEEE 802.3.
+    crc32 = 0x901,
+    /// CRC-32C.
+    crc32c = 0x902,
+    /// Adler-32.
+    adler32 = 0x903,
+    /// xxHash64. It takes a seed.
+    xxhash64 = 0x904,
+    /// XXH3 with 64 bits. It takes a seed.
+    xxh3_64 = 0x905,
+};
+
+/// A key for signatures.
+pub const Key = struct {
+    bytes: []const u8,
+    /// It is a DER record, PKCS #8 for a secret key and SPKI for a public one, and not as the scheme has
+    /// it. RSA needs one.
+    der: bool = false,
+};
+
+/// What a sealed message is bound to. Both sides must give the same.
+pub const SealContext = struct {
+    /// At most 128 bytes.
+    info: []const u8 = "",
+    /// At most 64 bytes.
+    associated: []const u8 = "",
 };
 
 /// Whether to use the target of a symbolic link or the link itself.

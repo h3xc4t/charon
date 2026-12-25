@@ -26,7 +26,7 @@ fn compiler(plus: bool, scratch: &Path) -> cc::Tool {
     let host = version.lines().find_map(|line| line.strip_prefix("host: ")).expect("a host");
     let mut build = cc::Build::new();
     build.cpp(plus).target(host).host(host).opt_level(2).out_dir(scratch);
-    build.cargo_metadata(false).warnings(false).get_compiler()
+    build.cargo_metadata(false).warnings(true).get_compiler()
 }
 
 /// The directory of the shared library, which `cargo test` alone does not put there.
@@ -45,8 +45,9 @@ fn check(plus: bool, source: &str, standards: &[&str]) {
     let tool = compiler(plus, scratch);
     let flags = Path::new(source).parent().expect("a directory");
     for standard in standards {
-        let name = standard.replace([':', '+'], "p");
-        let program = scratch.join(format!("client-{name}{}", std::env::consts::EXE_SUFFIX));
+        let kind = Path::new(source).file_stem().expect("a name").display();
+        let name = format!("{kind}-{}", standard.replace([':', '+'], "p"));
+        let program = scratch.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let mut compile = tool.to_command();
         compile.current_dir(PACKAGE).arg(source).args(["-Iinclude", "-I../cpp/include"]);
         if tool.is_like_msvc() {
@@ -63,7 +64,12 @@ fn check(plus: bool, source: &str, standards: &[&str]) {
         }
         run(&mut compile);
         let mut client = Command::new(&program);
-        client.arg(scratch.join(format!("file-{name}")));
+        if source.contains("vectors") {
+            let list = std::fs::File::open(Path::new(PACKAGE).join("tests/vectors.txt"));
+            client.stdin(list.expect("the vectors"));
+        } else {
+            client.arg(scratch.join(format!("file-{name}")));
+        }
         if cfg!(windows) {
             // Windows looks for the library beside the program or on the path.
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -80,6 +86,13 @@ fn a_c_program_can_use_every_function() {
     let standards: &[&str] =
         if cfg!(target_env = "msvc") { &["c11", "c17"] } else { &["c11", "c17", "c23"] };
     check(false, "tests/client.c", standards);
+}
+
+#[test]
+fn computations_give_the_results_of_other_implementations() {
+    check(false, "tests/vectors.c", &["c17"]);
+    let standard = if cfg!(target_env = "msvc") { "c++latest" } else { "c++23" };
+    check(true, "../cpp/tests/vectors.cpp", &[standard]);
 }
 
 #[test]

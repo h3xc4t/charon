@@ -16,8 +16,8 @@ use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, Metadata as Found, SyscallOpKind, TerminalOutcome};
 use charon_c::ffi::{CHARON_ADDRESS_IPV4 as IPV4, CHARON_ADDRESS_IPV6 as IPV6};
 use charon_c::host::{
-    self, Address, ChildId, FileId, FileRequest, Finished, Host, HostError, Operation, OperationId,
-    Output, Settings, file_kind_name,
+    self, Address, ChildId, Compute, FileId, FileRequest, Finished, Host, HostError, Input,
+    Operation, OperationId, Output, Settings, file_kind_name,
 };
 use napi::bindgen_prelude::{AsyncTask, BigInt, Either, Object, Uint8Array};
 use napi::{Env, JsDeferred, Task};
@@ -150,6 +150,28 @@ pub struct FileArguments {
     pub environment: Option<Uint8Array>,
 }
 
+/// What to compute with. Each function of the C API says what it uses.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct ComputeArguments {
+    /// The key is a DER record.
+    pub der: Option<bool>,
+    /// The length of the output, a seed, a level or a limit.
+    pub number: Option<BigInt>,
+    /// The input.
+    pub data: Option<Uint8Array>,
+    /// The key.
+    pub key: Option<Uint8Array>,
+    /// The nonce or the salt.
+    pub nonce: Option<Uint8Array>,
+    /// Bytes that are only protected.
+    pub associated: Option<Uint8Array>,
+    /// What the result is for.
+    pub info: Option<Uint8Array>,
+    /// The signature to verify.
+    pub signature: Option<Uint8Array>,
+}
+
 /// The address of a socket in the numbers of the C API.
 #[napi(object, object_from_js = false)]
 pub struct NativeAddress {
@@ -209,6 +231,8 @@ pub struct Completion {
     pub files: Option<Vec<BigInt>>,
     /// What a file is ready for, 1 if a datagram was longer, or the byte that came with files.
     pub ready: Option<u32>,
+    /// A checksum.
+    pub value: Option<BigInt>,
     /// What `stat` found.
     pub metadata: Option<Metadata>,
     /// The number of a child and that of the system, or its exit code and the signal that ended
@@ -238,6 +262,7 @@ impl Completion {
             addresses: None,
             files: None,
             ready: None,
+            value: None,
             metadata: None,
             child: None,
             more: false,
@@ -278,6 +303,8 @@ impl Completion {
             Output::None
             | Output::Bytes(_)
             | Output::Item(_)
+            | Output::Secret(_)
+            | Output::Digest(_)
             | Output::Parts(_)
             | Output::File(_)
             | Output::Pipe(..)
@@ -303,6 +330,7 @@ impl Completion {
             addresses: None,
             files: Some(finished.output.received().iter().map(|file| file.0.into()).collect()),
             ready,
+            value: finished.output.value().map(BigInt::from),
             metadata,
             child: finished
                 .output
@@ -800,8 +828,7 @@ impl NativeEngine {
     #[napi]
     pub fn reserve(&self, granule: BigInt, count: u32, kind: u32) -> Either<BigInt, Refusal> {
         let made = host::backing(kind).and_then(|kind| {
-            let granule = usize::try_from(number(&granule))
-                .map_err(|_| ErrorKind::InvalidInput)?;
+            let granule = usize::try_from(number(&granule)).map_err(|_| ErrorKind::InvalidInput)?;
             self.handle.0.reserve_memory(granule, count, kind)
         });
         match made {
@@ -882,6 +909,33 @@ impl NativeEngine {
             data: octets.as_deref().unwrap_or(data),
         };
         self.start(env, request.operation(&name))
+    }
+
+    /// Start the function of the C API with this name without `charon_`. It copies its arguments.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn compute<'env>(
+        &self,
+        env: &'env Env,
+        name: String,
+        algorithm: u32,
+        arguments: ComputeArguments,
+    ) -> napi::Result<Started<'env>> {
+        let input = Input {
+            algorithm,
+            der: arguments.der.unwrap_or(false),
+            number: arguments.number.as_ref().map_or(0, number),
+            data: arguments.data.as_deref().unwrap_or_default(),
+            key: arguments.key.as_deref().unwrap_or_default(),
+            nonce: arguments.nonce.as_deref().unwrap_or_default(),
+            associated: arguments.associated.as_deref().unwrap_or_default(),
+            info: arguments.info.as_deref().unwrap_or_default(),
+            signature: arguments.signature.as_deref().unwrap_or_default(),
+        };
+        self.start(env, Compute::named(&name).and_then(|compute| input.operation(compute)))
     }
 
     /// Close a file on a thread of Node's pool.

@@ -34,10 +34,12 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
   coroutine is gone, the loop ends the child.
 - `Engine::reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in the program.
+- `Engine::encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
+  bytes that you pass. An enumeration names the algorithms of each.
 - `block_signals` at the start of `main` keeps signals for `Engine::wait_signal`.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
 
 In CMake, build `../c` with `cargo build --release`, add this directory, and link
 `charon::charon`. `cargo test` in `../c` compiles and runs the test. Check the format with
-`clang-format --dry-run -Werror include/charon/charon.hpp tests/client.cpp`, version 23.
+`clang-format --dry-run -Werror include/charon/charon.hpp tests/*.cpp`, version 23.

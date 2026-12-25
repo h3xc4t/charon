@@ -22,6 +22,7 @@ use crate::host::{
     FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings, copy,
 };
 
+pub(crate) mod compute;
 mod files;
 mod memory;
 mod processes;
@@ -30,6 +31,7 @@ mod signals;
 mod sockets;
 mod transfer;
 
+pub use compute::*;
 pub use files::*;
 pub use memory::*;
 pub use processes::*;
@@ -831,7 +833,9 @@ const fn carries(output: &Output) -> u32 {
         Output::Value(_) => CHARON_CARRIES_VALUE,
         Output::File(_) => CHARON_CARRIES_FILE,
         Output::Pipe(..) => CHARON_CARRIES_PIPE,
-        Output::Bytes(_) | Output::Item(_) => CHARON_CARRIES_BYTES,
+        Output::Bytes(_) | Output::Item(_) | Output::Secret(_) | Output::Digest(_) => {
+            CHARON_CARRIES_BYTES
+        }
         Output::Parts(_) => CHARON_CARRIES_PARTS,
         Output::Metadata(_) => CHARON_CARRIES_METADATA,
         Output::Addresses(_) => CHARON_CARRIES_ADDRESSES,
@@ -861,6 +865,8 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         Output::None
         | Output::Bytes(_)
         | Output::Item(_)
+        | Output::Secret(_)
+        | Output::Digest(_)
         | Output::Parts(_)
         | Output::Metadata(_)
         | Output::Addresses(_) => 0,

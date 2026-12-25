@@ -302,6 +302,163 @@ public final class Engine implements AutoCloseable {
         return new Memory(this, use(api -> api.reserve(granule, count, true)));
     }
 
+    /**
+     * Encrypts data. The result is 16 bytes longer. Never use a nonce twice with one key. It has 12
+     * bytes, and 24 for {@link Cipher#XCHACHA20_POLY1305}. The associated bytes, at most 64, are
+     * only protected.
+     */
+    public Operation<byte[]> encrypt(
+            Cipher cipher, byte[] key, byte[] nonce, byte[] data, byte[] associated) {
+        return compute(
+                Native.Function.ENCRYPT,
+                input(cipher.number).key(key).nonce(nonce).data(data).associated(associated),
+                Native.Completion::data);
+    }
+
+    /**
+     * Decrypts what {@link #encrypt} gave. If anything was changed, it fails with {@link
+     * ErrorKind#INVALID_DATA}.
+     */
+    public Operation<byte[]> decrypt(
+            Cipher cipher, byte[] key, byte[] nonce, byte[] data, byte[] associated) {
+        return compute(
+                Native.Function.DECRYPT,
+                input(cipher.number).key(key).nonce(nonce).data(data).associated(associated),
+                Native.Completion::data);
+    }
+
+    /**
+     * Computes a digest. The length, 1 to 64, is only for {@link Hash#BLAKE3_XOF}, {@link
+     * Hash#SHAKE128} and {@link Hash#SHAKE256}, and else 0.
+     */
+    public Operation<byte[]> hash(Hash hash, byte[] data, int length) {
+        return compute(
+                Native.Function.HASH,
+                input(hash.number).data(data).number(whole(length)),
+                Native.Completion::data);
+    }
+
+    /** Computes a tag. Compare tags with {@link java.security.MessageDigest#isEqual}. */
+    public Operation<byte[]> mac(Mac mac, byte[] key, byte[] data) {
+        return compute(
+                Native.Function.MAC,
+                input(mac.number).key(key).data(data),
+                Native.Completion::data);
+    }
+
+    /**
+     * Derives a key of {@code length} bytes, at most 1024. The salt has at most 64 bytes and {@code
+     * info} 128.
+     */
+    public Operation<byte[]> deriveKey(
+            KeyDerivation derivation, byte[] key, byte[] salt, byte[] info, int length) {
+        return compute(
+                Native.Function.DERIVE_KEY,
+                input(derivation.number).key(key).nonce(salt).info(info).number(whole(length)),
+                Native.Completion::data);
+    }
+
+    /** Signs data with a secret key. ECDSA signatures are in DER. */
+    public Operation<byte[]> sign(SignatureScheme scheme, SignatureKey key, byte[] data) {
+        return compute(
+                Native.Function.SIGN,
+                input(scheme.number).key(key.bytes).der(key.der).data(data),
+                Native.Completion::data);
+    }
+
+    /** Verifies a signature with a public key. It fails if the signature is wrong. */
+    public Operation<@Nullable Void> verify(
+            SignatureScheme scheme, SignatureKey key, byte[] data, byte[] signature) {
+        return compute(
+                Native.Function.VERIFY,
+                input(scheme.number).key(key.bytes).der(key.der).data(data).signature(signature),
+                done -> null);
+    }
+
+    /**
+     * Agrees on a secret from the own secret key and the public key of the other side. Derive keys
+     * from it. For {@link KeyExchange#ML_KEM_768}, {@code peer} is what the other side
+     * encapsulated.
+     */
+    public Operation<byte[]> exchangeKey(KeyExchange exchange, byte[] secret, byte[] peer) {
+        return compute(
+                Native.Function.EXCHANGE_KEY,
+                input(exchange.number).key(secret).data(peer),
+                Native.Completion::data);
+    }
+
+    /**
+     * Encrypts data for the owner of a public key. {@code info}, at most 128 bytes, and the
+     * associated bytes, at most 64, are only bound to it.
+     */
+    public Operation<byte[]> seal(
+            SealSuite suite, byte[] publicKey, byte[] data, byte[] info, byte[] associated) {
+        return compute(
+                Native.Function.SEAL,
+                input(suite.number).key(publicKey).data(data).info(info).associated(associated),
+                Native.Completion::data);
+    }
+
+    /**
+     * Decrypts what {@link #seal} gave, with the same {@code info} and associated bytes. If
+     * anything was changed, it fails.
+     */
+    public Operation<byte[]> unseal(
+            SealSuite suite, byte[] secretKey, byte[] data, byte[] info, byte[] associated) {
+        return compute(
+                Native.Function.UNSEAL,
+                input(suite.number).key(secretKey).data(data).info(info).associated(associated),
+                Native.Completion::data);
+    }
+
+    /** Compresses data. The level 0 is the usual one. */
+    public Operation<byte[]> compress(Compression format, byte[] data, int level) {
+        return compute(
+                Native.Function.COMPRESS,
+                input(format.number).data(data).number(whole(level)),
+                Native.Completion::data);
+    }
+
+    /**
+     * Decompresses data. It fails if the result is longer than {@code most}, which is at most 64
+     * MiB. 0 means 16 MiB and 100 times the input.
+     */
+    public Operation<byte[]> decompress(Compression format, byte[] data, int most) {
+        return compute(
+                Native.Function.DECOMPRESS,
+                input(format.number).data(data).number(whole(most)),
+                Native.Completion::data);
+    }
+
+    /**
+     * Computes a checksum. It protects from accidents, not from attackers. The seed is for {@link
+     * Checksum#XXHASH64} and {@link Checksum#XXH3_64}. Both are unsigned.
+     */
+    public Operation<Long> checksum(Checksum checksum, byte[] data, long seed) {
+        return compute(
+                Native.Function.CHECKSUM,
+                input(checksum.number).data(data).number(seed),
+                Native.Completion::value);
+    }
+
+    private static Native.Input input(int algorithm) {
+        return new Native.Input(algorithm);
+    }
+
+    private static long whole(int value) {
+        if (value < 0) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+        return value;
+    }
+
+    // The library copies the input at once, and wipes its copies of keys, input and results of
+    // cryptography. It cannot wipe the arrays of Java.
+    private <T extends @Nullable Object> Operation<T> compute(
+            Native.Function function, Native.Input input, Function<Native.Completion, T> result) {
+        return run((api, tag) -> api.compute(function, input, tag), result);
+    }
+
     /** Ends after the duration. A negative one is zero. */
     public Operation<@Nullable Void> sleep(Duration duration) {
         long nanoseconds;

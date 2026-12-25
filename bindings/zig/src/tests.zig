@@ -623,3 +623,85 @@ test "granules hold memory and files" {
     try (try memory.decommit(io, .{ .first = 0, .count = 2 })).get();
     try testing.expectError(error.InvalidInput, (try memory.read(io, 0, &buffer)).get());
 }
+
+fn unhex(buffer: []u8, text: []const u8) ![]u8 {
+    if (std.mem.eql(u8, text, "-")) return buffer[0..0];
+    return std.fmt.hexToBytes(buffer, text);
+}
+
+fn algorithm(comptime T: type, name: []const u8) !T {
+    var lower: [64]u8 = undefined;
+    const prefix = if (T == charon.SealSuite) "hpke_".len else 0;
+    return std.meta.stringToEnum(T, std.ascii.lowerString(&lower, name)[prefix..]) orelse error.NotListed;
+}
+
+const Function = enum { encrypt, decrypt, hash, mac, derive_key, sign, verify, exchange_key, seal, unseal, compress, decompress, checksum };
+
+/// A checksum gives its bytes, the highest first. `len` is that of the known answer.
+fn compute(engine: *Engine, function: Function, name: []const u8, number: u64, der: bool, parts: [6][]u8, len: usize, buffer: []u8) ![]u8 {
+    const data, const secret, const nonce, const associated, const info, const signature = parts;
+    const key: charon.Key = .{ .bytes = secret, .der = der };
+    const context: charon.SealContext = .{ .info = info, .associated = associated };
+    const out = buffer[0..len];
+    return switch (function) {
+        .encrypt => (try engine.encrypt(io, try algorithm(charon.Cipher, name), secret, nonce, data, associated, out)).get(),
+        .decrypt => (try engine.decrypt(io, try algorithm(charon.Cipher, name), secret, nonce, data, associated, out)).get(),
+        .hash => (try engine.hash(io, try algorithm(charon.Hash, name), data, out)).get(),
+        .mac => (try engine.mac(io, try algorithm(charon.Mac, name), secret, data, out)).get(),
+        .derive_key => (try engine.deriveKey(io, try algorithm(charon.KeyDerivation, name), secret, nonce, info, out)).get(),
+        .sign => (try engine.sign(io, try algorithm(charon.SignatureScheme, name), key, data, buffer)).get(),
+        .verify => {
+            try (try engine.verify(io, try algorithm(charon.SignatureScheme, name), key, data, signature)).get();
+            return buffer[0..0];
+        },
+        .exchange_key => (try engine.exchangeKey(io, try algorithm(charon.KeyExchange, name), secret, data, out)).get(),
+        .seal => (try engine.seal(io, try algorithm(charon.SealSuite, name), secret, data, context, buffer)).get(),
+        .unseal => (try engine.unseal(io, try algorithm(charon.SealSuite, name), secret, data, context, out)).get(),
+        .compress => (try engine.compress(io, try algorithm(charon.Compression, name), data, @intCast(number), buffer)).get(),
+        .decompress => (try engine.decompress(io, try algorithm(charon.Compression, name), data, out)).get(),
+        .checksum => {
+            const sum = try (try engine.checksum(io, try algorithm(charon.Checksum, name), data, number)).get();
+            std.mem.writeInt(u64, buffer[0..8], sum, .big);
+            return buffer[0..8];
+        },
+    };
+}
+
+test "computations give the results of other implementations" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{});
+    defer engine.deinit(io);
+    var checked: usize = 0;
+    var lines = std.mem.tokenizeAny(u8, @embedFile("vectors"), "\r\n");
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        checked += 1;
+        errdefer std.debug.print("{s}\n", .{line[0..@min(line.len, 60)]});
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        const function = std.meta.stringToEnum(Function, words.next().?) orelse return error.NotListed;
+        const name = words.next().?;
+        const der = std.mem.eql(u8, words.next().?, "1");
+        const number = try std.fmt.parseInt(u64, words.next().?, 10);
+        var room: [6][2048]u8 = undefined;
+        var parts: [6][]u8 = undefined;
+        for (&parts, &room) |*part, *place| part.* = try unhex(place, words.next().?);
+        const wanted = words.next().?;
+        var buffer: [2048]u8 = undefined;
+        if (std.mem.eql(u8, wanted, "!")) {
+            // The length of a digest or of the decompressed data.
+            const len: usize = if (number == 0) buffer.len else @intCast(number);
+            if (compute(&engine, function, name, number, der, parts, len, &buffer)) |_| return error.NoFailure else |err| {
+                try testing.expect(err != error.NotListed);
+            }
+        } else if (std.mem.eql(u8, wanted, "?")) {
+            const result = try compute(&engine, function, name, number, der, parts, 0, &buffer);
+            try testing.expect(result.len > 0);
+        } else {
+            var answer: [2048]u8 = undefined;
+            const expected = try unhex(&answer, wanted);
+            const result = try compute(&engine, function, name, number, der, parts, expected.len, &buffer);
+            try testing.expectEqualSlices(u8, expected, result);
+        }
+    }
+    try testing.expect(checked > 100);
+}

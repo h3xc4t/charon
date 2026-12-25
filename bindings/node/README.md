@@ -27,6 +27,8 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   socket. `engine.asSocket` makes a socket of such a file.
 - `engine.spawn` starts a program with only the environment and files that it is given, unlike
   `node:child_process`. `child.wait()` gives its exit code or signal.
+- `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
+  workers of the engine. The library wipes its copies of keys and plain text, but not JavaScript's.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in JavaScript.
 - Files are closed on Node's pool. The event loop never waits for the disk.

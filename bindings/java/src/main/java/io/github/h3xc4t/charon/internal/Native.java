@@ -133,6 +133,12 @@ public final class Native {
     private static final MethodHandle WAIT_CHILD = start("charon_wait_child", JAVA_LONG, JAVA_INT);
     private static final MethodHandle CHILD_SIGNAL =
             call("charon_child_signal", ADDRESS, JAVA_LONG, JAVA_INT);
+    private static final StructLayout INPUT =
+            MemoryLayout.structLayout(
+                    JAVA_INT.withName("algorithm"),
+                    JAVA_INT.withName("key_format"),
+                    JAVA_LONG.withName("number"),
+                    MemoryLayout.sequenceLayout(6, PART).withName("parts"));
     private static final MethodHandle RESERVE =
             call("charon_reserve", ADDRESS, JAVA_LONG, JAVA_INT, JAVA_INT, ADDRESS);
     private static final MethodHandle COMMIT =
@@ -837,6 +843,119 @@ public final class Native {
                                 size,
                                 tag,
                                 operation));
+    }
+
+    /** A function of the library that computes. */
+    public enum Function {
+        ENCRYPT("charon_encrypt"),
+        DECRYPT("charon_decrypt"),
+        HASH("charon_hash"),
+        MAC("charon_mac"),
+        DERIVE_KEY("charon_derive_key"),
+        SIGN("charon_sign"),
+        VERIFY("charon_verify"),
+        EXCHANGE_KEY("charon_exchange_key"),
+        SEAL("charon_seal"),
+        UNSEAL("charon_unseal"),
+        COMPRESS("charon_compress"),
+        DECOMPRESS("charon_decompress"),
+        CHECKSUM("charon_checksum");
+
+        private final MethodHandle handle;
+
+        Function(String name) {
+            handle = start(name, ADDRESS);
+        }
+    }
+
+    /** What to compute with. A part that is not set is empty. */
+    public static final class Input {
+        private static final byte[] NOTHING = {};
+
+        private final int algorithm;
+        private boolean der;
+        private long number;
+        private final byte[][] parts = {NOTHING, NOTHING, NOTHING, NOTHING, NOTHING, NOTHING};
+
+        /** Without any part. */
+        public Input(int algorithm) {
+            this.algorithm = algorithm;
+        }
+
+        /** Whether the key is a DER record. */
+        public Input der(boolean record) {
+            der = record;
+            return this;
+        }
+
+        /** A length, a seed, a level or a limit. */
+        public Input number(long value) {
+            number = value;
+            return this;
+        }
+
+        /** The input. */
+        public Input data(byte[] bytes) {
+            return part(0, bytes);
+        }
+
+        /** The key. */
+        public Input key(byte[] bytes) {
+            return part(1, bytes);
+        }
+
+        /** The nonce or the salt. */
+        public Input nonce(byte[] bytes) {
+            return part(2, bytes);
+        }
+
+        /** What is only protected. */
+        public Input associated(byte[] bytes) {
+            return part(3, bytes);
+        }
+
+        /** What the result is for. */
+        public Input info(byte[] bytes) {
+            return part(4, bytes);
+        }
+
+        /** The signature to verify. */
+        public Input signature(byte[] bytes) {
+            return part(5, bytes);
+        }
+
+        private Input part(int index, byte[] bytes) {
+            parts[index] = bytes;
+            return this;
+        }
+    }
+
+    /**
+     * Starts a computation. The library copies the input before this returns, and the copies that
+     * this makes for it are wiped.
+     */
+    public long compute(Function function, Input input, long tag) throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment raw = arena.allocate(INPUT);
+            raw.set(JAVA_INT, 0, input.algorithm);
+            raw.set(JAVA_INT, 4, input.der ? 1 : 0);
+            raw.set(JAVA_LONG, 8, input.number);
+            MemorySegment[] copies = new MemorySegment[input.parts.length];
+            for (int index = 0; index < copies.length; index++) {
+                copies[index] = arena.allocateFrom(JAVA_BYTE, input.parts[index]);
+                raw.set(ADDRESS, 16 + index * 16L, copies[index]);
+                raw.set(JAVA_LONG, 24 + index * 16L, input.parts[index].length);
+            }
+            try {
+                return (MemorySegment)
+                        function.handle.invokeExact(
+                                (SegmentAllocator) arena, engine, raw, tag, operation);
+            } finally {
+                for (MemorySegment copy : copies) {
+                    var _ = copy.fill((byte) 0);
+                }
+            }
+        });
     }
 
     /** Sends a signal to a child, or forgets the child for 0. */

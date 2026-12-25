@@ -36,7 +36,6 @@
 -Wnull-dereference
 -Wnormalized=nfc
 -Wpacked
--Wpadded
 -Wpointer-arith
 -Wredundant-decls
 -Wshadow

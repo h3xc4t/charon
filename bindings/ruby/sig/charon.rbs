@@ -25,6 +25,16 @@ module Charon
   type quirk = :leak_unreleased_zero_copy | :signal_wait_may_block | :console_end_notify_only | :console_interrupt_may_never_come | :dns_may_block | :lazy_commit | :map_may_lose_granules | :open_may_modify_at_fd_limit | :reserve_may_allocate_at_size_limit | :raw_control_may_block | :unix_path_connect_may_block | :recv_handles_late_cloexec | :windows_socket_transfer_may_leak | :decommit_may_lose_granules | :clamp_ring_entries | :copy_zero_copy_send | :copy_across_filesystems | :pool_may_wait | :mem_advise_rounds_out | :windows_discard_may_keep_bytes | :windows_populate_may_fault_later | :watch_misses_truncation | :alertable_waits | :offload_may_block
   type backend = :inline | :linux_io_uring | :linux_epoll | :linux_libaio | :win_ioring | :win_rio | :win_iocp | :win_apc | :darwin_kqueue | :darwin_posix_aio | :bsd_kqueue | :bsd_kernel_aio | :solaris_event_ports | :solaris_devpoll | :redox_event | :posix_poll | :cpu_bound | :blocking_pool
 
+  type cipher = :aes_128_gcm | :aes_256_gcm | :chacha20_poly1305 | :xchacha20_poly1305 | :aes_128_gcm_siv | :aes_256_gcm_siv
+  type digest = :sha_256 | :sha_384 | :sha_512 | :sha3_256 | :sha3_384 | :sha3_512 | :blake2b_256 | :blake2b_512 | :blake2s_256 | :blake3 | :blake3_xof | :shake128 | :shake256
+  type mac = :hmac_sha_256 | :hmac_sha_384 | :hmac_sha_512 | :hmac_sha3_256 | :hmac_sha3_512 | :blake2b_mac | :blake2s_mac | :blake3_keyed
+  type derivation = :hkdf_sha_256 | :hkdf_sha_384 | :hkdf_sha_512 | :blake3_derive_key
+  type scheme = :ed25519 | :ecdsa_p256_sha_256 | :ecdsa_p256_sha_384 | :ecdsa_p384_sha_256 | :ecdsa_p384_sha_384 | :rsa_pss_sha_256 | :rsa_pss_sha_384 | :rsa_pss_sha_512 | :rsa_pkcs1_sha_256 | :rsa_pkcs1_sha_384 | :rsa_pkcs1_sha_512
+  type exchange = :x25519 | :ecdh_p256 | :ecdh_p384 | :ml_kem_768
+  type suite = :x25519_aes_128_gcm | :x25519_chacha20_poly1305 | :p256_aes_128_gcm | :p384_aes_256_gcm | :ml_kem_768_aes_128_gcm
+  type compression = :zstd | :lz4_block | :lz4_frame | :deflate | :gzip | :zlib | :brotli
+  type checksum = :crc32 | :crc32c | :adler32 | :xxhash64 | :xxh3_64
+
   # Private.
   type place = [ Integer, String ]
   type numbers = [ Integer, Integer, Integer ]
@@ -312,6 +322,39 @@ module Charon
     def block: (Array[_ToS] texts) -> String
   end
 
+  module Algorithms
+    CIPHER: Hash[Symbol, Integer]
+    DIGEST: Hash[Symbol, Integer]
+    MAC: Hash[Symbol, Integer]
+    DERIVATION: Hash[Symbol, Integer]
+    SCHEME: Hash[Symbol, Integer]
+    EXCHANGE: Hash[Symbol, Integer]
+    SUITE: Hash[Symbol, Integer]
+    COMPRESSION: Hash[Symbol, Integer]
+    CHECKSUM: Hash[Symbol, Integer]
+  end
+
+  # Computations, in lib/charon/compute.rb.
+  class Engine
+    def encrypt: (cipher cipher, String key, String nonce, String data, ?associated: String) -> Operation[String]
+    def decrypt: (cipher cipher, String key, String nonce, String data, ?associated: String) -> Operation[String]
+    def digest: (digest function, String data, ?size: Integer) -> Operation[String]
+    def mac: (mac function, String key, String data) -> Operation[String]
+    def derive_key: (derivation function, String key, Integer size, ?salt: String, ?info: String) -> Operation[String]
+    def sign: (scheme scheme, String key, String data, ?der: bool) -> Operation[String]
+    def verify: (scheme scheme, String key, String data, String signature, ?der: bool) -> Operation[nil]
+    def exchange_key: (exchange exchange, String secret, String peer) -> Operation[String]
+    def seal: (suite suite, String public_key, String data, ?info: String, ?associated: String) -> Operation[String]
+    def unseal: (suite suite, String secret_key, String data, ?info: String, ?associated: String) -> Operation[String]
+    def compress: (compression format, String data, ?level: Integer) -> Operation[String]
+    def decompress: (compression format, String data, ?most: Integer) -> Operation[String]
+    def checksum: (checksum function, String data, ?seed: Integer) -> Operation[Integer]
+
+    private
+
+    def compute: (String name, Integer algorithm, String data, ?String key, **untyped rest) ?{ (untyped) -> untyped } -> Operation[untyped]
+  end
+
   # The operations on paths, in lib/charon/paths.rb.
   class Engine
     def open: (location path, *mode modes) -> File
@@ -430,6 +473,7 @@ module Charon
     def take_pipe: () -> Integer
     def supports: (String name) -> bool?
     def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer
+    def compute: (String name, Integer algorithm, bool der, Integer number, Array[String] parts, Integer tag) -> answer
     def close_file: (Integer file, Integer tag) -> answer
     def send_files: (Integer socket, Integer marker, Array[Integer] files, Integer tag) -> answer
     def spawn: (String program, String directory, Array[String] texts, Array[Integer] files, Integer flags, Integer tag) -> answer

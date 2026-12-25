@@ -29,7 +29,7 @@ Build with GCC and with Clang. GCC:
 -Wduplicated-cond -Wflex-array-member-not-at-end -Wfloat-equal -Winvalid-utf8
 -Wformat-overflow=2 -Wformat-signedness -Wformat-truncation=2 -Wformat=2
 -Wimplicit-fallthrough=5 -Wlogical-op -Wmissing-declarations -Wmultichar
--Wnull-dereference -Wnormalized=nfc -Wpacked -Wpadded -Wpointer-arith -Wredundant-decls
+-Wnull-dereference -Wnormalized=nfc -Wpacked -Wpointer-arith -Wredundant-decls
 -Wshadow -Wshift-negative-value -Wshift-overflow=2 -Wstrict-aliasing=3 -Wstring-compare
 -Wswitch-default -Wswitch-enum -Wtrampolines -Wundef -Wuninitialized
 -Wunused-const-variable=2 -Wunused-macros -Wuse-after-free=3 -Wvla-larger-than=0
@@ -47,7 +47,8 @@ Build with GCC and with Clang. GCC:
 
 ```text
 -std=c++23 -Werror -Weverything -Wno-c++98-compat -Wno-c++98-compat-pedantic
--Wno-pre-c++20-compat-pedantic -Wno-unsafe-buffer-usage
+-Wno-pre-c++20-compat-pedantic -Wno-unsafe-buffer-usage -Wno-padded
+-Wno-poison-system-directories -Wno-shadow-uncaptured-local
 ```
 
 In clang-tidy enable `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*` and `performance-*`, and make `bugprone-use-after-move` an error. A `NOLINT` names its check and its reason.

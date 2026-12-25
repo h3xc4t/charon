@@ -140,6 +140,8 @@ impl Completion {
             Output::None
             | Output::Bytes(_)
             | Output::Item(_)
+            | Output::Secret(_)
+            | Output::Digest(_)
             | Output::Parts(_)
             | Output::File(_)
             | Output::Pipe(..)
@@ -497,7 +499,7 @@ fn block_signals(py: Python<'_>, numbers: Vec<u32>) -> PyResult<()> {
 #[pymodule(gil_used = false)]
 mod _native {
     #[pymodule_export]
-    use super::files::{Metadata, start};
+    use super::files::{Metadata, compute, start};
     #[pymodule_export]
     use super::{Completion, Engine, block_signals};
 }

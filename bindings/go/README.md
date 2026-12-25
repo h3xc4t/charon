@@ -32,6 +32,8 @@ n, err := file.ReadAt(ctx, buffer, 0)
   `file.Socket` makes a socket of such a file.
 - `engine.Spawn` starts a program with only the environment and files of its `Command`, unlike
   `os/exec`. `child.Wait` returns its exit code or signal.
+- `engine.Encrypt`, `Hash`, `Sign`, `Seal`, `Compress`, `Checksum` and their like compute on the
+  workers of the engine. The library wipes its copies of keys and plain text, but not Go's.
 - `engine.Reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Go.
 - Reads and writes copy: the library never keeps a pointer to Go memory.

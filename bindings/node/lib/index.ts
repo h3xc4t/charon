@@ -17,6 +17,7 @@ import {
   second,
   setAttribute,
 } from "./files.ts";
+import { Computing } from "./compute.ts";
 import { type Memory, reserveMemory, type ReserveOptions } from "./memory.ts";
 import { NativeEngine, type Started } from "./native.ts";
 import { type Child, spawnChild, type SpawnOptions } from "./processes.ts";
@@ -55,6 +56,25 @@ export {
   type SyncStep,
   type TransferOptions,
 } from "./files.ts";
+export type {
+  AssociatedOptions,
+  Checksum,
+  ChecksumOptions,
+  Cipher,
+  CompressOptions,
+  Compression,
+  DecompressOptions,
+  DeriveOptions,
+  Hash,
+  HashOptions,
+  KeyDerivation,
+  KeyExchange,
+  KeyOptions,
+  Mac,
+  SealOptions,
+  SealSuite,
+  SignatureScheme,
+} from "./compute.ts";
 export type { Memory, MemoryAdvice, ReserveOptions } from "./memory.ts";
 export type { Child, Exit, Signal, SpawnOptions, WaitOptions } from "./processes.ts";
 export type { OperationOptions } from "./run.ts";
@@ -72,24 +92,28 @@ export type {
   StreamOption,
 } from "./sockets.ts";
 
+function create(options: EngineOptions): NativeEngine {
+  const settings = numbers(options);
+  try {
+    return new NativeEngine(settings);
+  } catch (error) {
+    const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
+    throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, { cause: error });
+  }
+}
+
 /**
  * An engine on a thread of its own.
  *
  * Operations keep the process alive until they end, an idle engine does not.
  */
-export class Engine implements AsyncDisposable {
+export class Engine extends Computing implements AsyncDisposable {
   readonly #native: NativeEngine;
 
   constructor(options: EngineOptions = {}) {
-    const settings = numbers(options);
-    try {
-      this.#native = new NativeEngine(settings);
-    } catch (error) {
-      const [kind = "Other", osCode] = (error instanceof Error ? error.message : "").split(" ");
-      throw new CharonError({ kind, osCode: Number(osCode ?? 0) }, undefined, {
-        cause: error,
-      });
-    }
+    const native = create(options);
+    super(native);
+    this.#native = native;
   }
 
   /** Whether this engine can run an operation of charon, such as "Read". */

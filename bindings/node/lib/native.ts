@@ -43,6 +43,17 @@ export interface FileArguments {
   readonly environment?: Uint8Array;
 }
 
+export interface ComputeArguments {
+  readonly der?: boolean;
+  readonly number?: bigint;
+  readonly data?: Uint8Array;
+  readonly key?: Uint8Array;
+  readonly nonce?: Uint8Array;
+  readonly associated?: Uint8Array;
+  readonly info?: Uint8Array;
+  readonly signature?: Uint8Array;
+}
+
 export interface Completion {
   readonly refusal?: Refusal;
   readonly effect: "none" | "partial" | "partialLoss" | "committed" | "uncertain";
@@ -55,6 +66,7 @@ export interface Completion {
   readonly addresses?: NativeAddress[];
   readonly files?: bigint[];
   readonly ready?: number;
+  readonly value?: bigint;
   readonly metadata?: Metadata;
   readonly child?: bigint[];
   readonly more: boolean;
@@ -115,6 +127,7 @@ export interface NativeEngine {
   streamCredit(operation: bigint, items: number): void;
   cancel(operation: bigint): void;
   file(name: string, options: FileArguments): Started;
+  compute(name: string, algorithm: number, input: ComputeArguments): Started;
   closeFile(file: bigint): Promise<bigint | Refusal>;
   signalChild(child: bigint, signal: number): Promise<bigint | Refusal>;
   close(): Promise<bigint | Refusal>;
