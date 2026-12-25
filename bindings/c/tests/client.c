@@ -559,7 +559,7 @@ static void streams(void) {
         while (done.more != 0) {
             CHECK(
                 done.data_len <= 5 - received &&
-                memcmp(done.data, "hello" + received, done.data_len) == 0);
+                memcmp(done.data, &"hello"[received], done.data_len) == 0);
             received += done.data_len;
             charon_completion_free(&done);
             done = take(engine, operation);

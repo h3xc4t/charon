@@ -119,8 +119,8 @@ static function *start_of(const char *const name) {
             return FUNCTIONS[at].start;
         }
     }
-    CHECK(!"a function");
-    return NULL;
+    (void)fprintf(stderr, "line %zu: no function %s\n", line_number, name);
+    exit(1);
 }
 
 static uint32_t algorithm_of(const char *const name) {
@@ -129,8 +129,8 @@ static uint32_t algorithm_of(const char *const name) {
             return ALGORITHMS[at].number;
         }
     }
-    CHECK(!"an algorithm");
-    return 0;
+    (void)fprintf(stderr, "line %zu: no algorithm %s\n", line_number, name);
+    exit(1);
 }
 
 /* Cut the next word off the line. */

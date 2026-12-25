@@ -45,7 +45,8 @@ Clang starts from every warning and names the few that do not apply:
 -std=c23 -Werror
 -Weverything -Wno-pre-c23-compat -Wno-pre-c11-compat -Wno-c++98-compat
 -Wno-declaration-after-statement -Wno-vla -Wno-unsafe-buffer-usage -Wno-nrvo
--Wno-covered-switch-default
+-Wno-covered-switch-default -Wno-padded -Wno-poison-system-directories
+-Wno-implicit-void-ptr-cast
 ```
 
 Never pass `-fwrapv`, `-ftrapv` or `-fno-strict-overflow`: they hide a mistake instead of naming the behavior. Format with clang-format (4 spaces, 100 columns, one parameter per line when wrapped). Suppress one warning at one place with a pragma and a reason.

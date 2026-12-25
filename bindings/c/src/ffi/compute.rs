@@ -4,131 +4,131 @@ use super::{bytes, charon_engine, charon_error, charon_part, invalid, submit};
 use crate::host::{Compute, HostError, Input};
 
 /// AES-128-GCM.
-pub const CHARON_AES_128_GCM: u32 = 257;
+pub const CHARON_AES_128_GCM: u32 = 0x101;
 /// AES-256-GCM.
-pub const CHARON_AES_256_GCM: u32 = 258;
+pub const CHARON_AES_256_GCM: u32 = 0x102;
 /// ChaCha20-Poly1305.
-pub const CHARON_CHACHA20_POLY1305: u32 = 259;
+pub const CHARON_CHACHA20_POLY1305: u32 = 0x103;
 /// XChaCha20-Poly1305, whose nonce has 24 bytes.
-pub const CHARON_XCHACHA20_POLY1305: u32 = 260;
+pub const CHARON_XCHACHA20_POLY1305: u32 = 0x104;
 /// AES-128-GCM-SIV.
-pub const CHARON_AES_128_GCM_SIV: u32 = 261;
+pub const CHARON_AES_128_GCM_SIV: u32 = 0x105;
 /// AES-256-GCM-SIV.
-pub const CHARON_AES_256_GCM_SIV: u32 = 262;
+pub const CHARON_AES_256_GCM_SIV: u32 = 0x106;
 /// SHA-256.
-pub const CHARON_SHA_256: u32 = 513;
+pub const CHARON_SHA_256: u32 = 0x201;
 /// SHA-384.
-pub const CHARON_SHA_384: u32 = 514;
+pub const CHARON_SHA_384: u32 = 0x202;
 /// SHA-512.
-pub const CHARON_SHA_512: u32 = 515;
+pub const CHARON_SHA_512: u32 = 0x203;
 /// SHA3-256.
-pub const CHARON_SHA3_256: u32 = 516;
+pub const CHARON_SHA3_256: u32 = 0x204;
 /// SHA3-384.
-pub const CHARON_SHA3_384: u32 = 517;
+pub const CHARON_SHA3_384: u32 = 0x205;
 /// SHA3-512.
-pub const CHARON_SHA3_512: u32 = 518;
+pub const CHARON_SHA3_512: u32 = 0x206;
 /// BLAKE2b with 32 bytes.
-pub const CHARON_BLAKE2B_256: u32 = 519;
+pub const CHARON_BLAKE2B_256: u32 = 0x207;
 /// BLAKE2b with 64 bytes.
-pub const CHARON_BLAKE2B_512: u32 = 520;
+pub const CHARON_BLAKE2B_512: u32 = 0x208;
 /// BLAKE2s with 32 bytes.
-pub const CHARON_BLAKE2S_256: u32 = 521;
+pub const CHARON_BLAKE2S_256: u32 = 0x209;
 /// BLAKE3 with 32 bytes.
-pub const CHARON_BLAKE3: u32 = 522;
+pub const CHARON_BLAKE3: u32 = 0x20a;
 /// BLAKE3 with 1 to 64 bytes, which `number` tells.
-pub const CHARON_BLAKE3_XOF: u32 = 523;
+pub const CHARON_BLAKE3_XOF: u32 = 0x20b;
 /// SHAKE128 with 1 to 64 bytes, which `number` tells.
-pub const CHARON_SHAKE128: u32 = 524;
+pub const CHARON_SHAKE128: u32 = 0x20c;
 /// SHAKE256 with 1 to 64 bytes, which `number` tells.
-pub const CHARON_SHAKE256: u32 = 525;
+pub const CHARON_SHAKE256: u32 = 0x20d;
 /// HMAC with SHA-256.
-pub const CHARON_HMAC_SHA_256: u32 = 769;
+pub const CHARON_HMAC_SHA_256: u32 = 0x301;
 /// HMAC with SHA-384.
-pub const CHARON_HMAC_SHA_384: u32 = 770;
+pub const CHARON_HMAC_SHA_384: u32 = 0x302;
 /// HMAC with SHA-512.
-pub const CHARON_HMAC_SHA_512: u32 = 771;
+pub const CHARON_HMAC_SHA_512: u32 = 0x303;
 /// HMAC with SHA3-256.
-pub const CHARON_HMAC_SHA3_256: u32 = 772;
+pub const CHARON_HMAC_SHA3_256: u32 = 0x304;
 /// HMAC with SHA3-512.
-pub const CHARON_HMAC_SHA3_512: u32 = 773;
+pub const CHARON_HMAC_SHA3_512: u32 = 0x305;
 /// BLAKE2b with a key of 1 to 64 bytes.
-pub const CHARON_BLAKE2B_MAC: u32 = 774;
+pub const CHARON_BLAKE2B_MAC: u32 = 0x306;
 /// BLAKE2s with a key of 1 to 32 bytes.
-pub const CHARON_BLAKE2S_MAC: u32 = 775;
+pub const CHARON_BLAKE2S_MAC: u32 = 0x307;
 /// BLAKE3 with a key of 32 bytes.
-pub const CHARON_BLAKE3_KEYED: u32 = 776;
+pub const CHARON_BLAKE3_KEYED: u32 = 0x308;
 /// HKDF with SHA-256.
-pub const CHARON_HKDF_SHA_256: u32 = 1025;
+pub const CHARON_HKDF_SHA_256: u32 = 0x401;
 /// HKDF with SHA-384.
-pub const CHARON_HKDF_SHA_384: u32 = 1026;
+pub const CHARON_HKDF_SHA_384: u32 = 0x402;
 /// HKDF with SHA-512.
-pub const CHARON_HKDF_SHA_512: u32 = 1027;
+pub const CHARON_HKDF_SHA_512: u32 = 0x403;
 /// BLAKE3 with a context in UTF-8 as `info`.
-pub const CHARON_BLAKE3_DERIVE_KEY: u32 = 1028;
+pub const CHARON_BLAKE3_DERIVE_KEY: u32 = 0x404;
 /// Ed25519.
-pub const CHARON_ED25519: u32 = 1281;
+pub const CHARON_ED25519: u32 = 0x501;
 /// ECDSA on P-256 with SHA-256.
-pub const CHARON_ECDSA_P256_SHA_256: u32 = 1282;
+pub const CHARON_ECDSA_P256_SHA_256: u32 = 0x502;
 /// ECDSA on P-256 with SHA-384, only to verify.
-pub const CHARON_ECDSA_P256_SHA_384: u32 = 1283;
+pub const CHARON_ECDSA_P256_SHA_384: u32 = 0x503;
 /// ECDSA on P-384 with SHA-256, only to verify.
-pub const CHARON_ECDSA_P384_SHA_256: u32 = 1284;
+pub const CHARON_ECDSA_P384_SHA_256: u32 = 0x504;
 /// ECDSA on P-384 with SHA-384.
-pub const CHARON_ECDSA_P384_SHA_384: u32 = 1285;
+pub const CHARON_ECDSA_P384_SHA_384: u32 = 0x505;
 /// RSA-PSS with SHA-256.
-pub const CHARON_RSA_PSS_SHA_256: u32 = 1286;
+pub const CHARON_RSA_PSS_SHA_256: u32 = 0x506;
 /// RSA-PSS with SHA-384.
-pub const CHARON_RSA_PSS_SHA_384: u32 = 1287;
+pub const CHARON_RSA_PSS_SHA_384: u32 = 0x507;
 /// RSA-PSS with SHA-512.
-pub const CHARON_RSA_PSS_SHA_512: u32 = 1288;
+pub const CHARON_RSA_PSS_SHA_512: u32 = 0x508;
 /// RSA of PKCS #1 1.5 with SHA-256, only to verify.
-pub const CHARON_RSA_PKCS1_SHA_256: u32 = 1289;
+pub const CHARON_RSA_PKCS1_SHA_256: u32 = 0x509;
 /// RSA of PKCS #1 1.5 with SHA-384, only to verify.
-pub const CHARON_RSA_PKCS1_SHA_384: u32 = 1290;
+pub const CHARON_RSA_PKCS1_SHA_384: u32 = 0x50a;
 /// RSA of PKCS #1 1.5 with SHA-512, only to verify.
-pub const CHARON_RSA_PKCS1_SHA_512: u32 = 1291;
+pub const CHARON_RSA_PKCS1_SHA_512: u32 = 0x50b;
 /// X25519.
-pub const CHARON_X25519: u32 = 1537;
+pub const CHARON_X25519: u32 = 0x601;
 /// ECDH on P-256. The key of the other side is an uncompressed point.
-pub const CHARON_ECDH_P256: u32 = 1538;
+pub const CHARON_ECDH_P256: u32 = 0x602;
 /// ECDH on P-384. The key of the other side is an uncompressed point.
-pub const CHARON_ECDH_P384: u32 = 1539;
+pub const CHARON_ECDH_P384: u32 = 0x603;
 /// ML-KEM-768. The key is the seed of 64 bytes, and `data` the encapsulated secret.
-pub const CHARON_ML_KEM_768: u32 = 1540;
+pub const CHARON_ML_KEM_768: u32 = 0x604;
 /// HPKE with X25519, HKDF-SHA256 and AES-128-GCM.
-pub const CHARON_HPKE_X25519_AES_128_GCM: u32 = 1793;
+pub const CHARON_HPKE_X25519_AES_128_GCM: u32 = 0x701;
 /// HPKE with X25519, HKDF-SHA256 and ChaCha20-Poly1305.
-pub const CHARON_HPKE_X25519_CHACHA20_POLY1305: u32 = 1794;
+pub const CHARON_HPKE_X25519_CHACHA20_POLY1305: u32 = 0x702;
 /// HPKE with P-256, HKDF-SHA256 and AES-128-GCM.
-pub const CHARON_HPKE_P256_AES_128_GCM: u32 = 1795;
+pub const CHARON_HPKE_P256_AES_128_GCM: u32 = 0x703;
 /// HPKE with P-384, HKDF-SHA384 and AES-256-GCM.
-pub const CHARON_HPKE_P384_AES_256_GCM: u32 = 1796;
+pub const CHARON_HPKE_P384_AES_256_GCM: u32 = 0x704;
 /// HPKE with ML-KEM-768, HKDF-SHA256 and AES-128-GCM.
-pub const CHARON_HPKE_ML_KEM_768_AES_128_GCM: u32 = 1797;
+pub const CHARON_HPKE_ML_KEM_768_AES_128_GCM: u32 = 0x705;
 /// Zstandard.
-pub const CHARON_ZSTD: u32 = 2049;
+pub const CHARON_ZSTD: u32 = 0x801;
 /// LZ4 without a frame.
-pub const CHARON_LZ4_BLOCK: u32 = 2050;
+pub const CHARON_LZ4_BLOCK: u32 = 0x802;
 /// LZ4 with a frame.
-pub const CHARON_LZ4_FRAME: u32 = 2051;
+pub const CHARON_LZ4_FRAME: u32 = 0x803;
 /// DEFLATE without a header.
-pub const CHARON_DEFLATE: u32 = 2052;
+pub const CHARON_DEFLATE: u32 = 0x804;
 /// gzip.
-pub const CHARON_GZIP: u32 = 2053;
+pub const CHARON_GZIP: u32 = 0x805;
 /// zlib.
-pub const CHARON_ZLIB: u32 = 2054;
+pub const CHARON_ZLIB: u32 = 0x806;
 /// Brotli.
-pub const CHARON_BROTLI: u32 = 2055;
+pub const CHARON_BROTLI: u32 = 0x807;
 /// CRC-32 of IEEE 802.3.
-pub const CHARON_CRC32: u32 = 2305;
+pub const CHARON_CRC32: u32 = 0x901;
 /// CRC-32C.
-pub const CHARON_CRC32C: u32 = 2306;
+pub const CHARON_CRC32C: u32 = 0x902;
 /// Adler-32.
-pub const CHARON_ADLER32: u32 = 2307;
+pub const CHARON_ADLER32: u32 = 0x903;
 /// xxHash64. `number` is the seed.
-pub const CHARON_XXHASH64: u32 = 2308;
+pub const CHARON_XXHASH64: u32 = 0x904;
 /// XXH3 with 64 bits. `number` is the seed.
-pub const CHARON_XXH3_64: u32 = 2309;
+pub const CHARON_XXH3_64: u32 = 0x905;
 
 /// The key is a DER record: PKCS #8 for a secret key, SPKI for a public one.
 pub const CHARON_KEY_DER: u32 = 1;

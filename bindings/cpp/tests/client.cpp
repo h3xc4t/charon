@@ -722,7 +722,8 @@ Task offloads(const charon::Loop &loop) {
     CHECK(nothing.has_value());
     bool caught = false;
     try {
-        static_cast<void>(co_await loop.offload([]() -> int { throw std::runtime_error{"no"}; }));
+        static_cast<void>(
+            co_await loop.offload([] [[noreturn]] () -> int { throw std::runtime_error{"no"}; }));
     } catch (const std::runtime_error &) {
         caught = true;
     }

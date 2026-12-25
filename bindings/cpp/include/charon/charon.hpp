@@ -413,6 +413,173 @@ enum class MemoryAdvice : std::uint32_t {
     huge_pages = CHARON_MEMORY_HUGE_PAGE,
     no_huge_pages = CHARON_MEMORY_NO_HUGE_PAGE,
 };
+/// A cipher that encrypts and authenticates.
+enum class Cipher : std::uint32_t {
+    /// AES-128-GCM.
+    aes_128_gcm = CHARON_AES_128_GCM,
+    /// AES-256-GCM.
+    aes_256_gcm = CHARON_AES_256_GCM,
+    /// ChaCha20-Poly1305.
+    chacha20_poly1305 = CHARON_CHACHA20_POLY1305,
+    /// XChaCha20-Poly1305, whose nonce has 24 bytes.
+    xchacha20_poly1305 = CHARON_XCHACHA20_POLY1305,
+    /// AES-128-GCM-SIV.
+    aes_128_gcm_siv = CHARON_AES_128_GCM_SIV,
+    /// AES-256-GCM-SIV.
+    aes_256_gcm_siv = CHARON_AES_256_GCM_SIV,
+};
+/// A hash function.
+enum class Hash : std::uint32_t {
+    /// SHA-256.
+    sha_256 = CHARON_SHA_256,
+    /// SHA-384.
+    sha_384 = CHARON_SHA_384,
+    /// SHA-512.
+    sha_512 = CHARON_SHA_512,
+    /// SHA3-256.
+    sha3_256 = CHARON_SHA3_256,
+    /// SHA3-384.
+    sha3_384 = CHARON_SHA3_384,
+    /// SHA3-512.
+    sha3_512 = CHARON_SHA3_512,
+    /// BLAKE2b with 32 bytes.
+    blake2b_256 = CHARON_BLAKE2B_256,
+    /// BLAKE2b with 64 bytes.
+    blake2b_512 = CHARON_BLAKE2B_512,
+    /// BLAKE2s with 32 bytes.
+    blake2s_256 = CHARON_BLAKE2S_256,
+    /// BLAKE3 with 32 bytes.
+    blake3 = CHARON_BLAKE3,
+    /// BLAKE3 with 1 to 64 bytes, which `length` tells.
+    blake3_xof = CHARON_BLAKE3_XOF,
+    /// SHAKE128 with 1 to 64 bytes, which `length` tells.
+    shake128 = CHARON_SHAKE128,
+    /// SHAKE256 with 1 to 64 bytes, which `length` tells.
+    shake256 = CHARON_SHAKE256,
+};
+/// A message authentication code.
+enum class Mac : std::uint32_t {
+    /// HMAC with SHA-256.
+    hmac_sha_256 = CHARON_HMAC_SHA_256,
+    /// HMAC with SHA-384.
+    hmac_sha_384 = CHARON_HMAC_SHA_384,
+    /// HMAC with SHA-512.
+    hmac_sha_512 = CHARON_HMAC_SHA_512,
+    /// HMAC with SHA3-256.
+    hmac_sha3_256 = CHARON_HMAC_SHA3_256,
+    /// HMAC with SHA3-512.
+    hmac_sha3_512 = CHARON_HMAC_SHA3_512,
+    /// BLAKE2b with a key of 1 to 64 bytes.
+    blake2b_mac = CHARON_BLAKE2B_MAC,
+    /// BLAKE2s with a key of 1 to 32 bytes.
+    blake2s_mac = CHARON_BLAKE2S_MAC,
+    /// BLAKE3 with a key of 32 bytes.
+    blake3_keyed = CHARON_BLAKE3_KEYED,
+};
+/// A function that derives keys.
+enum class KeyDerivation : std::uint32_t {
+    /// HKDF with SHA-256.
+    hkdf_sha_256 = CHARON_HKDF_SHA_256,
+    /// HKDF with SHA-384.
+    hkdf_sha_384 = CHARON_HKDF_SHA_384,
+    /// HKDF with SHA-512.
+    hkdf_sha_512 = CHARON_HKDF_SHA_512,
+    /// BLAKE3 with a context in UTF-8 as `info`.
+    blake3_derive_key = CHARON_BLAKE3_DERIVE_KEY,
+};
+/// A signature scheme.
+enum class SignatureScheme : std::uint32_t {
+    /// Ed25519.
+    ed25519 = CHARON_ED25519,
+    /// ECDSA on P-256 with SHA-256.
+    ecdsa_p256_sha_256 = CHARON_ECDSA_P256_SHA_256,
+    /// ECDSA on P-256 with SHA-384, only to verify.
+    ecdsa_p256_sha_384 = CHARON_ECDSA_P256_SHA_384,
+    /// ECDSA on P-384 with SHA-256, only to verify.
+    ecdsa_p384_sha_256 = CHARON_ECDSA_P384_SHA_256,
+    /// ECDSA on P-384 with SHA-384.
+    ecdsa_p384_sha_384 = CHARON_ECDSA_P384_SHA_384,
+    /// RSA-PSS with SHA-256.
+    rsa_pss_sha_256 = CHARON_RSA_PSS_SHA_256,
+    /// RSA-PSS with SHA-384.
+    rsa_pss_sha_384 = CHARON_RSA_PSS_SHA_384,
+    /// RSA-PSS with SHA-512.
+    rsa_pss_sha_512 = CHARON_RSA_PSS_SHA_512,
+    /// RSA of PKCS #1 1.5 with SHA-256, only to verify.
+    rsa_pkcs1_sha_256 = CHARON_RSA_PKCS1_SHA_256,
+    /// RSA of PKCS #1 1.5 with SHA-384, only to verify.
+    rsa_pkcs1_sha_384 = CHARON_RSA_PKCS1_SHA_384,
+    /// RSA of PKCS #1 1.5 with SHA-512, only to verify.
+    rsa_pkcs1_sha_512 = CHARON_RSA_PKCS1_SHA_512,
+};
+/// A way to agree on a secret.
+enum class KeyExchange : std::uint32_t {
+    /// X25519.
+    x25519 = CHARON_X25519,
+    /// ECDH on P-256. The key of the other side is an uncompressed point.
+    ecdh_p256 = CHARON_ECDH_P256,
+    /// ECDH on P-384. The key of the other side is an uncompressed point.
+    ecdh_p384 = CHARON_ECDH_P384,
+    /// ML-KEM-768. The key is the seed of 64 bytes, and `data` the encapsulated secret.
+    ml_kem_768 = CHARON_ML_KEM_768,
+};
+/// What seals data for the owner of a key: HPKE with a key exchange and a cipher.
+enum class SealSuite : std::uint32_t {
+    /// HPKE with X25519, HKDF-SHA256 and AES-128-GCM.
+    x25519_aes_128_gcm = CHARON_HPKE_X25519_AES_128_GCM,
+    /// HPKE with X25519, HKDF-SHA256 and ChaCha20-Poly1305.
+    x25519_chacha20_poly1305 = CHARON_HPKE_X25519_CHACHA20_POLY1305,
+    /// HPKE with P-256, HKDF-SHA256 and AES-128-GCM.
+    p256_aes_128_gcm = CHARON_HPKE_P256_AES_128_GCM,
+    /// HPKE with P-384, HKDF-SHA384 and AES-256-GCM.
+    p384_aes_256_gcm = CHARON_HPKE_P384_AES_256_GCM,
+    /// HPKE with ML-KEM-768, HKDF-SHA256 and AES-128-GCM.
+    ml_kem_768_aes_128_gcm = CHARON_HPKE_ML_KEM_768_AES_128_GCM,
+};
+/// A compressed format.
+enum class Compression : std::uint32_t {
+    /// Zstandard.
+    zstd = CHARON_ZSTD,
+    /// LZ4 without a frame.
+    lz4_block = CHARON_LZ4_BLOCK,
+    /// LZ4 with a frame.
+    lz4_frame = CHARON_LZ4_FRAME,
+    /// DEFLATE without a header.
+    deflate = CHARON_DEFLATE,
+    /// gzip.
+    gzip = CHARON_GZIP,
+    /// zlib.
+    zlib = CHARON_ZLIB,
+    /// Brotli.
+    brotli = CHARON_BROTLI,
+};
+/// A checksum.
+enum class Checksum : std::uint32_t {
+    /// CRC-32 of IEEE 802.3.
+    crc32 = CHARON_CRC32,
+    /// CRC-32C.
+    crc32c = CHARON_CRC32C,
+    /// Adler-32.
+    adler32 = CHARON_ADLER32,
+    /// xxHash64. It takes a seed.
+    xxhash64 = CHARON_XXHASH64,
+    /// XXH3 with 64 bits. It takes a seed.
+    xxh3_64 = CHARON_XXH3_64,
+};
+/// A key for signatures.
+struct Key {
+    std::span<const std::byte> bytes;
+    /// It is a DER record, PKCS #8 for a secret key and SPKI for a public one, and not as the
+    /// scheme has it. RSA needs one.
+    bool der = false;
+};
+/// What a sealed message is bound to. Both sides must give the same.
+struct SealContext {
+    /// At most 128 bytes.
+    std::span<const std::byte> info;
+    /// At most 64 bytes.
+    std::span<const std::byte> associated;
+};
 /// A child process that Engine::spawn started.
 enum class Child : std::uint64_t {};
 
@@ -730,6 +897,23 @@ namespace detail {
     // `unsigned char` may alias any type.
     return static_cast<const std::uint8_t *>(static_cast<const void *>(data.data()));
 }
+
+[[nodiscard]] inline charon_part part(const std::span<const std::byte> data) noexcept {
+    return {.data = octets(data), .len = data.size()};
+}
+
+/// `charon_input`, whose parts are empty unless they are named.
+struct Input {
+    std::uint32_t algorithm;
+    bool der = false;
+    std::uint64_t number = 0;
+    std::span<const std::byte> data{};
+    std::span<const std::byte> key{};
+    std::span<const std::byte> nonce{};
+    std::span<const std::byte> associated{};
+    std::span<const std::byte> info{};
+    std::span<const std::byte> signature{};
+};
 
 /// Nanoseconds: 0 for a negative time, and the largest number below CHARON_FOREVER for one that is
 /// too long.
@@ -1590,6 +1774,227 @@ class [[nodiscard]] Engine {
                 operation);
         });
     }
+    /// Start to encrypt `data`. The result is 16 bytes longer. Never use a nonce twice with one
+    /// key. `associated`, at most 64 bytes, is only protected.
+    [[nodiscard]] Result<Operation> encrypt(
+        const Cipher cipher,
+        const std::span<const std::byte> key,
+        const std::span<const std::byte> nonce,
+        const std::span<const std::byte> data,
+        const std::span<const std::byte> associated,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_encrypt,
+            {
+                .algorithm = std::to_underlying(cipher),
+                .data = data,
+                .key = key,
+                .nonce = nonce,
+                .associated = associated,
+            },
+            tag);
+    }
+    /// Start to decrypt what encrypt() gave. If anything was changed, it fails and gives nothing.
+    [[nodiscard]] Result<Operation> decrypt(
+        const Cipher cipher,
+        const std::span<const std::byte> key,
+        const std::span<const std::byte> nonce,
+        const std::span<const std::byte> data,
+        const std::span<const std::byte> associated,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_decrypt,
+            {
+                .algorithm = std::to_underlying(cipher),
+                .data = data,
+                .key = key,
+                .nonce = nonce,
+                .associated = associated,
+            },
+            tag);
+    }
+    /// Start to compute a digest. `length` is only for the hashes that have a choice.
+    [[nodiscard]] Result<Operation> hash(
+        const Hash hash,
+        const std::span<const std::byte> data,
+        const std::size_t length,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_hash,
+            {
+                .algorithm = std::to_underlying(hash),
+                .number = length,
+                .data = data,
+            },
+            tag);
+    }
+    /// Start to compute a tag. Compare tags in constant time.
+    [[nodiscard]] Result<Operation>
+    mac(const Mac mac,
+        const std::span<const std::byte> key,
+        const std::span<const std::byte> data,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_mac,
+            {
+                .algorithm = std::to_underlying(mac),
+                .data = data,
+                .key = key,
+            },
+            tag);
+    }
+    /// Start to derive `length` bytes, at most 1024. The salt has at most 64 bytes and `info` 128.
+    [[nodiscard]] Result<Operation> derive_key(
+        const KeyDerivation function,
+        const std::span<const std::byte> key,
+        const std::span<const std::byte> salt,
+        const std::span<const std::byte> info,
+        const std::size_t length,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_derive_key,
+            {
+                .algorithm = std::to_underlying(function),
+                .number = length,
+                .key = key,
+                .nonce = salt,
+                .info = info,
+            },
+            tag);
+    }
+    /// Start to sign `data` with a secret key. ECDSA signatures are in DER.
+    [[nodiscard]] Result<Operation> sign(
+        const SignatureScheme scheme,
+        const Key key,
+        const std::span<const std::byte> data,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_sign,
+            {
+                .algorithm = std::to_underlying(scheme),
+                .der = key.der,
+                .data = data,
+                .key = key.bytes,
+            },
+            tag);
+    }
+    /// Start to verify a signature with a public key. It fails if that is wrong.
+    [[nodiscard]] Result<Operation> verify(
+        const SignatureScheme scheme,
+        const Key key,
+        const std::span<const std::byte> data,
+        const std::span<const std::byte> signature,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_verify,
+            {
+                .algorithm = std::to_underlying(scheme),
+                .der = key.der,
+                .data = data,
+                .key = key.bytes,
+                .signature = signature,
+            },
+            tag);
+    }
+    /// Start to agree on a secret from the own secret key and the public key of the other side.
+    /// Derive keys from it.
+    [[nodiscard]] Result<Operation> exchange_key(
+        const KeyExchange exchange,
+        const std::span<const std::byte> secret,
+        const std::span<const std::byte> peer,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_exchange_key,
+            {
+                .algorithm = std::to_underlying(exchange),
+                .data = peer,
+                .key = secret,
+            },
+            tag);
+    }
+    /// Start to encrypt `data` for the owner of a public key.
+    [[nodiscard]] Result<Operation> seal(
+        const SealSuite suite,
+        const std::span<const std::byte> public_key,
+        const std::span<const std::byte> data,
+        const SealContext &context,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_seal,
+            {
+                .algorithm = std::to_underlying(suite),
+                .data = data,
+                .key = public_key,
+                .associated = context.associated,
+                .info = context.info,
+            },
+            tag);
+    }
+    /// Start to decrypt what seal() gave. If anything was changed, it fails and gives nothing.
+    [[nodiscard]] Result<Operation> unseal(
+        const SealSuite suite,
+        const std::span<const std::byte> secret_key,
+        const std::span<const std::byte> data,
+        const SealContext &context,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_unseal,
+            {
+                .algorithm = std::to_underlying(suite),
+                .data = data,
+                .key = secret_key,
+                .associated = context.associated,
+                .info = context.info,
+            },
+            tag);
+    }
+    /// Start to compress `data`. The level 0 is the usual one.
+    [[nodiscard]] Result<Operation> compress(
+        const Compression format,
+        const std::span<const std::byte> data,
+        const std::uint8_t level,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_compress,
+            {
+                .algorithm = std::to_underlying(format),
+                .number = level,
+                .data = data,
+            },
+            tag);
+    }
+    /// Start to decompress `data`. It fails if the result is longer than `most`, which is at most
+    /// 64 MiB. 0 means 16 MiB and 100 times the input.
+    [[nodiscard]] Result<Operation> decompress(
+        const Compression format,
+        const std::span<const std::byte> data,
+        const std::size_t most,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_decompress,
+            {
+                .algorithm = std::to_underlying(format),
+                .number = most,
+                .data = data,
+            },
+            tag);
+    }
+    /// Start to compute a checksum, which Completion::value() then gives. It protects from
+    /// accidents, not from attackers.
+    [[nodiscard]] Result<Operation> checksum(
+        const Checksum checksum,
+        const std::span<const std::byte> data,
+        const std::uint64_t seed,
+        const Tag tag) const noexcept {
+        return compute(
+            charon_checksum,
+            {
+                .algorithm = std::to_underlying(checksum),
+                .number = seed,
+                .data = data,
+            },
+            tag);
+    }
     /// Start to create a directory.
     [[nodiscard]] Result<Operation> create_directory(const At at, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {
@@ -1835,6 +2240,22 @@ class [[nodiscard]] Engine {
     [[nodiscard]] static Result<Operation> submit(const Start &start) noexcept {
         std::uint64_t operation = 0;
         return detail::check(start(&operation)).transform([&] { return Operation{operation}; });
+    }
+    [[nodiscard]] Result<Operation> compute(
+        decltype(charon_hash) &start, const detail::Input &input, const Tag tag) const noexcept {
+        const charon_input raw{
+            .algorithm = input.algorithm,
+            .key_format = input.der ? std::uint32_t{CHARON_KEY_DER} : 0U,
+            .number = input.number,
+            .data = detail::part(input.data),
+            .key = detail::part(input.key),
+            .nonce = detail::part(input.nonce),
+            .associated = detail::part(input.associated),
+            .info = detail::part(input.info),
+            .signature = detail::part(input.signature)};
+        return submit([&](std::uint64_t *const operation) {
+            return start(raw_.get(), &raw, std::to_underlying(tag), operation);
+        });
     }
     [[nodiscard]] Result<Address>
     address(const File socket, const std::uint32_t peer) const noexcept {

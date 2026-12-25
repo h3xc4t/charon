@@ -47,7 +47,8 @@ Build with GCC and with Clang. GCC:
 
 ```text
 -std=c++23 -Werror -Weverything -Wno-c++98-compat -Wno-c++98-compat-pedantic
--Wno-pre-c++20-compat-pedantic -Wno-unsafe-buffer-usage
+-Wno-pre-c++20-compat-pedantic -Wno-unsafe-buffer-usage -Wno-padded
+-Wno-poison-system-directories -Wno-shadow-uncaptured-local
 ```
 
 In clang-tidy enable `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*` and `performance-*`, and make `bugprone-use-after-move` an error. A `NOLINT` names its check and its reason.

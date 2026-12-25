@@ -26,7 +26,7 @@ fn compiler(plus: bool, scratch: &Path) -> cc::Tool {
     let host = version.lines().find_map(|line| line.strip_prefix("host: ")).expect("a host");
     let mut build = cc::Build::new();
     build.cpp(plus).target(host).host(host).opt_level(2).out_dir(scratch);
-    build.cargo_metadata(false).warnings(false).get_compiler()
+    build.cargo_metadata(false).warnings(true).get_compiler()
 }
 
 /// The directory of the shared library, which `cargo test` alone does not put there.
@@ -64,7 +64,7 @@ fn check(plus: bool, source: &str, standards: &[&str]) {
         }
         run(&mut compile);
         let mut client = Command::new(&program);
-        if source.ends_with("vectors.c") {
+        if source.contains("vectors") {
             let list = std::fs::File::open(Path::new(PACKAGE).join("tests/vectors.txt"));
             client.stdin(list.expect("the vectors"));
         } else {
@@ -91,6 +91,8 @@ fn a_c_program_can_use_every_function() {
 #[test]
 fn computations_give_the_results_of_other_implementations() {
     check(false, "tests/vectors.c", &["c17"]);
+    let standard = if cfg!(target_env = "msvc") { "c++latest" } else { "c++23" };
+    check(true, "../cpp/tests/vectors.cpp", &[standard]);
 }
 
 #[test]
