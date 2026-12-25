@@ -77,6 +77,10 @@ func (e *Engine) stream(ctx context.Context, submit submission) iter.Seq2[ffi.Co
 			yield(none, context.Cause(ctx))
 			return
 		}
+		if e.stepOf(ctx) != nil {
+			yield(none, &Error{Kind: Unsupported})
+			return
+		}
 		items := &stream{ready: make(chan struct{}, 1)}
 		tag, err := e.add(items)
 		if err != nil {

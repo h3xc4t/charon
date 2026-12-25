@@ -186,10 +186,14 @@ func (e *Engine) run(ctx context.Context, submit submission) (ffi.Completion, er
 		return ffi.Completion{}, err
 	}
 	var operation uint64
-	err = e.use(func(native ffi.Engine) (status ffi.Status) {
-		operation, status = submit(native, tag)
-		return status
-	})
+	if step := e.stepOf(ctx); step != nil {
+		err = step.record(tag, submit)
+	} else {
+		err = e.use(func(native ffi.Engine) (status ffi.Status) {
+			operation, status = submit(native, tag)
+			return status
+		})
+	}
 	if err != nil {
 		e.take(tag)
 		return ffi.Completion{}, err
@@ -203,7 +207,12 @@ func (e *Engine) run(ctx context.Context, submit submission) (ffi.Completion, er
 	case <-ctx.Done():
 		cause = context.Cause(ctx)
 		//nolint:errcheck // It fails if the operation has ended: its completion is on its way.
-		_ = e.use(func(native ffi.Engine) ffi.Status { return native.Cancel(operation) })
+		_ = e.use(func(native ffi.Engine) ffi.Status {
+			if operation == 0 { // Of a chain.
+				return native.CancelTag(tag)
+			}
+			return native.Cancel(operation)
+		})
 		completion, open = <-waiting
 	}
 	if !open {
