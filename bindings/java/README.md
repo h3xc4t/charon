@@ -36,6 +36,9 @@ try (Engine engine = new Engine();
 - A `Word` is a number that operations wait on: `waitWord` waits until `wakeWord` wakes it. Without
   io_uring a wait occupies a worker, and only a wake ends it. `pipeServer` creates a server end of a
   named pipe of Windows.
+- `engine.chain(() -> …)` runs the operations that the function starts one after another. Each
+  starts once the one before it has completed in full, and a failure cancels the later ones.
+  `deadline` as the second of two bounds the first, only with io_uring.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Java.
 - Reads and writes copy. Virtual threads may call every method.

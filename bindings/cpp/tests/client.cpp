@@ -760,10 +760,8 @@ Task chains(const charon::Loop &loop, const std::string path) {
     const auto kept = co_await loop.read(file, 0, 10);
     CHECK(std::memcmp(kept->bytes().data(), "later", 5) == 0);
 
-    const auto [slept, deadline] =
-        co_await loop.chain(loop.sleep(1h), loop.run([](auto &e, auto tag) {
-            return e.deadline(5ms, tag);
-        }));
+    const auto [slept, deadline] = co_await loop.chain(
+        loop.sleep(1h), loop.run([](auto &e, auto tag) { return e.deadline(5ms, tag); }));
     if (engine.supports("LinkTimeout").value()) {
         CHECK(canceled(slept) && completed(deadline));
     } else {

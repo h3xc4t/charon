@@ -2490,16 +2490,17 @@ class [[nodiscard]] Engine {
         return detail::check(charon_cancel_tag(raw_.get(), std::to_underlying(tag)));
     }
 
-    /// Create a chain, which collects operations that then run one after another. The functions that
-    /// start an operation take their data and the tag, and give Operation{0}. Every other function
-    /// fails with CHARON_ERROR_INVALID_INPUT. Loop::chain() does all of this.
+    /// Create a chain, which collects operations that then run one after another. The functions
+    /// that start an operation take their data and the tag, and give Operation{0}. Every other
+    /// function fails with CHARON_ERROR_INVALID_INPUT. Loop::chain() does all of this.
     [[nodiscard]] static Result<Engine> chain() noexcept {
         charon_engine *raw = nullptr;
         return detail::check(charon_chain_new(&raw)).transform([&raw] { return Engine{raw}; });
     }
     /// Start the operations of a chain, and give a number for each. `operations` has room for
-    /// exactly as many, at most 64. Each starts once the one before it has completed in full. If one
-    /// fails, is canceled or moves less than asked, the later ones end as canceled, without effect.
+    /// exactly as many, at most 64. Each starts once the one before it has completed in full. If
+    /// one fails, is canceled or moves less than asked, the later ones end as canceled, without
+    /// effect.
     ///
     /// Either all are accepted, or none is and nothing starts. The chain is empty after both. It
     /// refuses with CHARON_ERROR_UNSUPPORTED what opens, closes or passes a file, streams, child
@@ -2731,8 +2732,7 @@ template <class... Starts> class [[nodiscard]] Chain {
         return started.has_value();
     }
     [[nodiscard]] auto await_resume() noexcept {
-        return std::apply(
-            [](auto &...step) { return std::tuple{step.await_resume()...}; }, steps_);
+        return std::apply([](auto &...step) { return std::tuple{step.await_resume()...}; }, steps_);
     }
 
   private:
@@ -3039,9 +3039,9 @@ class [[nodiscard]] Loop {
     ///         loop.write(file, 0, data),
     ///         loop.run([=](auto &engine, auto tag) { return engine.sync(file, tag); }));
     ///
-    /// Engine::submit_chain() tells how they depend on each other, and what cannot be in a chain. If
-    /// the engine refuses one, nothing starts and each has the error. run() with Engine::deadline()
-    /// as the second of two bounds the first.
+    /// Engine::submit_chain() tells how they depend on each other, and what cannot be in a chain.
+    /// If the engine refuses one, nothing starts and each has the error. run() with
+    /// Engine::deadline() as the second of two bounds the first.
     template <class... Starts>
         requires(sizeof...(Starts) > 0 && sizeof...(Starts) <= 64)
     [[nodiscard]] auto chain(Awaitable<Starts> &&...steps) const {

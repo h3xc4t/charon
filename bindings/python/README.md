@@ -38,6 +38,9 @@ asyncio.run(main())
 - A `Word` is a number that operations wait on: `wait_word` waits until `wake_word` wakes it.
   Without io_uring a wait occupies a worker, and only a wake ends it. `pipe_server` creates a server
   end of a named pipe of Windows.
+- `with engine.chain():` runs the operations that the block starts one after another. Each starts
+  once the one before it has completed in full, and a failure cancels the later ones. `deadline` as
+  the second of two bounds the first, only with io_uring.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in Python.
 - `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
