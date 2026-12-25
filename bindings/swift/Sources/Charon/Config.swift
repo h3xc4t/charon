@@ -124,6 +124,11 @@ public struct Config: Sendable {
     public var elasticIdle: Duration = .seconds(10)
     /// The longest wait at the end under `Quirks.leakUnreleasedZeroCopy`.
     public var releaseGrace: Duration = .seconds(5)
+    /// The buffers for `Socket.receiveStream` and `File.readStream`, a power of two up to 32768. With
+    /// 0 the engine has no such streams.
+    public var streamBuffers: UInt32 = 0
+    /// The size of each.
+    public var streamBufferSize: UInt32 = 4096
 
     public init(capacity: UInt32 = 256, workers: UInt32 = 4) {
         self.capacity = capacity

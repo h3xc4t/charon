@@ -100,6 +100,7 @@ final class Pending: Sendable {
         var waiter: Waiter?
         var operation: UInt64?
         var canceled = false
+        var items: Items?
     }
 
     private struct State {
@@ -111,10 +112,10 @@ final class Pending: Sendable {
 
     private let state = Mutex(State())
 
-    func add() -> UInt64 {
+    func add(_ items: Items? = nil) -> UInt64 {
         state.withLock { state in
             state.next += 1
-            state.entries[state.next] = Entry()
+            state.entries[state.next] = Entry(items: items)
             return state.next
         }
     }
@@ -146,15 +147,17 @@ final class Pending: Sendable {
     }
 
     func finish(_ completion: Completion) {
-        take(completion.tag)?.resume(returning: .success(completion))
+        let entry = state.withLock { state in
+            completion.more
+                ? state.entries[completion.tag] : state.entries.removeValue(forKey: completion.tag)
+        }
+        entry?.items?.give(completion)
+        entry?.waiter?.resume(returning: .success(completion))
     }
 
     func refuse(_ tag: UInt64, _ error: CharonError) {
-        take(tag)?.resume(returning: .failure(error))
-    }
-
-    private func take(_ tag: UInt64) -> Waiter? {
-        state.withLock { $0.entries.removeValue(forKey: tag)?.waiter }
+        let entry = state.withLock { $0.entries.removeValue(forKey: tag) }
+        entry?.waiter?.resume(returning: .failure(error))
     }
 
     /// No completion comes any more. Whoever still waits must not wait for ever.
@@ -162,9 +165,12 @@ final class Pending: Sendable {
         let (left, closing) = state.withLock { state in
             state.ended = true
             defer { (state.entries, state.closing) = ([:], []) }
-            return (state.entries.values.compactMap(\.waiter), state.closing)
+            return (Array(state.entries.values), state.closing)
         }
-        for waiter in left { waiter.resume(returning: .failure(CharonError(.closed))) }
+        for entry in left {
+            entry.items?.close()
+            entry.waiter?.resume(returning: .failure(CharonError(.closed)))
+        }
         for waiter in closing { waiter.resume() }
     }
 
