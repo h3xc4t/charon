@@ -294,6 +294,112 @@ public final class OpenFile implements AutoCloseable {
                 completion -> Readiness.of(completion.value()));
     }
 
+    /**
+     * Waits for one of these changes of the file or directory, and tells what happened. Linux needs
+     * io_uring, and illumos and Solaris need {@link Quirk#WATCH_MISSES_TRUNCATION}. Windows takes
+     * only a directory, and only changes of its entries and attributes.
+     */
+    public Operation<Set<Change>> watch(Change first, Change... more) {
+        int flags = first.flag;
+        for (Change one : more) {
+            flags |= one.flag;
+        }
+        int all = flags;
+        return engine.run(
+                (api, tag) -> api.device(Native.Device.WATCH, number, all, tag),
+                completion -> Change.of(completion.value()));
+    }
+
+    /** Waits for the work behind a {@code sync_file} of Linux, such as that of a GPU. */
+    public Operation<@Nullable Void> waitFence() {
+        return engine.act((api, tag) -> api.device(Native.Device.FENCE_WAIT, number, tag));
+    }
+
+    /**
+     * Puts a serial line in raw mode with these settings. If the system does not take all of them,
+     * it gets the old ones back.
+     */
+    public Operation<@Nullable Void> configureSerial(SerialSettings settings) {
+        int[] raw = {
+            settings.baud(),
+            settings.dataBits(),
+            settings.parity().number,
+            settings.stopBits(),
+            settings.flow().number
+        };
+        return engine.act((api, tag) -> api.configureSerial(number, raw, tag));
+    }
+
+    /** Discards bytes of a serial line that were not read, or not sent. */
+    public Operation<@Nullable Void> discardSerial(SerialQueue first, SerialQueue... more) {
+        int flags = first.flag;
+        for (SerialQueue one : more) {
+            flags |= one.flag;
+        }
+        int all = flags;
+        return engine.act((api, tag) -> api.device(Native.Device.SERIAL_DISCARD, number, all, tag));
+    }
+
+    /** Refuses further opens of a serial line, or allows them again. */
+    public Operation<@Nullable Void> setExclusive(boolean exclusive) {
+        return engine.act((api, tag) ->
+                api.device(Native.Device.SERIAL_EXCLUSIVE, number, exclusive ? 1 : 0, tag));
+    }
+
+    /** Waits until a serial line has sent everything. This needs {@link Quirk#POOL_MAY_WAIT}. */
+    public Operation<@Nullable Void> drainSerial() {
+        return engine.act((api, tag) -> api.device(Native.Device.SERIAL_DRAIN, number, tag));
+    }
+
+    /**
+     * Waits for one of these events of a serial line, and tells what happened. Linux needs {@link
+     * Quirk#POOL_MAY_WAIT}. Only Linux and Windows have this.
+     */
+    public Operation<Set<LineEvent>> waitSerial(LineEvent first, LineEvent... more) {
+        int flags = first.flag;
+        for (LineEvent one : more) {
+            flags |= one.flag;
+        }
+        int all = flags;
+        return engine.run(
+                (api, tag) -> api.device(Native.Device.SERIAL_WAIT, number, all, tag),
+                completion -> LineEvent.of(completion.value()));
+    }
+
+    /** Asks an I2C adapter of Linux for its functions, the bits {@code I2C_FUNC_*}. */
+    public Operation<Long> i2cFunctions() {
+        return engine.run(
+                (api, tag) -> api.device(Native.Device.I2C_FUNCTIONS, number, tag),
+                Native.Completion::value);
+    }
+
+    /** Selects the device that later transfers go to, by its address from 0 to 127. */
+    public Operation<@Nullable Void> selectI2c(int address) {
+        within(address, 0x7f);
+        return engine.act((api, tag) -> api.selectI2c(number, (byte) address, tag));
+    }
+
+    /**
+     * Runs an SMBus transfer with the selected device, and gives the byte or word that it read.
+     * {@code command}, a byte, and {@code value}, a byte or word, are 0 for a transfer that has
+     * none.
+     */
+    public Operation<Integer> transferSmbus(SmbusTransfer transfer, int command, int value) {
+        within(command, 0xff);
+        within(value, 0xffff);
+        return engine.run(
+                (api, tag) ->
+                        api.transferSmbus(
+                                number, transfer.number, (byte) command, (short) value, tag),
+                completion -> (int) completion.value());
+    }
+
+    private static void within(int value, int most) {
+        if (value < 0 || value > most) {
+            throw new CharonException(ErrorKind.INVALID_INPUT, 0);
+        }
+    }
+
     /** Closes the file on the engine, and tells what the system reports only then. */
     public Operation<@Nullable Void> closeAsync() {
         return engine.act((api, tag) -> api.closeAsync(number, tag));

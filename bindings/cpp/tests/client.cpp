@@ -733,6 +733,46 @@ Task sleep_long(const charon::Loop &loop, bool &resumed) {
     resumed = true;
 }
 
+/// A change of a file, and what a file refuses because it is no device.
+void devices(const std::string &path) {
+    using charon::Change, charon::LineEvent, charon::Open, charon::SerialQueue,
+        charon::SmbusTransfer;
+    const auto engine = charon::Engine::start({}).value();
+    const auto file =
+        engine.open(path, Open::read | Open::write | Open::create | Open::truncate).value();
+    const charon::Tag tag{1};
+    const auto watch = engine.watch(file, Change::write | Change::delete_, tag);
+    if (!watch) {
+        // Windows watches only directories.
+        CHECK(watch.error().kind == CHARON_ERROR_UNSUPPORTED);
+    } else {
+        const std::string text = "new";
+        CHECK(engine.write(file, 0, std::as_bytes(std::span{text}), charon::Tag{2}));
+        for (int index = 0; index < 2; index++) {
+            const auto done = engine.wait(10s);
+            CHECK(completed(done));
+            CHECK(done->tag() != tag || done->changes() == Change::write);
+        }
+    }
+    const auto refused = [&](const charon::Result<charon::Operation> &started) {
+        CHECK(!started || failure(engine.wait(10s)) != CHARON_ERROR_NONE);
+    };
+    refused(engine.configure_serial(file, {.baud = 9600}, tag));
+    refused(engine.discard_serial(file, SerialQueue::received | SerialQueue::unsent, tag));
+    refused(engine.set_exclusive(file, true, tag));
+    refused(engine.drain_serial(file, tag));
+    refused(engine.wait_serial(file, LineEvent::cts | LineEvent::ring, tag));
+    refused(engine.wait_fence(file, tag));
+    refused(engine.i2c_functions(file, tag));
+    refused(engine.select_i2c(file, 8, tag));
+    refused(engine.transfer_smbus(file, SmbusTransfer::read_byte, 1, 0, tag));
+    CHECK(
+        engine.transfer_smbus(file, SmbusTransfer::send_byte, 0, 256, tag).error().kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+}
+
 void blocking() {
     const charon::Config config{
         .capacity = 1, .quirks = charon::Quirk::open_may_modify_at_fd_limit};
@@ -760,6 +800,7 @@ int main(const int count, char *const *const arguments) {
     CHECK(charon::block_signals(std::span{signals_to_take}.first(1)));
 #endif
     blocking();
+    devices(std::string{arguments[1]} + ".devices");
     abandoned_opens();
     auto loop = make_loop();
     {

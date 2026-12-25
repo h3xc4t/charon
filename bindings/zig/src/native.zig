@@ -9,6 +9,7 @@ const Outcome = failure.Outcome;
 pub const Address = c.charon_address;
 pub const Completion = c.charon_completion;
 pub const Command = c.charon_command;
+pub const Serial = c.charon_serial;
 pub const current_position: u64 = std.math.maxInt(u64);
 
 fn failed(status: c.charon_error) ?Failure {
@@ -279,6 +280,7 @@ fn constant(comptime prefix: []const u8, comptime name: []const u8) u32 {
 
 fn expectFlags(comptime Flags: type, comptime prefix: []const u8) !void {
     inline for (@typeInfo(Flags).@"struct".field_names) |name| {
+        if (comptime std.mem.startsWith(u8, name, "_")) continue;
         var flags: Flags = .{};
         @field(flags, name) = true;
         try std.testing.expectEqual(constant(prefix, name), @as(u32, @as(@typeInfo(Flags).@"struct".backing_integer.?, @bitCast(flags))));
@@ -315,6 +317,12 @@ test "the constants match the header" {
     try expectEnum(Socket.Option, "CHARON_OPTION_");
     try std.testing.expectEqual(Socket.linger_off, c.CHARON_LINGER_OFF);
     try expectFlags(@import("charon.zig").Ready, "CHARON_READY_");
+    try expectFlags(@import("charon.zig").Changes, "CHARON_CHANGE_");
+    try expectFlags(@import("charon.zig").LineEvents, "CHARON_LINE_");
+    try expectFlags(@import("charon.zig").SerialQueues, "CHARON_SERIAL_");
+    try expectEnum(@import("charon.zig").SmbusTransfer, "CHARON_SMBUS_");
+    try expectEnum(@import("charon.zig").SerialSettings.Parity, "CHARON_PARITY_");
+    try expectEnum(@import("charon.zig").SerialSettings.Flow, "CHARON_FLOW_");
     try std.testing.expectEqual(current_position, c.CHARON_CURRENT_POSITION);
     try std.testing.expectEqual(@backingInt(failure.Effect.uncertain), c.CHARON_EFFECT_UNCERTAIN);
     @setEvalBranchQuota(100_000);

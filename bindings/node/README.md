@@ -29,6 +29,9 @@ await engine.sleep(1000, { signal: AbortSignal.timeout(100) });
   `node:child_process`. `child.wait()` gives its exit code or signal.
 - `engine.encrypt`, `hash`, `sign`, `seal`, `compress`, `checksum` and their like compute on the
   workers of the engine. The library wipes its copies of keys and plain text, but not JavaScript's.
+- A file can also be a device: `file.configureSerial` and `drainSerial` are for serial lines, `transferSmbus` for the
+  I2C adapters of Linux, and `waitFence` for the fences of a GPU. `watch` tells of changes to a
+  file or directory.
 - `engine.reserve` reserves address space whose granules get memory or files behind them. The engine
   reads files into them and writes them out without a copy in JavaScript.
 - Files are closed on Node's pool. The event loop never waits for the disk.

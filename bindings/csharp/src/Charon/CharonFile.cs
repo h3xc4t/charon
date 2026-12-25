@@ -55,7 +55,7 @@ public enum OpenModes
 }
 
 /// <summary>An open file or directory of an engine, which closes it at the latest.</summary>
-public sealed class CharonFile : IDisposable
+public sealed partial class CharonFile : IDisposable
 {
     private readonly Engine _engine;
     private bool _closed;

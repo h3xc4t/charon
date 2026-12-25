@@ -19,6 +19,21 @@ module Charon
     }.freeze #: Hash[Symbol, Integer]
     ATTRIBUTE = { set: 0, create: 1, replace: 2 }.freeze #: Hash[Symbol, Integer]
     READY = { read: 1, priority: 2, write: 4, error: 8, hang_up: 16 }.freeze #: Hash[Symbol, Integer]
+    PARITY = { none: 0, even: 1, odd: 2 }.freeze #: Hash[Symbol, Integer]
+    FLOW = { none: 0, hardware: 1, software: 2 }.freeze #: Hash[Symbol, Integer]
+    SERIAL_QUEUE = { received: 1, unsent: 2 }.freeze #: Hash[Symbol, Integer]
+    LINE_EVENT = {
+      input: 1 << 0, output_empty: 1 << 2, cts: 1 << 3, dsr: 1 << 4, carrier: 1 << 5,
+      break: 1 << 6, error: 1 << 7, ring: 1 << 8
+    }.freeze #: Hash[Symbol, Integer]
+    CHANGE = {
+      delete: 1 << 0, write: 1 << 1, extend: 1 << 2, attributes: 1 << 3, link: 1 << 4,
+      rename: 1 << 5, revoke: 1 << 6
+    }.freeze #: Hash[Symbol, Integer]
+    SMBUS = {
+      quick_read: 0, quick_write: 1, receive_byte: 2, send_byte: 3, read_byte: 4, write_byte: 5,
+      read_word: 6, write_word: 7
+    }.freeze #: Hash[Symbol, Integer]
     FAMILY = { ipv4: 1, ipv6: 2, unix: 3, unix_abstract: 4, vsock: 5 }.freeze #: Hash[Symbol, Integer]
     SOCKET = { stream: 1, datagram: 2, sequenced: 3 }.freeze #: Hash[Symbol, Integer]
     SOCKET_OPTION = {

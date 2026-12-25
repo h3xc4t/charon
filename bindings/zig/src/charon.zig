@@ -299,6 +299,18 @@ pub const Engine = struct {
         }
     }
 
+    /// Runs an operation that gives a number.
+    fn ask(engine: *Engine, io: Io, comptime name: []const u8, args: anytype) Io.Cancelable!Outcome(u64) {
+        switch (try engine.run(io, Native.start, .{ engine.native, name, args })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                return .{ .completed = completion.value };
+            },
+        }
+    }
+
     /// The library copies the input before it returns, and wipes its copies of keys, input and results of
     /// cryptography.
     fn compute(engine: *Engine, io: Io, comptime name: []const u8, algorithm: anytype, input: native_api.Input) Io.Cancelable!Outcome(Completion) {
@@ -1339,6 +1351,82 @@ pub const File = struct {
         }
     }
 
+    /// Waits for one of these changes of the file or directory, and returns what happened. Linux
+    /// needs io_uring, and illumos and Solaris need the quirk `watch_misses_truncation`. Windows
+    /// takes only a directory, and only changes of its entries and attributes.
+    pub fn watch(file: File, io: Io, changes: Changes) Io.Cancelable!Outcome(Changes) {
+        return switch (try file.engine.ask(io, "watch", .{ file.number, @as(u7, @bitCast(changes)) })) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |value| .{ .completed = @bitCast(@as(u7, @truncate(value))) },
+        };
+    }
+
+    /// Waits for the work behind a `sync_file` of Linux, such as that of a GPU.
+    pub fn waitFence(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "fence_wait", .{file.number});
+    }
+
+    /// Puts a serial line in raw mode with these settings. If the system does not take all of them,
+    /// it gets the old ones back.
+    pub fn configureSerial(file: File, io: Io, settings: SerialSettings) Io.Cancelable!Outcome(void) {
+        const raw: native_api.Serial = .{
+            .baud = settings.baud,
+            .data_bits = settings.data_bits,
+            .parity = @backingInt(settings.parity),
+            .stop_bits = settings.stop_bits,
+            .flow = @backingInt(settings.flow),
+        };
+        // The library copies the settings before it returns.
+        const pointer: *const native_api.Serial = &raw;
+        return file.engine.do(io, "serial_configure", .{ file.number, pointer });
+    }
+
+    /// Discards bytes of a serial line that were not read, or not sent.
+    pub fn discardSerial(file: File, io: Io, queues: SerialQueues) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "serial_discard", .{ file.number, @as(u2, @bitCast(queues)) });
+    }
+
+    /// Refuses further opens of a serial line, or allows them again.
+    pub fn setExclusive(file: File, io: Io, exclusive: bool) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "serial_exclusive", .{ file.number, @intFromBool(exclusive) });
+    }
+
+    /// Waits until a serial line has sent everything. This needs the quirk `pool_may_wait`.
+    pub fn drainSerial(file: File, io: Io) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "serial_drain", .{file.number});
+    }
+
+    /// Waits for one of these events of a serial line, and returns what happened. Linux needs the
+    /// quirk `pool_may_wait`. Only Linux and Windows have this.
+    pub fn waitSerial(file: File, io: Io, events: LineEvents) Io.Cancelable!Outcome(LineEvents) {
+        return switch (try file.engine.ask(io, "serial_wait", .{ file.number, @as(u9, @bitCast(events)) })) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |value| .{ .completed = @bitCast(@as(u9, @truncate(value))) },
+        };
+    }
+
+    /// Asks an I2C adapter of Linux for its functions, the bits `I2C_FUNC_*`.
+    pub fn i2cFunctions(file: File, io: Io) Io.Cancelable!Outcome(u32) {
+        return switch (try file.engine.ask(io, "i2c_functions", .{file.number})) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |value| .{ .completed = @truncate(value) },
+        };
+    }
+
+    /// Selects the device that later transfers go to, by its address from 0 to 127.
+    pub fn selectI2c(file: File, io: Io, address: u8) Io.Cancelable!Outcome(void) {
+        return file.engine.do(io, "i2c_select", .{ file.number, address });
+    }
+
+    /// Runs an SMBus transfer with the selected device, and returns the byte or word that it read.
+    /// The command and the word to write are 0 for a transfer that has none.
+    pub fn transferSmbus(file: File, io: Io, kind: SmbusTransfer, command: u8, word: u16) Io.Cancelable!Outcome(u16) {
+        return switch (try file.engine.ask(io, "i2c_transfer", .{ file.number, @backingInt(kind), command, word })) {
+            .failed => |failed| .{ .failed = failed },
+            .completed => |value| .{ .completed = @truncate(value) },
+        };
+    }
+
     fn transferred(result: Outcome(Completion)) Outcome(usize) {
         switch (result) {
             .failed => |failed| return .{ .failed = failed },
@@ -1832,6 +1920,92 @@ pub const Socket = struct {
     pub fn peerAddress(socket: Socket) Error!Address {
         return .fromNative(try socket.file.engine.native.socketAddress(socket.file.number, 1).get());
     }
+};
+
+/// What can happen to a file or directory.
+pub const Changes = packed struct(u7) {
+    /// A name of the file was removed. It may have others.
+    delete: bool = false,
+    /// The contents changed, or the entries of a directory.
+    write: bool = false,
+    /// A write made the file longer.
+    extend: bool = false,
+    /// The attributes changed, or the size by truncation.
+    attributes: bool = false,
+    /// The file got another name.
+    link: bool = false,
+    /// The file was renamed.
+    rename: bool = false,
+    /// The file system was unmounted. This ends each watch.
+    revoke: bool = false,
+};
+
+/// What can happen on a serial line.
+pub const LineEvents = packed struct(u9) {
+    /// A byte arrived. Windows only.
+    input: bool = false,
+    _reserved: u1 = 0,
+    /// The last byte to send left the buffer. Windows only.
+    output_empty: bool = false,
+    /// Clear to send changed.
+    cts: bool = false,
+    /// Data set ready changed.
+    dsr: bool = false,
+    /// Carrier detect changed.
+    carrier: bool = false,
+    /// The peer sent a break. Windows only.
+    @"break": bool = false,
+    /// A byte arrived broken or was lost. Windows only.
+    @"error": bool = false,
+    /// The line rang, or stopped to.
+    ring: bool = false,
+};
+
+/// What a serial line has not given or sent yet.
+pub const SerialQueues = packed struct(u2) {
+    /// Bytes that came and were not read.
+    received: bool = false,
+    /// Bytes that were written and not sent.
+    unsent: bool = false,
+};
+
+/// A kind of transfer with an I2C device.
+pub const SmbusTransfer = enum(u32) {
+    /// Only the address, with the read bit.
+    quick_read = 0,
+    /// Only the address, with the write bit.
+    quick_write = 1,
+    /// Read a byte without a command.
+    receive_byte = 2,
+    /// Write a byte without a command.
+    send_byte = 3,
+    /// Read the byte at a command.
+    read_byte = 4,
+    /// Write a byte at a command.
+    write_byte = 5,
+    /// Read the word at a command.
+    read_word = 6,
+    /// Write a word at a command.
+    write_word = 7,
+};
+
+/// How a serial line sends and receives.
+pub const SerialSettings = struct {
+    /// Bits per second.
+    baud: u32,
+    /// 5 to 8.
+    data_bits: u32 = 8,
+    parity: Parity = .none,
+    /// 1 or 2.
+    stop_bits: u32 = 1,
+    flow: Flow = .none,
+
+    /// The parity bit.
+    pub const Parity = enum(u32) { none, even, odd };
+
+    /// How the ends stop each other: not at all, by the RTS and CTS lines, or by the characters XON and
+    /// XOFF.
+    pub const Flow = enum(u32) { none, hardware, software };
 };
 
 /// What a file is ready for.

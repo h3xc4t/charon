@@ -35,6 +35,7 @@ use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod algorithms;
 mod compute;
+mod devices;
 mod files;
 mod memory;
 mod processes;
@@ -46,6 +47,7 @@ mod transfer;
 
 pub use crate::ffi::{Address, backing, charon_signal as SignalRecord, child_signal, signal_set};
 pub use compute::{Compute, ComputeOperation, Input, Secret};
+pub use devices::DeviceOperation;
 pub use files::{AttributeOwner, FileOperation, PathAt};
 pub use memory::{Backing, Granule, Granules, MAX_RESERVATIONS, MemoryOperation, ReservationId};
 use memory::{Buffers, Regions, Registered};
@@ -204,6 +206,8 @@ pub enum Operation {
     Process(ProcessOperation),
     /// Work with reserved address space.
     Memory(MemoryOperation),
+    /// Work with devices.
+    Device(DeviceOperation),
     /// Compute.
     Compute(Box<ComputeOperation>),
     /// Finish after this time.
@@ -239,6 +243,7 @@ impl core::fmt::Debug for Operation {
             Self::Socket(operation) => return operation.fmt(f),
             Self::Process(operation) => return operation.fmt(f),
             Self::Memory(operation) => return operation.fmt(f),
+            Self::Device(operation) => return operation.fmt(f),
             Self::Compute(_) => "Compute",
             Self::Sleep(_) => "Sleep",
             Self::Offload(_) => "Offload",
@@ -1048,6 +1053,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Process(operation) => return self.submit_process(operation, tag),
             Operation::Memory(operation) => return self.submit_memory(operation, tag),
+            Operation::Device(operation) => return self.submit_device(operation, tag),
             Operation::Compute(operation) => return self.submit_compute(*operation, tag),
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
             Operation::Offload(closure) => {
@@ -1166,6 +1172,16 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             }
             Done::Statx { metadata: Some(metadata), .. } => Output::Metadata(metadata),
             Done::PollReady(Some(events)) => Output::Value(events.bits().into()),
+            Done::WatchVnode(Some(events)) => Output::Value(events.bits().into()),
+            Done::SerialWait(Some(events)) => Output::Value(events.bits().into()),
+            Done::I2cControl => match outcome {
+                TerminalOutcome::Completed(answer) => {
+                    // It is no number of bytes.
+                    outcome = TerminalOutcome::Completed(0);
+                    Output::Value(answer.into())
+                }
+                TerminalOutcome::Failed { .. } | TerminalOutcome::Canceled { .. } => Output::None,
+            },
             Done::Socket(file) | Done::Accept(file) | Done::OpenAt { file, .. } => {
                 self.opened(place, file, &mut outcome)
             }
