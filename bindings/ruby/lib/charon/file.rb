@@ -22,6 +22,11 @@ module Charon
       @number = number
     end
 
+    # Uses the file as a socket, if it is one, such as one that `receive_files` gave. Close one of them.
+    def socket
+      Socket.new(@engine, @number)
+    end
+
     # A path that starts at this directory.
     def at(path)
       At.new(directory: self, path: path)

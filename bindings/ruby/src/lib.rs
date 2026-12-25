@@ -238,8 +238,20 @@ impl Native {
             len,
             flags,
             data: &data.to_bytes(),
+            files: &[],
         };
         match request.operation(&name) {
+            Ok(operation) => self.submit(operation, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
+    /// Send open files and a byte over a socket.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn send_files(&self, socket: u64, marker: u32, files: Vec<u64>, tag: u64) -> Answer {
+        let request =
+            FileRequest { file: socket, flags: marker, files: &files, ..FileRequest::default() };
+        match request.operation("send_files") {
             Ok(operation) => self.submit(operation, tag),
             Err(error) => answer(Err(error)),
         }
@@ -376,7 +388,7 @@ impl Native {
 
     /// The next completion, or nil: tag, number of the file, kind of error, system's code, effect,
     /// transferred, lost and data. In place of data are metadata, a list of parts, the number of
-    /// the end of a pipe to write, a list of addresses, or a datagram: its data, whether it was
+    /// the end of a pipe to write, a list of addresses, the byte and the numbers of files, or a datagram: its data, whether it was
     /// longer, and its sender. At last whether the operation is a stream that goes on.
     fn take(ruby: &Ruby, native: &Self) -> Result<Option<RArray>, magnus::Error> {
         let Some(done) = ({ native.0.queue.lock().pop_front() }) else { return Ok(None) };
@@ -441,6 +453,9 @@ impl Native {
         } else if let Output::Datagram { bytes, truncated, .. } = &finished.output {
             let sender = addresses(ruby, &finished.output)?.into_iter().next();
             array.push((ruby.str_from_slice(bytes.as_slice()), *truncated, sender))?;
+        } else if let Output::Files { marker, files } = &finished.output {
+            let files: Vec<u64> = files.iter().map(|file| file.0).collect();
+            array.push((*marker, files))?;
         } else if let Output::Addresses(_) = finished.output {
             array.push(ruby.ary_from_iter(addresses(ruby, &finished.output)?))?;
         } else if !finished.output.parts().is_empty() {
@@ -488,6 +503,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("supports", method!(Native::supports, 1))?;
     class.define_method("file", method!(Native::file, 6))?;
     class.define_method("close_file", method!(Native::close_file, 2))?;
+    class.define_method("send_files", method!(Native::send_files, 4))?;
     class.define_method("read", method!(Native::read, 4))?;
     class.define_method("write", method!(Native::write, 4))?;
     class.define_method("read_vectored", method!(Native::read_vectored, 4))?;

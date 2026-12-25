@@ -57,6 +57,10 @@ module Charon
   # the datagram was longer, and the rest is gone.
   Datagram = Data.define(:data, :sender, :truncated)
 
+  # Open files that came over a Unix-domain socket, and the byte that came with them. Close the files.
+  # `File#socket` makes a socket of one.
+  ReceivedFiles = Data.define(:marker, :files)
+
   # Makes addresses from what the native module tells.
   # @api private
   module Addresses
@@ -149,6 +153,25 @@ module Charon
     def receive_from(size)
       run('receive_from', size: size) do |_, _, (data, truncated, sender)|
         Datagram.new(data: data, sender: sender && Addresses.from(sender), truncated: truncated)
+      end
+    end
+
+    # Sends copies of 1 to 16 open files and a byte over a connected Unix-domain socket. The files stay
+    # open here. Both sides then share the position of a file, and whether a socket or pipe waits.
+    def send_files(files, marker = 0)
+      raise Error, :invalid_input unless (0..255).cover?(marker)
+
+      numbers = files.map(&:number)
+      @engine.start(->(*) {}) { |native, tag| native.send_files(@file.number, marker, numbers, tag) }
+    end
+
+    # Receives one byte and up to `most` files that were sent with it, at most 16. The value is a
+    # `ReceivedFiles`, or nil at the end of the connection. The engine needs room for `most` more files.
+    # If more of them come, all are closed: :limit_reached. macOS and Solaris need the quirk
+    # :recv_handles_late_cloexec.
+    def receive_files(most = 16)
+      run('receive_files', size: most) do |_, _, (marker, files)|
+        marker && ReceivedFiles.new(marker: marker, files: files.map { |number| File.new(@engine, number) })
       end
     end
 
