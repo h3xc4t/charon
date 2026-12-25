@@ -42,20 +42,7 @@ fn udp_exchange(address: &str) {
         let client_socket = engine.register_as::<Datagram>(client_socket).expect("client socket");
         let server_socket = engine.register_as::<Datagram>(server_socket).expect("server socket");
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from(CA)).expect("fixture CA");
-        let alpn = || vec![b"charon-loopback".to_vec()];
-        let mut client_cfg = client_config_with_roots(alpn(), roots).expect("client TLS");
-        let idle = core::time::Duration::from_millis(500).try_into().expect("idle timeout");
-        let mut transport = TransportConfig::default();
-        transport.max_idle_timeout(Some(idle));
-        client_cfg.transport_config(alloc::sync::Arc::new(transport));
-        let server_cfg = server_config(
-            alpn(),
-            vec![CertificateDer::from(LEAF)],
-            PrivatePkcs8KeyDer::from(KEY).into(),
-        )
-        .expect("server TLS");
+        let (client_cfg, server_cfg) = configurations();
         let limit = NonZeroUsize::MIN;
         let mut client = Endpoint::new(
             client_socket,
@@ -78,6 +65,147 @@ fn udp_exchange(address: &str) {
         assert!(client.connect(Instant::now(), client_cfg, peer, "localhost").is_err());
         exchange(engine, &mut client, client_id, &mut server);
     });
+}
+
+/// TLS with the fixture certificates, and a client that gives up after half a second.
+fn configurations() -> (quinn_proto::ClientConfig, quinn_proto::ServerConfig) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(CA)).expect("fixture CA");
+    let alpn = || vec![b"charon-loopback".to_vec()];
+    let mut client_cfg = client_config_with_roots(alpn(), roots).expect("client TLS");
+    let idle = core::time::Duration::from_millis(500).try_into().expect("idle timeout");
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(idle));
+    client_cfg.transport_config(alloc::sync::Arc::new(transport));
+    let server_cfg = server_config(
+        alpn(),
+        vec![CertificateDer::from(LEAF)],
+        PrivatePkcs8KeyDer::from(KEY).into(),
+    )
+    .expect("server TLS");
+    (client_cfg, server_cfg)
+}
+
+/// Two clients use one server at once, and it refuses a third while they do.
+#[test]
+fn quic_serves_simultaneous_peers_up_to_its_limit() {
+    for &backends in &POLLERS {
+        // Four endpoints with a receive and a send each, and the watchdog.
+        let config = super::config(backends).with_capacity(16);
+        Engine::scope(&super::PCB, &config, serve_two_of_three).expect("engine");
+    }
+}
+
+fn serve_two_of_three(engine: &mut Engine<'_, Heap>) {
+    let mut open = |config: Option<quinn_proto::ServerConfig>, limit| {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let address = socket.local_addr().expect("address");
+        let socket = engine.register_as::<Datagram>(socket).expect("register");
+        let validation = AddressValidation::Retry;
+        let endpoint = Endpoint::new(socket, config, limit, validation, SendMode::Single);
+        (endpoint.expect("endpoint"), address)
+    };
+    let two = NonZeroUsize::new(2).expect("nonzero");
+    let (client_cfg, server_cfg) = configurations();
+    let (mut server, peer) = open(Some(server_cfg), two);
+    let mut clients: Vec<_> = (0..3_u8)
+        .map(|tag| {
+            let (mut endpoint, _) = open(None, NonZeroUsize::MIN);
+            let id = endpoint
+                .connect(Instant::now(), client_cfg.clone(), peer, "localhost")
+                .expect("connect");
+            Client { endpoint, id, tag: bytes::Bytes::from(vec![tag; 64]), end: None }
+        })
+        .collect();
+    let watchdog = engine
+        .submit(SyscallOp::Timeout { duration: core::time::Duration::from_secs(10) })
+        .expect("watchdog")
+        .cookie();
+    while clients.iter().any(|client| client.end.is_none()) {
+        let now = Instant::now();
+        clients.iter_mut().for_each(Client::step);
+        let ids: Vec<_> = server.connections().collect();
+        assert!(ids.len() <= two.get());
+        for id in ids {
+            let mut datagrams = server.connection(id).expect("listed").datagrams();
+            while let Some(datagram) = datagrams.recv() {
+                datagrams.send(datagram, false).expect("return");
+            }
+        }
+        let mut more = server.drive(engine, now).expect("drive server");
+        for client in &mut clients {
+            more |= client.endpoint.drive(engine, now).expect("drive client");
+        }
+        if !more {
+            let completion = only(engine);
+            assert_ne!(completion.cookie, watchdog, "timed out");
+            route(&mut server, &mut clients, completion);
+        }
+    }
+    let finished = clients.iter().filter(|client| client.end == Some(End::Served)).count();
+    assert_eq!(finished, two.get());
+
+    server.cancel_io(engine);
+    for client in &mut clients {
+        client.endpoint.cancel_io(engine);
+    }
+    while !server.is_quiescent() || clients.iter().any(|client| !client.endpoint.is_quiescent()) {
+        let completion = only(engine);
+        if completion.cookie != watchdog {
+            route(&mut server, &mut clients, completion);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Its datagram came back.
+    Served,
+    Refused,
+}
+
+struct Client<'e> {
+    endpoint: Endpoint<'e>,
+    id: ConnectionId<'e>,
+    tag: bytes::Bytes,
+    end: Option<End>,
+}
+
+impl Client<'_> {
+    fn step(&mut self) {
+        let Some(connection) = self.endpoint.connection(self.id) else { return };
+        while let Some(event) = connection.poll() {
+            if let Event::Connected = event {
+                connection.datagrams().send(self.tag.clone(), false).expect("send");
+            } else if let Event::ConnectionLost { reason } = event {
+                assert_eq!(self.end, None, "an admitted client was dropped: {reason}");
+                let quinn_proto::ConnectionError::ConnectionClosed(close) = reason else {
+                    panic!("not refused by the server: {reason}");
+                };
+                assert_eq!(close.error_code, quinn_proto::TransportErrorCode::CONNECTION_REFUSED);
+                self.end = Some(End::Refused);
+            }
+        }
+        if let Some(back) = connection.datagrams().recv() {
+            assert_eq!(back, self.tag, "another client's datagram");
+            self.end = Some(End::Served);
+        }
+    }
+}
+
+/// Give a completion to the endpoint that waits for it.
+fn route<'e>(
+    server: &mut Endpoint<'e>,
+    clients: &mut [Client<'e>],
+    completion: crate::engine::Completion<Heap>,
+) {
+    let mut left = server.complete(completion).expect("server completion");
+    for client in clients {
+        let Some(completion) = left.take() else { return };
+        left = client.endpoint.complete(completion).expect("client completion");
+    }
+    assert!(left.is_none(), "a completion of no endpoint");
 }
 
 fn exchange<'e>(
