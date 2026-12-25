@@ -40,7 +40,7 @@ const (
 	Directory
 	Symlink
 	Fifo
-	Socket
+	SocketFile
 	CharacterDevice
 	BlockDevice
 )

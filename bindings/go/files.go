@@ -2,7 +2,6 @@ package charon
 
 import (
 	"context"
-	"errors"
 	"io"
 
 	"github.com/h3xc4t/charon/bindings/go/internal/ffi"
@@ -77,18 +76,9 @@ func (e *Engine) Open(path string, mode Mode) (*File, error) {
 
 // OpenAt opens a file on the engine. It takes every mode.
 func (e *Engine) OpenAt(ctx context.Context, path Path, mode Mode) (*File, error) {
-	done, err := e.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+	return e.open(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
 		return native.StartOpen(path.at(), uint32(mode), tag)
 	})
-	if done.Value == 0 {
-		return nil, err
-	}
-	file := &File{engine: e, number: done.Value}
-	if err != nil {
-		// The context ended, but the file was open by then.
-		return nil, errors.Join(err, file.Close())
-	}
-	return file, nil
 }
 
 // Close closes the file. Busy means that an operation still uses it.

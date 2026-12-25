@@ -29,6 +29,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         &[
             include_str!("../../go/internal/ffi/ffi.go"),
             include_str!("../../go/internal/ffi/files.go"),
+            include_str!("../../go/internal/ffi/sockets.go"),
         ],
     ),
     (
