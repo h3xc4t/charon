@@ -873,6 +873,9 @@ pub mod windows {
 
     use bitflags::bitflags;
 
+    use crate::net::BluetoothProtocol;
+    use crate::op::SocketDomain;
+
     bitflags! {
         /// Tier 2 Windows boolean flags for [`WindowsSocketSetup`] and
         /// [`WindowsConnectSetup`].
@@ -974,6 +977,51 @@ pub mod windows {
         /// Keep-alive probes and their timing in one call
         /// (`SIO_KEEPALIVE_VALS`).
         KeepAliveVals(KeepAliveVals),
+        /// An option of a Hyper-V socket (`AF_HYPERV`).
+        HyperV(HyperVOption),
+        /// An option of an RFCOMM socket (`AF_BTH`).
+        Bluetooth(BluetoothOption),
+    }
+
+    impl WindowsOption {
+        /// The socket family the option belongs to, or `None` for TCP.
+        pub(crate) const fn domain(self) -> Option<SocketDomain> {
+            match self {
+                Self::HyperV(_) => Some(SocketDomain::HyperV),
+                Self::Bluetooth(_) => Some(SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm)),
+                Self::AckFrequency(_) | Self::KeepAliveVals(_) => None,
+            }
+        }
+    }
+
+    /// Options of a Hyper-V socket (`AF_HYPERV`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum HyperVOption {
+        /// How long a connect waits for the peer (`HVSOCKET_CONNECT_TIMEOUT`), at most
+        /// 300 seconds. Rounded up to a millisecond. Set it before connecting.
+        ConnectTimeout(Duration),
+        /// Keep the connection while the virtual machine is paused
+        /// (`HVSOCKET_CONNECTED_SUSPEND`).
+        ConnectedSuspend(bool),
+    }
+
+    /// Options of an RFCOMM socket (`AF_BTH`). Set them before connecting or listening.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum BluetoothOption {
+        /// Connect and accept only authenticated devices (`SO_BTH_AUTHENTICATE`). Windows
+        /// cannot turn it off again.
+        Authenticate,
+        /// Connect and accept only with encryption (`SO_BTH_ENCRYPT`), which needs an
+        /// authenticated device. Windows cannot turn it off again.
+        Encrypt,
+        /// The frame size to propose (`SO_BTH_MTU`), from 23 to 1011 bytes.
+        Mtu(u16),
+        /// The smallest frame size to agree to (`SO_BTH_MTU_MIN`), from 23 to 1011 bytes.
+        MtuMin(u16),
+        /// The largest frame size to agree to (`SO_BTH_MTU_MAX`), from 23 to 1011 bytes.
+        MtuMax(u16),
     }
 
     /// Tier 2 Windows options for [`ConnectSetup`](super::ConnectSetup).
@@ -1567,6 +1615,15 @@ pub mod linux {
         /// Largest record to receive on L2CAP over Bluetooth LE (`BT_RCVMTU`). Bind the
         /// socket to an LE address first.
         ReceiveMtu(u16),
+        /// Largest record to send on L2CAP over Bluetooth LE (`BT_SNDMTU`). Bind the socket to
+        /// an LE address first, and set it before connecting. Older kernels refuse it.
+        SendMtu(u16),
+        /// Largest record to receive on L2CAP over classic Bluetooth (`L2CAP_OPTIONS`). Set it
+        /// before connecting.
+        ClassicReceiveMtu(u16),
+        /// Let an accepted connection wait for the first receive before the peer learns that it
+        /// is accepted (`BT_DEFER_SETUP`). Set it on a bound or listening socket.
+        DeferSetup(bool),
     }
 
     /// The least security a Bluetooth connection must have.
@@ -1942,6 +1999,20 @@ pub mod freebsd {
         FunctionBlock(TcpFunctionBlock),
         /// Value that `ipfw` and `dummynet` can match (`SO_USER_COOKIE`).
         UserCookie(u32),
+        /// An option of an L2CAP socket (`AF_BLUETOOTH`).
+        L2cap(L2capOption),
+    }
+
+    /// Options of an L2CAP socket. The kernel refuses them once the socket connects.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum L2capOption {
+        /// Largest record to receive (`SO_L2CAP_IMTU`).
+        ReceiveMtu(u16),
+        /// The flush timeout of the L2CAP configuration, in its units (`SO_L2CAP_FLUSH`).
+        FlushTimeout(u16),
+        /// Wait for encryption when connecting (`SO_L2CAP_ENCRYPTED`).
+        Encrypted(bool),
     }
 
     /// Tier 3 `FreeBSD` options for [`ConnectSetup`](super::ConnectSetup).
@@ -2455,7 +2526,27 @@ pub(crate) fn validate_option(
         let domain = rustix::net::sockopt::socket_domain(target.descriptor)?;
         return (domain == family).ok_or(invalid);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    if let SocketOption::Windows(option) = option
+        && let Some(domain) = option.domain()
+    {
+        let invalid = Error::new(ErrorKind::InvalidInput);
+        target.registered.is_some().ok_or(invalid)?;
+        let found = crate::sys::windows::stream_domain(target.descriptor);
+        return (found == Some(domain)).ok_or(invalid);
+    }
+    // An RFCOMM socket reports success for L2CAP options and ignores them.
+    #[cfg(target_os = "freebsd")]
+    if let SocketOption::FreeBsd(freebsd::FreeBsdOption::L2cap(_)) = option {
+        use rustix::net::{AddressFamily, SocketType, sockopt};
+        let invalid = Error::new(ErrorKind::InvalidInput);
+        target.registered.is_some().ok_or(invalid)?;
+        let fd = target.descriptor;
+        let l2cap = sockopt::socket_domain(fd)? == AddressFamily::BLUETOOTH
+            && sockopt::socket_type(fd)? == SocketType::SEQPACKET;
+        return l2cap.ok_or(invalid);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
     let _ = option;
     validate_registered_tcp(target)
 }
@@ -3236,9 +3327,21 @@ mod os {
         // `include/net/bluetooth/bluetooth.h`.
         const SOL_BLUETOOTH: libc::c_int = 274;
         const BT_SECURITY: libc::c_int = 4;
+        const BT_DEFER_SETUP: libc::c_int = 7;
+        const BT_SNDMTU: libc::c_int = 12;
         const BT_RCVMTU: libc::c_int = 13;
         let level = match option {
             O::ReceiveMtu(size) => return setsockopt_val(fd, SOL_BLUETOOTH, BT_RCVMTU, &size),
+            O::SendMtu(size) => return setsockopt_val(fd, SOL_BLUETOOTH, BT_SNDMTU, &size),
+            O::DeferSetup(defer) => {
+                return setsockopt_val(fd, SOL_BLUETOOTH, BT_DEFER_SETUP, &u32::from(defer));
+            }
+            O::ClassicReceiveMtu(size) => {
+                use crate::sys::unix::{L2CAP_OPTIONS, L2capOptions, SOL_L2CAP};
+                let mut options = L2capOptions::of(fd)?;
+                options.incoming_mtu = size;
+                return setsockopt_val(fd, SOL_L2CAP, L2CAP_OPTIONS, &options);
+            }
             O::Security(BluetoothSecurity::Low) => 1_u8,
             O::Security(BluetoothSecurity::Medium) => 2,
             O::Security(BluetoothSecurity::High) => 3,
@@ -3274,7 +3377,27 @@ mod os {
             O::UserCookie(cookie) => {
                 setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_USER_COOKIE, &cookie)
             }
+            O::L2cap(option) => set_l2cap_option(fd, option),
         }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn set_l2cap_option(
+        fd: BorrowedFd<'_>,
+        option: super::freebsd::L2capOption,
+    ) -> Result<(), Error> {
+        use super::freebsd::L2capOption as O;
+        // `netgraph/bluetooth/include/ng_btsocket.h`; libc has none of these.
+        const SOL_L2CAP: libc::c_int = 0x1609;
+        const SO_L2CAP_IMTU: libc::c_int = 1;
+        const SO_L2CAP_FLUSH: libc::c_int = 5;
+        const SO_L2CAP_ENCRYPTED: libc::c_int = 6;
+        let (name, value) = match option {
+            O::ReceiveMtu(size) => (SO_L2CAP_IMTU, size),
+            O::FlushTimeout(timeout) => (SO_L2CAP_FLUSH, timeout),
+            O::Encrypted(encrypted) => (SO_L2CAP_ENCRYPTED, u16::from(encrypted)),
+        };
+        setsockopt_val(fd, SOL_L2CAP, name, &value)
     }
 
     pub(super) fn apply_common_connect(
@@ -4275,12 +4398,59 @@ mod os {
                 let (ack_frequency, keepalive) = match option {
                     windows::WindowsOption::AckFrequency(segments) => (Some(segments), None),
                     windows::WindowsOption::KeepAliveVals(timing) => (None, Some(timing)),
+                    windows::WindowsOption::HyperV(option) => {
+                        return set_hyperv_option(sock, option);
+                    }
+                    windows::WindowsOption::Bluetooth(option) => {
+                        return set_bluetooth_option(sock, option);
+                    }
                 };
                 let flags = windows::WindowsFlags::empty();
                 return apply_windows_shared(sock, flags, None, ack_frequency, None, keepalive);
             }
         }
         apply_shared_common(sock, opts)
+    }
+
+    fn set_hyperv_option(sock: SOCKET, option: windows::HyperVOption) -> Result<(), Error> {
+        use windows_sys::Win32::System::Hypervisor::{
+            HV_PROTOCOL_RAW, HVSOCKET_CONNECT_TIMEOUT, HVSOCKET_CONNECT_TIMEOUT_MAX,
+            HVSOCKET_CONNECTED_SUSPEND,
+        };
+        let (name, value) = match option {
+            windows::HyperVOption::ConnectTimeout(time) => {
+                let time = duration_to_millis_ceil_u32(time)?;
+                if time > HVSOCKET_CONNECT_TIMEOUT_MAX {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+                (HVSOCKET_CONNECT_TIMEOUT, time)
+            }
+            windows::HyperVOption::ConnectedSuspend(keep) => {
+                (HVSOCKET_CONNECTED_SUSPEND, u32::from(keep))
+            }
+        };
+        setsockopt_val(sock, HV_PROTOCOL_RAW.cast_signed(), name.cast_signed(), &value)
+    }
+
+    fn set_bluetooth_option(sock: SOCKET, option: windows::BluetoothOption) -> Result<(), Error> {
+        use windows::BluetoothOption as O;
+        use windows_sys::Win32::Devices::Bluetooth::{
+            RFCOMM_MAX_MTU, RFCOMM_MIN_MTU, SO_BTH_AUTHENTICATE, SO_BTH_ENCRYPT, SO_BTH_MTU,
+            SO_BTH_MTU_MAX, SO_BTH_MTU_MIN, SOL_RFCOMM,
+        };
+        let size = |size: u16| {
+            let size = u32::from(size);
+            let valid = (RFCOMM_MIN_MTU..=RFCOMM_MAX_MTU).contains(&size);
+            valid.then_some(size).ok_or(Error::new(ErrorKind::InvalidInput))
+        };
+        let (name, value) = match option {
+            O::Authenticate => (SO_BTH_AUTHENTICATE, 1),
+            O::Encrypt => (SO_BTH_ENCRYPT, 1),
+            O::Mtu(mtu) => (SO_BTH_MTU, size(mtu)?),
+            O::MtuMin(mtu) => (SO_BTH_MTU_MIN, size(mtu)?),
+            O::MtuMax(mtu) => (SO_BTH_MTU_MAX, size(mtu)?),
+        };
+        setsockopt_val(sock, SOL_RFCOMM.cast_signed(), name.cast_signed(), &value)
     }
 
     pub(super) fn apply_common_connect(

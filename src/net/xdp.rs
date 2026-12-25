@@ -593,6 +593,19 @@ impl XdpSocket {
         Ok(())
     }
 
+    /// Set how many frames the kernel copies out in one [`send`](Self::send), from 32 to the
+    /// frames of a direction (`XDP_MAX_TX_SKB_BUDGET`, Linux 6.18). It has no effect in
+    /// zero-copy mode.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's error for another number, and for an older kernel.
+    pub fn set_transmit_budget(&self, frames: NonZeroU32) -> Result<(), Error> {
+        // `include/uapi/linux/if_xdp.h`; libc lacks it.
+        const XDP_MAX_TX_SKB_BUDGET: libc::c_int = 9;
+        set(&self.socket, libc::SOL_XDP, XDP_MAX_TX_SKB_BUDGET, &frames.get())
+    }
+
     /// Read the counters.
     ///
     /// # Errors

@@ -32,6 +32,43 @@ fn a_bluetooth_socket_without_a_peer_is_refused() {
     });
 }
 
+/// RFCOMM options need an RFCOMM socket, which needs a Bluetooth provider.
+#[test]
+fn rfcomm_options_reach_the_provider() {
+    use crate::options::SocketOption;
+    use crate::options::windows::{BluetoothOption as O, WindowsOption};
+
+    fn set(id: ResourceId<'_>, option: O) -> SyscallOp<'_, '_, Heap> {
+        let option = SocketOption::Windows(WindowsOption::Bluetooth(option));
+        SyscallOp::SetOption { target: id.into(), option }
+    }
+    each(&IOCP_INLINE, |engine| {
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let tcp = engine.register(tcp).expect("register").id();
+        let rejected = engine.submit(set(tcp, O::Authenticate)).expect_err("TCP");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        let rfcomm = socket_op(SocketDomain::Bluetooth(BluetoothProtocol::Rfcomm), None);
+        let _ticket = engine.submit(rfcomm).expect("submit");
+        let done = only(engine);
+        if matches!(done.outcome, TerminalOutcome::Failed { .. }) {
+            return;
+        }
+        let socket = engine.register(created(done)).expect("register").id();
+        for option in [O::Mtu(500), O::MtuMin(23), O::MtuMax(1011), O::Authenticate, O::Encrypt] {
+            let _ticket = engine.submit(set(socket, option)).expect("admitted");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0), "{option:?}");
+        }
+        for option in [O::Mtu(22), O::MtuMin(0), O::MtuMax(1012)] {
+            let _ticket = engine.submit(set(socket, option)).expect("admitted");
+            core::assert_matches!(
+                only(engine).outcome,
+                TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::InvalidInput
+            );
+        }
+    });
+}
+
 #[cfg(feature = "quic")]
 fn refuses(socket: &OwnedDescriptor) {
     use crate::net::{BluetoothAddress, BluetoothDeviceAddress};

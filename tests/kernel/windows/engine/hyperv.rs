@@ -113,6 +113,41 @@ fn a_hyperv_stream_connects_and_names_each_end() {
     });
 }
 
+/// Hyper-V options need a Hyper-V socket, and the time has a limit.
+#[test]
+fn hyperv_options_reach_the_provider() {
+    use crate::options::SocketOption;
+    use crate::options::windows::{HyperVOption as O, WindowsOption};
+
+    fn set(id: ResourceId<'_>, option: O) -> SyscallOp<'_, '_, Heap> {
+        let option = SocketOption::Windows(WindowsOption::HyperV(option));
+        SyscallOp::SetOption { target: id.into(), option }
+    }
+    let time = |seconds| O::ConnectTimeout(Duration::from_secs(seconds));
+    each(&IOCP_INLINE, |engine| {
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let tcp = engine.register(tcp).expect("register").id();
+        let rejected = engine.submit(set(tcp, time(5))).expect_err("TCP");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        let _ticket = engine.submit(socket_op(SocketDomain::HyperV, None)).expect("submit");
+        let done = only(engine);
+        if matches!(done.outcome, TerminalOutcome::Failed { .. }) {
+            return;
+        }
+        let socket = engine.register(created(done)).expect("register").id();
+        for option in [time(5), time(300), O::ConnectedSuspend(true), O::ConnectedSuspend(false)] {
+            let _ticket = engine.submit(set(socket, option)).expect("admitted");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0), "{option:?}");
+        }
+        let _ticket = engine.submit(set(socket, time(301))).expect("admitted");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::InvalidInput
+        );
+    });
+}
+
 /// QUIC runs both ways over a framed stream, on two connections to one
 /// service. The client must be registered to connect, so its carrier is
 /// bound between registrations. A wrong partition or service returns the
