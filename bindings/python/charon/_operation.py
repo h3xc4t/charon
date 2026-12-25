@@ -37,6 +37,10 @@ class Pending:
             self._finish[tag] = finish
         return tag
 
+    def find(self, tag: int) -> _Finish:
+        with self._lock:
+            return self._finish[tag]
+
     def take(self, tag: int) -> _Finish:
         with self._lock:
             return self._finish.pop(tag)
@@ -46,7 +50,8 @@ def deliver(native: Native, pending: Pending) -> None:
     """Pass completions on until the engine is closed. This is all that its thread does."""
     with contextlib.suppress(ClosedError):
         while (completion := native.wait(None)) is not None:
-            pending.take(completion.tag)(completion)
+            find = pending.find if completion.more else pending.take
+            find(completion.tag)(completion)
 
 
 def stop(native: Native, thread: threading.Thread) -> None:
@@ -81,7 +86,7 @@ class Operation[T]:
                         with contextlib.suppress(CharonError):
                             native.close(number)
             try:
-                future.set_result(_checked(completion, finish))
+                future.set_result(checked(completion, finish))
             except BaseException as error:  # noqa: BLE001 - whoever waits gets it
                 future.set_exception(error)
 
@@ -142,7 +147,7 @@ class Operation[T]:
                 _ = self._discard(future.result())
 
 
-def _checked[T](completion: Completion, finish: Callable[[Completion], T]) -> T:
+def checked[T](completion: Completion, finish: Callable[[Completion], T]) -> T:
     if completion.outcome == "completed":
         return finish(completion)
     kind, os_code = completion.error or ("Canceled", 0)

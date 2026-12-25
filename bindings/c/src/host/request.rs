@@ -1,7 +1,7 @@
 //! Operations on files and sockets given as plain numbers and bytes. The numbers are those of the C API.
 
 use alloc::ffi::CString;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use charon::buf::{Heap, IoBuf};
 use charon::error::ErrorKind;
@@ -12,6 +12,7 @@ use charon::op::{
 use charon::options::{AccessPattern, CacheMode, OpenResolve, OpenSetup};
 use charon::path::KernelPath;
 use charon::state::Unsubmitted;
+use charon::stream::StreamKind;
 
 use super::copy;
 use super::{AttributeOwner, FileId, FileOperation, HostError, Operation, PathAt, SocketOperation};
@@ -181,7 +182,8 @@ pub struct FileRequest<'a> {
     pub second: &'a [u8],
     /// The start of a range, the port of an address, or the family of a new socket.
     pub offset: u64,
-    /// A length, the number of an address, the kind of a new socket, or a backlog.
+    /// A length, the number of an address, the kind of a new socket, a backlog, or the credit of
+    /// a stream.
     pub len: u64,
     /// The flags or the mode, as the C function takes them, or the family of an address.
     pub flags: u32,
@@ -271,7 +273,14 @@ impl FileRequest<'_> {
         let address = || {
             Address { family: flags, port: small(offset)?, number: small(len)?, bytes: data }.name()
         };
+        let stream = |kind| {
+            let credit = NonZeroU32::new(small(len)?).ok_or_else(invalid)?;
+            Ok::<_, HostError>(SocketOperation::Stream { kind, file: socket, credit })
+        };
         Ok(match name {
+            "accept_stream" => stream(StreamKind::Accept)?,
+            "receive_stream" => stream(StreamKind::Recv)?,
+            "read_stream" => stream(StreamKind::Read)?,
             "socket" => new_socket(small(offset)?, small(len)?, flags)?,
             "bind" => SocketOperation::Bind(socket, address()?),
             "listen" => SocketOperation::Listen(socket, small(len)?),

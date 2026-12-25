@@ -1,7 +1,7 @@
 # Python binding
 
 A provisional binding of charon for Python 3.12 and later. It is not published, and it may change.
-It covers files, paths, sockets, pipes, timers, offloaded functions and cancellation, like the
+It covers files, paths, sockets, pipes, streams, timers, offloaded functions and cancellation, like the
 [C API](../c/README.md).
 
 ```python
@@ -24,6 +24,9 @@ asyncio.run(main())
 - Each call starts an operation at once. `await` it, or call `result()` to wait without `asyncio`.
 - Cancelling the task that awaits an operation also cancels the operation. The engine keeps the
   buffers until it has ended.
+- `with listener.accept_stream() as connections` takes connections with one operation, for `for` or
+  `async for`. `receive_stream` and `read_stream` give data the same way. A slow program stops the
+  stream for a while, so little waits in memory.
 - Failures are classes in `charon.errors`, all derived from `CharonError`. They carry the system's
   code and what the operation did before it failed.
 - `Engine(quirks=["offload_may_block"])` allows `offload`. Closing the engine waits for its functions.

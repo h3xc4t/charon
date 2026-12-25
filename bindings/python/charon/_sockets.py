@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, Self, final
 import charon._native as native
 from charon._files import File, flags_of, number_of
 from charon._operation import Operation
+from charon._stream import WINDOW, Stream
 from charon.errors import InvalidInputError, UnsupportedError
 
 if TYPE_CHECKING:
@@ -218,13 +219,17 @@ def opened(
 ) -> Operation[Socket]:
     """Start an operation that gives a socket."""
 
+    return Operation(inner, pending, submit, _socket(inner, pending), Socket.close)
+
+
+def _socket(inner: native.Engine, pending: Pending) -> Callable[[native.Completion], Socket]:
     def finish(completion: native.Completion) -> Socket:
         if completion.file is None:
             message = "no socket"
             raise AssertionError(message)
         return Socket(inner, pending, completion.file)
 
-    return Operation(inner, pending, submit, finish, Socket.close)
+    return finish
 
 
 @final
@@ -280,6 +285,34 @@ class Socket:
             self._inner,
             self._pending,
             lambda tag: native.start(self._inner, "accept", tag, file=self.file.number),
+        )
+
+    def accept_stream(self) -> Stream[Socket]:
+        """Take connections with one operation until it is closed.
+
+        It fails with BusyError once no further file fits into the engine.
+        """
+        return Stream(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "accept_stream", tag, file=self.file.number, size=WINDOW
+            ),
+            _socket(self._inner, self._pending),
+        )
+
+    def receive_stream(self) -> Stream[bytes]:
+        """Receive with one operation until the peer ends. Each item has bytes, or one datagram.
+
+        It needs the setting `stream_buffers`.
+        """
+        return Stream(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "receive_stream", tag, file=self.file.number, size=WINDOW
+            ),
+            lambda completion: completion.data or b"",
         )
 
     def connect(self, address: Address) -> Operation[None]:

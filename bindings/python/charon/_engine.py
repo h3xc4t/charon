@@ -45,6 +45,8 @@ class Engine:
             elastic_workers=settings.get("elastic_workers", 0),
             elastic_idle_ms=milliseconds(settings.get("elastic_idle")),
             release_grace_ms=milliseconds(settings.get("release_grace")),
+            stream_buffers=settings.get("stream_buffers", 0),
+            stream_buffer_size=positive(settings.get("stream_buffer_size", 4096)),
         )
         self._pending = Pending()
         thread = threading.Thread(
