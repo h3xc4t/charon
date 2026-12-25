@@ -16,7 +16,7 @@ name = "charon_c"
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
-charon = { package = "charon-io", path = "../.." }
+charon = { package = "charon-io", version = "0.1.0", path = "../.." }
 
 # The tables of the repository root.
 [lints.rust]

@@ -15,9 +15,9 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-charon = { package = "charon-io", path = "../.." }
+charon = { package = "charon-io", version = "0.1.0", path = "../.." }
 # The engine host. The binding uses its Rust interface, not the C functions.
-charon-c = { path = "../c" }
+charon-c = { version = "0.1.0", path = "../c" }
 # Keeps unsafe code about Python objects out of this package.
 pyo3 = "0.30.1"
 

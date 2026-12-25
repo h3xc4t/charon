@@ -46,10 +46,11 @@ skip = [
 deny = [
     { crate = "anyhow" },
     { crate = "eyre" },
-    { crate = "lazy_static" },
-    # std's OnceLock replaces it in Charon's own code; rustls 0.23 and
-    # tracing-core (through quinn-proto) still depend on it.
-    { crate = "once_cell", wrappers = ["rustls", "tracing-core"] },
+    # Only the build script of the Ruby binding, through magnus, uses it.
+    { crate = "lazy_static", wrappers = ["rb-sys-build"] },
+    # std's OnceLock replaces it in Charon's own code; rustls 0.23,
+    # tracing-core (through quinn-proto) and PyO3 still depend on it.
+    { crate = "once_cell", wrappers = ["rustls", "tracing-core", "pyo3"] },
     { crate = "lockfree" },
 ]
 
