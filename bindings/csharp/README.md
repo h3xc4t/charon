@@ -1,7 +1,8 @@
 # C# binding
 
 A provisional binding of charon for .NET 10 and later. It is not published, and it may change. It
-calls the [C API](../c/README.md) and covers files, paths, timers and cancellation.
+calls the [C API](../c/README.md) and covers files, paths, sockets, timers
+and cancellation.
 
 ```csharp
 await using Engine engine = new();

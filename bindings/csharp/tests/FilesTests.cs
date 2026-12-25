@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace Charon.Tests;
 
 [TestClass]
@@ -71,6 +73,52 @@ public sealed class FilesTests
             await FailsAsync(
                 ErrorKind.Unsupported, () => file.CopyRangeAsync(10, file, 0, 3, token));
         }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task Sockets()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using Engine engine = new();
+        using CharonSocket listener = await engine.CreateSocketAsync(
+            AddressKind.IPv6, SocketKind.Stream, SocketOptions.ReuseAddress | SocketOptions.IPv6Only, token);
+        await listener.BindAsync(new IPEndPoint(IPAddress.IPv6Loopback, 0), token);
+        await listener.ListenAsync(8, token);
+        using CharonSocket client = await engine.CreateSocketAsync(
+            AddressKind.IPv6, cancellationToken: token);
+        Assert.AreEqual(
+            ErrorKind.NotConnected,
+            Assert.ThrowsExactly<CharonException>(client.PeerAddress).Kind);
+        await client.ConnectAsync(listener.LocalAddress(), token);
+        using CharonSocket server = await listener.AcceptAsync(token);
+        Assert.AreEqual(client.LocalAddress(), server.PeerAddress());
+
+        byte[] hello = "hello"u8.ToArray();
+        int sent = engine.Supports("Send")
+            ? await client.SendAsync(hello, token)
+            : await client.File.WriteAsync(hello, null, token);
+        Assert.AreEqual(5, sent);
+        if (engine.Supports("PollReady"))
+        {
+            ReadyStates ready = await server.File.PollAsync(ReadyStates.Read, token);
+            Assert.IsTrue(ready.HasFlag(ReadyStates.Read));
+        }
+
+        byte[] buffer = new byte[100];
+        Assert.AreEqual(5, await server.ReceiveAsync(buffer, token));
+        CollectionAssert.AreEqual(hello, buffer[..5]);
+        await client.ShutdownAsync(Directions.Send, token);
+        Assert.AreEqual(0, await server.ReceiveAsync(buffer, token));
+
+        using CancellationTokenSource brief = new(TimeSpan.FromMilliseconds(5));
+        _ = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            () => listener.AcceptAsync(brief.Token));
+        await FailsAsync(
+            ErrorKind.InvalidInput,
+            () => client.ConnectAsync(new UnixAddress(new string('a', 109)), token));
+        await FailsAsync(
+            ErrorKind.InvalidInput, () => client.ConnectAsync(new UnnamedAddress(), token));
     }
 
     [TestMethod]

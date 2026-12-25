@@ -1,0 +1,232 @@
+using Charon.Interop;
+
+namespace Charon;
+
+/// <summary>How a socket carries data.</summary>
+public enum SocketKind
+{
+    /// <summary>Neither. The engine refuses it.</summary>
+    None = 0,
+
+    /// <summary>A byte stream: TCP for IP addresses.</summary>
+    Stream = 1,
+
+    /// <summary>Datagrams: UDP for IP addresses.</summary>
+    Datagram = 2,
+
+    /// <summary>Packets in sequence.</summary>
+    Sequenced = 3,
+}
+
+/// <summary>Options of a new socket.</summary>
+[Flags]
+public enum SocketOptions
+{
+    /// <summary>No option.</summary>
+    None = 0,
+
+    /// <summary>Send small amounts at once.</summary>
+    NoDelay = 1,
+
+    /// <summary>Probe idle connections.</summary>
+    KeepAlive = 2,
+
+    /// <summary>Allow broadcasts.</summary>
+    Broadcast = 4,
+
+    /// <summary>Allow binding to an address that old connections still use.</summary>
+    ReuseAddress = 8,
+
+    /// <summary>Let several sockets listen on one port. Not with <see cref="ReuseAddress"/>.</summary>
+    SharePort = 16,
+
+    /// <summary>Take IPv6 only.</summary>
+    IPv6Only = 32,
+
+    /// <summary>Take IPv4 on an IPv6 socket too. Not with <see cref="IPv6Only"/>.</summary>
+    DualStack = 64,
+}
+
+/// <summary>The directions of a connection.</summary>
+[Flags]
+public enum Directions
+{
+    /// <summary>Neither. The engine refuses it.</summary>
+    None = 0,
+
+    /// <summary>What the peer sends.</summary>
+    Receive = 1,
+
+    /// <summary>What goes to the peer.</summary>
+    Send = 2,
+
+    /// <summary>Both directions.</summary>
+    Both = Receive | Send,
+}
+
+/// <summary>What a socket, pipe or device is ready for.</summary>
+[Flags]
+public enum ReadyStates
+{
+    /// <summary>Nothing.</summary>
+    None = 0,
+
+    /// <summary>Reading would not wait.</summary>
+    Read = 1,
+
+    /// <summary>There is priority data.</summary>
+    Priority = 2,
+
+    /// <summary>Writing would not wait.</summary>
+    Write = 4,
+
+    /// <summary>There is an error. Only in results.</summary>
+    Error = 8,
+
+    /// <summary>The other end hung up. Only in results.</summary>
+    HangUp = 16,
+}
+
+/// <summary>A socket of an engine, which closes it at the latest.</summary>
+public sealed class CharonSocket : IDisposable
+{
+    private readonly Engine _engine;
+
+    internal CharonSocket(Engine engine, ulong number)
+    {
+        _engine = engine;
+        File = new CharonFile(engine, number);
+    }
+
+    /// <summary>The socket as a file, which reads, writes and closes it too.</summary>
+    public CharonFile File { get; }
+
+    private Task<Engine.Ended> RunAsync(Engine.Start start, CancellationToken cancellationToken) =>
+        _engine.RunAsync(start, cancellationToken);
+
+    /// <summary>Gives the socket its own address.</summary>
+    /// <param name="address">Port 0 takes a free one, which <see cref="LocalAddress"/> tells.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task BindAsync(Address address, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        RawAddress raw = address.ToRaw();
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Bind(engine, File.Number, raw, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Lets the socket take connections. It must have no other operation, and takes none until this
+    /// one has ended: <see cref="ErrorKind.Busy"/>.
+    /// </summary>
+    /// <param name="backlog">How many connections wait at most.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task ListenAsync(int backlog = 128, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(backlog);
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Listen(engine, File.Number, (uint)backlog, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Takes a connection. If this is canceled, no connection stays open.</summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<CharonSocket> AcceptAsync(CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Accept(engine, File.Number, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return new CharonSocket(_engine, ended.Value);
+    }
+
+    /// <summary>
+    /// Connects the socket. Dispose of the socket after a failure: its state is unknown.
+    /// </summary>
+    /// <param name="address">
+    /// The peer. A <see cref="UnixAddress"/> needs <see cref="Quirks.UnixPathConnectMayBlock"/>.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task ConnectAsync(Address address, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        RawAddress raw = address.ToRaw();
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Connect(engine, File.Number, raw, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>Receives into the start of a buffer.</summary>
+    /// <param name="buffer">Where the bytes go once the operation has ended.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>
+    /// The number of bytes. 0 means that the peer of a stream ended sending.
+    /// </returns>
+    public async Task<int> ReceiveAsync(
+        Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Receive(engine, File.Number, (nuint)buffer.Length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        ended.Data.CopyTo(buffer);
+        return ended.Data.Length;
+    }
+
+    /// <summary>
+    /// Sends a copy of the data, which may change once this returns. macOS refuses it: write to
+    /// <see cref="File"/> there.
+    /// </summary>
+    /// <param name="data">What to send.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The number of bytes sent, maybe fewer.</returns>
+    public async Task<int> SendAsync(
+        ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Send(engine, File.Number, data.Span, (nuint)data.Length, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return (int)ended.Transferred;
+    }
+
+    /// <summary>Ends one or both directions of the connection.</summary>
+    /// <param name="directions">Which.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task ShutdownAsync(Directions directions, CancellationToken cancellationToken = default) =>
+        RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.Shutdown(engine, File.Number, (uint)directions, tag, out operation),
+            cancellationToken);
+
+    /// <summary>The address of the socket.</summary>
+    /// <exception cref="CharonException">The system has none, or the socket is closed.</exception>
+    public Address LocalAddress() => _engine.SocketAddress(File.Number, peer: false);
+
+    /// <summary>The address of the peer.</summary>
+    /// <exception cref="CharonException">
+    /// <see cref="ErrorKind.NotConnected"/>: there is none.
+    /// </exception>
+    public Address PeerAddress() => _engine.SocketAddress(File.Number, peer: true);
+
+    /// <summary>Closes the socket, as <see cref="CharonFile.Dispose"/> does.</summary>
+    public void Dispose() => File.Dispose();
+}
