@@ -13,6 +13,9 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- Linux: `usb::UsbBulk` claims an interface of a USB device and runs bulk transfers.
+- Linux: `SetOption` takes options of VSOCK, netlink, TIPC, packet, raw CAN, ISO-TP, J1939,
+  IEEE 802.15.4 and Bluetooth sockets.
 - Redox: `SendMsg` and `RecvMsg` on IPv4 UDP sockets, which `quic::Endpoint` uses, and
   registration of UDP sockets.
 - Linux: `quic::RdmaLink` carries QUIC packets over an `RdmaConnection`.
@@ -243,6 +246,8 @@ pushed (docs/releasing.md).
 
 ### Fixed
 
+- Options with millisecond or microsecond resolution, such as `TCP_USER_TIMEOUT` and
+  `SO_BUSY_POLL`, round fractions up above one unit as documented, not down.
 - Windows: a receive on a Unix-domain stream no longer hangs when the peer's close
   races its start.
 - Windows: a receive on a Unix-domain socket no longer waits forever when the
