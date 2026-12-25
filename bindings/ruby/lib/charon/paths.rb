@@ -31,6 +31,13 @@ module Charon
       end
     end
 
+    # Creates a pipe, which is the value. If the operation is canceled, no end stays open.
+    def pipe
+      run('pipe', [0, '']) do |reader, _, writer|
+        Pipe.new(reader: File.new(self, Integer(reader)), writer: File.new(self, writer))
+      end
+    end
+
     # Reads the metadata of a file, or of a symbolic link itself.
     def metadata(path, follow: true)
       run('stat', place(path), numbers: [0, 0, follow ? 0 : 1]) do |_, _, described|

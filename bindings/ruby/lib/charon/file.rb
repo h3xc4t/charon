@@ -68,6 +68,27 @@ module Charon
       end
     end
 
+    # Moves up to `size` bytes from another file of the same engine inside the system. The value is
+    # how many; 0 is the end of the input. One of the two is a pipe, which has no offset. It waits
+    # while the input is empty or the output is full. Linux only.
+    def splice(source, size, source_offset: nil, offset: nil)
+      raise Error, :invalid_input unless source.engine.equal?(@engine)
+
+      @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
+        native.splice([source.number, source_offset], [@number, offset], size, tag)
+      end
+    end
+
+    # Copies up to `size` bytes from one pipe to this one. They stay in the first. Otherwise it is
+    # like `splice`.
+    def tee(source, size)
+      raise Error, :invalid_input unless source.engine.equal?(@engine)
+
+      @engine.start(->(_, transferred, _) { transferred }) do |native, tag|
+        native.tee(source.number, @number, size, tag)
+      end
+    end
+
     # Waits until a socket, pipe or device is ready for :read, :priority or :write. The value is an
     # array of what holds, which may also have :error and :hang_up.
     def poll(*interest)
@@ -145,6 +166,19 @@ module Charon
       raise Error, :invalid_input if offset.negative? || size.negative?
 
       @engine.run(name, [@number, ''], numbers: [offset, size, flags])
+    end
+  end
+
+  # The ends of a pipe: `reader` and `writer`, which are files.
+  Pipe = Data.define(:reader, :writer)
+  class Pipe
+    # @dynamic reader, writer
+
+    # Closes both ends. The error :busy means that an operation still uses one.
+    def close
+      reader.close
+    ensure
+      writer.close
     end
   end
 end

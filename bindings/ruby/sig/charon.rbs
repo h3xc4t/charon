@@ -12,6 +12,8 @@ module Charon
   type socket_kind = :stream | :datagram | :sequenced
   type socket_option = :no_delay | :keep_alive | :broadcast | :reuse_address | :share_port
                      | :ipv6_only | :dual_stack
+  type stream_option = :no_delay | :keep_alive | :linger | :receive_buffer | :send_buffer | :ttl
+                     | :hop_limit | :type_of_service | :traffic_class
   type direction = :receive | :send | :both
   type address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
   type file_kind = :file | :directory | :symlink | :fifo | :socket | :character_device
@@ -107,6 +109,8 @@ module Charon
     def read_vectored: (*Integer sizes, ?offset: Integer?) -> Operation[Array[String]]
     def write_vectored: (*String parts, ?offset: Integer?) -> Operation[Integer]
     def copy_range: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
+    def splice: (File source, Integer size, ?source_offset: Integer?, ?offset: Integer?) -> Operation[Integer]
+    def tee: (File source, Integer size) -> Operation[Integer]
     def poll: (*readiness interest) -> Operation[Array[readiness]]
     def direct_alignment: () -> Alignment?
     def sync: (?data_only: bool) -> Operation[nil]
@@ -123,6 +127,14 @@ module Charon
     private
 
     def run: (String name, ?Integer offset, ?Integer size, ?flags: Integer) -> Operation[nil]
+  end
+
+  class Pipe < Data
+    attr_reader reader: File
+    attr_reader writer: File
+
+    def self.new: (reader: File, writer: File) -> instance
+    def close: () -> void
   end
 
   class IPAddress < Data
@@ -165,6 +177,19 @@ module Charon
     def numbers: () -> address_numbers
   end
 
+  class Datagram < Data
+    attr_reader data: String
+    attr_reader sender: address?
+    attr_reader truncated: bool
+
+    def self.new: (data: String, sender: address?, truncated: bool) -> instance
+  end
+
+  # Private.
+  module Addresses
+    def self.from: (raw_address raw) -> address?
+  end
+
   class Socket
     @engine: Engine
 
@@ -177,6 +202,9 @@ module Charon
     def connect: (address address) -> Operation[nil]
     def receive: (Integer size) -> Operation[String]
     def send_data: (String data) -> Operation[Integer]
+    def send_to: (String data, ?address? address) -> Operation[nil]
+    def receive_from: (Integer size) -> Operation[Datagram]
+    def set_option: (stream_option option, Integer? value) -> Operation[nil]
     def shutdown: (direction direction) -> Operation[nil]
     def local_address: () -> address?
     def peer_address: () -> address?
@@ -192,6 +220,7 @@ module Charon
 
   # Sockets, in lib/charon/socket.rb.
   class Engine
+    def resolve: (String host, ?Integer port, ?family: (:ipv4 | :ipv6)?) -> Operation[Array[address]]
     def socket: (family family, ?socket_kind kind, *socket_option options) -> Operation[Socket]
   end
 
@@ -199,6 +228,7 @@ module Charon
   class Engine
     def open: (location path, *mode modes) -> File
             | [T] (location path, *mode modes) { (File file) -> T } -> T
+    def pipe: () -> Operation[Pipe]
     def metadata: (location path, ?follow: bool) -> Operation[Metadata]
     def create_directory: (location path) -> Operation[nil]
     def remove_file: (location path) -> Operation[nil]
@@ -243,6 +273,8 @@ module Charon
     FAMILY: Hash[Symbol, Integer]
     SOCKET: Hash[Symbol, Integer]
     SOCKET_OPTION: Hash[Symbol, Integer]
+    STREAM_OPTION: Hash[Symbol, Integer]
+    LINGER_OFF: Integer
     SHUTDOWN: Hash[Symbol, Integer]
 
     def self.of: (Hash[Symbol, Integer] numbers, Symbol name) -> Integer
@@ -289,6 +321,8 @@ module Charon
     def read_vectored: (Integer file, Integer? offset, Array[Integer] sizes, Integer tag) -> answer
     def write_vectored: (Integer file, Integer? offset, Array[String] parts, Integer tag) -> answer
     def copy_range: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
+    def splice: ([ Integer, Integer? ] from, [ Integer, Integer? ] to, Integer size, Integer tag) -> answer
+    def tee: (Integer from, Integer to, Integer size, Integer tag) -> answer
     def address: (Integer socket, bool peer) -> [ raw_address?, String?, Integer ]
     def direct_alignment: (Integer file) -> [ [ Integer, Integer, Integer ]?, String?, Integer ]
     def sleep: (Float seconds, Integer tag) -> answer

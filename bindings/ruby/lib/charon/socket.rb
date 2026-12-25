@@ -53,6 +53,25 @@ module Charon
     end
   end
 
+  # A datagram that was received. The sender is nil if the system did not tell. If it was `truncated`,
+  # the datagram was longer, and the rest is gone.
+  Datagram = Data.define(:data, :sender, :truncated)
+
+  # Makes addresses from what the native module tells.
+  # @api private
+  module Addresses
+    def self.from(raw)
+      family, port, number, bytes = raw
+      case Numbers::FAMILY.key(family)
+      when :ipv4, :ipv6 then IPAddress.new(ip: IPAddr.new_ntoh(bytes).to_s, port: port, scope: number)
+      when :unix then UnixAddress.new(path: bytes.force_encoding('filesystem'))
+      when :unix_abstract then UnixAbstractAddress.new(name: bytes)
+      when :vsock then VsockAddress.new(cid: number, port: port)
+      end
+    end
+  end
+  private_constant :Addresses
+
   # A socket. Close it. The engine closes it at the latest.
   class Socket
     # The socket as a file, which reads, writes, polls and closes it too.
@@ -96,6 +115,35 @@ module Charon
       run('send', data: data) { |_, transferred, _| transferred }
     end
 
+    # Sends a copy of `data` as one datagram to an `IPAddress`, or without one to the peer of a
+    # connected socket.
+    def send_to(data, address = nil)
+      family, port, number, bytes = address ? address.numbers : [nil, 0, 0, '']
+      raise Error, :invalid_input unless [port, number].all? { |given| (0..0xffff_ffff).cover?(given) }
+
+      flags = family ? Numbers.of(Numbers::FAMILY, family) : 0
+      @engine.run('send_to', [@file.number, ''], [0, data], numbers: [port, number, flags], data: bytes)
+    end
+
+    # Receives up to `size` bytes, at least 1, of one datagram. The value is a `Datagram`.
+    def receive_from(size)
+      run('receive_from', size: size) do |_, _, (data, truncated, sender)|
+        Datagram.new(data: data, sender: sender && Addresses.from(sender), truncated: truncated)
+      end
+    end
+
+    # Sets an option of an IPv4 or IPv6 stream socket: :no_delay or :keep_alive to 0 or 1, or
+    # :receive_buffer, :send_buffer, :ttl, :hop_limit, :type_of_service or :traffic_class. :linger is
+    # how many seconds closing may wait to send what is left: 0 resets the connection, and with nil
+    # the system sends it later.
+    def set_option(option, value)
+      size = value || Numbers::LINGER_OFF
+      raise Error, :invalid_input unless (0..Numbers::LINGER_OFF).cover?(size)
+
+      flags = Numbers.of(Numbers::STREAM_OPTION, option)
+      @engine.run('set_option', [@file.number, ''], numbers: [0, size, flags])
+    end
+
     # Ends a direction of the connection: :receive, :send or :both.
     def shutdown(direction)
       run('shutdown', flags: Numbers.of(Numbers::SHUTDOWN, direction))
@@ -124,13 +172,7 @@ module Charon
     end
 
     def address(peer)
-      family, port, number, bytes = @engine.address(@file.number, peer)
-      case Numbers::FAMILY.key(family)
-      when :ipv4, :ipv6 then IPAddress.new(ip: IPAddr.new_ntoh(bytes).to_s, port: port, scope: number)
-      when :unix then UnixAddress.new(path: bytes.force_encoding('filesystem'))
-      when :unix_abstract then UnixAbstractAddress.new(name: bytes)
-      when :vsock then VsockAddress.new(cid: number, port: port)
-      end
+      Addresses.from(@engine.address(@file.number, peer))
     end
 
     def run(name, offset: 0, size: 0, flags: 0, data: '', &result)
@@ -143,6 +185,17 @@ module Charon
 
   # Sockets of an engine.
   class Engine
+    # Finds up to 16 addresses of a host, of the family :ipv4 or :ipv6 or of both. Each gets the port.
+    # It needs the quirk :dns_may_block: a lookup that runs cannot be canceled.
+    def resolve(host, port = 0, family: nil)
+      raise Error, :invalid_input unless (0..0xffff_ffff).cover?(port)
+
+      flags = family ? Numbers.of(Numbers::FAMILY, family) : 0
+      run('resolve', [0, host], numbers: [port, 0, flags]) do |_, _, found|
+        found.map { |raw| Addresses.from(raw) }
+      end
+    end
+
     # Creates a socket, which is the value. The families are :ipv4, :ipv6, :unix, :unix_abstract and
     # :vsock, the kinds :stream, :datagram and :sequenced, and the options :no_delay, :keep_alive,
     # :broadcast, :reuse_address or :share_port, and :ipv6_only or :dual_stack.
