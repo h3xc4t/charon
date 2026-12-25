@@ -236,6 +236,13 @@ pub enum Output {
     File(FileId),
     /// The end of a new pipe to read, and the one to write, which the host now owns.
     Pipe(FileId, FileId),
+    /// The files of a message, which the host now owns.
+    Files {
+        /// The byte that came with them, or `None` at the end of the connection.
+        marker: Option<u8>,
+        /// The files, in the order in which they were sent.
+        files: Vec<FileId>,
+    },
     /// The metadata of a file.
     Metadata(Metadata),
     /// A datagram.
@@ -290,6 +297,12 @@ impl Output {
         Ok(raw)
     }
 
+    /// The files of a message, or none.
+    #[must_use]
+    pub fn received(&self) -> &[FileId] {
+        if let Self::Files { files, .. } = self { files } else { &[] }
+    }
+
     /// The file that was opened, or both ends of a pipe: the one to read first.
     #[must_use]
     pub const fn files(&self) -> (Option<FileId>, Option<FileId>) {
@@ -301,6 +314,7 @@ impl Output {
             | Self::Item(_)
             | Self::Parts(_)
             | Self::Value(_)
+            | Self::Files { .. }
             | Self::Metadata(_)
             | Self::Datagram { .. }
             | Self::Addresses(_) => (None, None),
@@ -688,6 +702,14 @@ struct Entry<'env> {
     writer: Option<FileId>,
     /// Room for the parts of a vectored read.
     parts: Vec<IoBuf<Heap, Completed>>,
+    /// Reserved for the files that a message brings.
+    files: Vec<FileId>,
+}
+
+impl<'env> Entry<'env> {
+    const fn new(tag: u64, pending: Pending<'env>, place: Option<FileId>) -> Self {
+        Self { tag, pending, place, writer: None, parts: Vec::new(), files: Vec::new() }
+    }
 }
 
 /// A place for a file. The generation keeps an old id from naming a later file.
@@ -894,7 +916,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         self.accepted();
         // The engine gives out no slot at or above its capacity.
         if let Some(place) = self.pending.get_mut(cookie.slot_index()) {
-            *place = Some(Entry { tag, pending, place: opened, writer: None, parts: Vec::new() });
+            *place = Some(Entry::new(tag, pending, opened));
         }
         id(cookie)
     }
@@ -934,11 +956,11 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     fn finish(&mut self, completion: charon::op::Completion<Heap>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
-        let (tag, pending, place, writer, mut parts) = match entry {
-            Some(Entry { tag, pending, place, writer, parts }) => {
-                (tag, Some(pending), place, writer, parts)
+        let (tag, pending, place, writer, mut parts, files) = match entry {
+            Some(Entry { tag, pending, place, writer, parts, files }) => {
+                (tag, Some(pending), place, writer, parts, files)
             }
-            None => (0, None, None, None, Vec::new()),
+            None => (0, None, None, None, Vec::new(), Vec::new()),
         };
         let offloaded = match pending {
             Some(Pending::Offload(offload)) => Some(offload.output),
@@ -980,6 +1002,7 @@ impl<'a, 'env> Owner<'a, 'env> {
                 },
                 _ => Output::None,
             },
+            Done::RecvHandles(mut receipt) => self.received(files, receipt.take(), &mut outcome),
             Done::ResolveDns { buf, .. } => Output::Addresses(buf),
             Done::Listen => {
                 if let Some(Err(error)) = place.map(|socket| self.listening(socket)) {

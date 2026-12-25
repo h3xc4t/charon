@@ -42,7 +42,7 @@ pub struct charon_alignment {
 /// # Safety
 ///
 /// `list` is null, or `count` values there are readable for `'a`.
-unsafe fn list<'a, T>(list: *const T, count: usize) -> Result<&'a [T], host::HostError> {
+pub(super) unsafe fn list<'a, T>(list: *const T, count: usize) -> Result<&'a [T], host::HostError> {
     if count == 0 || count > CHARON_MAX_PARTS || list.is_null() || !list.is_aligned() {
         return Err(invalid());
     }

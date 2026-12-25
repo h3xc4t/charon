@@ -753,6 +753,102 @@ pub unsafe extern "C" fn charon_receive_from(
     unsafe { submit(engine, tag, operation, start) }
 }
 
+/// Files to send: one to 16, with a marker from 0 to 255.
+pub(crate) fn send_files(
+    socket: u64,
+    marker: u32,
+    files: &[u64],
+) -> Result<SocketOperation, HostError> {
+    let marker = u8::try_from(marker).map_err(|_| invalid())?;
+    let mut list = fallible::list(files.len())?;
+    list.extend(files.iter().copied().map(FileId));
+    Ok(SocketOperation::SendFiles { socket: FileId(socket), marker, files: list })
+}
+
+/// Start to send copies of `count` open files, 1 to 16, and the byte `marker` over a connected
+/// Unix-domain socket, also to another process. The files stay open here. Both sides then share
+/// the position of a file, and whether a socket or pipe waits.
+///
+/// Windows refuses it: it needs a handle of the peer's process.
+///
+/// # Safety
+///
+/// As for charon_read(), and `files` is readable for `count` numbers.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_send_files(
+    engine: *const charon_engine,
+    socket: u64,
+    marker: u8,
+    files: *const u64,
+    count: usize,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || {
+        // SAFETY: as the caller promises.
+        let files = unsafe { super::transfer::list(files, count) }?;
+        send_files(socket, marker.into(), files).map(Operation::Socket)
+    };
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Start to receive one byte and the files that were sent with it, up to `most`, which is 1 to 16.
+/// The engine needs room for that many more files. charon_completion_file() gives them.
+/// `transferred` is 0 at the end of the connection. If more files come, the operation fails with
+/// CHARON_ERROR_LIMIT_REACHED, and all of them are closed.
+///
+/// macOS and Solaris need CHARON_QUIRK_RECV_HANDLES_LATE_CLOEXEC. Windows refuses it: nobody can
+/// vouch for the handles that a peer names.
+///
+/// # Safety
+///
+/// As for charon_read().
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_receive_files(
+    engine: *const charon_engine,
+    socket: u64,
+    most: usize,
+    tag: u64,
+    operation: *mut u64,
+) -> charon_error {
+    let start = || Ok(Operation::Socket(SocketOperation::ReceiveFiles(FileId(socket), most)));
+    // SAFETY: as the caller promises.
+    unsafe { submit(engine, tag, operation, start) }
+}
+
+/// Write the number of file `index` that charon_receive_files() received to `*file`. Close it. The
+/// error is CHARON_ERROR_NOT_FOUND if there is none.
+///
+/// # Safety
+///
+/// `completion` is null, or a record from charon_wait() that was not released. `file` is null or
+/// writable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_completion_file(
+    completion: *const charon_completion,
+    index: usize,
+    file: *mut u64,
+) -> charon_error {
+    guarded(|| {
+        // SAFETY: as the caller promises.
+        let completion = unsafe { completion.as_ref() }.ok_or_else(invalid)?;
+        if file.is_null() {
+            return Err(invalid());
+        }
+        // SAFETY: null, or memory that `charon_wait` made and nothing released.
+        let buffer = unsafe { completion.buffer.as_ref() };
+        let found = buffer.and_then(|buffer| buffer.0.received().get(index));
+        let &FileId(found) = found.ok_or(HostError::from(ErrorKind::NotFound))?;
+        // SAFETY: not null, and writable as the caller promises.
+        unsafe { file.write(found) };
+        Ok(())
+    })
+}
+
 /// Start to set `option`, one of CHARON_OPTION_*, of an IPv4 or IPv6 stream socket to `value`.
 ///
 /// # Safety
