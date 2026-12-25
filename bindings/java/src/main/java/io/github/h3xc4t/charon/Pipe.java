@@ -7,13 +7,23 @@ package io.github.h3xc4t.charon;
  * @param writer is written
  */
 public record Pipe(OpenFile reader, OpenFile writer) implements AutoCloseable {
-    /** Closes both ends, as {@link OpenFile#close} does. */
+    /** Closes the ends that are still open, as {@link OpenFile#close} does. */
     @Override
     public void close() {
         try {
-            reader.close();
+            close(reader);
         } finally {
-            writer.close();
+            close(writer);
+        }
+    }
+
+    private static void close(OpenFile end) {
+        try {
+            end.close();
+        } catch (CharonException refused) {
+            if (refused.kind() != ErrorKind.BAD_DESCRIPTOR) {
+                throw refused;
+            }
         }
     }
 }

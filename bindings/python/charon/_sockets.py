@@ -354,8 +354,8 @@ class Socket:
     def set_option(self, option: StreamOption, value: int | None) -> Operation[None]:
         """Set an option of an IPv4 or IPv6 stream socket.
 
-        `"no delay"` and `"keep alive"` are 0 or 1. `"linger"` is how many seconds closing may wait
-        to send what is left: 0 resets the connection, and with `None` the system sends it later.
+        `"no delay"` and `"keep alive"` are 0 or 1. `"linger"` with 0 makes closing reset the
+        connection, and `None` undoes that.
         """
         size = _LINGER_OFF if value is None else value
         if not 0 <= size <= _LINGER_OFF:

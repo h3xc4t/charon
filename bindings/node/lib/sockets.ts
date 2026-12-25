@@ -269,8 +269,7 @@ export class Socket implements AsyncDisposable {
 
   /**
    * Sets an option of an IPv4 or IPv6 stream socket. "noDelay" and "keepAlive" are 0 or 1. "linger"
-   * is how many seconds closing may wait to send what is left: 0 resets the connection, and with
-   * "off" the system sends it later.
+   * with 0 makes closing reset the connection, and "off" undoes that.
    */
   async setOption(
     option: StreamOption,

@@ -130,6 +130,8 @@ class FilesTest < Minitest::Test
         assert_equal :unsupported, assert_raises(Charon::Error) { two.writer.tee(one.reader, 100).value }.kind
         assert_equal 'pipe', one.reader.read(100).value
       end
+      # Closing the pipe passes over this end.
+      one.writer.close
       [one, two].each(&:close)
     end
   end

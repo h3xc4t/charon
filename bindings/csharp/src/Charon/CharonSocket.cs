@@ -100,8 +100,8 @@ public enum StreamOption
     KeepAlive = 2,
 
     /// <summary>
-    /// How many seconds closing may wait to send what is left, or
-    /// <see cref="CharonSocket.LingerOff"/>. 0 resets the connection.
+    /// 0 makes closing reset the connection, and <see cref="CharonSocket.LingerOff"/> undoes that.
+    /// Other values are refused.
     /// </summary>
     Linger = 3,
 

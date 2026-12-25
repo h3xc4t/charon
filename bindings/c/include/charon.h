@@ -805,8 +805,8 @@
 #define CHARON_OPTION_KEEP_ALIVE 2
 
 /**
- * How many seconds closing may wait to send what is left, up to 65535, or CHARON_LINGER_OFF. 0
- * resets the connection.
+ * 0 makes closing reset the connection, and CHARON_LINGER_OFF undoes that. A number of seconds is
+ * CHARON_ERROR_UNSUPPORTED: closing would wait that long, and the whole engine with it.
  */
 #define CHARON_OPTION_LINGER 3
 

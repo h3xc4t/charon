@@ -203,6 +203,18 @@ void suite("files", { timeout: 60_000 }, () => {
       await fails("Unsupported", two.writer.tee(one.reader, 100));
       assert.deepEqual(await one.reader.read(100), bytes);
     }
+    await one.writer.close();
+
+    // Closing reaches the writer although the reader may be busy, and that ends the read.
+    await one.close();
+    const busy = await engine.pipe();
+    const reading = busy.reader.read(1);
+    // With io_uring, a file that is in use can be closed.
+    await busy.close().catch((error: unknown) => {
+      assert.ok(error instanceof CharonError && error.code === "Busy", String(error));
+    });
+    assert.equal((await reading).length, 0);
+    await busy.close();
   });
 
   void test("an aborted open gives its place back", async () => {

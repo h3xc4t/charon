@@ -18,8 +18,8 @@ const (
 	OptionNoDelay StreamOption = iota + 1
 	// OptionKeepAlive probes an idle connection: 0 or 1.
 	OptionKeepAlive
-	// OptionLinger is how many seconds closing may wait to send what is left, or LingerOff. 0 resets
-	// the connection.
+	// OptionLinger with 0 makes closing reset the connection, and LingerOff undoes that. Other
+	// values are refused.
 	OptionLinger
 	OptionReceiveBuffer
 	OptionSendBuffer

@@ -7,8 +7,8 @@ public enum StreamOption {
     /** Probe an idle connection: 0 or 1. */
     KEEP_ALIVE(2),
     /**
-     * How many seconds closing may wait to send what is left, or {@link #LINGER_OFF}. 0 resets the
-     * connection.
+     * 0 makes closing reset the connection, and {@link #LINGER_OFF} undoes that. Other values are
+     * refused.
      */
     LINGER(3),
     /** The size of the receive buffer. */

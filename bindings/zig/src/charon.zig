@@ -957,8 +957,8 @@ pub const Socket = struct {
         no_delay = 1,
         /// Probe an idle connection: 0 or 1.
         keep_alive = 2,
-        /// How many seconds closing may wait to send what is left, or `linger_off`. 0 resets the
-        /// connection.
+        /// 0 makes closing reset the connection, and `linger_off` undoes that. Other values are
+        /// refused.
         linger = 3,
         receive_buffer = 4,
         send_buffer = 5,

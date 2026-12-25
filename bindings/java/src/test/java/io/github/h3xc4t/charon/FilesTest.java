@@ -275,6 +275,8 @@ final class FilesTest {
                     assertEquals(ErrorKind.UNSUPPORTED, failure(tee));
                     assertArrayEquals("pipe".getBytes(UTF_8), one.reader().read(100).join());
                 }
+                // Closing the pipe passes over this end.
+                one.writer().close();
             }
         }
     }

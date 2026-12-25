@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Self, final
 
 import charon._native as native
 from charon._operation import Operation
-from charon.errors import ClosedError, InvalidInputError
+from charon.errors import BadDescriptorError, ClosedError, InvalidInputError
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Iterable, Mapping
@@ -441,11 +441,13 @@ class Pipe:
         self.writer = writer
 
     def close(self) -> None:
-        """Close both ends. BusyError means that an operation still uses one."""
+        """Close the ends that are still open. BusyError means that an operation uses one."""
         try:
-            self.reader.close()
+            with contextlib.suppress(BadDescriptorError):
+                self.reader.close()
         finally:
-            self.writer.close()
+            with contextlib.suppress(BadDescriptorError):
+                self.writer.close()
 
     def __enter__(self) -> Self:
         return self
@@ -456,8 +458,8 @@ class Pipe:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        with self.writer, self.reader:
-            pass
+        with contextlib.suppress(ClosedError):
+            self.close()
 
 
 def create_pipe(inner: native.Engine, pending: Pending) -> Operation[Pipe]:

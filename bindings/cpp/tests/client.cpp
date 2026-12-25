@@ -223,7 +223,7 @@ Task messages(const charon::Loop &loop) {
     const auto &engine = loop.engine();
     const auto found = co_await loop.run(
         [](auto &e, auto tag) { return e.resolve("127.0.0.1", 0, std::nullopt, tag); });
-    CHECK(completed(found) && found.value().addresses() >= 1);
+    CHECK(completed(found) && found.value().addresses() >= 1 && found.value().parts() == 0);
     const auto any = found.value().address(0).value();
     CHECK(any.family() == Family::ipv4);
 
@@ -251,7 +251,9 @@ Task messages(const charon::Loop &loop) {
         CHECK(engine.close(socket));
     }
 
-    const auto ends = (co_await loop.pipe()).value().pipe().value();
+    const auto pipe = co_await loop.pipe();
+    CHECK(pipe.value().parts() == 0 && pipe.value().addresses() == 0);
+    const auto ends = pipe.value().pipe().value();
     CHECK(engine.close(ends.reader) && engine.close(ends.writer));
     const auto tee = co_await loop.run(
         [=](auto &e, auto tag) { return e.tee(ends.reader, ends.writer, 1, tag); });

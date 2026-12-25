@@ -160,8 +160,8 @@ public struct Socket: Sendable {
         case noDelay = 1
         /// Probe an idle connection: 0 or 1.
         case keepAlive
-        /// How many seconds closing may wait to send what is left, or `lingerOff`. 0 resets the
-        /// connection.
+        /// 0 makes closing reset the connection, and `lingerOff` undoes that. Other values are
+        /// refused.
         case linger
         case receiveBuffer
         case sendBuffer

@@ -459,17 +459,16 @@ export class Pipe implements AsyncDisposable {
     this.writer = writer;
   }
 
-  /** Closes both ends. "Busy" means that an operation still uses one. */
+  /** Closes the ends that are still open. "Busy" means that an operation uses one. */
   async close(): Promise<void> {
     try {
-      await this.reader.close();
+      await this.reader[Symbol.asyncDispose]();
     } finally {
-      await this.writer.close();
+      await this.writer[Symbol.asyncDispose]();
     }
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.reader[Symbol.asyncDispose]();
-    await this.writer[Symbol.asyncDispose]();
+    await this.close();
   }
 }

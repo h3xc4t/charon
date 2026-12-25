@@ -206,6 +206,8 @@ def test_pipes() -> None:
                 with pytest.raises(errors.UnsupportedError):
                     _ = two.writer.tee(one.reader, 100).result(LIMIT)
                 assert one.reader.read(100).result(LIMIT) == b"pipe"
+            # Closing the pipe passes over this end.
+            one.writer.close()
 
 
 def test_a_canceled_operation_closes_what_it_opened() -> None:

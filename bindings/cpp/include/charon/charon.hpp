@@ -195,8 +195,8 @@ enum class StreamOption : std::uint32_t {
     no_delay = CHARON_OPTION_NO_DELAY,
     /// Probe an idle connection: 0 or 1.
     keep_alive = CHARON_OPTION_KEEP_ALIVE,
-    /// How many seconds closing may wait to send what is left, or `CHARON_LINGER_OFF`. 0 resets
-    /// the connection.
+    /// 0 makes closing reset the connection, and `CHARON_LINGER_OFF` undoes that. Other values are
+    /// refused.
     linger = CHARON_OPTION_LINGER,
     receive_buffer = CHARON_OPTION_RECEIVE_BUFFER,
     send_buffer = CHARON_OPTION_SEND_BUFFER,
@@ -407,7 +407,7 @@ class [[nodiscard]] Completion {
     [[nodiscard]] bool truncated() const noexcept { return raw_.value != 0; }
     /// The number of addresses that Engine::resolve found, up to 16.
     [[nodiscard]] std::size_t addresses() const noexcept {
-        return static_cast<std::size_t>(raw_.second);
+        return raw_.value == 0 && address(0) ? static_cast<std::size_t>(raw_.second) : 0;
     }
     /// An address that Engine::resolve found, or as number 0 the sender of a datagram. The error is
     /// CHARON_ERROR_NOT_FOUND if there is none.
@@ -446,7 +446,8 @@ class [[nodiscard]] Completion {
     }
     /// The number of parts of a vectored read, or 0.
     [[nodiscard]] std::size_t parts() const noexcept {
-        return static_cast<std::size_t>(raw_.second);
+        // Otherwise it is the end of a pipe or the number of addresses.
+        return raw_.value == 0 && !address(0) ? static_cast<std::size_t>(raw_.second) : 0;
     }
     /// A part of a vectored read, valid as long as this object. It is empty if the read did not
     /// reach it or if it does not exist.

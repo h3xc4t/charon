@@ -542,6 +542,9 @@ static void names_and_options(const charon_engine *const engine)
     CHECK(charon_set_option(engine, stream, 0, 1, TAG, &operation).kind == invalid);
     CHECK(charon_set_option(engine, stream, CHARON_OPTION_TTL, 256, TAG, &operation).kind ==
           invalid);
+    /* Closing would hold the engine up for a second. */
+    CHECK(charon_set_option(engine, stream, CHARON_OPTION_LINGER, 1, TAG, &operation).kind ==
+          CHARON_ERROR_UNSUPPORTED);
     ok(charon_file_close(engine, stream));
 }
 

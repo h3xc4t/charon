@@ -135,6 +135,10 @@ module Charon
 
     def self.new: (reader: File, writer: File) -> instance
     def close: () -> void
+
+    private
+
+    def close_end: (File file) -> void
   end
 
   class IPAddress < Data

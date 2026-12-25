@@ -133,9 +133,8 @@ module Charon
     end
 
     # Sets an option of an IPv4 or IPv6 stream socket: :no_delay or :keep_alive to 0 or 1, or
-    # :receive_buffer, :send_buffer, :ttl, :hop_limit, :type_of_service or :traffic_class. :linger is
-    # how many seconds closing may wait to send what is left: 0 resets the connection, and with nil
-    # the system sends it later.
+    # :receive_buffer, :send_buffer, :ttl, :hop_limit, :type_of_service or :traffic_class. :linger with
+    # 0 makes closing reset the connection, and nil undoes that.
     def set_option(option, value)
       size = value || Numbers::LINGER_OFF
       raise Error, :invalid_input unless (0..Numbers::LINGER_OFF).cover?(size)

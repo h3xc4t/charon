@@ -174,11 +174,19 @@ module Charon
   class Pipe
     # @dynamic reader, writer
 
-    # Closes both ends. The error :busy means that an operation still uses one.
+    # Closes the ends that are still open. The error :busy means that an operation uses one.
     def close
-      reader.close
+      close_end(reader)
     ensure
-      writer.close
+      close_end(writer)
+    end
+
+    private
+
+    def close_end(file)
+      file.close
+    rescue Error => e
+      raise unless e.kind == :bad_descriptor
     end
   end
 end

@@ -78,8 +78,8 @@ pub const CHARON_READY_HANG_UP: u32 = 16;
 pub const CHARON_OPTION_NO_DELAY: u32 = 1;
 /// Probe an idle connection: 0 or 1.
 pub const CHARON_OPTION_KEEP_ALIVE: u32 = 2;
-/// How many seconds closing may wait to send what is left, up to 65535, or CHARON_LINGER_OFF. 0
-/// resets the connection.
+/// 0 makes closing reset the connection, and CHARON_LINGER_OFF undoes that. A number of seconds is
+/// CHARON_ERROR_UNSUPPORTED: closing would wait that long, and the whole engine with it.
 pub const CHARON_OPTION_LINGER: u32 = 3;
 /// The size of the system's buffer for receiving, which it may change.
 pub const CHARON_OPTION_RECEIVE_BUFFER: u32 = 4;
@@ -289,9 +289,9 @@ pub(crate) fn option(option: u32, value: u64) -> Result<SocketOption, HostError>
         CHARON_OPTION_KEEP_ALIVE => SocketOption::KeepAlive(on()?),
         CHARON_OPTION_LINGER => SocketOption::Linger(match value {
             CHARON_LINGER_OFF => Linger::Disabled,
-            seconds => Linger::Timeout(Duration::from_secs(
-                u16::try_from(seconds).map_err(|_| invalid())?.into(),
-            )),
+            0 => Linger::Timeout(Duration::ZERO),
+            // The engine's thread closes sockets.
+            _ => return Err(ErrorKind::Unsupported.into()),
         }),
         CHARON_OPTION_RECEIVE_BUFFER => SocketOption::RecvBuffer(size()?),
         CHARON_OPTION_SEND_BUFFER => SocketOption::SendBuffer(size()?),
