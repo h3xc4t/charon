@@ -82,6 +82,7 @@ use crate::slab::{PageSize, SlabSlice};
 use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
+use crate::vm::VmSlice;
 
 mod external;
 pub use external::{DeviceMemory, ExternalHostMemory, ExternalReadMemory, ExternalWriteMemory};
@@ -934,13 +935,15 @@ pub struct ConsIndex<I>(PhantomData<fn() -> I>);
 
 /// A buffer source `Self` that can hold values of `M`, at position `I`.
 ///
-/// Used by [`Engine::register_slab`](crate::engine::Engine::register_slab) so
-/// engines over both standalone [`SlabSlice`] buffers and [`Cons`] buffer sets
-/// containing [`SlabSlice`] can pin slabs in the kernel, while rejecting
-/// incompatible buffer sources at compile time.
+/// Used by [`Engine::register_slab`](crate::engine::Engine::register_slab) and
+/// [`Engine::register_reservation`](crate::engine::Engine::register_reservation)
+/// so engines over both standalone [`SlabSlice`] or [`VmSlice`] buffers and
+/// [`Cons`] buffer sets containing them can register their memory, while
+/// rejecting incompatible buffer sources at compile time.
 ///
 /// `I` is inferred as `_` when `M` appears once in `Self`. Sealed: only
-/// [`SlabSlice`] itself and [`Cons`] lists satisfying [`Member`] implement it.
+/// [`SlabSlice`] and [`VmSlice`] themselves and [`Cons`] lists satisfying
+/// [`Member`] implement it.
 ///
 #[doc = include_str!("../tests/doctest/compile-fail/portable/buf/includes.md")]
 ///
@@ -957,6 +960,10 @@ pub trait Includes<M, I>: sealed::Sealed {}
 impl sealed::Sealed for SlabSlice<'_> {}
 
 impl<'a> Includes<SlabSlice<'a>, SelfOnly> for SlabSlice<'a> {}
+
+impl<A: crate::state::Access> sealed::Sealed for VmSlice<'_, A> {}
+
+impl<A: crate::state::Access> Includes<Self, SelfOnly> for VmSlice<'_, A> {}
 
 impl<H, T, M, I> Includes<M, ConsIndex<I>> for Cons<H, T> where Cons<H, T>: Member<M, I> {}
 

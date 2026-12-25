@@ -9488,7 +9488,7 @@ impl<S: KernelSource> Engine<'_, S> {
 /// Reservations, for an engine whose buffers are their committed granules.
 /// One engine takes reservations of one [`Access`](crate::state::Access),
 /// the one its buffer type names.
-impl<'env, 'r, A: crate::state::Access> Engine<'env, VmSlice<'r, A>> {
+impl<'env, S: KernelSource> Engine<'env, S> {
     /// Registers `reservation`, so that [`SyscallOp::VmCommit`],
     /// [`SyscallOp::VmDecommit`], [`SyscallOp::MemMap`] and
     /// [`SyscallOp::MemUnmap`] can change its granules through the
@@ -9498,8 +9498,10 @@ impl<'env, 'r, A: crate::state::Access> Engine<'env, VmSlice<'r, A>> {
     /// so it outlives the registration, which lasts as long as the engine.
     /// Registering it again takes another entry.
     ///
-    /// A reservation of another access does not register, so an engine
-    /// whose slices user code reads never holds one that may map a file:
+    /// The engine's buffers are the slices of the reservation, or a set with them
+    /// ([`buffer_set!`](crate::buffer_set)). A reservation of another access does not
+    /// register, so an engine whose slices user code reads never holds one that may map a
+    /// file:
     ///
     #[doc = include_str!("../tests/doctest/compile-fail/portable/engine/register_reservation.md")]
     ///
@@ -9507,13 +9509,18 @@ impl<'env, 'r, A: crate::state::Access> Engine<'env, VmSlice<'r, A>> {
     ///
     /// [`ErrorKind::Busy`] if the table is full
     /// ([`Config::registered_reservations`]).
-    pub fn register_reservation(
+    pub fn register_reservation<'r, A, I>(
         &mut self,
         reservation: &'r Reservation<A>,
-    ) -> Result<VmId<'env>, Error> {
+    ) -> Result<VmId<'env>, Error>
+    where
+        A: crate::state::Access,
+        S: crate::buf::Includes<VmSlice<'r, A>, I>,
+    {
         let vacant = self.reservations.vacant().ok_or(Error::new(ErrorKind::Busy))?;
-        // SAFETY: the engine holds `VmSlice<'r>`s, so `'r` outlives it and
-        // its table, which never hands the registration out.
+        // SAFETY: `S` names `VmSlice<'r, A>` (`Includes` is sealed, and only a slice or
+        // a set with one implements it), so `'r` outlives the engine and its table, which
+        // never hands the registration out.
         let registration = unsafe { Registration::new(reservation) };
         let (index, generation) = vacant.insert(registration);
         Ok(VmId::new(index, generation))
