@@ -1,0 +1,36 @@
+# Zig binding
+
+A provisional binding of charon for Zig 0.17.1. It is not published, and it may change. It calls
+the [C API](../c/README.md) and covers files, timers and cancellation.
+
+```zig
+var engine: charon.Engine = undefined;
+try engine.init(io, .{});
+defer engine.deinit(io);
+
+const file = try engine.open("notes.txt", .{ .read = true }).get();
+const len = try (try file.read(io, &buffer, 0)).get();
+try (try engine.sleep(io, .fromSeconds(1))).get();
+```
+
+- Each call waits through `std.Io`. Use `io.concurrent` to run several at once.
+- A call returns an `Outcome`: the result, or a `Failure` with the system's code and what the
+  operation did before it failed. `get` turns that into a plain error.
+- Canceling a task cancels its operation, and the call returns once that has ended. It returns
+  `error.Canceled` if the operation did nothing. Otherwise it returns what happened, and the next
+  cancelation point of the task returns `error.Canceled`.
+- `init` needs `io.concurrent`, and blocks one thread of `io` until `deinit`.
+- The binding allocates nothing. The library copies what is read and written.
+- There is no `offload`, because `io.concurrent` does the same.
+
+It links to the shared library in `../c/target/release`:
+
+```sh
+(cd ../c && cargo build --release)
+zig fmt --check .
+zig build test
+zig build test -Doptimize=safe
+zig build test -Dsanitize-thread=true
+```
+
+On Windows, `charon_c.dll` must be on `PATH`.
