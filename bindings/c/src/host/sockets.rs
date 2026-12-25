@@ -361,7 +361,11 @@ impl Owner<'_, '_> {
         let place = self.place(socket)?;
         match core::mem::replace(&mut place.state, PlaceState::Reserved) {
             PlaceState::Listening(descriptor) => self.restore(socket, descriptor),
-            other @ (PlaceState::Free | PlaceState::Reserved | PlaceState::Open(_)) => {
+            other @ (PlaceState::Free
+            | PlaceState::Reserved
+            | PlaceState::Open(_)
+            | PlaceState::Child(_)
+            | PlaceState::Waiting) => {
                 place.state = other;
                 Ok(())
             }

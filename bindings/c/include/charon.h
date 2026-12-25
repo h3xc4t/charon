@@ -124,6 +124,17 @@
 #define CHARON_CARRIES_FILES 9
 
 /**
+ * `value` is the number of a child process, and `second` its number in the system.
+ */
+#define CHARON_CARRIES_CHILD 10
+
+/**
+ * `value` is the exit code of a child process, as 32 bits. If a signal ended it, `value` is 0 and
+ * `second` is the system's number of the signal.
+ */
+#define CHARON_CARRIES_EXIT 11
+
+/**
  * An operation that did not complete changed nothing.
  */
 #define CHARON_EFFECT_NONE 0
@@ -513,6 +524,116 @@
  * A block device.
  */
 #define CHARON_KIND_BLOCK_DEVICE 7
+
+/**
+ * Give the child the variables of this process too.
+ */
+#define CHARON_SPAWN_INHERIT_ENVIRONMENT 1
+
+/**
+ * Leave the child to be waited for again, also after its end.
+ */
+#define CHARON_WAIT_OBSERVE 1
+
+/**
+ * End the process at once. Windows has only this one.
+ */
+#define CHARON_SIGNAL_KILL 1
+
+/**
+ * The terminal hung up, or a daemon is to read its settings again.
+ */
+#define CHARON_SIGNAL_HANGUP 2
+
+/**
+ * Interrupt from the terminal.
+ */
+#define CHARON_SIGNAL_INTERRUPT 3
+
+/**
+ * Quit from the terminal.
+ */
+#define CHARON_SIGNAL_QUIT 4
+
+/**
+ * A polite request to stop.
+ */
+#define CHARON_SIGNAL_TERMINATE 5
+
+/**
+ * For any use.
+ */
+#define CHARON_SIGNAL_USER1 6
+
+/**
+ * For any use.
+ */
+#define CHARON_SIGNAL_USER2 7
+
+/**
+ * Nobody reads the pipe or socket.
+ */
+#define CHARON_SIGNAL_PIPE 8
+
+/**
+ * A timer ran out.
+ */
+#define CHARON_SIGNAL_ALARM 9
+
+/**
+ * A timer of processor time ran out.
+ */
+#define CHARON_SIGNAL_VIRTUAL_ALARM 10
+
+/**
+ * A timer for profiling ran out.
+ */
+#define CHARON_SIGNAL_PROFILE 11
+
+/**
+ * A child stopped, continued or ended.
+ */
+#define CHARON_SIGNAL_CHILD 12
+
+/**
+ * Go on after a stop.
+ */
+#define CHARON_SIGNAL_CONTINUE 13
+
+/**
+ * Stop from the terminal.
+ */
+#define CHARON_SIGNAL_TERMINAL_STOP 14
+
+/**
+ * A background process read from its terminal.
+ */
+#define CHARON_SIGNAL_TERMINAL_INPUT 15
+
+/**
+ * A background process wrote to its terminal.
+ */
+#define CHARON_SIGNAL_TERMINAL_OUTPUT 16
+
+/**
+ * The window of the terminal changed its size.
+ */
+#define CHARON_SIGNAL_WINDOW_CHANGE 17
+
+/**
+ * Urgent data arrived on a socket.
+ */
+#define CHARON_SIGNAL_URGENT 18
+
+/**
+ * A file is ready.
+ */
+#define CHARON_SIGNAL_IO 19
+
+/**
+ * The process used up its processor time.
+ */
+#define CHARON_SIGNAL_CPU_LIMIT 20
 
 /**
  * Linux: closing the engine waits at most the release grace for zero-copy sends, then leaks their
@@ -1089,6 +1210,62 @@ typedef struct {
      */
     uint32_t reserved;
 } charon_metadata;
+
+/**
+ * What charon_spawn() starts. Set what you do not use to 0. The child gets nothing that is not
+ * named here. Texts are UTF-8 on Windows and any bytes elsewhere.
+ */
+typedef struct {
+    /**
+     * The path of the program, without a zero byte. PATH is not searched.
+     */
+    const char *program;
+    /**
+     * Number of bytes at `program`.
+     */
+    size_t program_len;
+    /**
+     * The arguments after the program's own name, each with a zero byte after it.
+     */
+    const char *arguments;
+    /**
+     * Number of bytes at `arguments`, with the zero bytes.
+     */
+    size_t arguments_len;
+    /**
+     * The variables, each as NAME=value with a zero byte after it. A later one replaces an
+     * earlier one.
+     */
+    const char *environment;
+    /**
+     * Number of bytes at `environment`, with the zero bytes.
+     */
+    size_t environment_len;
+    /**
+     * The path of the directory to start in. The program's path must then not be relative.
+     */
+    const char *directory;
+    /**
+     * Number of bytes at `directory`. 0 means the directory of this process.
+     */
+    size_t directory_len;
+    /**
+     * The file for the standard input, or 0 for the null device.
+     */
+    uint64_t input;
+    /**
+     * The file for the standard output, or 0 for the null device.
+     */
+    uint64_t output;
+    /**
+     * The file for the standard error, which may be that of `output`, or 0 for the null device.
+     */
+    uint64_t error;
+    /**
+     * 0 or CHARON_SPAWN_INHERIT_ENVIRONMENT.
+     */
+    uint32_t flags;
+} charon_command;
 
 /**
  * The address of a socket. Set what the family does not use to 0.
@@ -1676,6 +1853,66 @@ charon_error charon_unlock(const charon_engine *engine,
 CHARON_NODISCARD
 charon_error charon_completion_metadata(const charon_completion *completion,
                                         charon_metadata *metadata);
+
+/**
+ * Start a program. The completion has the number of the child once the program runs, or the
+ * error for which it could not. A child needs room like an open file.
+ *
+ * Once this returns success, the engine closes `input`, `output` and `error`, whatever happens
+ * to the program. The child then has the only end of its pipes. If this fails, they stay open.
+ *
+ * End each child with charon_wait_child() or charon_child_release(). charon_engine_free() ends no
+ * child, but forgets all.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `what` is null or readable, and its texts are readable for their lengths.
+ */
+CHARON_NODISCARD
+charon_error charon_spawn(const charon_engine *engine,
+                          const charon_command *what,
+                          uint64_t tag,
+                          uint64_t *operation);
+
+/**
+ * Start to wait for the end of a child. The completion has its exit code. `flags` are 0, after
+ * which the child's number is gone, or CHARON_WAIT_OBSERVE.
+ *
+ * While the wait runs, every other use of the child gives CHARON_ERROR_BUSY. To end a child then,
+ * cancel the wait, take its completion, and wait again after the signal.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_wait_child(const charon_engine *engine,
+                               uint64_t child,
+                               uint32_t flags,
+                               uint64_t tag,
+                               uint64_t *operation);
+
+/**
+ * Send one of CHARON_SIGNAL_* to a child. It must still be waited for. Windows, illumos and
+ * Solaris have only CHARON_SIGNAL_KILL, which on Windows makes the exit code 1.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call.
+ */
+CHARON_NODISCARD
+charon_error charon_child_signal(const charon_engine *engine,
+                                 uint64_t child,
+                                 uint32_t number);
+
+/**
+ * Forget a child, which runs on. On Unix it stays a zombie from its end to that of this process.
+ *
+ * # Safety
+ *
+ * `engine` is null or an engine that no thread releases during the call.
+ */
+CHARON_NODISCARD charon_error charon_child_release(const charon_engine *engine, uint64_t child);
 
 /**
  * Start to create a socket for addresses of `family`, one of CHARON_ADDRESS_*. `kind` is one of

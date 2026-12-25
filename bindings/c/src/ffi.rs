@@ -15,6 +15,7 @@ use std::path::Path;
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
+use charon::process::ExitStatus;
 
 use crate::fallible;
 use crate::host::{
@@ -22,11 +23,13 @@ use crate::host::{
 };
 
 mod files;
+mod processes;
 mod settings;
 mod sockets;
 mod transfer;
 
 pub use files::*;
+pub use processes::*;
 pub use settings::*;
 pub use sockets::*;
 pub use transfer::*;
@@ -80,6 +83,11 @@ pub const CHARON_CARRIES_DATAGRAM: u32 = 8;
 /// `second` is the number of files, for charon_completion_file(). `value` is the byte that came
 /// with them.
 pub const CHARON_CARRIES_FILES: u32 = 9;
+/// `value` is the number of a child process, and `second` its number in the system.
+pub const CHARON_CARRIES_CHILD: u32 = 10;
+/// `value` is the exit code of a child process, as 32 bits. If a signal ended it, `value` is 0 and
+/// `second` is the system's number of the signal.
+pub const CHARON_CARRIES_EXIT: u32 = 11;
 
 /// An operation that did not complete changed nothing.
 pub const CHARON_EFFECT_NONE: u32 = 0;
@@ -802,6 +810,15 @@ fn count(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// The exit code of a child, and the signal that ended it or 0.
+pub(crate) fn ended(status: ExitStatus) -> (u64, u64) {
+    match status {
+        ExitStatus::Exited(code) => (code.cast_unsigned().into(), 0),
+        #[cfg(unix)]
+        ExitStatus::Signaled(signal) => (0, signal.cast_unsigned().into()),
+    }
+}
+
 const fn carries(output: &Output) -> u32 {
     match output {
         Output::None => CHARON_CARRIES_NOTHING,
@@ -814,6 +831,8 @@ const fn carries(output: &Output) -> u32 {
         Output::Addresses(_) => CHARON_CARRIES_ADDRESSES,
         Output::Datagram { .. } => CHARON_CARRIES_DATAGRAM,
         Output::Files { .. } => CHARON_CARRIES_FILES,
+        Output::Child(..) => CHARON_CARRIES_CHILD,
+        Output::Exit(_) => CHARON_CARRIES_EXIT,
     }
 }
 
@@ -829,6 +848,8 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         }
         Output::Datagram { truncated, .. } => truncated.into(),
         Output::Files { marker, .. } => marker.map_or(0, u64::from),
+        Output::Child(child, _) => child.0,
+        Output::Exit(status) => ended(status).0,
         Output::None
         | Output::Bytes(_)
         | Output::Item(_)
@@ -842,13 +863,22 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         count(found.addresses().len())
     } else if let Output::Files { files, .. } = &finished.output {
         count(files.len())
+    } else if let Output::Child(_, pid) = finished.output {
+        pid.into()
+    } else if let Output::Exit(status) = finished.output {
+        ended(status).1
     } else {
         count(finished.output.parts().len())
     };
     let carries = carries(&finished.output);
     let owned = !matches!(
         finished.output,
-        Output::None | Output::Value(_) | Output::File(_) | Output::Pipe(..)
+        Output::None
+            | Output::Value(_)
+            | Output::File(_)
+            | Output::Pipe(..)
+            | Output::Child(..)
+            | Output::Exit(_)
     );
     // Boxed first: the bytes then stay where they are.
     let buffer = owned.then(|| Box::write(room, charon_buffer(finished.output)));

@@ -14,8 +14,10 @@ use charon::path::KernelPath;
 use charon::state::Unsubmitted;
 use charon::stream::StreamKind;
 
-use super::copy;
-use super::{AttributeOwner, FileId, FileOperation, HostError, Operation, PathAt, SocketOperation};
+use super::{
+    AttributeOwner, ChildId, FileId, FileOperation, HostError, Operation, PathAt, ProcessOperation,
+    SocketOperation, command, copy,
+};
 use crate::fallible;
 use crate::ffi::{
     Address, CHARON_ADVICE_DONT_NEED, CHARON_ADVICE_NO_REUSE, CHARON_ADVICE_NORMAL,
@@ -26,10 +28,11 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    direction, interest, ip, new_socket, option, resolve, send_files,
+    direction, inherits, interest, ip, new_socket, option, resolve, send_files, standard_files,
+    wait_mode,
 };
 
-fn invalid() -> HostError {
+pub(super) fn invalid() -> HostError {
     ErrorKind::InvalidInput.into()
 }
 
@@ -190,8 +193,11 @@ pub struct FileRequest<'a> {
     pub flags: u32,
     /// The value of an attribute, what to send, or the bytes of an address.
     pub data: &'a [u8],
-    /// The files to send.
+    /// The files to send, or the standard input, output and error of a child, where 0 is none.
     pub files: &'a [u64],
+    /// The variables of a child, as for the C function. `data` has its arguments, `path` its
+    /// program, and `second` its directory.
+    pub environment: &'a [u8],
 }
 
 impl FileRequest<'_> {
@@ -265,6 +271,17 @@ impl FileRequest<'_> {
             }
             "unlock" => FileOperation::Unlock { file, range: range(offset, len)? },
             "pipe" => return Ok(Operation::Pipe),
+            "spawn" => {
+                let files = self.files.try_into().map_err(|_| invalid())?;
+                let (inherit, files) = (inherits(flags)?, standard_files(files));
+                let command =
+                    command(self.path, self.data, self.environment, self.second, inherit)?;
+                return Ok(Operation::Process(ProcessOperation::Spawn { command, files }));
+            }
+            "wait_child" => {
+                let wait = ProcessOperation::Wait(ChildId(self.file), wait_mode(flags)?);
+                return Ok(Operation::Process(wait));
+            }
             _ => return self.socket(name).map(Operation::Socket),
         }))
     }
