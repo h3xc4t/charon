@@ -16,8 +16,8 @@ use charon::stream::StreamKind;
 
 use super::{
     AttributeOwner, ChildId, DeviceOperation, FileId, FileOperation, Granule, HostError,
-    MemoryOperation, Operation, PathAt, ProcessOperation, ReservationId, SocketOperation, command,
-    copy,
+    MemoryOperation, Operation, PathAt, ProcessOperation, RawOperation, ReservationId,
+    SocketOperation, command, copy,
 };
 use crate::fallible;
 use crate::ffi::{
@@ -289,6 +289,16 @@ impl FileRequest<'_> {
             | "i2c_transfer" | "pipe_connect" | "pipe_disconnect" => {
                 return self.device(name).map(Operation::Device);
             }
+            // `offset` is the command, and `len` the number that it takes if `flags` is 1.
+            "fcntl" => {
+                let value = match flags {
+                    0 => None,
+                    1 => Some(signed(len)?),
+                    _ => return Err(invalid()),
+                };
+                let raw = RawOperation::fcntl(FileId(self.file), signed(offset)?, value);
+                return Ok(Operation::Raw(raw));
+            }
             "commit" | "decommit" | "map" | "unmap" | "advise_memory" | "write_memory"
             | "read_memory" | "read_to_memory" | "write_from_memory" => {
                 return self.memory(name).map(Operation::Memory);
@@ -423,4 +433,9 @@ impl FileRequest<'_> {
             _ => return Err(invalid()),
         })
     }
+}
+
+/// The bits of an `i32`, which a language without types of numbers passes as a `u64`.
+pub(super) fn signed(bits: u64) -> Result<i32, HostError> {
+    u32::try_from(bits).map(u32::cast_signed).map_err(|_| invalid())
 }

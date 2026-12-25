@@ -73,9 +73,9 @@ Spawn charon_spawn
 FutexWait charon_word_wait
 FutexWake charon_word_wake
 ResolveDns charon_resolve
-RawFcntl -
-RawIoctl -
-RawUringCmd -
+RawFcntl charon_fcntl
+RawIoctl charon_unsafe_ioctl
+RawUringCmd charon_unsafe_uring_command
 SetOption charon_set_option
 AeadEncrypt charon_encrypt
 AeadDecrypt charon_decrypt
