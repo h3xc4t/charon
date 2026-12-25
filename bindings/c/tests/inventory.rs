@@ -27,6 +27,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
     (
         "go",
         &[
+            include_str!("../../go/internal/ffi/compute.go"),
             include_str!("../../go/internal/ffi/ffi.go"),
             include_str!("../../go/internal/ffi/files.go"),
             include_str!("../../go/internal/ffi/memory.go"),
@@ -42,6 +43,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         "node",
         &[
             include_str!("../../node/src/lib.rs"),
+            include_str!("../../node/lib/compute.ts"),
             include_str!("../../node/lib/files.ts"),
             include_str!("../../node/lib/index.ts"),
             include_str!("../../node/lib/memory.ts"),
@@ -53,6 +55,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         "python",
         &[
             include_str!("../../python/src/lib.rs"),
+            include_str!("../../python/charon/_compute.py"),
             include_str!("../../python/charon/_engine.py"),
             include_str!("../../python/charon/_files.py"),
             include_str!("../../python/charon/_memory.py"),
@@ -65,6 +68,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
         "ruby",
         &[
             include_str!("../../ruby/src/lib.rs"),
+            include_str!("../../ruby/lib/charon/compute.rb"),
             include_str!("../../ruby/lib/charon/file.rb"),
             include_str!("../../ruby/lib/charon/memory.rb"),
             include_str!("../../ruby/lib/charon/paths.rb"),
@@ -72,7 +76,13 @@ const BINDINGS: &[(&str, &[&str])] = &[
             include_str!("../../ruby/lib/charon/socket.rb"),
         ],
     ),
-    ("swift", &[include_str!("../../swift/Sources/Charon/Native.swift")]),
+    (
+        "swift",
+        &[
+            include_str!("../../swift/Sources/Charon/Compute.swift"),
+            include_str!("../../swift/Sources/Charon/Native.swift"),
+        ],
+    ),
     ("zig", &[include_str!("../../zig/src/charon.zig"), include_str!("../../zig/src/native.zig")]),
 ];
 
