@@ -66,7 +66,7 @@ MemMap -
 MemUnmap -
 Timeout charon_sleep
 LinkTimeout -
-SignalWait -
+SignalWait charon_wait_signal
 Pipe charon_pipe
 WaitChild charon_wait_child
 Spawn charon_spawn

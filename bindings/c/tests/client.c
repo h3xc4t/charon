@@ -819,6 +819,59 @@ static void processes(const charon_engine *const engine, const char *const progr
     ok(charon_file_close(engine, writer));
 }
 
+static const uint32_t SIGNALS[] = {CHARON_SIGNAL_TERMINATE, CHARON_SIGNAL_QUIT};
+
+/* main() blocked them before any thread started. */
+static void signals(const charon_engine *const engine)
+{
+    uint64_t operation = 0;
+    static const uint32_t wrong[] = {CHARON_SIGNAL_QUIT, CHARON_SIGNAL_KILL};
+    CHECK(charon_block_signals(wrong, 2).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_block_signals(NULL, 1).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_wait_signal(engine, wrong, 2, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_wait_signal(engine, wrong, 0, TAG, &operation).kind == CHARON_ERROR_INVALID_INPUT);
+    static const uint32_t open = CHARON_SIGNAL_INTERRUPT;
+    CHECK(charon_wait_signal(engine, &open, 1, TAG, &operation).kind != CHARON_ERROR_NONE);
+
+    ok(charon_wait_signal(engine, SIGNALS, 2, TAG, &operation));
+    ok(charon_cancel(engine, operation));
+    charon_completion done = take(engine, operation);
+    charon_signal signal = {0};
+    CHECK(done.outcome == CHARON_CANCELED && done.carries == CHARON_CARRIES_NOTHING);
+    CHECK(charon_completion_signal(&done, &signal).kind == CHARON_ERROR_INVALID_INPUT);
+    charon_completion_free(&done);
+
+#ifndef _WIN32
+    static const char shell[] = "/bin/sh";
+    static const char arguments[] = "-c\0kill -TERM $PPID";
+    const charon_command command = {.program = shell,
+                                    .program_len = sizeof shell - 1,
+                                    .arguments = arguments,
+                                    .arguments_len = sizeof arguments};
+    ok(charon_spawn(engine, &command, TAG, &operation));
+    done = take(engine, operation);
+    const uint64_t child = done.value;
+    const uint64_t pid = done.second;
+    charon_completion_free(&done);
+    ok(charon_wait_signal(engine, SIGNALS, 2, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.carries == CHARON_CARRIES_SIGNAL);
+    CHECK(done.value == CHARON_SIGNAL_TERMINATE && done.transferred == 0);
+    CHECK(charon_completion_signal(&done, NULL).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_completion_signal(&done, &signal));
+    CHECK(signal.signal == CHARON_SIGNAL_TERMINATE);
+    CHECK(signal.known == 0 || signal.sender == pid);
+#ifdef __linux__
+    CHECK(signal.known == 1);
+#endif
+    charon_completion_free(&done);
+    ok(charon_wait_child(engine, child, 0, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.value == 0 && done.second == 0);
+    charon_completion_free(&done);
+#endif
+}
+
 int main(const int count, char *const *const arguments)
 {
     if (count == 3 && strcmp(arguments[1], "child") == 0) {
@@ -828,7 +881,15 @@ int main(const int count, char *const *const arguments)
     }
     CHECK(count == 2);
     CHECK(charon_abi_version() == CHARON_ABI_VERSION);
+    ok(charon_block_signals(SIGNALS, 2));
     charon_engine *engine = NULL;
+    const charon_config signaled = {.size = (uint32_t)sizeof signaled,
+                                    .quirks = CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK |
+                                              CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY};
+    ok(charon_engine_new(&signaled, &engine));
+    signals(engine);
+    charon_engine_free(&engine);
+
     ok(charon_engine_new(NULL, &engine));
     refusals(engine);
     charon_engine_free(&engine);

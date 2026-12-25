@@ -135,6 +135,11 @@
 #define CHARON_CARRIES_EXIT 11
 
 /**
+ * A signal, which charon_completion_signal() gives. `value` is its number, one of CHARON_SIGNAL_*.
+ */
+#define CHARON_CARRIES_SIGNAL 12
+
+/**
  * An operation that did not complete changed nothing.
  */
 #define CHARON_EFFECT_NONE 0
@@ -848,6 +853,12 @@
 #define CHARON_BACKEND_BLOCKING_POOL (1 << 17)
 
 /**
+ * The first real-time signal of the system. Add 0 to 63 for the others. Only for
+ * charon_block_signals() and charon_wait_signal().
+ */
+#define CHARON_SIGNAL_REAL_TIME 100
+
+/**
  * A Unix-domain socket without a name.
  */
 #define CHARON_ADDRESS_UNNAMED 0
@@ -1266,6 +1277,40 @@ typedef struct {
      */
     uint32_t flags;
 } charon_command;
+
+/**
+ * A signal that came. All but `signal` is 0 without `known`.
+ */
+typedef struct {
+    /**
+     * One of CHARON_SIGNAL_*, or CHARON_SIGNAL_REAL_TIME and more.
+     */
+    uint32_t signal;
+    /**
+     * 1 if the system told how the signal was sent, else 0. macOS and Windows never do.
+     */
+    uint32_t known;
+    /**
+     * How it was sent, as the system's own `si_code`.
+     */
+    int32_t code;
+    /**
+     * The process that sent it, or 0 if `code` names none.
+     */
+    uint32_t sender;
+    /**
+     * The user of that process.
+     */
+    uint32_t sender_user;
+    /**
+     * The value sent with it, as an `int`.
+     */
+    int32_t value;
+    /**
+     * The same value, as a pointer.
+     */
+    uint64_t pointer;
+} charon_signal;
 
 /**
  * The address of a socket. Set what the family does not use to 0.
@@ -1914,6 +1959,63 @@ charon_error charon_child_signal(const charon_engine *engine,
  * `engine` is null or an engine that no thread releases during the call.
  */
 CHARON_NODISCARD charon_error charon_child_release(const charon_engine *engine, uint64_t child);
+
+/**
+ * Keep `count` signals for charon_wait_signal(), so that they no longer do what they usually do.
+ * CHARON_SIGNAL_KILL is refused.
+ *
+ * On Unix this blocks them on this thread and on those that it starts later. A signal still ends
+ * the process if any other thread does not block it. So call this first in main(), before any
+ * thread or engine starts. Child processes do not inherit it.
+ *
+ * On Windows console events stand for signals, for the whole process and until it ends:
+ * CHARON_SIGNAL_INTERRUPT for Ctrl-C, CHARON_SIGNAL_QUIT for Ctrl-Break, CHARON_SIGNAL_HANGUP for
+ * the end of the console, and CHARON_SIGNAL_TERMINATE for a log-off or shutdown. The last two are
+ * only told: Windows ends the process anyway.
+ *
+ * illumos, Solaris and Redox give CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * `signals` is null or readable for `count` numbers during the call.
+ */
+CHARON_NODISCARD charon_error charon_block_signals(const uint32_t *signals, size_t count);
+
+/**
+ * Start to wait for one of `count` signals, and take it. charon_completion_signal() tells which.
+ * charon_block_signals() must have named them before the engine started, or this gives
+ * CHARON_ERROR_INVALID_INPUT.
+ *
+ * One wait takes one signal. A signal that came earlier is still there, but one that came several
+ * times counts once, except for a real-time signal. A canceled wait takes none.
+ *
+ * macOS needs CHARON_QUIRK_SIGNAL_WAIT_MAY_BLOCK. On Windows CHARON_SIGNAL_INTERRUPT needs
+ * CHARON_QUIRK_CONSOLE_INTERRUPT_MAY_NEVER_COME, and CHARON_SIGNAL_HANGUP and
+ * CHARON_SIGNAL_TERMINATE need CHARON_QUIRK_CONSOLE_END_NOTIFY_ONLY.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `signals` is null or readable for `count` numbers during the call.
+ */
+CHARON_NODISCARD
+charon_error charon_wait_signal(const charon_engine *engine,
+                                const uint32_t *signals,
+                                size_t count,
+                                uint64_t tag,
+                                uint64_t *operation);
+
+/**
+ * Write the signal that charon_wait_signal() took to `*signal`. A completion without one is
+ * CHARON_ERROR_INVALID_INPUT.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `signal` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_completion_signal(const charon_completion *completion,
+                                      charon_signal *signal);
 
 /**
  * Start to create a socket for addresses of `family`, one of CHARON_ADDRESS_*. `kind` is one of

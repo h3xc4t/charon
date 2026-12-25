@@ -1,7 +1,8 @@
 //! Child processes. The host keeps their handles in the places of files.
 
 use charon::error::{Error, ErrorKind};
-use charon::op::{OwnedDescriptor, Signal, SyscallOp, TerminalOutcome};
+use charon::op::{OwnedDescriptor, Signal, SignalSet, SyscallOp, TerminalOutcome};
+use charon::path::SignalBuf;
 use charon::process::{ChildCommand, ChildHandle, ExitStatus, WaitMode};
 
 use super::{
@@ -27,6 +28,20 @@ pub enum ProcessOperation {
     },
     /// Wait until a child ends.
     Wait(ChildId, WaitMode),
+    /// Wait for a signal to this process. [`signal`](Self::signal) makes it.
+    Signal(SignalBuf),
+}
+
+impl ProcessOperation {
+    /// Wait for one of `signals`, which [`block_signals`](super::block_signals) must have named
+    /// before the host started.
+    ///
+    /// # Errors
+    ///
+    /// As for [`SignalBuf::new`].
+    pub fn signal(signals: SignalSet) -> Result<Self, HostError> {
+        Ok(Self::Signal(SignalBuf::new(signals)?))
+    }
 }
 
 /// The command that runs `program`. `arguments` has each argument, and `environment` each
@@ -94,6 +109,7 @@ impl Owner<'_, '_> {
         match operation {
             ProcessOperation::Spawn { command, files } => self.spawn(command, files, tag),
             ProcessOperation::Wait(child, mode) => self.wait_child(child, mode, tag),
+            ProcessOperation::Signal(buf) => self.start(SyscallOp::SignalWait { buf }, tag),
         }
     }
 
