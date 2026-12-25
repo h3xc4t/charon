@@ -180,10 +180,12 @@ impl Client<'_> {
                 connection.datagrams().send(self.tag.clone(), false).expect("send");
             } else if let Event::ConnectionLost { reason } = event {
                 assert_eq!(self.end, None, "an admitted client was dropped: {reason}");
-                let quinn_proto::ConnectionError::ConnectionClosed(close) = reason else {
-                    panic!("not refused by the server: {reason}");
-                };
-                assert_eq!(close.error_code, quinn_proto::TransportErrorCode::CONNECTION_REFUSED);
+                let refused = quinn_proto::TransportErrorCode::CONNECTION_REFUSED;
+                core::assert_matches!(
+                    reason,
+                    quinn_proto::ConnectionError::ConnectionClosed(close)
+                        if close.error_code == refused
+                );
                 self.end = Some(End::Refused);
             }
         }
