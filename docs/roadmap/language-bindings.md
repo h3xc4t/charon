@@ -19,6 +19,7 @@ and target matrix against the shipped code.
 | Kotlin | [`bindings/kotlin`](../../bindings/kotlin/README.md): a suspending `await` over the Java binding |
 | Node | [`bindings/node`](../../bindings/node/README.md): the same operations without offload, as promises with `AbortSignal` |
 | Ruby | [`bindings/ruby`](../../bindings/ruby/README.md): the same operations without offload, blocking and with `Fiber::Scheduler`. No gem yet |
+| C# | [`bindings/csharp`](../../bindings/csharp/README.md): the same operations without offload, as tasks with `CancellationToken` |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI

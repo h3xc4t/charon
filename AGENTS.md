@@ -124,9 +124,9 @@ After changing `bindings/c`, `bindings/cpp`, or `SyscallOpKind`, run `cargo clip
 the commands above and CI do not reach. For
 `bindings/python`, or the host in `bindings/c/src/host.rs`, also run `python3 check.py` in
 `bindings/python`. For `bindings/go`, `bindings/swift` or
-`bindings/zig`, `bindings/java`, or the C header, run the commands of their READMEs
+`bindings/zig`, `bindings/java`, `bindings/csharp`, or the C header, run the commands of their READMEs
 ([Go](bindings/go/README.md), [Swift](bindings/swift/README.md), [Zig](bindings/zig/README.md),
-[Java](bindings/java/README.md)). `bindings/kotlin/check.py` includes the Java checks.
+[Java](bindings/java/README.md), [C#](bindings/csharp/README.md)). `bindings/kotlin/check.py` includes the Java checks.
 For `bindings/node`, or `bindings/c/src/host.rs`, run `npm run check` in `bindings/node`
 and the commands of the [Ruby README](bindings/ruby/README.md) in `bindings/ruby`.
 

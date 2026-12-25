@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "charon.interop": {
+        "type": "Project"
+      }
+    },
+    "net11.0": {
+      "charon.interop": {
+        "type": "Project"
+      }
+    }
+  }
+}
