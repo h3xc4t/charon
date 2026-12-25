@@ -74,6 +74,10 @@ Follow the [coding guidelines](../coding_guidelines/README.md) of the binding's 
 Every operation has a synchronous form, and an asynchronous one where the language
 supports it.
 
+An operation that calls the program's own code runs it on the threads of the language's
+runtime where possible. A binding leaves out an operation that has no sensible form in its
+runtime, and `bindings/c/tests/inventory.rs` gives the reason.
+
 ### Choice of interop
 
 Use the established Rust crate for each language. Write interop by hand only where no
