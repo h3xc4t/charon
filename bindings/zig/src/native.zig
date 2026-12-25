@@ -181,6 +181,19 @@ pub const Native = struct {
         return failed(c.charon_child_release(native.raw, child));
     }
 
+    /// Creates a chain, which takes operations like an engine, but starts none.
+    pub fn initChain() Outcome(Native) {
+        var raw: ?*c.charon_engine = null;
+        const status = c.charon_chain_new(&raw);
+        if (failed(status)) |refused| return .{ .failed = refused };
+        return .{ .completed = .{ .raw = raw.? } };
+    }
+
+    /// Starts what the chain has, and writes a number for each.
+    pub fn submit(native: Native, chain: Native, operations: []u64) ?Failure {
+        return failed(c.charon_chain_submit(native.raw, chain.raw, operations.ptr, operations.len));
+    }
+
     pub fn cancel(native: Native, operation: u64) ?Failure {
         return failed(c.charon_cancel(native.raw, operation));
     }

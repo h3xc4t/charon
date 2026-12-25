@@ -55,3 +55,6 @@ zig build test -Dsanitize-thread=true
 ```
 
 On Windows, `charon_c.dll` must be on `PATH`.
+
+Under load the thread sanitizer can report a race between `Engine.deliver` and the caller of an
+operation. It does not see how the library, which it does not check, hands a completion over.
