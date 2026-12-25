@@ -27,6 +27,7 @@ struct Completion: Sendable {
     /// The parts of a vectored read.
     let parts: [[UInt8]]
     let metadata: Metadata?
+    let signal: ReceivedSignal?
 }
 
 /// Owns an engine of the library, and frees it with the last reference.
@@ -215,6 +216,14 @@ struct Completion: Sendable {
                 unsafe raw.flags =
                     command.inheritEnvironment ? UInt32(CHARON_SPAWN_INHERIT_ENVIRONMENT) : 0
                 return unsafe charon_spawn(engine, &raw, tag, operation)
+            }
+        }
+    }
+
+    func waitSignal(_ signals: [UInt32], tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            signals.withUnsafeBufferPointer {
+                unsafe charon_wait_signal(engine, $0.baseAddress, $0.count, tag, operation)
             }
         }
     }
@@ -508,7 +517,8 @@ struct Completion: Sendable {
             hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value, second: taken.second,
             files: files(of: &taken), addresses: addresses(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
-            parts: parts(of: &taken), metadata: metadata(of: &taken))
+            parts: parts(of: &taken), metadata: metadata(of: &taken),
+            signal: signal(of: &taken))
     }
 }
 
@@ -609,6 +619,25 @@ private func parts(of completion: inout charon_completion) -> [[UInt8]] {
         let data = unsafe charon_completion_part(&completion, index, &size)
         return unsafe Array(UnsafeBufferPointer(start: data, count: size))
     }
+}
+
+private func signal(of completion: inout charon_completion) -> ReceivedSignal? {
+    var found = charon_signal()
+    guard unsafe charon_completion_signal(&completion, &found).kind == 0 else { return nil }
+    let name = Signal(rawValue: found.signal).map(ReceivedSignal.Name.standard)
+    return ReceivedSignal(
+        signal: name ?? .realTime(UInt8(truncatingIfNeeded: found.signal - firstRealTimeSignal)),
+        origin: found.known == 0
+            ? nil
+            : ReceivedSignal.Origin(
+                code: found.code, sender: found.sender, senderUser: found.sender_user,
+                value: found.value, pointer: found.pointer))
+}
+
+let firstRealTimeSignal = UInt32(CHARON_SIGNAL_REAL_TIME)
+
+func blockSignals(numbers: [UInt32]) throws(CharonError) {
+    try check(numbers.withUnsafeBufferPointer { unsafe charon_block_signals($0.baseAddress, $0.count) })
 }
 
 private func metadata(of completion: inout charon_completion) -> Metadata? {

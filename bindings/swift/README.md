@@ -23,6 +23,7 @@ await engine.close()
   After leaving the loop early, call `end` on the stream before you close its socket.
 - `engine.spawn` starts a program with only the environment and files of its `Command`, unlike
   `Process` of Foundation. `child.wait()` returns its exit code or signal.
+- `blockSignals` before any task or engine starts keeps signals for `engine.waitSignal`.
 - Reads and writes copy: the library never keeps a pointer to Swift memory.
   `sendZeroCopy` saves only the copy of the kernel.
 - An open file keeps its engine alive. Dropping the last reference to either one closes it.
@@ -39,6 +40,7 @@ It links to the shared library in `../c/target/release`:
 (cd ../c && cargo build --release)
 swift-format lint -s -r Sources Tests Package.swift
 swift test
+swift run SignalCheck
 swift test --sanitize address --scratch-path .build/address
 swift test --sanitize thread --scratch-path .build/thread   # macOS only
 ```
