@@ -370,8 +370,7 @@ Task streams(const charon::Loop &loop) {
     {
         const auto parts = loop.receive_stream(servers[0]).value();
         const auto written = co_await loop.write(clients[0], std::nullopt, data);
-        const std::size_t sent =
-            std::get<charon::Completed>(written.value().outcome()).transferred;
+        const std::size_t sent = std::get<charon::Completed>(written.value().outcome()).transferred;
         CHECK(sent != 0 && engine.close(clients[0]));
         while (true) {
             const auto part = (co_await parts.next()).value();
@@ -386,12 +385,16 @@ Task streams(const charon::Loop &loop) {
     }
 
     const auto ends = (co_await loop.pipe()).value().pipe().value();
+#ifdef _WIN32
+    CHECK(loop.read_stream(ends.reader).error().kind == CHARON_ERROR_UNSUPPORTED);
+#else
     CHECK(completed(co_await loop.write(ends.writer, std::nullopt, data.first(4))));
     {
         const auto parts = loop.read_stream(ends.reader).value();
         const auto part = (co_await parts.next()).value();
         CHECK(part.more() && part.bytes().size() == 4);
     }
+#endif
 
     // Nobody takes this connection, so the loop closes it.
     const auto client =
@@ -412,10 +415,18 @@ Task streams(const charon::Loop &loop) {
 }
 
 /// Waits on a stream until its owner destroys it.
-Task read_long(const charon::Loop &loop) {
-    const auto ends = (co_await loop.pipe()).value().pipe().value();
-    const auto parts = loop.read_stream(ends.reader).value();
-    static_cast<void>(co_await parts.next());
+Task accept_long(const charon::Loop &loop) {
+    const auto listener = (co_await loop.socket(charon::Family::ipv4, charon::SocketKind::stream))
+                              .value()
+                              .file()
+                              .value();
+    CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+        return e.bind(listener, charon::Address::ipv4({127, 0, 0, 1}, 0), tag);
+    })));
+    CHECK(completed(
+        co_await loop.run([=](auto &e, auto tag) { return e.listen(listener, 8, tag); })));
+    const auto connections = loop.accept_stream(listener).value();
+    static_cast<void>(co_await connections.next());
     CHECK(false);
 }
 
@@ -502,8 +513,11 @@ int main(const int count, char *const *const arguments) {
         // A loop may go before a coroutine that waits on it.
         std::optional<charon::Loop> brief{make_loop()};
         const Task task = sleep_long(*brief, resumed);
-        const Task stream = read_long(*brief);
-        CHECK(brief->run_once(20s).value());
+        const Task stream = accept_long(*brief);
+        // The socket, its address, and that it listens.
+        for (int step = 0; step < 3; ++step) {
+            CHECK(brief->run_once(20s).value());
+        }
         brief.reset();
         CHECK(!task.done() && !stream.done());
     }

@@ -1773,7 +1773,8 @@ charon_error charon_receive_stream(const charon_engine *engine,
 
 /**
  * Start to read a pipe or a device until its end or until the operation is canceled, as
- * charon_receive_stream() does for a socket.
+ * charon_receive_stream() does for a socket. Windows refuses a pipe of charon_pipe() with
+ * CHARON_ERROR_UNSUPPORTED.
  *
  * # Safety
  *
