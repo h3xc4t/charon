@@ -146,6 +146,8 @@ pub struct FileArguments {
     pub flags: Option<u32>,
     /// The value of an attribute.
     pub data: Option<Uint8Array>,
+    /// The bytes of a command of io_uring.
+    pub payload: Option<Uint8Array>,
     /// The files to send, or the standard files of a child.
     pub files: Option<Vec<BigInt>>,
     /// The variables of a child.
@@ -989,7 +991,11 @@ impl NativeEngine {
         let text = arguments.second.as_deref().unwrap_or_default().as_bytes();
         let data = arguments.data.as_deref().unwrap_or_default();
         // The data of a datagram comes second, after its address.
-        let (second, data) = if datagram { (data, &[][..]) } else { (text, data) };
+        let (second, data) = match arguments.payload.as_deref() {
+            Some(payload) => (payload, data),
+            None if datagram => (data, &[][..]),
+            None => (text, data),
+        };
         let files: Vec<u64> = arguments.files.iter().flatten().map(number).collect();
         let request = FileRequest {
             files: &files,
@@ -1003,7 +1009,15 @@ impl NativeEngine {
             flags,
             data: octets.as_deref().unwrap_or(data),
         };
-        self.start(env, request.operation(&name))
+        #[expect(unsafe_code, reason = "JavaScript has no word for a method that needs a promise")]
+        let operation = if name.starts_with("unsafe_") {
+            // SAFETY: the method of JavaScript is named so too, and its caller vouches for the
+            // command.
+            unsafe { request.vouched(&name) }
+        } else {
+            request.operation(&name)
+        };
+        self.start(env, operation)
     }
 
     /// Start the function of the C API with this name without `charon_`. It copies its arguments.
