@@ -16,6 +16,7 @@ and target matrix against the shipped code.
 | Swift | [`bindings/swift`](../../bindings/swift/README.md): the same operations without offload, as `async` functions |
 | Zig | [`bindings/zig`](../../bindings/zig/README.md): the same operations without offload, through `std.Io` |
 | Java | [`bindings/java`](../../bindings/java/README.md): the same operations without offload, as `CompletableFuture`. Needs Java 25 |
+| Kotlin | [`bindings/kotlin`](../../bindings/kotlin/README.md): a suspending `await` over the Java binding |
 | Others | Not started |
 
 ## 1. Establish the C API and ABI
