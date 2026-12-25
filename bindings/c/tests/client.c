@@ -1170,6 +1170,58 @@ static void devices(const charon_engine *const engine, const char *const base) {
     ok(charon_file_close(engine, file));
 }
 
+/* Operations that run one after another. */
+static void chains(const charon_engine *const engine, const char *const path) {
+    charon_engine *chain = NULL;
+    uint64_t file = 0;
+    const uint32_t flags = CHARON_OPEN_READ | CHARON_OPEN_WRITE | CHARON_OPEN_CREATE;
+    ok(charon_file_open(engine, path, strlen(path), flags, &file));
+    uint64_t operations[3] = {0};
+    uint8_t yes = 0;
+    CHECK(charon_chain_new(NULL).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_chain_new(&chain));
+    /* It only collects operations. */
+    CHECK(charon_engine_supports(chain, "Read", 4, &yes).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_chain_submit(engine, engine, operations, 1).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_chain_submit(engine, chain, operations, 0).kind == CHARON_ERROR_INVALID_INPUT);
+
+    operations[0] = 1;
+    ok(charon_write(chain, file, 0, (const uint8_t *)"chain", 5, TAG, &operations[0]));
+    CHECK(operations[0] == 0);
+    ok(charon_sync(chain, file, 1, TAG, &operations[0]));
+    ok(charon_read(chain, file, 0, 5, TAG, &operations[0]));
+    /* The wrong count refuses all and empties the chain. */
+    CHECK(charon_chain_submit(engine, chain, operations, 2).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(charon_chain_submit(engine, chain, operations, 3).kind == CHARON_ERROR_INVALID_INPUT);
+    ok(charon_write(chain, file, 0, (const uint8_t *)"chain", 5, TAG, &operations[0]));
+    ok(charon_sync(chain, file, 1, TAG, &operations[0]));
+    ok(charon_read(chain, file, 0, 5, TAG, &operations[0]));
+    ok(charon_chain_submit(engine, chain, operations, 3));
+    for (int index = 0; index < 3; ++index) {
+        charon_completion done = take(engine, operations[index]);
+        CHECK(done.outcome == CHARON_COMPLETED && done.tag == TAG);
+        CHECK(index < 2 || (done.data_len == 5 && memcmp(done.data, "chain", 5) == 0));
+        charon_completion_free(&done);
+    }
+
+    ok(charon_sleep(chain, UINT64_C(600000000000), TAG, &operations[0]));
+    ok(charon_deadline(chain, 1000000, TAG, &operations[0]));
+    const charon_error started = charon_chain_submit(engine, chain, operations, 2);
+    ok(charon_engine_supports(engine, "LinkTimeout", 11, &yes));
+    CHECK(started.kind == (yes ? 0 : CHARON_ERROR_UNSUPPORTED));
+    for (int index = 0; yes && index < 2; ++index) {
+        charon_completion next = {0};
+        ok(charon_wait(engine, LIMIT, &next));
+        CHECK(
+            next.outcome == (next.operation == operations[0] ? CHARON_CANCELED : CHARON_COMPLETED));
+        charon_completion_free(&next);
+    }
+    CHECK(charon_deadline(engine, 1, TAG, &operations[0]).kind == CHARON_ERROR_INVALID_INPUT);
+    charon_engine_free(&chain);
+    CHECK(chain == NULL);
+    ok(charon_file_close(engine, file));
+}
+
 static void words(const charon_engine *const engine) {
     charon_word *word = NULL;
     uint32_t number = 0;
@@ -1317,6 +1369,7 @@ int main(const int count, char *const *const arguments) {
                   CHARON_QUIRK_COPY_ZERO_COPY_SEND | CHARON_QUIRK_OPEN_MAY_MODIFY_AT_FD_LIMIT};
     ok(charon_engine_new(&config, &engine));
     files(engine, arguments[1]);
+    chains(engine, arguments[1]);
     paths(engine, arguments[1]);
     vectored(engine, arguments[1]);
     sockets(engine);

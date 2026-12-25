@@ -34,6 +34,7 @@ use charon::resource::Resource;
 use charon::state::{Canceling, Completed, Running, Unsubmitted};
 
 mod algorithms;
+mod chains;
 mod compute;
 mod devices;
 mod files;
@@ -47,6 +48,7 @@ mod streams;
 mod transfer;
 
 pub use crate::ffi::{Address, backing, charon_signal as SignalRecord, child_signal, signal_set};
+pub use chains::Step;
 pub use compute::{Compute, ComputeOperation, Input, Secret};
 pub use devices::DeviceOperation;
 pub use files::{AttributeOwner, FileOperation, PathAt};
@@ -228,11 +230,22 @@ pub enum Operation {
     },
     /// Finish after this time.
     Sleep(Duration),
+    /// Cancel the operation before it in a chain of two, unless that ends within this time.
+    Deadline(Duration),
     /// Run a closure on a worker of the engine.
     Offload(Box<dyn FnOnce() -> u64 + Send>),
 }
 
 impl Operation {
+    /// Open the directories that Windows paths start from.
+    #[cfg(windows)]
+    fn anchor(&mut self) -> Result<(), HostError> {
+        if let Self::File(operation) = self {
+            operation.anchor()?;
+        }
+        Ok(())
+    }
+
     /// Run `closure` on a worker of the engine.
     ///
     /// # Errors
@@ -264,6 +277,7 @@ impl core::fmt::Debug for Operation {
             Self::WaitWord { .. } => "WaitWord",
             Self::WakeWord { .. } => "WakeWord",
             Self::Sleep(_) => "Sleep",
+            Self::Deadline(_) => "LinkTimeout",
             Self::Offload(_) => "Offload",
         })
     }
@@ -449,6 +463,8 @@ impl Output {
 
 enum Request {
     Submit(Operation, u64, SyncSender<Result<OperationId, Error>>),
+    /// Start operations one after another.
+    Chain(Vec<Step>, SyncSender<Result<Vec<OperationId>, Error>>),
     Cancel(OperationId, SyncSender<Result<(), Error>>),
     /// Take a place for a file, before anything is opened.
     Reserve(SyncSender<Result<FileId, Error>>),
@@ -480,9 +496,9 @@ struct Queue {
 }
 
 impl Queue {
-    /// Room for one more item or accepted operation, so that no completion needs memory.
-    fn make_room(&mut self) -> Result<(), Error> {
-        let needed = self.items.saturating_add(self.untaken).saturating_add(1);
+    /// Room for `count` more items or accepted operations, so that no completion needs memory.
+    fn make_room(&mut self, count: usize) -> Result<(), Error> {
+        let needed = self.items.saturating_add(self.untaken).saturating_add(count);
         let more = needed.saturating_sub(self.finished.len());
         self.finished.try_reserve(more).map_err(|_| NO_MEMORY)
     }
@@ -740,13 +756,9 @@ impl Host {
     /// engine's refusal.
     pub fn submit(&self, operation: Operation, tag: u64) -> Result<OperationId, HostError> {
         #[cfg(windows)]
-        let operation = {
-            let mut operation = operation;
-            if let Operation::File(operation) = &mut operation {
-                operation.anchor()?;
-            }
-            operation
-        };
+        let mut operation = operation;
+        #[cfg(windows)]
+        operation.anchor()?;
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
@@ -999,6 +1011,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
         // The caller waits for each answer, so nothing here can be undelivered.
         match request {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
+            Request::Chain(steps, reply) => drop(reply.send(self.submit_chain(steps))),
             Request::Cancel(id, reply) => drop(reply.send(self.cancel(id))),
             Request::Reserve(reply) => drop(reply.send(self.reserve())),
             Request::Attach(place, file, reply) => drop(reply.send(self.attach(place, file))),
@@ -1026,18 +1039,8 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
     }
 
     fn submit(&mut self, operation: Operation, tag: u64) -> Result<OperationId, Error> {
-        if self.stopping {
-            return Err(Error::new(ErrorKind::Canceled));
-        }
-        let mut queue = self.shared.queue();
-        if queue.untaken >= self.shared.capacity {
-            return Err(Error::new(ErrorKind::Busy));
-        }
-        queue.make_room()?;
-        drop(queue);
+        self.admit(1)?;
         let op = match operation {
-            Operation::Read { file, offset, len } => self.read(file, offset, len)?,
-            Operation::Write { file, offset, data } => self.write(file, offset, data)?,
             Operation::ReadVectored { file, offset, lens } => {
                 let room = fallible::list(lens.len())?;
                 let op = self.read_vectored(file, offset, &lens)?;
@@ -1047,6 +1050,45 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
                 }
                 return Ok(id);
             }
+            Operation::Pipe => return self.submit_pipe(tag),
+            Operation::File(operation) => return self.submit_file(operation, tag),
+            Operation::Socket(operation) => return self.submit_socket(operation, tag),
+            Operation::Process(operation) => return self.submit_process(operation, tag),
+            Operation::Compute(operation) => return self.submit_compute(*operation, tag),
+            Operation::Offload(closure) => {
+                let offload = self
+                    .engine
+                    .offload(OffloadPlaces::LOCAL, closure)
+                    .map_err(|rejected| rejected.error)?;
+                return Ok(self.admitted(tag, Pending::Offload(offload), None));
+            }
+            // It bounds the operation before it in a chain, and here is none.
+            Operation::Deadline(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+            operation @ (Operation::Read { .. }
+            | Operation::Write { .. }
+            | Operation::WriteVectored { .. }
+            | Operation::CopyRange { .. }
+            | Operation::Splice { .. }
+            | Operation::Transfer { .. }
+            | Operation::Tee { .. }
+            | Operation::Memory(_)
+            | Operation::Device(_)
+            | Operation::WaitWord { .. }
+            | Operation::WakeWord { .. }
+            | Operation::Sleep(_)) => self.plain(operation)?,
+        };
+        self.start(op, tag)
+    }
+
+    /// The operation of the engine, without any effect yet. `Unsupported` for one that needs more
+    /// than its start, which a chain cannot have.
+    fn plain(
+        &mut self,
+        operation: Operation,
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        Ok(match operation {
+            Operation::Read { file, offset, len } => self.read(file, offset, len)?,
+            Operation::Write { file, offset, data } => self.write(file, offset, data)?,
             Operation::WriteVectored { file, offset, data } => {
                 self.write_vectored(file, offset, data)?
             }
@@ -1066,25 +1108,38 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Tee { from, to, len } => {
                 SyscallOp::Tee { from: self.target(from)?, to: self.target(to)?, len }
             }
-            Operation::Pipe => return self.submit_pipe(tag),
-            Operation::File(operation) => return self.submit_file(operation, tag),
-            Operation::Socket(operation) => return self.submit_socket(operation, tag),
-            Operation::Process(operation) => return self.submit_process(operation, tag),
-            Operation::Memory(operation) => return self.submit_memory(operation, tag),
-            Operation::Device(operation) => return self.submit_device(operation, tag),
-            Operation::Compute(operation) => return self.submit_compute(*operation, tag),
             Operation::WaitWord { word, expected } => SyscallOp::FutexWait { word, expected },
             Operation::WakeWord { word, most } => SyscallOp::FutexWake { word, max_waiters: most },
             Operation::Sleep(duration) => SyscallOp::Timeout { duration },
-            Operation::Offload(closure) => {
-                let offload = self
-                    .engine
-                    .offload(OffloadPlaces::LOCAL, closure)
-                    .map_err(|rejected| rejected.error)?;
-                return Ok(self.admitted(tag, Pending::Offload(offload), None));
+            Operation::File(mut operation) => {
+                // A chain cannot borrow the directories that Windows paths start from.
+                if operation.parents().iter().any(Option::is_some) {
+                    return Err(Error::new(ErrorKind::Unsupported));
+                }
+                self.file_op(operation, [None, None])?
             }
-        };
-        self.start(op, tag)
+            Operation::Socket(operation) => self.socket_op(operation)?,
+            Operation::Memory(operation) => self.memory_op(operation)?,
+            Operation::Device(operation) => self.device_op(operation)?,
+            Operation::Deadline(duration) => SyscallOp::LinkTimeout { duration },
+            Operation::ReadVectored { .. }
+            | Operation::Pipe
+            | Operation::Process(_)
+            | Operation::Compute(_)
+            | Operation::Offload(_) => return Err(Error::new(ErrorKind::Unsupported)),
+        })
+    }
+
+    /// Whether the host takes `count` more operations, with room for their completions.
+    fn admit(&self, count: usize) -> Result<(), Error> {
+        if self.stopping {
+            return Err(Error::new(ErrorKind::Canceled));
+        }
+        let mut queue = self.shared.queue();
+        if self.shared.capacity.saturating_sub(queue.untaken) < count {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        queue.make_room(count)
     }
 
     fn submit_pipe(&mut self, tag: u64) -> Result<OperationId, Error> {

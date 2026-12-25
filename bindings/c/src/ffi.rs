@@ -11,6 +11,7 @@ use core::time::Duration;
 use std::fs::OpenOptions;
 use std::panic::catch_unwind;
 use std::path::Path;
+use std::sync::Mutex;
 
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
@@ -19,9 +20,10 @@ use charon::process::ExitStatus;
 
 use crate::fallible;
 use crate::host::{
-    FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings, copy,
+    FileId, Finished, Host, HostError, Operation, OperationId, Output, Settings, Step, copy,
 };
 
+mod chains;
 pub(crate) mod compute;
 mod devices;
 mod files;
@@ -34,6 +36,8 @@ mod sockets;
 mod transfer;
 mod words;
 
+use chains::add;
+pub use chains::*;
 pub use compute::*;
 pub use devices::*;
 pub use files::*;
@@ -114,10 +118,17 @@ pub const CHARON_EFFECT_COMMITTED: u32 = 3;
 /// What it did is unknown.
 pub const CHARON_EFFECT_UNCERTAIN: u32 = 4;
 
-/// An engine on a thread of its own. Any thread may use it.
+/// An engine on a thread of its own, or a chain of charon_chain_new(). Any thread may use it.
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
-pub struct charon_engine(Host);
+pub struct charon_engine(Inner);
+
+#[derive(Debug)]
+enum Inner {
+    Engine(Host),
+    /// What a chain will start.
+    Chain(Mutex<Vec<Step>>),
+}
 
 /// Memory of the library that a completion refers to.
 #[allow(non_camel_case_types)]
@@ -380,8 +391,11 @@ fn guarded(body: impl FnOnce() -> Result<(), HostError>) -> charon_error {
 /// `engine` is null or an engine that no thread releases during the call.
 unsafe fn host<'a>(engine: *const charon_engine) -> Result<&'a Host, HostError> {
     // SAFETY: as the caller promises.
-    let engine = unsafe { engine.as_ref() };
-    engine.map(|engine| &engine.0).ok_or_else(invalid)
+    match unsafe { engine.as_ref() } {
+        Some(charon_engine(Inner::Engine(host))) => Ok(host),
+        // A chain only collects operations.
+        Some(charon_engine(Inner::Chain(_))) | None => Err(invalid()),
+    }
 }
 
 /// # Safety
@@ -469,7 +483,7 @@ pub unsafe extern "C" fn charon_engine_new(
         };
         let room = fallible::room()?;
         let host = Host::start(&config)?;
-        let made = Box::into_raw(Box::write(room, charon_engine(host)));
+        let made = Box::into_raw(Box::write(room, charon_engine(Inner::Engine(host))));
         // SAFETY: not null, and writable as the caller promises.
         unsafe { engine.write(made) };
         Ok(())
@@ -652,12 +666,17 @@ unsafe fn submit(
     operation: impl FnOnce() -> Result<Operation, HostError>,
 ) -> charon_error {
     guarded(|| {
-        // SAFETY: as the caller promises.
-        let host = unsafe { host(engine) }?;
         if out.is_null() {
             return Err(invalid());
         }
-        let id = host.submit(operation()?, tag)?;
+        // SAFETY: as the caller promises.
+        let id = match unsafe { engine.as_ref() }.ok_or_else(invalid)? {
+            charon_engine(Inner::Engine(host)) => host.submit(operation()?, tag)?,
+            charon_engine(Inner::Chain(steps)) => {
+                add(steps, operation()?, tag)?;
+                OperationId(0)
+            }
+        };
         // SAFETY: not null, and writable as the caller promises.
         unsafe { out.write(id.0) };
         Ok(())

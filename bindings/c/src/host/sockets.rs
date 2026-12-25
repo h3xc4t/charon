@@ -16,6 +16,7 @@ use charon::path::{AddrBuf, KernelPath};
 use charon::state::Unsubmitted;
 use charon::stream::StreamKind;
 
+use super::memory::Buffers;
 #[cfg(unix)]
 use super::slot;
 use super::{FileId, OperationId, Output, Owner, Pending, PlaceState};
@@ -102,6 +103,16 @@ fn borrowed(descriptor: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
     }
 }
 
+/// The address for an operation of a chain, which cannot borrow the one of a Unix socket.
+const fn lasting(name: &SocketName) -> Result<SocketAddress<'static>, Error> {
+    match name {
+        SocketName::Ip(address) => Ok(SocketAddress::Ip(*address)),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        SocketName::Vsock(address) => Ok(SocketAddress::Vsock(*address)),
+        _ => Err(Error::new(ErrorKind::Unsupported)),
+    }
+}
+
 /// The address for an operation. A socket without a name has none.
 const fn address(name: &SocketName) -> Result<SocketAddress<'_>, Error> {
     match name {
@@ -113,7 +124,7 @@ const fn address(name: &SocketName) -> Result<SocketAddress<'_>, Error> {
     }
 }
 
-impl Owner<'_, '_, '_> {
+impl<'env, 'r> Owner<'_, 'env, 'r> {
     pub(super) fn submit_socket(
         &mut self,
         operation: SocketOperation,
@@ -130,6 +141,11 @@ impl Owner<'_, '_, '_> {
             SocketOperation::Stream { kind, file, credit } => {
                 self.submit_stream(kind, file, credit, tag)
             }
+            SocketOperation::Listen(socket, backlog) => self.listen(socket, backlog, tag),
+            SocketOperation::SendFiles { socket, marker, files } => {
+                self.send_files(socket, marker, &files, tag)
+            }
+            SocketOperation::ReceiveFiles(socket, most) => self.receive_files(socket, most, tag),
             SocketOperation::Bind(socket, name) => {
                 let (target, address) = (self.target(socket)?, address(&name)?);
                 self.start(SyscallOp::Bind { target, address }, tag)
@@ -138,78 +154,105 @@ impl Owner<'_, '_, '_> {
                 let (target, address) = (self.target(socket)?, address(&name)?);
                 self.start(SyscallOp::Connect { target, address }, tag)
             }
-            SocketOperation::Listen(socket, backlog) => self.listen(socket, backlog, tag),
+            operation @ (SocketOperation::Receive(..)
+            | SocketOperation::Send(..)
+            | SocketOperation::Shutdown(..)
+            | SocketOperation::Poll(..)
+            | SocketOperation::SendTo(..)
+            | SocketOperation::SendZeroCopy(..)
+            | SocketOperation::SendToZeroCopy(..)
+            | SocketOperation::ReceiveFrom(..)
+            | SocketOperation::SetOption(..)
+            | SocketOperation::Resolve { .. }) => {
+                let op = self.socket_op(operation)?;
+                self.start(op, tag)
+            }
+        }
+    }
+
+    /// The operation of the engine, without any effect yet. `Unsupported` for one that needs more
+    /// than its start: it brings or sends files, or is a stream.
+    pub(super) fn socket_op(
+        &mut self,
+        operation: SocketOperation,
+    ) -> Result<SyscallOp<'env, 'static, Buffers<'r>>, Error> {
+        Ok(match operation {
+            SocketOperation::Create { .. }
+            | SocketOperation::Accept(_)
+            | SocketOperation::Stream { .. }
+            | SocketOperation::Listen(..)
+            | SocketOperation::SendFiles { .. }
+            | SocketOperation::ReceiveFiles(..) => return Err(Error::new(ErrorKind::Unsupported)),
+            SocketOperation::Bind(socket, name) => {
+                let (target, address) = (self.target(socket)?, lasting(&name)?);
+                SyscallOp::Bind { target, address }
+            }
+            SocketOperation::Connect(socket, name) => {
+                let (target, address) = (self.target(socket)?, lasting(&name)?);
+                SyscallOp::Connect { target, address }
+            }
             SocketOperation::Receive(socket, len) => {
                 let (target, buf) = (self.target(socket)?, IoBuf::try_heap(len)?);
-                self.start(SyscallOp::Recv { target, buf: buf.widen() }, tag)
+                SyscallOp::Recv { target, buf: buf.widen() }
             }
             SocketOperation::Send(socket, buf) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::Send { target, buf: buf.widen() }, tag)
+                SyscallOp::Send { target, buf: buf.widen() }
             }
             SocketOperation::Shutdown(socket, how) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::Shutdown { target, how }, tag)
+                SyscallOp::Shutdown { target, how }
             }
             SocketOperation::Poll(file, interest) => {
                 let target = self.target(file)?;
-                self.start(SyscallOp::PollReady { target, interest }, tag)
+                SyscallOp::PollReady { target, interest }
             }
             SocketOperation::SendTo(socket, buf, destination) => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
                 let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
                 let bufs = bufs.into_iter().collect();
-                let op = SyscallOp::SendMsg {
+                SyscallOp::SendMsg {
                     target,
                     bufs,
                     destination,
                     packet_info: None,
                     segmentation: SendSegmentation::Socket,
                     transmit_time: None,
-                };
-                self.start(op, tag)
+                }
             }
             SocketOperation::SendZeroCopy(socket, buf) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::SendZeroCopy { target, buf: buf.widen() }, tag)
+                SyscallOp::SendZeroCopy { target, buf: buf.widen() }
             }
             SocketOperation::SendToZeroCopy(socket, buf, destination) => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
                 let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
                 let bufs = bufs.into_iter().collect();
-                let op = SyscallOp::SendMsgZeroCopy {
+                SyscallOp::SendMsgZeroCopy {
                     target,
                     bufs,
                     destination,
                     packet_info: None,
                     segmentation: SendSegmentation::Socket,
                     transmit_time: None,
-                };
-                self.start(op, tag)
+                }
             }
             SocketOperation::ReceiveFrom(socket, len) => {
                 let target = self.target(socket)?;
                 let bufs = core::iter::once(IoBuf::try_heap(len)?.widen()).collect();
-                self.start(
-                    SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::Ignore },
-                    tag,
-                )
+                SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::Ignore }
             }
-            SocketOperation::SendFiles { socket, marker, files } => {
-                self.send_files(socket, marker, &files, tag)
-            }
-            SocketOperation::ReceiveFiles(socket, most) => self.receive_files(socket, most, tag),
             SocketOperation::SetOption(socket, option) => {
                 let target = self.target(socket)?;
-                self.start(SyscallOp::SetOption { target, option }, tag)
+                SyscallOp::SetOption { target, option }
             }
             SocketOperation::Resolve { host, port, family } => {
                 let buf = AddrBuf::try_new()?;
-                self.start(SyscallOp::ResolveDns { host, port, family, buf }, tag)
+                SyscallOp::ResolveDns { host, port, family, buf }
             }
-        }
+        })
     }
 
     #[cfg(windows)]

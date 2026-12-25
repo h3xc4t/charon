@@ -217,6 +217,32 @@ pub enum FileOperation {
     },
 }
 
+impl FileOperation {
+    /// Take the directories that the host opened for the paths. Only Windows has them.
+    pub(super) const fn parents(&mut self) -> [Option<File>; 2] {
+        match self {
+            Self::Open { at, .. }
+            | Self::Metadata { at, .. }
+            | Self::CreateDirectory(at)
+            | Self::Remove { at, .. }
+            | Self::Symlink { link: at, .. } => [at.parent.take(), None],
+            Self::Rename { from, to } | Self::Link { from, to, .. } => {
+                [from.parent.take(), to.parent.take()]
+            }
+            Self::Close(_)
+            | Self::GetAttribute { .. }
+            | Self::SetAttribute { .. }
+            | Self::Sync { .. }
+            | Self::SyncRange { .. }
+            | Self::Allocate { .. }
+            | Self::Truncate { .. }
+            | Self::Advise { .. }
+            | Self::Lock { .. }
+            | Self::Unlock { .. } => [None, None],
+        }
+    }
+}
+
 #[cfg(windows)]
 impl FileOperation {
     /// [`PathAt::anchor`] for each path.
@@ -284,23 +310,55 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
     /// Start an operation on files.
     pub(super) fn submit_file(
         &mut self,
-        operation: FileOperation,
+        mut operation: FileOperation,
         tag: u64,
     ) -> Result<OperationId, Error> {
         // The engine borrows the directories of Windows paths until it has the operation.
-        let (first, second): (Option<File>, Option<File>);
-        let op = match operation {
-            FileOperation::Close(file) => return self.close(file, tag),
+        let parents = operation.parents();
+        let [first, second] = parents.each_ref().map(Option::as_ref);
+        match operation {
+            FileOperation::Close(file) => self.close(file, tag),
             FileOperation::Open {
-                at: PathAt { directory, path, parent },
+                at: PathAt { directory, path, .. },
                 access,
                 disposition,
                 setup,
             } => {
-                first = parent;
-                let dir = self.directory(directory, first.as_ref())?;
+                let dir = self.directory(directory, first)?;
                 let op = SyscallOp::OpenAt { dir, path, access, disposition, setup };
-                return self.submit_opening(op, tag);
+                self.submit_opening(op, tag)
+            }
+            operation @ (FileOperation::GetAttribute { .. }
+            | FileOperation::SetAttribute { .. }
+            | FileOperation::Metadata { .. }
+            | FileOperation::CreateDirectory(_)
+            | FileOperation::Remove { .. }
+            | FileOperation::Rename { .. }
+            | FileOperation::Symlink { .. }
+            | FileOperation::Link { .. }
+            | FileOperation::Sync { .. }
+            | FileOperation::SyncRange { .. }
+            | FileOperation::Allocate { .. }
+            | FileOperation::Truncate { .. }
+            | FileOperation::Advise { .. }
+            | FileOperation::Lock { .. }
+            | FileOperation::Unlock { .. }) => {
+                let op = self.file_op(operation, [first, second])?;
+                self.start(op, tag)
+            }
+        }
+    }
+
+    /// The operation of the engine, without any effect yet. `Unsupported` for one that needs more
+    /// than its start: it opens or closes a file.
+    pub(super) fn file_op<'fd>(
+        &mut self,
+        operation: FileOperation,
+        [first, second]: [Option<&'fd File>; 2],
+    ) -> Result<SyscallOp<'env, 'fd, Buffers<'r>>, Error> {
+        Ok(match operation {
+            FileOperation::Close(_) | FileOperation::Open { .. } => {
+                return Err(Error::new(ErrorKind::Unsupported));
             }
             FileOperation::GetAttribute { owner, name, len } => {
                 let buf = IoBuf::try_heap(len)?.widen();
@@ -314,53 +372,32 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             FileOperation::SetAttribute { owner, name, value, flags } => {
                 self.set_attribute(owner, name, value.widen(), flags)?
             }
-            FileOperation::Metadata { at: PathAt { directory, path, parent }, symlinks } => {
-                first = parent;
+            FileOperation::Metadata { at: PathAt { directory, path, .. }, symlinks } => {
                 let buf = MetadataBuf::try_new()?;
-                SyscallOp::Statx {
-                    dir: self.directory(directory, first.as_ref())?,
-                    path,
-                    symlinks,
-                    buf,
-                }
+                SyscallOp::Statx { dir: self.directory(directory, first)?, path, symlinks, buf }
             }
-            FileOperation::CreateDirectory(PathAt { directory, path, parent }) => {
-                first = parent;
-                SyscallOp::MkdirAt { dir: self.directory(directory, first.as_ref())?, path }
+            FileOperation::CreateDirectory(PathAt { directory, path, .. }) => {
+                SyscallOp::MkdirAt { dir: self.directory(directory, first)?, path }
             }
-            FileOperation::Remove { at: PathAt { directory, path, parent }, kind } => {
-                first = parent;
-                SyscallOp::UnlinkAt { dir: self.directory(directory, first.as_ref())?, path, kind }
+            FileOperation::Remove { at: PathAt { directory, path, .. }, kind } => {
+                SyscallOp::UnlinkAt { dir: self.directory(directory, first)?, path, kind }
             }
-            FileOperation::Rename { from, to } => {
-                first = from.parent;
-                second = to.parent;
-                SyscallOp::RenameAt {
-                    from_dir: self.directory(from.directory, first.as_ref())?,
-                    from: from.path,
-                    to_dir: self.directory(to.directory, second.as_ref())?,
-                    to: to.path,
-                }
+            FileOperation::Rename { from, to } => SyscallOp::RenameAt {
+                from_dir: self.directory(from.directory, first)?,
+                from: from.path,
+                to_dir: self.directory(to.directory, second)?,
+                to: to.path,
+            },
+            FileOperation::Symlink { target, link: PathAt { directory, path: link, .. } } => {
+                SyscallOp::SymlinkAt { target, dir: self.directory(directory, first)?, link }
             }
-            FileOperation::Symlink { target, link: PathAt { directory, path: link, parent } } => {
-                first = parent;
-                SyscallOp::SymlinkAt {
-                    target,
-                    dir: self.directory(directory, first.as_ref())?,
-                    link,
-                }
-            }
-            FileOperation::Link { from, to, symlinks } => {
-                first = from.parent;
-                second = to.parent;
-                SyscallOp::LinkAt {
-                    old_dir: self.directory(from.directory, first.as_ref())?,
-                    old_path: from.path,
-                    new_dir: self.directory(to.directory, second.as_ref())?,
-                    new_path: to.path,
-                    symlinks,
-                }
-            }
+            FileOperation::Link { from, to, symlinks } => SyscallOp::LinkAt {
+                old_dir: self.directory(from.directory, first)?,
+                old_path: from.path,
+                new_dir: self.directory(to.directory, second)?,
+                new_path: to.path,
+                symlinks,
+            },
             FileOperation::Sync { file, data_only } => {
                 SyscallOp::FsSync { target: self.target(file)?, data_only }
             }
@@ -382,8 +419,7 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             FileOperation::Unlock { file, range } => {
                 SyscallOp::UnlockFile { target: self.target(file)?, range }
             }
-        };
-        self.start(op, tag)
+        })
     }
 
     fn set_attribute(

@@ -65,7 +65,7 @@ VmDecommit charon_decommit
 MemMap charon_map
 MemUnmap charon_unmap
 Timeout charon_sleep
-LinkTimeout -
+LinkTimeout charon_deadline
 SignalWait charon_wait_signal
 Pipe charon_pipe
 WaitChild charon_wait_child

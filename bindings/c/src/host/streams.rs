@@ -340,7 +340,7 @@ impl<'env> Owner<'_, 'env, '_> {
             // Nobody may be there to take it.
             Some(Error::new(ErrorKind::Canceled))
         } else {
-            self.shared.queue().make_room().err().map(|_| NO_MEMORY)
+            self.shared.queue().make_room(1).err().map(|_| NO_MEMORY)
         };
         if let Some(error) = refused {
             // This drops the item, which closes a socket.
