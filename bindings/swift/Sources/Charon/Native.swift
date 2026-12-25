@@ -279,6 +279,59 @@ struct Completion: Sendable {
         try unsafe start { unsafe charon_unlock($0, file, range.offset, range.count, tag, $1) }
     }
 
+    func socket(
+        _ family: UInt32, _ kind: UInt32, _ options: UInt32, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_socket($0, family, kind, options, tag, $1) }
+    }
+
+    func bind(_ socket: UInt64, _ address: SocketAddress, tag: UInt64) throws(CharonError) -> UInt64 {
+        var record = try record(of: address)
+        return try unsafe start { unsafe charon_bind($0, socket, &record, tag, $1) }
+    }
+
+    func listen(_ socket: UInt64, _ backlog: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_listen($0, socket, backlog, tag, $1) }
+    }
+
+    func accept(_ socket: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_accept($0, socket, tag, $1) }
+    }
+
+    func connect(
+        _ socket: UInt64, _ address: SocketAddress, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        var record = try record(of: address)
+        return try unsafe start { unsafe charon_connect($0, socket, &record, tag, $1) }
+    }
+
+    func receive(_ socket: UInt64, _ count: Int, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_receive($0, socket, count, tag, $1) }
+    }
+
+    /// The library copies `data` before this returns.
+    func send(_ socket: UInt64, _ data: [UInt8], tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer {
+                unsafe charon_send(engine, socket, $0.baseAddress, $0.count, tag, operation)
+            }
+        }
+    }
+
+    func shutdown(_ socket: UInt64, _ how: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_shutdown($0, socket, how, tag, $1) }
+    }
+
+    func poll(_ file: UInt64, _ interest: UInt32, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_poll($0, file, interest, tag, $1) }
+    }
+
+    func address(_ socket: UInt64, peer: Bool) throws(CharonError) -> SocketAddress {
+        var found = charon_address()
+        try check(unsafe charon_socket_address(raw, socket, peer ? 1 : 0, &found))
+        return try socketAddress(of: found)
+    }
+
     func cancel(_ operation: UInt64) throws(CharonError) {
         try check(unsafe charon_cancel(raw, operation))
     }
@@ -302,6 +355,48 @@ let currentPosition = UInt64.max
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))
+}
+
+private func record(of address: SocketAddress) throws(CharonError) -> charon_address {
+    var record = charon_address()
+    let bytes: [UInt8]
+    switch address {
+    case .unnamed: bytes = []
+    case .ipv4(let ip, let port):
+        guard ip.count == 4 else { throw CharonError(.invalidInput) }
+        (record.family, record.port, bytes) = (UInt32(CHARON_ADDRESS_IPV4), UInt32(port), ip)
+    case .ipv6(let ip, let port, let scope):
+        guard ip.count == 16 else { throw CharonError(.invalidInput) }
+        (record.family, record.port, bytes) = (UInt32(CHARON_ADDRESS_IPV6), UInt32(port), ip)
+        record.number = scope
+    case .unix(let path): (record.family, bytes) = (UInt32(CHARON_ADDRESS_UNIX), Array(path.utf8))
+    case .unixAbstract(let name): (record.family, bytes) = (UInt32(CHARON_ADDRESS_UNIX_ABSTRACT), name)
+    case .vsock(let cid, let port):
+        (record.family, record.number, record.port) = (UInt32(CHARON_ADDRESS_VSOCK), cid, port)
+        bytes = []
+    }
+    guard bytes.count <= MemoryLayout.size(ofValue: record.bytes) else {
+        throw CharonError(.invalidInput)
+    }
+    record.len = UInt32(bytes.count)
+    withUnsafeMutableBytes(of: &record.bytes) { unsafe $0.copyBytes(from: bytes) }
+    return record
+}
+
+private func socketAddress(of record: charon_address) throws(CharonError) -> SocketAddress {
+    let all = withUnsafeBytes(of: record.bytes) { unsafe Array($0) }
+    let port = UInt16(truncatingIfNeeded: record.port)
+    switch Int32(bitPattern: record.family) {
+    case CHARON_ADDRESS_UNNAMED: return .unnamed
+    case CHARON_ADDRESS_IPV4: return .ipv4(Array(all.prefix(4)), port: port)
+    case CHARON_ADDRESS_IPV6:
+        return .ipv6(Array(all.prefix(16)), port: port, scope: record.number)
+    case CHARON_ADDRESS_UNIX:
+        return .unix(String(decoding: all.prefix(Int(record.len)), as: UTF8.self))
+    case CHARON_ADDRESS_UNIX_ABSTRACT: return .unixAbstract(Array(all.prefix(Int(record.len))))
+    case CHARON_ADDRESS_VSOCK: return .vsock(cid: record.number, port: record.port)
+    default: throw CharonError(.unsupported)
+    }
 }
 
 private func parts(of completion: inout charon_completion) -> [[UInt8]] {

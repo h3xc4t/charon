@@ -79,6 +79,48 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func sockets() async throws {
+        let engine = try Engine()
+        let listener = try await engine.socket(.ipv4, .stream, .reuseAddress)
+        try await listener.bind(to: .ipv4([127, 0, 0, 1], port: 0))
+        try await listener.listen()
+        let address = try listener.localAddress()
+        let client = try await engine.socket(.ipv4, .stream, [.noDelay, .keepAlive])
+        await expect(.notConnected) { () throws(CharonError) in try client.peerAddress() }
+        try await client.connect(to: address)
+        let server = try await listener.accept()
+        #expect(try server.peerAddress() == client.localAddress())
+
+        let hello = Array("hello".utf8)
+        let sent =
+            try engine.supports("Send")
+            ? try await client.send(hello) : try await client.file.write(hello)
+        #expect(sent == 5)
+        if try engine.supports("PollReady") {
+            #expect(try await server.file.poll(for: .read).contains(.read))
+        }
+        #expect(try await server.receive(100) == hello)
+        try await client.shutdown(.send)
+        #expect(try await server.receive(100).isEmpty)
+
+        let waiting = Task { try await listener.accept() }
+        try await Task.sleep(for: .milliseconds(5))
+        waiting.cancel()
+        await #expect(throws: CharonError.self) { _ = try await waiting.value }
+
+        let long = SocketAddress.unix(String(repeating: "a", count: 109))
+        await expect(.invalidInput) { () async throws(CharonError) in
+            try await client.connect(to: long)
+        }
+        await expect(.invalidInput) { () async throws(CharonError) in
+            try await client.connect(to: .ipv4([1], port: 1))
+        }
+        try await client.close()
+        try await server.close()
+        try await listener.close()
+        await engine.close()
+    }
+
     @Test func droppedFilesGiveTheirPlaceBack() async throws {
         let engine = try Engine(capacity: 1)
         for _ in 0..<10 { _ = try await engine.open(#filePath) }
