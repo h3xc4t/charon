@@ -155,6 +155,19 @@ pub const Native = struct {
     }
 };
 
+pub const real_time_signal = c.CHARON_SIGNAL_REAL_TIME;
+
+pub fn blockSignals(numbers: [*]const u32, count: usize) ?Failure {
+    return failed(c.charon_block_signals(numbers, count));
+}
+
+/// The signal that `wait_signal` took.
+pub fn signalOf(completion: *const Completion) ?c.charon_signal {
+    var found: c.charon_signal = undefined;
+    const status = c.charon_completion_signal(completion, &found);
+    return if (failed(status) == null) found else null;
+}
+
 pub fn release(completion: *Completion) void {
     c.charon_completion_free(completion);
 }

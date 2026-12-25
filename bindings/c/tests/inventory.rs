@@ -54,6 +54,7 @@ const BINDINGS: &[(&str, &[&str])] = &[
             include_str!("../../python/charon/_engine.py"),
             include_str!("../../python/charon/_files.py"),
             include_str!("../../python/charon/_processes.py"),
+            include_str!("../../python/charon/_signals.py"),
             include_str!("../../python/charon/_sockets.py"),
         ],
     ),
@@ -71,12 +72,20 @@ const BINDINGS: &[(&str, &[&str])] = &[
     ("zig", &[include_str!("../../zig/src/charon.zig"), include_str!("../../zig/src/native.zig")]),
 ];
 
+/// Why a language has no signal waits: every thread must block the signals.
+const RUNTIME: &str = "its runtime starts threads before the program, and takes signals itself";
+
 /// What a binding leaves out: its name, the C function, and the reason.
 const LEFT_OUT: &[(&str, &str, &str)] = &[
+    ("csharp", "charon_wait_signal", RUNTIME),
     ("csharp", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("go", "charon_wait_signal", RUNTIME),
     ("go", "charon_offload", "a `go` statement does the same"),
+    ("java", "charon_wait_signal", RUNTIME),
     ("java", "charon_offload", "not decided how its code runs on the workers of an engine"),
+    ("node", "charon_wait_signal", RUNTIME),
     ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
+    ("ruby", "charon_wait_signal", RUNTIME),
     ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
     ("swift", "charon_offload", "not decided how its code runs on the workers of an engine"),
     ("zig", "charon_offload", "not decided how its code runs on the workers of an engine"),

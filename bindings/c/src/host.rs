@@ -372,6 +372,12 @@ impl Output {
         }
     }
 
+    /// The signal that came, as in the C API.
+    #[must_use]
+    pub fn signal(&self) -> Option<SignalRecord> {
+        if let Self::Signal(info) = self { Some(info.into()) } else { None }
+    }
+
     /// The number that an offloaded closure returned.
     #[must_use]
     pub const fn value(&self) -> Option<u64> {

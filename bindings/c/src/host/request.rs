@@ -28,8 +28,8 @@ use crate::ffi::{
     CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
     CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
     CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    direction, inherits, interest, ip, new_socket, option, resolve, send_files, standard_files,
-    wait_mode,
+    direction, inherits, interest, ip, new_socket, option, resolve, send_files, signal_set,
+    standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -280,6 +280,13 @@ impl FileRequest<'_> {
             }
             "wait_child" => {
                 let wait = ProcessOperation::Wait(ChildId(self.file), wait_mode(flags)?);
+                return Ok(Operation::Process(wait));
+            }
+            // Each byte of the data is the number of a signal.
+            "wait_signal" => {
+                let mut numbers = fallible::list(self.data.len())?;
+                numbers.extend(self.data.iter().map(|&number| u32::from(number)));
+                let wait = ProcessOperation::signal(signal_set(&numbers)?)?;
                 return Ok(Operation::Process(wait));
             }
             _ => return self.socket(name).map(Operation::Socket),

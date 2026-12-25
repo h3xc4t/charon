@@ -5,6 +5,7 @@ from charon._engine import Engine
 from charon._files import Alignment, At, File, Metadata, Pipe
 from charon._operation import Operation
 from charon._processes import Child, Exit
+from charon._signals import ReceivedSignal, SignalOrigin, block_signals
 from charon._sockets import (
     Datagram,
     IPAddress,
@@ -31,10 +32,13 @@ __all__ = [
     "Operation",
     "Pipe",
     "ReceivedFiles",
+    "ReceivedSignal",
+    "SignalOrigin",
     "Socket",
     "Stream",
     "UnixAbstractAddress",
     "UnixAddress",
     "VsockAddress",
+    "block_signals",
     "errors",
 ]

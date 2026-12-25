@@ -29,6 +29,7 @@ try (try engine.sleep(io, .fromSeconds(1))).get();
 - `socket.sendFiles` and `receiveFiles` pass open files to another process over a Unix-domain socket.
 - `engine.spawn` starts a program with only the environment and files of its `Command`. `child.wait`
   returns its exit code or signal.
+- `charon.blockSignals` at the start of `main` keeps signals for `engine.waitSignal`.
 - Only streams allocate, with the allocator that you pass. The library copies what is read and written.
 - There is no `offload`, because `io.concurrent` does the same.
 

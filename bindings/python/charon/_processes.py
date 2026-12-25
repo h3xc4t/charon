@@ -41,7 +41,7 @@ type Signal = Literal[
     "cpu limit",
 ]
 
-_SIGNALS: dict[str, int] = {
+SIGNALS: dict[Signal, int] = {
     "kill": 1,
     "hangup": 2,
     "interrupt": 3,
@@ -121,7 +121,7 @@ class Child:
 
     def signal(self, signal: Signal) -> None:
         """Send a signal. Windows, illumos and Solaris have only `"kill"`."""
-        self._inner.signal(self.number, number_of(_SIGNALS, signal))
+        self._inner.signal(self.number, number_of(SIGNALS, signal))
 
     def release(self) -> None:
         """Forget the child, which runs on."""
