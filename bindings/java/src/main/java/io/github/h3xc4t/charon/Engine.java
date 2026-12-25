@@ -1,0 +1,213 @@
+package io.github.h3xc4t.charon;
+
+import io.github.h3xc4t.charon.internal.Native;
+import java.lang.foreign.Arena;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * An engine on a thread of its own. Any thread may use it. Close it, or its threads stay.
+ *
+ * <p>A second thread delivers the completions.
+ */
+public final class Engine implements AutoCloseable {
+    /**
+     * The settings of an engine.
+     *
+     * @param capacity the most operations that run at once, and the most open files
+     * @param workers the number of threads for calls that block
+     */
+    public record Config(int capacity, int workers) {
+        /** The defaults. */
+        public Config() {
+            this(256, 4);
+        }
+    }
+
+    interface Call<T> {
+        T on(Native engine) throws Native.Refused;
+    }
+
+    interface Action {
+        void on(Native engine) throws Native.Refused;
+    }
+
+    interface Start {
+        long on(Native engine, long tag) throws Native.Refused;
+    }
+
+    private final Native engine;
+    // Held for reading during each call, so that nothing uses the engine once it is released.
+    private final ReentrantReadWriteLock life = new ReentrantReadWriteLock();
+    private boolean released;
+    private final ConcurrentHashMap<Long, Operation<?>> pending = new ConcurrentHashMap<>();
+    private final AtomicLong tags = new AtomicLong();
+    private final Thread delivery;
+
+    /** Starts an engine with the defaults. */
+    public Engine() {
+        this(new Config());
+    }
+
+    /** Starts an engine. */
+    public Engine(Config config) {
+        try {
+            engine = Native.start(config.capacity(), config.workers());
+        } catch (Native.Refused refused) {
+            throw failure(refused);
+        }
+        delivery = Thread.ofPlatform().name("charon-java").daemon().unstarted(this::deliver);
+        delivery.start();
+    }
+
+    private static CharonException failure(Native.Refused refused) {
+        return new CharonException(ErrorKind.of(refused.kind), refused.osCode);
+    }
+
+    private void deliver() {
+        try (Arena arena = Arena.ofConfined()) {
+            Native.Completion completion = new Native.Completion(arena);
+            while (true) {
+                engine.await(completion);
+                Operation<?> operation = pending.remove(completion.tag());
+                Runnable handOver =
+                        operation == null ? () -> {} : operation.finish(completion);
+                completion.release();
+                handOver.run();
+            }
+        } catch (Native.Refused ended) {
+            // Nothing is left here, unless the engine broke.
+            for (Long tag : pending.keySet()) {
+                Operation<?> left = pending.remove(tag);
+                if (left != null) {
+                    CharonException lost =
+                            new CharonException(ErrorKind.CLOSED, 0, Effect.UNCERTAIN, 0, 0);
+                    boolean _ = left.completeExceptionally(lost);
+                }
+            }
+        } finally {
+            life.writeLock().lock();
+            try {
+                released = true;
+                engine.free();
+            } finally {
+                life.writeLock().unlock();
+            }
+        }
+    }
+
+    <T> T use(Call<T> call) {
+        life.readLock().lock();
+        try {
+            if (released) {
+                throw new CharonException(ErrorKind.CLOSED, 0);
+            }
+            return call.on(engine);
+        } catch (Native.Refused refused) {
+            throw failure(refused);
+        } finally {
+            life.readLock().unlock();
+        }
+    }
+
+    void act(Action action) {
+        boolean _ =
+                use(
+                        api -> {
+                            action.on(api);
+                            return true;
+                        });
+    }
+
+    <T extends @Nullable Object> Operation<T> run(Start start, Function<Native.Completion, T> result) {
+        Operation<T> operation = new Operation<>(this, result);
+        // Before the start, because the completion may come before it returns.
+        long tag = tags.incrementAndGet();
+        var _ = pending.put(tag, operation);
+        boolean accepted = false;
+        try {
+            operation.started(use(api -> start.on(api, tag)));
+            accepted = true;
+            return operation;
+        } finally {
+            if (!accepted) {
+                var _ = pending.remove(tag);
+            }
+        }
+    }
+
+    void cancel(long number) {
+        try {
+            act(api -> api.cancel(number));
+        } catch (CharonException refused) {
+            if (refused.kind() != ErrorKind.NOT_FOUND && refused.kind() != ErrorKind.CLOSED) {
+                throw refused;
+            }
+            // It has ended: its completion is on its way.
+        }
+    }
+
+    /** Whether this engine can run an operation of charon, such as "Read". */
+    public boolean supports(String operation) {
+        return use(api -> api.supports(operation));
+    }
+
+    /** Ends after the duration. A negative one is zero. */
+    public Operation<@Nullable Void> sleep(Duration duration) {
+        long nanoseconds;
+        try {
+            nanoseconds = Math.max(duration.toNanos(), 0);
+        } catch (ArithmeticException tooLong) {
+            nanoseconds = duration.isNegative() ? 0 : Long.MAX_VALUE;
+        }
+        long time = nanoseconds;
+        return run((api, tag) -> api.sleep(time, tag), _ -> null);
+    }
+
+    /** Opens a file. The calling thread waits for the system to do so. */
+    public OpenFile open(Path path, OpenMode first, OpenMode... more) {
+        int flags = first.flag;
+        for (OpenMode mode : more) {
+            flags |= mode.flag;
+        }
+        int wanted = flags;
+        return new OpenFile(this, use(api -> api.open(path.toString(), wanted)));
+    }
+
+    /**
+     * Cancels what runs, waits for that, and closes the files. A second call does nothing.
+     *
+     * <p>In an action that depends on an operation, on the thread that delivers completions, this
+     * does not wait.
+     */
+    @Override
+    public void close() {
+        try {
+            act(api -> api.shutdown());
+        } catch (CharonException refused) {
+            if (refused.kind() != ErrorKind.CLOSED) {
+                throw refused;
+            }
+        }
+        if (Thread.currentThread() == delivery) {
+            return;
+        }
+        boolean interrupted = false;
+        while (true) {
+            try {
+                delivery.join();
+                break;
+            } catch (InterruptedException again) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}
