@@ -132,13 +132,14 @@ static uint64_t finish(const charon_engine *const engine, const uint64_t operati
     return value;
 }
 
-/* What a system lacks is refused before or by the system, always with this kind. */
+/* What a system lacks is refused before or by the system, always with this kind. `operation` is a
+ * pointer because C may evaluate it before the call that gives `started`. */
 static void optional(const charon_engine *const engine, const charon_error started,
-                     const uint64_t operation)
+                     const uint64_t *const operation)
 {
     charon_error error = started;
     if (started.kind == CHARON_ERROR_NONE) {
-        charon_completion done = take(engine, operation);
+        charon_completion done = take(engine, *operation);
         error = done.error;
         charon_completion_free(&done);
     }
@@ -170,16 +171,16 @@ static void paths(const charon_engine *const engine, const char *const base)
     (void)finish(engine, operation);
     ok(charon_sync(engine, file, 1, TAG, &operation));
     (void)finish(engine, operation);
-    optional(engine, charon_sync_range(engine, file, 0, 0, CHARON_SYNC_WRITE, TAG, &operation), operation);
-    optional(engine, charon_advise(engine, file, 0, 0, CHARON_ADVICE_RANDOM, TAG, &operation), operation);
-    optional(engine, charon_allocate(engine, file, 0, 4, CHARON_ALLOCATE_KEEP_SIZE, TAG, &operation), operation);
+    optional(engine, charon_sync_range(engine, file, 0, 0, CHARON_SYNC_WRITE, TAG, &operation), &operation);
+    optional(engine, charon_advise(engine, file, 0, 0, CHARON_ADVICE_RANDOM, TAG, &operation), &operation);
+    optional(engine, charon_allocate(engine, file, 0, 4, CHARON_ALLOCATE_KEEP_SIZE, TAG, &operation), &operation);
     ok(charon_lock(engine, file, 0, 0, CHARON_LOCK_NO_WAIT, TAG, &operation));
     (void)finish(engine, operation);
     ok(charon_unlock(engine, file, 0, 0, TAG, &operation));
     (void)finish(engine, operation);
     static const uint8_t value[] = {1, 2, 3};
     optional(engine, charon_set_attribute(engine, file, NULL, 0, "user.charon", 11, value, sizeof value,
-                                          CHARON_ATTRIBUTE_SET, TAG, &operation), operation);
+                                          CHARON_ATTRIBUTE_SET, TAG, &operation), &operation);
     const charon_error got =
         charon_get_attribute(engine, 0, one, one_len, "user.charon", 11, 16, TAG, &operation);
     if (got.kind == CHARON_ERROR_NONE) {
