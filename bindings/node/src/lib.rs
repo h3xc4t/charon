@@ -1,0 +1,405 @@
+//! The native module of the Node binding. `lib/index.ts` puts the public interface over it.
+
+#![expect(missing_debug_implementations, reason = "only JavaScript sees these types")]
+#![expect(clippy::must_use_candidate, reason = "only JavaScript calls these methods")]
+#![expect(clippy::fn_params_excessive_bools, reason = "lib/index.ts names them")]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{Builder, JoinHandle};
+
+use charon::buf::IoBuf;
+use charon::engine::Config;
+use charon::error::{Error, ErrorKind};
+use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
+use charon_c::host::{FileId, Finished, Host, HostError, Operation, OperationId};
+use napi::bindgen_prelude::{AsyncTask, BigInt, Object, Uint8Array};
+use napi::{Env, JsDeferred, Task};
+use napi_derive::napi;
+
+/// Why a call was refused.
+#[napi(object, object_from_js = false)]
+pub struct Refusal {
+    /// The name of the kind of error.
+    pub kind: String,
+    /// The code of the system, or 0.
+    pub os_code: i32,
+}
+
+impl From<HostError> for Refusal {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Engine(error) => error.into(),
+            HostError::Closed => Self { kind: String::from("Closed"), os_code: 0 },
+        }
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self { kind: format!("{:?}", error.kind()), os_code: error.os_code() }
+    }
+}
+
+/// How one operation ended.
+#[napi(object, object_from_js = false)]
+pub struct Completion {
+    /// Absent if it completed.
+    pub refusal: Option<Refusal>,
+    /// What it did although it did not complete.
+    #[napi(ts_type = "'none' | 'partial' | 'partialLoss' | 'committed' | 'uncertain'")]
+    pub effect: String,
+    /// Bytes that moved.
+    pub transferred: u32,
+    /// Bytes that are gone.
+    pub lost: u32,
+    /// The bytes that a read returned.
+    pub data: Option<Uint8Array>,
+}
+
+fn canceled() -> Refusal {
+    Error::new(ErrorKind::Canceled).into()
+}
+
+impl Completion {
+    fn refused(refusal: Refusal, effect: &str) -> Self {
+        let refusal = Some(refusal);
+        Self { refusal, effect: effect.into(), transferred: 0, lost: 0, data: None }
+    }
+
+    fn new(finished: &Finished) -> Self {
+        let (refusal, (effect, transferred, lost)) = match finished.outcome {
+            TerminalOutcome::Completed(moved) => (None, ("none", moved, 0)),
+            TerminalOutcome::Canceled(effect) => {
+                let effect = match effect {
+                    CancelEffect::NoEffect => ("none", 0, 0),
+                    CancelEffect::Partial(moved) => ("partial", moved.get(), 0),
+                    CancelEffect::PartialLoss { transferred, lost } => {
+                        ("partialLoss", transferred, lost.get())
+                    }
+                    CancelEffect::Committed => ("committed", 0, 0),
+                    CancelEffect::Uncertain => ("uncertain", 0, 0),
+                };
+                (Some(canceled()), effect)
+            }
+            TerminalOutcome::Failed { error, effect } => {
+                let effect = match effect {
+                    FailureEffect::NoEffect => ("none", 0, 0),
+                    FailureEffect::Partial(moved) => ("partial", moved.get(), 0),
+                    FailureEffect::PartialLoss { transferred, lost } => {
+                        ("partialLoss", transferred, lost.get())
+                    }
+                    FailureEffect::Uncertain => ("uncertain", 0, 0),
+                };
+                (Some(error.into()), effect)
+            }
+        };
+        let done = Self { refusal, effect: effect.into(), transferred, lost, data: None };
+        let Some(read) = finished.data.as_ref() else { return done };
+        let mut data = Vec::new();
+        if data.try_reserve_exact(read.as_slice().len()).is_err() {
+            let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
+            return Self {
+                refusal,
+                effect: String::from("partialLoss"),
+                lost: transferred,
+                ..done
+            };
+        }
+        data.extend_from_slice(read.as_slice());
+        Self { data: Some(data.into()), ..done }
+    }
+}
+
+type Resolver = Box<dyn FnOnce(Env) -> napi::Result<Completion> + Send>;
+type Deferred = JsDeferred<Completion, Resolver>;
+
+/// Shuts the host down once neither JavaScript nor a running operation refers to it.
+pub struct Handle(Arc<Host>);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// The operations that have not ended, by tag. Each keeps the engine running.
+#[derive(Default)]
+struct Waiting {
+    next: u64,
+    operations: BTreeMap<u64, (Deferred, Arc<Handle>)>,
+}
+
+type Pending = Mutex<Waiting>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing panics while it holds one of these locks.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[expect(clippy::disallowed_methods, reason = "small, and a `dyn` closure has no fallible box")]
+fn resolve(deferred: Deferred, completion: impl FnOnce() -> Completion + Send + 'static) {
+    deferred.resolve(Box::new(move |_| Ok(completion())));
+}
+
+/// Resolve the promises until the host has ended.
+fn deliver(host: &Host, pending: &Pending) {
+    while let Ok(finished) = host.wait(None) {
+        let waiting = lock(pending).operations.remove(&finished.tag);
+        if let Some((deferred, handle)) = waiting {
+            resolve(deferred, move || {
+                drop(handle);
+                Completion::new(&finished)
+            });
+        }
+    }
+    // Nothing is left here, unless the engine broke.
+    while let Some((_, (deferred, handle))) = { lock(pending).operations.pop_first() } {
+        resolve(deferred, move || {
+            drop(handle);
+            Completion::refused(HostError::Closed.into(), "uncertain")
+        });
+    }
+}
+
+type Delivery = Arc<Mutex<Option<JoinHandle<()>>>>;
+
+/// Wait until the thread that delivers has ended.
+fn join(delivery: &Delivery) {
+    let thread = lock(delivery).take();
+    if let Some(thread) = thread {
+        // It does not panic, and there would be nobody to tell.
+        thread.join().ok();
+    }
+}
+
+/// An operation. One that was refused has no number, and `ended` tells why.
+#[napi(object, object_from_js = false)]
+pub struct Started<'env> {
+    /// Its number, for `cancel`.
+    pub operation: Option<BigInt>,
+    /// Resolves when it has ended, and never rejects.
+    #[napi(ts_type = "Promise<Completion>")]
+    pub ended: Object<'env>,
+}
+
+/// An engine on a thread of its own. A second thread resolves the promises.
+#[napi]
+pub struct NativeEngine {
+    handle: Arc<Handle>,
+    pending: Arc<Pending>,
+    delivery: Delivery,
+}
+
+fn number(value: &BigInt) -> u64 {
+    value.get_u64().1
+}
+
+fn thrown(error: impl core::fmt::Display) -> napi::Error {
+    napi::Error::from_reason(error.to_string())
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "napi converts arguments by value")]
+#[napi]
+impl NativeEngine {
+    /// Start an engine. The error's message is the name of its kind and the system's code.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Host::start`], and one if there is no thread.
+    #[napi(constructor)]
+    pub fn new(env: Env, capacity: u32, workers: u32) -> napi::Result<Self> {
+        let workers = usize::try_from(workers).map_err(thrown)?;
+        let config = Config::default().with_capacity(capacity).with_workers(workers);
+        let host = Host::start(&config).map_err(|error| {
+            let refusal = Refusal::from(error);
+            thrown(format_args!("{} {}", refusal.kind, refusal.os_code))
+        })?;
+        let host = Arc::new(host);
+        // From here on every early return shuts the host down.
+        let handle = Arc::new(Handle(Arc::clone(&host)));
+        let pending = Arc::new(Pending::default());
+        let waiting = Arc::clone(&pending);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`join` waits for it, at the latest when the environment ends"
+        )]
+        let thread = Builder::new()
+            .name(String::from("charon-node"))
+            .spawn(move || deliver(&host, &waiting))
+            .map_err(|error| thrown(format_args!("{:?} 0", error.kind())))?;
+        let delivery = Arc::new(Mutex::new(Some(thread)));
+        // A worker can be terminated with work in flight. No thread may outlive its environment.
+        let ending = (Arc::downgrade(&handle), Arc::clone(&delivery));
+        env.add_env_cleanup_hook(ending, |(handle, delivery)| {
+            if let Some(handle) = handle.upgrade() {
+                handle.0.shutdown();
+            }
+            join(&delivery);
+        })?;
+        Ok(Self { handle, pending, delivery })
+    }
+
+    /// Whether the engine runs an operation. Undefined for a name that charon does not have.
+    #[napi]
+    pub fn supports(&self, name: String) -> Option<bool> {
+        let kind = SyscallOpKind::ALL.into_iter().find(|kind| format!("{kind:?}") == name)?;
+        Some(self.handle.0.supports(kind))
+    }
+
+    fn start<'env>(
+        &self,
+        env: &'env Env,
+        operation: Result<Operation, Error>,
+    ) -> napi::Result<Started<'env>> {
+        let (deferred, ended) = env.create_deferred::<Completion, Resolver>()?;
+        // Before the submission, because the completion may come before it returns.
+        let tag = {
+            let mut waiting = lock(&self.pending);
+            waiting.next = waiting.next.wrapping_add(1);
+            let tag = waiting.next;
+            waiting.operations.insert(tag, (deferred, Arc::clone(&self.handle)));
+            tag
+        };
+        let submitted = operation
+            .map_err(HostError::from)
+            .and_then(|operation| self.handle.0.submit(operation, tag));
+        let operation = match submitted {
+            Ok(id) => Some(id.0.into()),
+            Err(error) => {
+                let waiting = lock(&self.pending).operations.remove(&tag);
+                if let Some((deferred, _)) = waiting {
+                    resolve(deferred, move || Completion::refused(error.into(), "none"));
+                }
+                None
+            }
+        };
+        Ok(Started { operation, ended })
+    }
+
+    /// Start to read.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn read<'env>(
+        &self,
+        env: &'env Env,
+        file: BigInt,
+        offset: Option<BigInt>,
+        size: u32,
+    ) -> napi::Result<Started<'env>> {
+        let len = usize::try_from(size).map_err(thrown)?;
+        let offset = offset.as_ref().map(number);
+        self.start(env, Ok(Operation::Read { file: FileId(number(&file)), offset, len }))
+    }
+
+    /// Start to write a copy of `data`.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn write<'env>(
+        &self,
+        env: &'env Env,
+        file: BigInt,
+        offset: Option<BigInt>,
+        data: Uint8Array,
+    ) -> napi::Result<Started<'env>> {
+        let offset = offset.as_ref().map(number);
+        let copied = IoBuf::try_heap_zeroed(data.len()).map(|mut copy| {
+            copy.set_len(data.len());
+            copy.as_mut_slice().copy_from_slice(&data);
+            Operation::Write { file: FileId(number(&file)), offset, data: copy }
+        });
+        self.start(env, copied)
+    }
+
+    /// Start a timer.
+    ///
+    /// # Errors
+    ///
+    /// Only if Node cannot make a promise.
+    #[napi]
+    pub fn sleep<'env>(&self, env: &'env Env, milliseconds: f64) -> napi::Result<Started<'env>> {
+        // One that is too long for a `Duration` is as good as endless.
+        let time = Duration::try_from_secs_f64(milliseconds / 1000.0).unwrap_or(Duration::MAX);
+        self.start(env, Ok(Operation::Sleep(time)))
+    }
+
+    /// Ask to stop an operation. It may have ended already.
+    #[napi]
+    pub fn cancel(&self, operation: BigInt) {
+        self.handle.0.cancel(OperationId(number(&operation))).ok();
+    }
+
+    /// Open a file on a thread of Node's pool.
+    #[napi(ts_return_type = "Promise<bigint | Refusal>")]
+    pub fn open(
+        &self,
+        path: String,
+        read: bool,
+        write: bool,
+        create: bool,
+        truncate: bool,
+        exclusive: bool,
+    ) -> AsyncTask<Work> {
+        let mut options = OpenOptions::new();
+        options.read(read).write(write).create(create).truncate(truncate).create_new(exclusive);
+        AsyncTask::new(Work::Open(Arc::clone(&self.handle), path.into(), options))
+    }
+
+    /// Close a file on a thread of Node's pool.
+    #[napi(ts_return_type = "Promise<bigint | Refusal>")]
+    pub fn close_file(&self, file: BigInt) -> AsyncTask<Work> {
+        AsyncTask::new(Work::Close(Arc::clone(&self.handle), FileId(number(&file))))
+    }
+
+    /// Cancel what runs, and wait for that on a thread of Node's pool.
+    #[napi(ts_return_type = "Promise<bigint | Refusal>")]
+    pub fn close(&self) -> AsyncTask<Work> {
+        AsyncTask::new(Work::End(Arc::clone(&self.handle), Arc::clone(&self.delivery)))
+    }
+}
+
+/// What may wait for the system, and so must not run on the event loop.
+pub enum Work {
+    /// Open a file.
+    Open(Arc<Handle>, PathBuf, OpenOptions),
+    /// Close a file.
+    Close(Arc<Handle>, FileId),
+    /// End the engine.
+    End(Arc<Handle>, Delivery),
+}
+
+impl Task for Work {
+    type Output = Result<u64, HostError>;
+    type JsValue = napi::Either<BigInt, Refusal>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        Ok(match self {
+            Self::Open(handle, path, options) => handle.0.open(path, options).map(|file| file.0),
+            Self::Close(handle, file) => handle.0.detach(*file).map(|()| 0),
+            Self::End(handle, delivery) => {
+                handle.0.shutdown();
+                join(delivery);
+                Ok(0)
+            }
+        })
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(match output {
+            Ok(file) => napi::Either::A(file.into()),
+            Err(error) => napi::Either::B(error.into()),
+        })
+    }
+}
