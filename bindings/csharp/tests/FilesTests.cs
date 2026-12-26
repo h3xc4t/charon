@@ -228,6 +228,36 @@ public sealed class FilesTests
         await FailsAsync(
             ErrorKind.InvalidInput, () => stream.SetOptionAsync(StreamOption.TimeToLive, 256, token));
 
+        Task<CharonSocket> CreateAsync(SocketKind kind, params SocketSetting[] settings) =>
+            engine.CreateSocketAsync(AddressKind.IPv4, kind, SocketOptions.None, settings, token);
+        SocketSetting probes = new(StreamOption.KeepAliveCount, 4);
+        (await CreateAsync(SocketKind.Stream, probes, new(StreamOption.NoDelay, 1))).Dispose();
+        SocketSetting device = new(NameOption.Device, "lo");
+        if (OperatingSystem.IsLinux())
+        {
+            (await CreateAsync(SocketKind.Stream, device)).Dispose();
+        }
+        else
+        {
+            await FailsAsync(ErrorKind.Unsupported, () => CreateAsync(SocketKind.Stream, device));
+        }
+
+        SocketSetting[][] refused =
+        [
+            [probes, probes],
+            [new(StreamOption.MulticastTtl, 256)],
+            [new(NameOption.Device, "")],
+            [SocketSetting.MulticastGroup(IPAddress.Parse("10.1.2.3"))],
+        ];
+        foreach (SocketSetting[] wrong in refused)
+        {
+            await FailsAsync(ErrorKind.InvalidInput, () => CreateAsync(SocketKind.Stream, wrong));
+        }
+
+        (await CreateAsync(
+            SocketKind.Datagram,
+            SocketSetting.MulticastGroup(IPAddress.Parse("239.1.2.3"), 0x7f000001))).Dispose();
+
         using CharonSocket socket = await engine.CreateSocketAsync(
             AddressKind.IPv4, SocketKind.Datagram, cancellationToken: token);
         await socket.BindAsync(new IPEndPoint(IPAddress.Loopback, 0), token);

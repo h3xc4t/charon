@@ -1409,6 +1409,143 @@
 #define CHARON_BACKEND_BLOCKING_POOL (1 << 17)
 
 /**
+ * The nanoseconds before the first probe of an idle connection, rounded up to a second. It turns
+ * probes on, as do the next two.
+ */
+#define CHARON_OPTION_KEEP_ALIVE_IDLE 33
+
+/**
+ * The nanoseconds between probes, rounded up to a second.
+ */
+#define CHARON_OPTION_KEEP_ALIVE_INTERVAL 34
+
+/**
+ * The probes without an answer that end a connection, at least 1.
+ */
+#define CHARON_OPTION_KEEP_ALIVE_COUNT 35
+
+/**
+ * Send data with the first packet of a connection: 0 or 1.
+ */
+#define CHARON_OPTION_FAST_OPEN 36
+
+/**
+ * The bytes of each datagram that the system cuts a larger send into, from 1 to 65535. Linux.
+ */
+#define CHARON_OPTION_SEGMENT_SIZE 37
+
+/**
+ * Give this machine its own IPv4 multicast datagrams: 0 or 1.
+ */
+#define CHARON_OPTION_MULTICAST_LOOP 38
+
+/**
+ * Give this machine its own IPv6 multicast datagrams: 0 or 1.
+ */
+#define CHARON_OPTION_MULTICAST_LOOP_IPV6 39
+
+/**
+ * The TTL of IPv4 multicast datagrams, up to 255.
+ */
+#define CHARON_OPTION_MULTICAST_TTL 40
+
+/**
+ * The hop limit of IPv6 multicast datagrams, up to 255.
+ */
+#define CHARON_OPTION_MULTICAST_HOPS 41
+
+/**
+ * The interface that sends IPv4 multicast datagrams, as one of its addresses: 0x7f000001 is
+ * 127.0.0.1.
+ */
+#define CHARON_OPTION_MULTICAST_INTERFACE 42
+
+/**
+ * The interface that sends IPv6 multicast datagrams, as its index.
+ */
+#define CHARON_OPTION_MULTICAST_INTERFACE_IPV6 43
+
+/**
+ * The nanoseconds for which a connection waits for data before it is accepted, rounded up to a
+ * second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+ */
+#define CHARON_OPTION_DEFER_ACCEPT 44
+
+/**
+ * Allow binding to an address that this machine does not have: 0 or 1. Some Unix systems.
+ */
+#define CHARON_OPTION_FREE_BIND 45
+
+/**
+ * Take connections for addresses of others: 0 or 1. Some Unix systems, with a privilege.
+ */
+#define CHARON_OPTION_TRANSPARENT 46
+
+/**
+ * Use the timestamps of TCP: 0 or 1. Windows.
+ */
+#define CHARON_OPTION_TCP_TIMESTAMPS 47
+
+/**
+ * The processor that handles the connection: its number, plus its group shifted left by 32 bits,
+ * plus the NUMA node shifted left by 16 bits. Windows.
+ */
+#define CHARON_OPTION_PROCESSOR 48
+
+/**
+ * End a connection attempt at the first ICMP error: 0 or 1. Windows.
+ */
+#define CHARON_OPTION_FAIL_ON_ICMP_ERROR 49
+
+/**
+ * Take a random free port: 0 or 1. Windows and Apple systems.
+ */
+#define CHARON_OPTION_RANDOM_PORT 50
+
+/**
+ * Take the local port as late as possible, so that connections can share it: 0 or 1. Windows.
+ */
+#define CHARON_OPTION_REUSE_UNICAST_PORT 51
+
+/**
+ * Take free ports for each local address and not for all of them: 0 or 1. Windows.
+ */
+#define CHARON_OPTION_PORT_SCALABILITY 52
+
+/**
+ * Prefer this socket, among those that share its port, for packets that this processor received.
+ * Linux.
+ */
+#define CHARON_OPTION_INCOMING_CPU 53
+
+/**
+ * The routing table. FreeBSD.
+ */
+#define CHARON_OPTION_ROUTING_TABLE 54
+
+/**
+ * Use only the interface with this index. Apple systems.
+ */
+#define CHARON_OPTION_BOUND_INTERFACE 55
+
+/**
+ * Let other processes of the same user share the port: 0 or 1. Apple systems.
+ */
+#define CHARON_OPTION_SHARE_WITH_USER 56
+
+/**
+ * The name of the only network interface to use, up to 15 bytes. Linux.
+ */
+#define CHARON_NAME_DEVICE 3
+
+/**
+ * A multicast group to join, the 4 or 16 bytes of its address. `value` is the interface: 0 for
+ * one that the system takes, else for IPv4 an address of it as CHARON_OPTION_MULTICAST_INTERFACE
+ * says, and for IPv6 its index.
+ */
+#define CHARON_NAME_MULTICAST_GROUP 4
+
+/**
  * The first real-time signal of the system. Add 0 to 63 for the others. Only for
  * charon_block_signals() and charon_wait_signal().
  */
@@ -2099,6 +2236,28 @@ typedef struct {
      */
     uint32_t flags;
 } charon_command;
+
+/**
+ * One option of a new socket.
+ */
+typedef struct {
+    /**
+     * One of CHARON_NAME_* if `bytes` is not null, else one of CHARON_OPTION_*.
+     */
+    uint32_t option;
+    /**
+     * The value. Unused for a name.
+     */
+    uint64_t value;
+    /**
+     * The name, or null.
+     */
+    const uint8_t *bytes;
+    /**
+     * Number of bytes at `bytes`.
+     */
+    size_t len;
+} charon_socket_option;
 
 /**
  * A signal that came. All but `signal` is 0 without `known`.
@@ -3501,6 +3660,28 @@ charon_error charon_unsafe_uring_command(const charon_engine *engine,
                                          size_t len,
                                          uint64_t tag,
                                          uint64_t *operation);
+
+/**
+ * Start to create a socket as charon_socket() does, with the `count` options at `options`. They are
+ * set before anything else can use the socket, and if one fails there is none. An option that this
+ * system does not have is CHARON_ERROR_UNSUPPORTED, from here or in the completion. One that occurs
+ * twice or that is only for charon_set_option() is CHARON_ERROR_INVALID_INPUT:
+ * CHARON_OPTION_CONNECT_TIMEOUT, CHARON_OPTION_SERVICE_TYPE and those of VM sockets.
+ *
+ * # Safety
+ *
+ * As for charon_read(). `options` is readable for `count` options, and the bytes of each for their
+ * length. They are copied.
+ */
+CHARON_NODISCARD
+charon_error charon_socket_with_options(const charon_engine *engine,
+                                        uint32_t family,
+                                        uint32_t kind,
+                                        uint32_t flags,
+                                        const charon_socket_option *options,
+                                        size_t count,
+                                        uint64_t tag,
+                                        uint64_t *operation);
 
 /**
  * Keep `count` signals for charon_wait_signal(), so that they no longer do what they usually do.

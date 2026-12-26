@@ -242,6 +242,107 @@ public enum StreamOption
     /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
     /// </summary>
     VsockConnectTimeout = 32,
+
+    // The rest is only for a new socket, as a SocketSetting.
+
+    /// <summary>
+    /// The nanoseconds before the first probe of an idle connection, rounded up to a second. It
+    /// turns probes on, as do the next two.
+    /// </summary>
+    KeepAliveIdle = 33,
+
+    /// <summary>The nanoseconds between probes, rounded up to a second.</summary>
+    KeepAliveInterval = 34,
+
+    /// <summary>The probes without an answer that end a connection, at least 1.</summary>
+    KeepAliveCount = 35,
+
+    /// <summary>Send data with the first packet of a connection: 0 or 1.</summary>
+    FastOpen = 36,
+
+    /// <summary>
+    /// The bytes of each datagram that the system cuts a larger send into, from 1 to 65535. Linux.
+    /// </summary>
+    SegmentSize = 37,
+
+    /// <summary>Give this machine its own IPv4 multicast datagrams: 0 or 1.</summary>
+    MulticastLoop = 38,
+
+    /// <summary>Give this machine its own IPv6 multicast datagrams: 0 or 1.</summary>
+    MulticastLoopIpv6 = 39,
+
+    /// <summary>The TTL of IPv4 multicast datagrams, up to 255.</summary>
+    MulticastTtl = 40,
+
+    /// <summary>The hop limit of IPv6 multicast datagrams, up to 255.</summary>
+    MulticastHops = 41,
+
+    /// <summary>
+    /// The interface that sends IPv4 multicast datagrams, as one of its addresses: 0x7f000001 is
+    /// 127.0.0.1.
+    /// </summary>
+    MulticastInterface = 42,
+
+    /// <summary>The interface that sends IPv6 multicast datagrams, as its index.</summary>
+    MulticastInterfaceIpv6 = 43,
+
+    /// <summary>
+    /// The nanoseconds for which a connection waits for data before it is accepted, rounded up to a
+    /// second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+    /// </summary>
+    DeferAccept = 44,
+
+    /// <summary>
+    /// Allow binding to an address that this machine does not have: 0 or 1. Some Unix systems.
+    /// </summary>
+    FreeBind = 45,
+
+    /// <summary>
+    /// Take connections for addresses of others: 0 or 1. Some Unix systems, with a privilege.
+    /// </summary>
+    Transparent = 46,
+
+    /// <summary>Use the timestamps of TCP: 0 or 1. Windows.</summary>
+    TcpTimestamps = 47,
+
+    /// <summary>
+    /// The processor that handles the connection: its number, plus its group shifted left by 32
+    /// bits, plus the NUMA node shifted left by 16 bits. Windows.
+    /// </summary>
+    Processor = 48,
+
+    /// <summary>End a connection attempt at the first ICMP error: 0 or 1. Windows.</summary>
+    FailOnIcmpError = 49,
+
+    /// <summary>Take a random free port: 0 or 1. Windows and Apple systems.</summary>
+    RandomPort = 50,
+
+    /// <summary>
+    /// Take the local port as late as possible, so that connections can share it: 0 or 1. Windows.
+    /// </summary>
+    ReuseUnicastPort = 51,
+
+    /// <summary>
+    /// Take free ports for each local address and not for all of them: 0 or 1. Windows.
+    /// </summary>
+    PortScalability = 52,
+
+    /// <summary>
+    /// Prefer this socket, among those that share its port, for packets that this processor
+    /// received. Linux.
+    /// </summary>
+    IncomingCpu = 53,
+
+    /// <summary>The routing table. FreeBSD.</summary>
+    RoutingTable = 54,
+
+    /// <summary>Use only the interface with this index. Apple systems.</summary>
+    BoundInterface = 55,
+
+    /// <summary>
+    /// Let other processes of the same user share the port: 0 or 1. Apple systems.
+    /// </summary>
+    ShareWithUser = 56,
 }
 
 /// <summary>The values of <see cref="StreamOption.ServiceType"/>.</summary>
@@ -286,6 +387,11 @@ public enum NameOption
 
     /// <summary>The TCP stack. FreeBSD.</summary>
     TcpStack = 2,
+
+    /// <summary>
+    /// The name of the only network interface to use, up to 15 bytes. Linux, for a new socket only.
+    /// </summary>
+    Device = 3,
 }
 
 /// <summary>What <see cref="CharonSocket.ReceiveFromAsync"/> received.</summary>

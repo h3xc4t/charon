@@ -173,7 +173,9 @@ fn pascal(name: &str) -> String {
 
 /// Go keeps the letters of an abbreviation in one case.
 fn go(name: &str) -> String {
-    pascal(name).replace("Dns", "DNS").replace("Cpu", "CPU")
+    let initials = ["Dns", "Cpu", "Ttl", "Icmp", "Tcp"];
+    let name = pascal(name).replace("Ipv6", "IPv6");
+    initials.iter().fold(name, |name, word| name.replace(word, &word.to_uppercase()))
 }
 
 fn camel(name: &str) -> String {
@@ -255,7 +257,7 @@ fn every_socket_option_is_in_the_c_api_or_has_a_reason() {
 /// name and the number.
 const OPTIONS: &[(Names, &str)] = &[
     (("csharp", include_str!("../../csharp/src/Charon/CharonSocket.cs"), pascal), " = "),
-    (("go", include_str!("../../go/messages.go"), pascal), " StreamOption = "),
+    (("go", include_str!("../../go/messages.go"), go), " StreamOption = "),
     (
         (
             "java",
@@ -290,7 +292,6 @@ fn every_socket_option_has_its_number_in_every_binding() {
         for ((binding, source, spell), between) in OPTIONS {
             let name = match (*binding, name) {
                 ("csharp", "TTL") => "TimeToLive".to_owned(),
-                ("go", "TTL") => "TTL".to_owned(),
                 _ => spell(name),
             };
             let entry = format!("{name}{between}{number}");
@@ -330,4 +331,118 @@ fn every_error_kind_has_a_name_and_a_number() {
     kinds.sort_unstable();
     named.sort_unstable();
     assert_eq!(named, kinds, "update the error table in src/ffi.rs");
+}
+
+const DETAILS: &str = "the C API does not pass the details of a datagram yet";
+const FLAGS: &str = "each flag has its own row";
+
+/// The field or flag of a new socket in Rust, and its constant or why there is none. The steering
+/// programs of `steering` have none, because the C API has no BPF programs.
+const SETUPS: &[(&str, &str, &str)] = &[
+    ("SocketFlags", "NODELAY", "CHARON_OPTION_NO_DELAY"),
+    ("SocketFlags", "KEEPALIVE", "CHARON_OPTION_KEEP_ALIVE"),
+    ("SocketFlags", "BROADCAST", "CHARON_SOCKET_BROADCAST"),
+    ("SocketFlags", "TCP_FASTOPEN", "CHARON_OPTION_FAST_OPEN"),
+    ("SocketFlags", "UDP_GRO", DETAILS),
+    ("SocketFlags", "RECV_HOP_LIMIT", DETAILS),
+    ("SocketFlags", "RECV_TRAFFIC_CLASS", DETAILS),
+    ("SocketFlags", "RX_TIMESTAMP", DETAILS),
+    ("CommonSocketSetup", "flags", FLAGS),
+    ("CommonSocketSetup", "reuse", "CHARON_SOCKET_REUSE_ADDRESS"),
+    ("CommonSocketSetup", "ipv6_v6only", "CHARON_SOCKET_IPV6_ONLY"),
+    ("CommonSocketSetup", "recv_buffer", "CHARON_OPTION_RECEIVE_BUFFER"),
+    ("CommonSocketSetup", "send_buffer", "CHARON_OPTION_SEND_BUFFER"),
+    ("CommonSocketSetup", "linger", "CHARON_OPTION_LINGER"),
+    ("CommonSocketSetup", "keepalive", "CHARON_OPTION_KEEP_ALIVE_IDLE"),
+    ("CommonSocketSetup", "ttl", "CHARON_OPTION_TTL"),
+    ("CommonSocketSetup", "hop_limit", "CHARON_OPTION_HOP_LIMIT"),
+    ("CommonSocketSetup", "tos", "CHARON_OPTION_TYPE_OF_SERVICE"),
+    ("CommonSocketSetup", "traffic_class", "CHARON_OPTION_TRAFFIC_CLASS"),
+    ("CommonSocketSetup", "multicast_loop_v4", "CHARON_OPTION_MULTICAST_LOOP"),
+    ("CommonSocketSetup", "multicast_loop_v6", "CHARON_OPTION_MULTICAST_LOOP_IPV6"),
+    ("CommonSocketSetup", "multicast_ttl_v4", "CHARON_OPTION_MULTICAST_TTL"),
+    ("CommonSocketSetup", "multicast_hops_v6", "CHARON_OPTION_MULTICAST_HOPS"),
+    ("CommonSocketSetup", "multicast_if_v4", "CHARON_OPTION_MULTICAST_INTERFACE"),
+    ("CommonSocketSetup", "multicast_if_v6", "CHARON_OPTION_MULTICAST_INTERFACE_IPV6"),
+    ("CommonSocketSetup", "multicast_join", "CHARON_NAME_MULTICAST_GROUP"),
+    ("CommonSocketSetup", "udp_gso_size", "CHARON_OPTION_SEGMENT_SIZE"),
+    ("UnixFlags", "FREEBIND", "CHARON_OPTION_FREE_BIND"),
+    ("UnixFlags", "TRANSPARENT", "CHARON_OPTION_TRANSPARENT"),
+    ("UnixFlags", "PKTINFO", DETAILS),
+    ("UnixSocketSetup", "flags", FLAGS),
+    ("UnixSocketSetup", "defer_accept", "CHARON_OPTION_DEFER_ACCEPT"),
+    ("UnixSocketSetup", "congestion", "CHARON_NAME_CONGESTION"),
+    ("UnixSocketSetup", "notsent_lowat", "CHARON_OPTION_NOT_SENT_LOW"),
+    ("UnixSocketSetup", "rcvlowat", "CHARON_OPTION_RECEIVE_LOW"),
+    ("UnixSocketSetup", "maxseg", "CHARON_OPTION_MAX_SEGMENT"),
+    ("WindowsFlags", "FAIL_CONNECT_ON_ICMP_ERROR", "CHARON_OPTION_FAIL_ON_ICMP_ERROR"),
+    ("WindowsFlags", "RANDOMIZE_PORT", "CHARON_OPTION_RANDOM_PORT"),
+    ("WindowsFlags", "REUSE_UNICASTPORT", "CHARON_OPTION_REUSE_UNICAST_PORT"),
+    ("WindowsFlags", "PORT_SCALABILITY", "CHARON_OPTION_PORT_SCALABILITY"),
+    ("WindowsSocketSetup", "flags", FLAGS),
+    ("WindowsSocketSetup", "tcp_timestamps", "CHARON_OPTION_TCP_TIMESTAMPS"),
+    ("WindowsSocketSetup", "ack_frequency", "CHARON_OPTION_ACK_FREQUENCY"),
+    ("WindowsSocketSetup", "cpu_affinity", "CHARON_OPTION_PROCESSOR"),
+    ("WindowsSocketSetup", "keepalive_vals", "CHARON_OPTION_KEEP_ALIVE_TIMES"),
+    ("LinuxFlags", "PREFER_BUSY_POLL", "CHARON_OPTION_PREFER_BUSY_POLL"),
+    ("LinuxFlags", "THIN_LINEAR_TIMEOUTS", "CHARON_OPTION_THIN_LINEAR_TIMEOUTS"),
+    ("LinuxFlags", "TX_TIMESTAMP", DETAILS),
+    ("LinuxSocketSetup", "flags", FLAGS),
+    ("LinuxSocketSetup", "steering", "CHARON_OPTION_INCOMING_CPU"),
+    ("LinuxSocketSetup", "busy_poll", "CHARON_OPTION_BUSY_POLL"),
+    ("LinuxSocketSetup", "busy_poll_budget", "CHARON_OPTION_BUSY_POLL_BUDGET"),
+    ("LinuxSocketSetup", "max_pacing_rate", "CHARON_OPTION_MAX_PACING_RATE"),
+    ("LinuxSocketSetup", "txtime", DETAILS),
+    ("LinuxSocketSetup", "mark", "CHARON_OPTION_MARK"),
+    ("LinuxSocketSetup", "priority", "CHARON_OPTION_PRIORITY"),
+    ("LinuxSocketSetup", "bind_to_device", "CHARON_NAME_DEVICE"),
+    ("LinuxSocketSetup", "quickack", "CHARON_OPTION_QUICK_ACK"),
+    ("LinuxSocketSetup", "user_timeout", "CHARON_OPTION_USER_TIMEOUT"),
+    ("LinuxSocketSetup", "cork", "CHARON_OPTION_CORK"),
+    ("FreeBsdSocketSetup", "function_block", "CHARON_NAME_TCP_STACK"),
+    ("FreeBsdSocketSetup", "fib", "CHARON_OPTION_ROUTING_TABLE"),
+    ("FreeBsdSocketSetup", "user_cookie", "CHARON_OPTION_USER_COOKIE"),
+    ("AppleFlags", "RANDOMPORT", "CHARON_OPTION_RANDOM_PORT"),
+    ("AppleFlags", "REUSESHAREUID", "CHARON_OPTION_SHARE_WITH_USER"),
+    ("AppleSocketSetup", "flags", FLAGS),
+    ("AppleSocketSetup", "bound_if", "CHARON_OPTION_BOUND_INTERFACE"),
+    ("AppleSocketSetup", "nopush", "CHARON_OPTION_NO_PUSH"),
+];
+
+/// The names between the braces of a structure in `src/options.rs`.
+fn members(source: &str, structure: &str) -> Vec<String> {
+    let (_, rest) = source.split_once(&format!("pub struct {structure}")).expect("a structure");
+    let (_, rest) = rest.split_once('{').expect("its start");
+    let (inside, _) = rest.split_once('}').expect("its end");
+    let lines = inside.lines().map(str::trim);
+    let names = lines.filter_map(|line| {
+        let flag = line.strip_prefix("const ").and_then(|rest| rest.split_once(" ="));
+        let field = line.strip_prefix("pub ").and_then(|rest| rest.split_once(':'));
+        flag.or(field).map(|(name, _)| name.to_owned())
+    });
+    names.collect()
+}
+
+#[test]
+fn every_setup_of_a_socket_has_its_option_or_a_reason() {
+    let source = include_str!("../../../src/options.rs");
+    let header = include_str!("../include/charon.h");
+    let mut structures: Vec<_> = SETUPS.iter().map(|&(structure, ..)| structure).collect();
+    structures.dedup();
+    for structure in structures {
+        let rows = SETUPS.iter().filter(|&&(of, ..)| of == structure);
+        let listed: Vec<_> = rows.map(|&(_, name, _)| name.to_owned()).collect();
+        assert_eq!(listed, members(source, structure), "{structure}");
+    }
+    for (structure, name, constant) in SETUPS {
+        let defined = header.contains(&format!("#define {constant} "));
+        assert!(defined || [DETAILS, FLAGS].contains(constant), "{structure}::{name}: {constant}");
+    }
+    let systems = source.split("pub struct ").filter_map(|rest| rest.split_once("SocketSetup"));
+    for (system, _) in systems.filter(|(system, _)| system.chars().all(char::is_alphanumeric)) {
+        let structure = format!("{system}SocketSetup");
+        let listed = SETUPS.iter().any(|&(of, ..)| of == structure);
+        let whole = system.is_empty() || members(source, &structure).is_empty();
+        assert!(listed || whole, "{structure} is new: add it to SETUPS");
+    }
 }

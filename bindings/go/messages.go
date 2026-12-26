@@ -88,6 +88,70 @@ const (
 	// OptionVsockConnectTimeout: the nanoseconds for which connecting a VM socket waits. 0
 	// restores the default. Linux.
 	OptionVsockConnectTimeout StreamOption = 32
+
+	// The rest is only for a new socket, as a Setting.
+
+	// OptionKeepAliveIdle: the nanoseconds before the first probe of an idle connection, rounded up
+	// to a second. It turns probes on, as do the next two.
+	OptionKeepAliveIdle StreamOption = 33
+	// OptionKeepAliveInterval: the nanoseconds between probes, rounded up to a second.
+	OptionKeepAliveInterval StreamOption = 34
+	// OptionKeepAliveCount: the probes without an answer that end a connection, at least 1.
+	OptionKeepAliveCount StreamOption = 35
+	// OptionFastOpen: send data with the first packet of a connection: 0 or 1.
+	OptionFastOpen StreamOption = 36
+	// OptionSegmentSize: the bytes of each datagram that the system cuts a larger send into, from 1
+	// to 65535. Linux.
+	OptionSegmentSize StreamOption = 37
+	// OptionMulticastLoop: give this machine its own IPv4 multicast datagrams: 0 or 1.
+	OptionMulticastLoop StreamOption = 38
+	// OptionMulticastLoopIPv6: give this machine its own IPv6 multicast datagrams: 0 or 1.
+	OptionMulticastLoopIPv6 StreamOption = 39
+	// OptionMulticastTTL: the TTL of IPv4 multicast datagrams, up to 255.
+	OptionMulticastTTL StreamOption = 40
+	// OptionMulticastHops: the hop limit of IPv6 multicast datagrams, up to 255.
+	OptionMulticastHops StreamOption = 41
+	// OptionMulticastInterface: the interface that sends IPv4 multicast datagrams, as one of its
+	// addresses: 0x7f000001 is 127.0.0.1.
+	OptionMulticastInterface StreamOption = 42
+	// OptionMulticastInterfaceIPv6: the interface that sends IPv6 multicast datagrams, as its
+	// index.
+	OptionMulticastInterfaceIPv6 StreamOption = 43
+	// OptionDeferAccept: the nanoseconds for which a connection waits for data before it is
+	// accepted, rounded up to a second. Linux, FreeBSD and DragonFly, of which only Linux uses the
+	// time.
+	OptionDeferAccept StreamOption = 44
+	// OptionFreeBind: allow binding to an address that this machine does not have: 0 or 1. Some
+	// Unix systems.
+	OptionFreeBind StreamOption = 45
+	// OptionTransparent: take connections for addresses of others: 0 or 1. Some Unix systems, with
+	// a privilege.
+	OptionTransparent StreamOption = 46
+	// OptionTCPTimestamps: use the timestamps of TCP: 0 or 1. Windows.
+	OptionTCPTimestamps StreamOption = 47
+	// OptionProcessor: the processor that handles the connection: its number, plus its group
+	// shifted left by 32 bits, plus the NUMA node shifted left by 16 bits. Windows.
+	OptionProcessor StreamOption = 48
+	// OptionFailOnICMPError: end a connection attempt at the first ICMP error: 0 or 1. Windows.
+	OptionFailOnICMPError StreamOption = 49
+	// OptionRandomPort: take a random free port: 0 or 1. Windows and Apple systems.
+	OptionRandomPort StreamOption = 50
+	// OptionReuseUnicastPort: take the local port as late as possible, so that connections can
+	// share it: 0 or 1. Windows.
+	OptionReuseUnicastPort StreamOption = 51
+	// OptionPortScalability: take free ports for each local address and not for all of them: 0 or
+	// 1. Windows.
+	OptionPortScalability StreamOption = 52
+	// OptionIncomingCPU: prefer this socket, among those that share its port, for packets that this
+	// processor received. Linux.
+	OptionIncomingCPU StreamOption = 53
+	// OptionRoutingTable: the routing table. FreeBSD.
+	OptionRoutingTable StreamOption = 54
+	// OptionBoundInterface: use only the interface with this index. Apple systems.
+	OptionBoundInterface StreamOption = 55
+	// OptionShareWithUser: let other processes of the same user share the port: 0 or 1. Apple
+	// systems.
+	OptionShareWithUser StreamOption = 56
 )
 
 // The values of OptionServiceType.
@@ -121,10 +185,36 @@ const (
 	NameCongestion NameOption = 1
 	// NameTCPStack is the TCP stack. FreeBSD.
 	NameTCPStack NameOption = 2
+	// NameDevice: the name of the only network interface to use, up to 15 bytes. Linux, for a new
+	// socket only.
+	NameDevice NameOption = 3
 )
 
 // LingerOff lets the system send what is left after closing.
 const LingerOff uint64 = math.MaxUint64
+
+// Setting is an option of a new socket.
+type Setting struct{ raw ffi.SocketOption }
+
+// WithOption is a setting whose value is a number.
+func WithOption(option StreamOption, value uint64) Setting {
+	return Setting{ffi.SocketOption{Option: uint32(option), Value: value}}
+}
+
+// WithName is a setting whose value is a name.
+func WithName(option NameOption, name string) Setting {
+	return Setting{ffi.SocketOption{Option: uint32(option), Name: append([]byte{}, name...)}}
+}
+
+const multicastGroup = 4
+
+// WithMulticastGroup is a setting that joins a multicast group. iface is 0 for an interface that
+// the system takes, else for IPv4 an address of it as a number, 0x7f000001 for 127.0.0.1, and for
+// IPv6 its index.
+func WithMulticastGroup(group netip.Addr, iface uint32) Setting {
+	name := append([]byte{}, group.AsSlice()...)
+	return Setting{ffi.SocketOption{Option: multicastGroup, Value: uint64(iface), Name: name}}
+}
 
 // SetOptionName changes an option of an IPv4 or IPv6 stream socket whose value is a name.
 func (s *Socket) SetOptionName(ctx context.Context, option NameOption, name string) error {

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import ipaddress
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -180,6 +181,23 @@ def test_datagrams_names_and_options() -> None:
         else:
             with pytest.raises(errors.UnsupportedError):
                 _ = stream.set_option_name("tcp stack", "freebsd")
+        numbers = engine.socket("ipv4", settings={"no delay": 1, "keep alive count": 4})
+        numbers.result(LIMIT).close()
+        if sys.platform == "linux":
+            engine.socket("ipv4", settings={"device": "lo"}).result(LIMIT).close()
+        else:
+            with pytest.raises(errors.UnsupportedError):
+                _ = engine.socket("ipv4", settings={"device": "lo"})
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.socket("ipv4", settings={"multicast ttl": 256})
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.socket("ipv4", settings={"device": ""})
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.socket("ipv4", settings={"no delay": -1})
+        with pytest.raises(errors.InvalidInputError):
+            _ = engine.socket("ipv4", group=(ipaddress.IPv4Address("10.1.2.3"), 0))
+        group = (ipaddress.IPv4Address("239.1.2.3"), 0x7F000001)
+        engine.socket("ipv4", "datagram", group=group).result(LIMIT).close()
         stream.set_option("linger", None).result(LIMIT)
         with pytest.raises(errors.InvalidInputError):
             stream.set_option("ttl", 256).result(LIMIT)

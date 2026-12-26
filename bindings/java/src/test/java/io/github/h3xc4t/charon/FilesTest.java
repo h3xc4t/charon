@@ -47,6 +47,10 @@ final class FilesTest {
         assertEquals(null, failure(start));
     }
 
+    private static Socket setSocket(Engine engine, SocketKind kind, SocketSetting... settings) {
+        return engine.socket(Address.Family.IPV4, kind, List.of(settings)).join();
+    }
+
     /** Not every system and file system has each operation. */
     private static boolean optional(Supplier<? extends Operation<?>> start) {
         ErrorKind kind = failure(start);
@@ -305,6 +309,36 @@ final class FilesTest {
             assertEquals(
                     ErrorKind.INVALID_INPUT,
                     failure(() -> stream.setOption(StreamOption.TTL, 256)));
+
+            SocketSetting probes = SocketSetting.of(StreamOption.KEEP_ALIVE_COUNT, 4);
+            SocketSetting noDelay = SocketSetting.of(StreamOption.NO_DELAY, 1);
+            setSocket(engine, SocketKind.STREAM, probes, noDelay).close();
+            SocketSetting device = SocketSetting.of(NameOption.DEVICE, "lo");
+            if (System.getProperty("os.name").equals("Linux")) {
+                setSocket(engine, SocketKind.STREAM, device).close();
+            } else {
+                assertEquals(
+                        ErrorKind.UNSUPPORTED,
+                        failure(() ->
+                                engine.socket(
+                                        Address.Family.IPV4, SocketKind.STREAM, List.of(device))));
+            }
+            InetAddress ordinary = InetAddress.ofLiteral("10.1.2.3");
+            List<List<SocketSetting>> refused =
+                    List.of(
+                            List.of(probes, probes),
+                            List.of(SocketSetting.of(StreamOption.MULTICAST_TTL, 256)),
+                            List.of(SocketSetting.of(NameOption.DEVICE, "")),
+                            List.of(SocketSetting.multicastGroup(ordinary, 0)));
+            for (List<SocketSetting> wrong : refused) {
+                assertEquals(
+                        ErrorKind.INVALID_INPUT,
+                        failure(() ->
+                                engine.socket(Address.Family.IPV4, SocketKind.STREAM, wrong)));
+            }
+            InetAddress group = InetAddress.ofLiteral("239.1.2.3");
+            setSocket(engine, SocketKind.DATAGRAM, SocketSetting.multicastGroup(group, 0x7f000001))
+                    .close();
 
             done(() -> socket.bind(any));
             Address own = socket.localAddress();

@@ -52,8 +52,32 @@ const STREAM_OPTIONS = {
   vsockBufferMin: 30,
   vsockBufferMax: 31,
   vsockConnectTimeout: 32,
+  keepAliveIdle: 33,
+  keepAliveInterval: 34,
+  keepAliveCount: 35,
+  fastOpen: 36,
+  segmentSize: 37,
+  multicastLoop: 38,
+  multicastLoopIpv6: 39,
+  multicastTtl: 40,
+  multicastHops: 41,
+  multicastInterface: 42,
+  multicastInterfaceIpv6: 43,
+  deferAccept: 44,
+  freeBind: 45,
+  transparent: 46,
+  tcpTimestamps: 47,
+  processor: 48,
+  failOnIcmpError: 49,
+  randomPort: 50,
+  reuseUnicastPort: 51,
+  portScalability: 52,
+  incomingCpu: 53,
+  routingTable: 54,
+  boundInterface: 55,
+  shareWithUser: 56,
 } as const;
-const NAME_OPTIONS = { congestion: 1, tcpStack: 2 } as const;
+const NAME_OPTIONS = { congestion: 1, tcpStack: 2, device: 3 } as const;
 
 /** The values of the option "serviceType". */
 export const ServiceType = {
@@ -112,9 +136,49 @@ const LINGER_OFF = 0xffff_ffff_ffff_ffffn;
  * "vsockBufferMax": The largest buffer of a VM socket. Linux.
  * "vsockConnectTimeout": The nanoseconds for which connecting a VM socket waits. 0 restores the
  * default. Linux.
+ *
+ * The rest is only for the `settings` of a new socket:
+ *
+ * "keepAliveIdle": The nanoseconds before the first probe of an idle connection, rounded up to a
+ * second. It turns probes on, as do the next two.
+ * "keepAliveInterval": The nanoseconds between probes, rounded up to a second.
+ * "keepAliveCount": The probes without an answer that end a connection, at least 1.
+ * "fastOpen": Send data with the first packet of a connection: 0 or 1.
+ * "segmentSize": The bytes of each datagram that the system cuts a larger send into, from 1 to
+ * 65535. Linux.
+ * "multicastLoop": Give this machine its own IPv4 multicast datagrams: 0 or 1.
+ * "multicastLoopIpv6": Give this machine its own IPv6 multicast datagrams: 0 or 1.
+ * "multicastTtl": The TTL of IPv4 multicast datagrams, up to 255.
+ * "multicastHops": The hop limit of IPv6 multicast datagrams, up to 255.
+ * "multicastInterface": The interface that sends IPv4 multicast datagrams, as one of its
+ * addresses: 0x7f000001 is 127.0.0.1.
+ * "multicastInterfaceIpv6": The interface that sends IPv6 multicast datagrams, as its index.
+ * "deferAccept": The nanoseconds for which a connection waits for data before it is accepted,
+ * rounded up to a second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+ * "freeBind": Allow binding to an address that this machine does not have: 0 or 1. Some Unix
+ * systems.
+ * "transparent": Take connections for addresses of others: 0 or 1. Some Unix systems, with a
+ * privilege.
+ * "tcpTimestamps": Use the timestamps of TCP: 0 or 1. Windows.
+ * "processor": The processor that handles the connection: its number, plus its group shifted left
+ * by 32 bits, plus the NUMA node shifted left by 16 bits. Windows.
+ * "failOnIcmpError": End a connection attempt at the first ICMP error: 0 or 1. Windows.
+ * "randomPort": Take a random free port: 0 or 1. Windows and Apple systems.
+ * "reuseUnicastPort": Take the local port as late as possible, so that connections can share it:
+ * 0 or 1. Windows.
+ * "portScalability": Take free ports for each local address and not for all of them: 0 or 1.
+ * Windows.
+ * "incomingCpu": Prefer this socket, among those that share its port, for packets that this
+ * processor received. Linux.
+ * "routingTable": The routing table. FreeBSD.
+ * "boundInterface": Use only the interface with this index. Apple systems.
+ * "shareWithUser": Let other processes of the same user share the port: 0 or 1. Apple systems.
  */
 export type StreamOption = keyof typeof STREAM_OPTIONS;
-/** "congestion" is of Linux and FreeBSD, and "tcpStack" of FreeBSD. */
+/**
+ * "congestion" is of Linux and FreeBSD, and "tcpStack" of FreeBSD. "device" is the name of the only
+ * network interface to use, up to 15 bytes, of a new socket on Linux.
+ */
 export type NameOption = keyof typeof NAME_OPTIONS;
 export type Family = keyof typeof FAMILIES;
 export type SocketKind = keyof typeof KINDS;
@@ -150,6 +214,18 @@ export interface SocketOptions extends OperationOptions {
   readonly ipv6Only?: boolean;
   /** Take IPv4 on an IPv6 socket too. Not with `ipv6Only`. */
   readonly dualStack?: boolean;
+  /**
+   * More options, which are set before anything else can use the socket. If one fails, there is no
+   * socket.
+   */
+  readonly settings?: Readonly<
+    Partial<Record<StreamOption, number | bigint | "off"> & Record<NameOption, string>>
+  >;
+  /**
+   * A multicast group to join. `interface` is 0 for one that the system takes, else for IPv4 an
+   * address of it as a number, 0x7f000001 for 127.0.0.1, and for IPv6 its index.
+   */
+  readonly multicastGroup?: { readonly address: string; readonly interface?: number };
 }
 
 /** A datagram that was received. */
@@ -260,6 +336,50 @@ async function opened(
   return new Socket(native, file);
 }
 
+function optionValue(value: number | bigint | "off"): bigint {
+  const size =
+    value === "off"
+      ? LINGER_OFF
+      : typeof value === "bigint"
+        ? value
+        : BigInt(whole(value, Number.MAX_SAFE_INTEGER));
+  if (size < 0n || size > U64) throw invalid();
+  return size;
+}
+
+const MULTICAST_GROUP = 4;
+
+/** An option as the library reads it: its number, the length of its name, its value and its name. */
+function packed(option: number, value: bigint, name = ""): Uint8Array {
+  const text = new TextEncoder().encode(name);
+  const bytes = new Uint8Array(16 + text.length);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, option, true);
+  view.setUint32(4, text.length, true);
+  view.setBigUint64(8, value, true);
+  bytes.set(text, 16);
+  return bytes;
+}
+
+function settingsOf({ settings = {}, multicastGroup: group }: SocketOptions): Uint8Array {
+  const entries: Uint8Array[] = [];
+  for (const [name, value] of Object.entries(settings)) {
+    if (Object.hasOwn(NAME_OPTIONS, name)) {
+      if (typeof value !== "string" || value === "") throw invalid();
+      entries.push(packed(numbered<string>(NAME_OPTIONS, name), 0n, value));
+    } else {
+      if (typeof value === "string" && value !== "off") throw invalid();
+      entries.push(packed(numbered<string>(STREAM_OPTIONS, name), optionValue(value)));
+    }
+  }
+  if (group !== undefined) {
+    if (group.address === "") throw invalid();
+    const index = BigInt(whole(group.interface ?? 0, U32));
+    entries.push(packed(MULTICAST_GROUP, index, group.address));
+  }
+  return Buffer.concat(entries);
+}
+
 export async function createSocket(
   native: NativeEngine,
   family: Family,
@@ -274,6 +394,7 @@ export async function createSocket(
     offset: BigInt(numbered(FAMILIES, family)),
     size: BigInt(numbered(KINDS, options.kind ?? "stream")),
     flags,
+    data: settingsOf(options),
   };
   return opened(native, options.signal, "socket", request);
 }
@@ -453,13 +574,7 @@ export class Socket implements AsyncDisposable {
     options: OperationOptions = {},
   ): Promise<void> {
     const flags = numbered(STREAM_OPTIONS, option);
-    const size =
-      value === "off"
-        ? LINGER_OFF
-        : typeof value === "bigint"
-          ? value
-          : BigInt(whole(value, Number.MAX_SAFE_INTEGER));
-    if (size < 0n || size > U64) throw invalid();
+    const size = optionValue(value);
     await act(this.#native, options.signal, "set_option", { file: this.#number, flags, size });
   }
 

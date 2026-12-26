@@ -198,6 +198,15 @@ public final class Native {
                     MemoryLayout.sequenceLayout(5, JAVA_INT),
                     MemoryLayout.sequenceLayout(MAX_NAME, JAVA_BYTE));
     private static final MethodHandle SOCKET = start("charon_socket", JAVA_INT, JAVA_INT, JAVA_INT);
+    private static final StructLayout SOCKET_OPTION =
+            MemoryLayout.structLayout(
+                    JAVA_INT.withName("option"),
+                    MemoryLayout.paddingLayout(4),
+                    JAVA_LONG.withName("value"),
+                    ADDRESS.withName("bytes"),
+                    JAVA_LONG.withName("len"));
+    private static final MethodHandle SOCKET_WITH_OPTIONS =
+            start("charon_socket_with_options", JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG);
     private static final MethodHandle BIND = start("charon_bind", JAVA_LONG, ADDRESS);
     private static final MethodHandle LISTEN = start("charon_listen", JAVA_LONG, JAVA_INT);
     private static final MethodHandle ACCEPT = start("charon_accept", JAVA_LONG);
@@ -1641,6 +1650,44 @@ public final class Native {
                                 options,
                                 tag,
                                 operation));
+    }
+
+    /** An option of a new socket, with the bytes of its name if it has one. */
+    @SuppressWarnings("ArrayRecordComponent")
+    public record SocketOption(int option, long value, byte @Nullable [] name) {}
+
+    /** Starts to create a socket with options, which are copied before this returns. */
+    public long socket(int family, int kind, int flags, List<SocketOption> options, long tag)
+            throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment list = arena.allocate(SOCKET_OPTION, options.size());
+            for (int index = 0; index < options.size(); index++) {
+                SocketOption option = options.get(index);
+                MemorySegment record =
+                        list.asSlice(index * SOCKET_OPTION.byteSize(), SOCKET_OPTION);
+                record.set(JAVA_INT, 0, option.option());
+                record.set(JAVA_LONG, 8, option.value());
+                byte[] name = option.name();
+                if (name != null) {
+                    // One byte more, because an empty name needs an address too.
+                    MemorySegment bytes = arena.allocate(name.length + 1L);
+                    MemorySegment.copy(name, 0, bytes, JAVA_BYTE, 0, name.length);
+                    record.set(ADDRESS, 16, bytes);
+                    record.set(JAVA_LONG, 24, name.length);
+                }
+            }
+            return (MemorySegment)
+                    SOCKET_WITH_OPTIONS.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            family,
+                            kind,
+                            flags,
+                            list,
+                            (long) options.size(),
+                            tag,
+                            operation);
+        });
     }
 
     /** Starts to give a socket its address. */

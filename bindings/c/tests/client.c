@@ -434,7 +434,15 @@ value_at(const charon_engine *const engine, const uint64_t operation, const int 
 #define SYSTEM 0
 #endif
 
-enum { ON_LINUX = 1, ON_APPLE = 2, ON_FREEBSD = 4, ON_WINDOWS = 8, MAY_FAIL = 16 };
+enum {
+    ON_LINUX = 1,
+    ON_APPLE = 2,
+    ON_FREEBSD = 4,
+    ON_WINDOWS = 8,
+    MAY_FAIL = 16,
+    DATAGRAMS = 7,
+    ALL = 15
+};
 
 /* An option runs where it exists, is refused elsewhere, and has its value checked everywhere. */
 static void options_of_systems(const charon_engine *const engine, const uint64_t stream) {
@@ -817,6 +825,131 @@ static void datagrams(const charon_engine *const engine) {
     }
     ok(charon_file_close(engine, ends[0]));
     ok(charon_file_close(engine, ends[1]));
+}
+
+/* The options of a socket from its start. */
+static void setups(const charon_engine *const engine) {
+    enum { SECOND = 1000000000 };
+    static const uint8_t group[] = {239, 1, 2, 3};
+    static const uint8_t no_group[] = {10, 1, 2, 3};
+    static const struct {
+        charon_socket_option option;
+        uint32_t kind;
+        uint32_t systems;
+    } options[] = {
+        {{CHARON_OPTION_NO_DELAY, 1, NULL, 0}, CHARON_SOCKET_STREAM, ALL},
+        {{CHARON_OPTION_LINGER, 0, NULL, 0}, CHARON_SOCKET_STREAM, ALL},
+        /* Apple systems want a connected socket, and FreeBSD first takes no more than 536. */
+        {{CHARON_OPTION_MAX_SEGMENT, 1000, NULL, 0},
+         CHARON_SOCKET_STREAM,
+         ON_LINUX | ON_APPLE | ON_FREEBSD | MAY_FAIL},
+        {{CHARON_OPTION_CORK, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_LINUX},
+        {{CHARON_OPTION_NO_PUSH, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_APPLE},
+        {{CHARON_OPTION_USER_COOKIE, 7, NULL, 0}, CHARON_SOCKET_STREAM, ON_FREEBSD},
+        {{CHARON_OPTION_KEEP_ALIVE_IDLE, UINT64_C(60) * SECOND, NULL, 0},
+         CHARON_SOCKET_STREAM,
+         ALL},
+        {{CHARON_OPTION_KEEP_ALIVE_INTERVAL, UINT64_C(5) * SECOND, NULL, 0},
+         CHARON_SOCKET_STREAM,
+         ALL},
+        {{CHARON_OPTION_KEEP_ALIVE_COUNT, 4, NULL, 0}, CHARON_SOCKET_STREAM, ALL},
+        {{CHARON_OPTION_FAST_OPEN, 1, NULL, 0}, CHARON_SOCKET_STREAM, ALL | MAY_FAIL},
+        {{CHARON_OPTION_SEGMENT_SIZE, 1000, NULL, 0}, CHARON_SOCKET_DATAGRAM, ON_LINUX},
+        {{CHARON_OPTION_MULTICAST_LOOP, 0, NULL, 0}, CHARON_SOCKET_DATAGRAM, DATAGRAMS},
+        {{CHARON_OPTION_MULTICAST_TTL, 3, NULL, 0}, CHARON_SOCKET_DATAGRAM, DATAGRAMS},
+        {{CHARON_OPTION_MULTICAST_INTERFACE, 0x7f000001, NULL, 0},
+         CHARON_SOCKET_DATAGRAM,
+         DATAGRAMS},
+        /* A machine without a route for multicast refuses it. */
+        {{CHARON_NAME_MULTICAST_GROUP, 0x7f000001, group, 4},
+         CHARON_SOCKET_DATAGRAM,
+         DATAGRAMS | MAY_FAIL},
+        {{CHARON_OPTION_DEFER_ACCEPT, SECOND, NULL, 0},
+         CHARON_SOCKET_STREAM,
+         ON_LINUX | ON_FREEBSD | MAY_FAIL},
+        {{CHARON_OPTION_FREE_BIND, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_LINUX | MAY_FAIL},
+        {{CHARON_OPTION_TRANSPARENT, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_LINUX | MAY_FAIL},
+        {{CHARON_OPTION_TCP_TIMESTAMPS, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS},
+        {{CHARON_OPTION_PROCESSOR, 0, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS | MAY_FAIL},
+        {{CHARON_OPTION_FAIL_ON_ICMP_ERROR, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS},
+        {{CHARON_OPTION_RANDOM_PORT, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS | ON_APPLE},
+        {{CHARON_OPTION_REUSE_UNICAST_PORT, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS},
+        {{CHARON_OPTION_PORT_SCALABILITY, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_WINDOWS},
+        {{CHARON_OPTION_INCOMING_CPU, 0, NULL, 0}, CHARON_SOCKET_STREAM, ON_LINUX},
+        {{CHARON_OPTION_ROUTING_TABLE, 0, NULL, 0}, CHARON_SOCKET_STREAM, ON_FREEBSD},
+        {{CHARON_OPTION_BOUND_INTERFACE, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_APPLE},
+        {{CHARON_OPTION_SHARE_WITH_USER, 1, NULL, 0}, CHARON_SOCKET_STREAM, ON_APPLE},
+        {{CHARON_NAME_DEVICE, 0, (const uint8_t *)"lo", 2},
+         CHARON_SOCKET_STREAM,
+         ON_LINUX | MAY_FAIL},
+        {{CHARON_NAME_CONGESTION, 0, (const uint8_t *)"cubic", 5},
+         CHARON_SOCKET_STREAM,
+         ON_LINUX | ON_FREEBSD}};
+    const uint32_t ipv4 = CHARON_ADDRESS_IPV4;
+    uint64_t operation = 0;
+    for (size_t index = 0; index < sizeof options / sizeof options[0]; index++) {
+        const uint32_t systems = options[index].systems;
+        const charon_error started = charon_socket_with_options(
+            engine, ipv4, options[index].kind, 0, &options[index].option, 1, TAG, &operation);
+        charon_error failed = started;
+        if (started.kind == CHARON_ERROR_NONE) {
+            charon_completion done = take(engine, operation);
+            failed = done.error;
+            CHECK((done.outcome == CHARON_COMPLETED) == (done.value != 0));
+            if (done.value != 0) {
+                ok(charon_file_close(engine, done.value));
+            }
+            charon_completion_free(&done);
+        }
+        const uint32_t expected =
+            (systems & SYSTEM) != 0 ? CHARON_ERROR_NONE : CHARON_ERROR_UNSUPPORTED;
+        if (failed.kind != expected && (systems & MAY_FAIL) == 0) {
+            (void)fprintf(
+                stderr,
+                "%s: option %u: %s, system code %d\n",
+                __FILE__,
+                options[index].option.option,
+                charon_error_name(failed.kind),
+                failed.os_code);
+            exit(1);
+        }
+    }
+
+    /* Several at once, which reach the socket. */
+    const charon_socket_option several[] = {
+        {CHARON_OPTION_MULTICAST_LOOP_IPV6, 0, NULL, 0},
+        {CHARON_OPTION_MULTICAST_HOPS, 2, NULL, 0},
+        {CHARON_OPTION_RECEIVE_BUFFER, 65536, NULL, 0}};
+    const charon_error made = charon_socket_with_options(
+        engine, CHARON_ADDRESS_IPV6, CHARON_SOCKET_DATAGRAM, 0, several, 3, TAG, &operation);
+    if (SYSTEM == ON_WINDOWS) {
+        CHECK(made.kind == CHARON_ERROR_UNSUPPORTED);
+    } else {
+        ok(made);
+        ok(charon_file_close(engine, opened(engine, operation)));
+    }
+    ok(charon_socket_with_options(engine, ipv4, CHARON_SOCKET_STREAM, 0, NULL, 0, TAG, &operation));
+    ok(charon_file_close(engine, opened(engine, operation)));
+
+    const charon_socket_option wrong[][2] = {
+        {{CHARON_OPTION_NO_DELAY, 1, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{0, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{57, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{UINT32_MAX, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_OPTION_MULTICAST_TTL, 256, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_OPTION_KEEP_ALIVE_COUNT, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_OPTION_PROCESSOR, 256, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_NAME_DEVICE, 0, group, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_NAME_MULTICAST_GROUP, 0, no_group, 4}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{CHARON_NAME_MULTICAST_GROUP, 0, group, 3}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}}};
+    for (size_t index = 0; index < sizeof wrong / sizeof wrong[0]; index++) {
+        const charon_error refused = charon_socket_with_options(
+            engine, ipv4, CHARON_SOCKET_STREAM, 0, wrong[index], 2, TAG, &operation);
+        CHECK(refused.kind == CHARON_ERROR_INVALID_INPUT);
+    }
+    CHECK(
+        charon_socket_with_options(engine, ipv4, CHARON_SOCKET_STREAM, 0, NULL, 1, TAG, &operation)
+            .kind == CHARON_ERROR_INVALID_INPUT);
 }
 
 static void names_and_options(const charon_engine *const engine) {
@@ -1538,6 +1671,7 @@ int main(const int count, char *const *const arguments) {
     passing(arguments[1]);
     datagrams(engine);
     names_and_options(engine);
+    setups(engine);
     processes(engine, arguments[0]);
 
     uint64_t operation = 0;

@@ -170,6 +170,27 @@ private func expect<T>(
             try await stream.set(.ttl, to: 256)
         }
 
+        let probes = Socket.Setting.number(.keepAliveCount, 4)
+        try await engine.socket(.ipv4, settings: [probes, .number(.noDelay, 1)]).close()
+        #if os(Linux)
+            try await engine.socket(.ipv4, settings: [.name(.device, "lo")]).close()
+        #else
+            await expect(.unsupported) { () async throws(CharonError) in
+                try await engine.socket(.ipv4, settings: [.name(.device, "lo")])
+            }
+        #endif
+        let refused: [[Socket.Setting]] = [
+            [probes, probes], [.number(.multicastTtl, 256)], [.name(.device, "")],
+            [.multicastGroup(address: [10, 1, 2, 3])], [.multicastGroup(address: [])],
+        ]
+        for settings in refused {
+            await expect(.invalidInput) { () async throws(CharonError) in
+                try await engine.socket(.ipv4, settings: settings)
+            }
+        }
+        let group = Socket.Setting.multicastGroup(address: [239, 1, 2, 3], interface: 0x7f00_0001)
+        try await engine.socket(.ipv4, .datagram, settings: [group]).close()
+
         let socket = try await engine.socket(.ipv4, .datagram)
         try await socket.bind(to: .ipv4([127, 0, 0, 1], port: 0))
         let own = try socket.localAddress()

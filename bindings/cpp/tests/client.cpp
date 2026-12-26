@@ -323,6 +323,28 @@ Task messages(const charon::Loop &loop) {
 #endif
     CHECK(engine.close(stream));
 
+    using charon::SocketSetting;
+    const std::array numbers{
+        SocketSetting{charon::StreamOption::no_delay, 1},
+        SocketSetting{charon::StreamOption::keep_alive_count, 4}};
+    const auto set = co_await loop.socket(
+        Family::ipv4, charon::SocketKind::stream, charon::SocketOption::none, numbers);
+    CHECK(engine.close(set.value().file().value()));
+    const std::array ordinary{std::uint8_t{10}, std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}};
+    const std::array refused{
+        SocketSetting{charon::StreamOption::multicast_ttl, 256},
+        SocketSetting{charon::NameOption::device, ""},
+        SocketSetting::multicast_group(ordinary, 0)};
+    for (const SocketSetting &wrong : refused) {
+        const auto failed = engine.socket(
+            Family::ipv4,
+            charon::SocketKind::stream,
+            charon::SocketOption::none,
+            std::span{&wrong, 1},
+            charon::Tag{0});
+        CHECK(!failed && failed.error().kind == CHARON_ERROR_INVALID_INPUT);
+    }
+
     const auto made = co_await loop.socket(Family::ipv4, charon::SocketKind::datagram);
     if (made || made.error().kind != CHARON_ERROR_UNSUPPORTED) { // Windows
         const auto socket = made.value().file().value();

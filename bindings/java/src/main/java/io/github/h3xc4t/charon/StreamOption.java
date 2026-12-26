@@ -79,7 +79,75 @@ public enum StreamOption {
     /** The largest buffer of a VM socket. Linux. */
     VSOCK_BUFFER_MAX(31),
     /** The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux. */
-    VSOCK_CONNECT_TIMEOUT(32);
+    VSOCK_CONNECT_TIMEOUT(32),
+    // The rest is only for a new socket, as a SocketSetting.
+    /**
+     * The nanoseconds before the first probe of an idle connection, rounded up to a second. It
+     * turns probes on, as do the next two.
+     */
+    KEEP_ALIVE_IDLE(33),
+    /** The nanoseconds between probes, rounded up to a second. */
+    KEEP_ALIVE_INTERVAL(34),
+    /** The probes without an answer that end a connection, at least 1. */
+    KEEP_ALIVE_COUNT(35),
+    /** Send data with the first packet of a connection: 0 or 1. */
+    FAST_OPEN(36),
+    /**
+     * The bytes of each datagram that the system cuts a larger send into, from 1 to 65535. Linux.
+     */
+    SEGMENT_SIZE(37),
+    /** Give this machine its own IPv4 multicast datagrams: 0 or 1. */
+    MULTICAST_LOOP(38),
+    /** Give this machine its own IPv6 multicast datagrams: 0 or 1. */
+    MULTICAST_LOOP_IPV6(39),
+    /** The TTL of IPv4 multicast datagrams, up to 255. */
+    MULTICAST_TTL(40),
+    /** The hop limit of IPv6 multicast datagrams, up to 255. */
+    MULTICAST_HOPS(41),
+    /**
+     * The interface that sends IPv4 multicast datagrams, as one of its addresses: 0x7f000001 is
+     * 127.0.0.1.
+     */
+    MULTICAST_INTERFACE(42),
+    /** The interface that sends IPv6 multicast datagrams, as its index. */
+    MULTICAST_INTERFACE_IPV6(43),
+    /**
+     * The nanoseconds for which a connection waits for data before it is accepted, rounded up to a
+     * second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+     */
+    DEFER_ACCEPT(44),
+    /** Allow binding to an address that this machine does not have: 0 or 1. Some Unix systems. */
+    FREE_BIND(45),
+    /** Take connections for addresses of others: 0 or 1. Some Unix systems, with a privilege. */
+    TRANSPARENT(46),
+    /** Use the timestamps of TCP: 0 or 1. Windows. */
+    TCP_TIMESTAMPS(47),
+    /**
+     * The processor that handles the connection: its number, plus its group shifted left by 32
+     * bits, plus the NUMA node shifted left by 16 bits. Windows.
+     */
+    PROCESSOR(48),
+    /** End a connection attempt at the first ICMP error: 0 or 1. Windows. */
+    FAIL_ON_ICMP_ERROR(49),
+    /** Take a random free port: 0 or 1. Windows and Apple systems. */
+    RANDOM_PORT(50),
+    /**
+     * Take the local port as late as possible, so that connections can share it: 0 or 1. Windows.
+     */
+    REUSE_UNICAST_PORT(51),
+    /** Take free ports for each local address and not for all of them: 0 or 1. Windows. */
+    PORT_SCALABILITY(52),
+    /**
+     * Prefer this socket, among those that share its port, for packets that this processor
+     * received. Linux.
+     */
+    INCOMING_CPU(53),
+    /** The routing table. FreeBSD. */
+    ROUTING_TABLE(54),
+    /** Use only the interface with this index. Apple systems. */
+    BOUND_INTERFACE(55),
+    /** Let other processes of the same user share the port: 0 or 1. Apple systems. */
+    SHARE_WITH_USER(56);
 
     /** The system sends what is left after closing. */
     public static final long LINGER_OFF = -1;

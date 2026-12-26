@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -16,7 +17,7 @@ from charon._stream import WINDOW, Stream
 from charon.errors import InvalidInputError, UnsupportedError
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable, Iterable
+    from collections.abc import Buffer, Callable, Iterable, Mapping
     from types import TracebackType
 
     from charon._operation import Pending
@@ -66,8 +67,33 @@ type StreamOption = Literal[
     "vsock buffer min",
     "vsock buffer max",
     "vsock connect timeout",
+    "keep alive idle",
+    "keep alive interval",
+    "keep alive count",
+    "fast open",
+    "segment size",
+    "multicast loop",
+    "multicast loop ipv6",
+    "multicast ttl",
+    "multicast hops",
+    "multicast interface",
+    "multicast interface ipv6",
+    "defer accept",
+    "free bind",
+    "transparent",
+    "tcp timestamps",
+    "processor",
+    "fail on icmp error",
+    "random port",
+    "reuse unicast port",
+    "port scalability",
+    "incoming cpu",
+    "routing table",
+    "bound interface",
+    "share with user",
 ]
-type NameOption = Literal["congestion", "tcp stack"]
+type MulticastGroup = tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]
+type NameOption = Literal["congestion", "tcp stack", "device"]
 
 _FAMILIES = {"ipv4": 1, "ipv6": 2, "unix": 3, "unix abstract": 4, "vsock": 5}
 _KINDS = {"stream": 1, "datagram": 2, "sequenced": 3}
@@ -114,8 +140,33 @@ _STREAM_OPTIONS = {
     "vsock buffer min": 30,
     "vsock buffer max": 31,
     "vsock connect timeout": 32,
+    "keep alive idle": 33,
+    "keep alive interval": 34,
+    "keep alive count": 35,
+    "fast open": 36,
+    "segment size": 37,
+    "multicast loop": 38,
+    "multicast loop ipv6": 39,
+    "multicast ttl": 40,
+    "multicast hops": 41,
+    "multicast interface": 42,
+    "multicast interface ipv6": 43,
+    "defer accept": 44,
+    "free bind": 45,
+    "transparent": 46,
+    "tcp timestamps": 47,
+    "processor": 48,
+    "fail on icmp error": 49,
+    "random port": 50,
+    "reuse unicast port": 51,
+    "port scalability": 52,
+    "incoming cpu": 53,
+    "routing table": 54,
+    "bound interface": 55,
+    "share with user": 56,
 }
-_NAME_OPTIONS = {"congestion": 1, "tcp stack": 2}
+_NAME_OPTIONS = {"congestion": 1, "tcp stack": 2, "device": 3}
+_MULTICAST_GROUP = 4
 _U32 = 0xFFFF_FFFF
 
 
@@ -291,17 +342,44 @@ def look_up(
 def create(
     inner: native.Engine,
     pending: Pending,
-    family: Family,
-    kind: SocketKind,
+    kind: tuple[Family, SocketKind],
     options: tuple[SocketOption, ...],
+    data: bytes,
 ) -> Operation[Socket]:
-    domain, number = number_of(_FAMILIES, family), number_of(_KINDS, kind)
+    domain, number = number_of(_FAMILIES, kind[0]), number_of(_KINDS, kind[1])
     flags = flags_of(_OPTIONS, options)
     return opened(
         inner,
         pending,
-        lambda tag: native.start(inner, "socket", tag, offset=domain, size=number, flags=flags),
+        lambda tag: native.start(
+            inner, "socket", tag, offset=domain, size=number, flags=flags, data=data
+        ),
     )
+
+
+def pack(
+    settings: Mapping[StreamOption | NameOption, int | str], group: MulticastGroup | None
+) -> bytes:
+    """Give the settings of a new socket as the library reads them."""
+    data = b"".join(_setting(option, value) for option, value in settings.items())
+    if group is None:
+        return data
+    return data + _packed(_MULTICAST_GROUP, group[1], str(group[0]).encode())
+
+
+def _setting(option: StreamOption | NameOption, value: int | str) -> bytes:
+    if isinstance(value, str):
+        name = value.encode()
+        if not name:
+            raise InvalidInputError
+        return _packed(number_of(_NAME_OPTIONS, option), 0, name)
+    return _packed(number_of(_STREAM_OPTIONS, option), value, b"")
+
+
+def _packed(number: int, value: int, name: bytes) -> bytes:
+    if not 0 <= value <= _LINGER_OFF:
+        raise InvalidInputError
+    return struct.pack("<IIQ", number, len(name), value) + name
 
 
 def opened(

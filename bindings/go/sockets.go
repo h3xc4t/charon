@@ -164,9 +164,19 @@ func (e *Engine) open(ctx context.Context, submit submission) (*File, error) {
 }
 
 // Socket creates a socket for addresses of a family.
-func (e *Engine) Socket(ctx context.Context, family Family, kind SocketKind, options SocketOptions) (*Socket, error) {
+//
+// The settings, of which each may occur once, are set before anything else can use the socket. If one
+// fails, there is no socket.
+func (e *Engine) Socket(ctx context.Context, family Family, kind SocketKind, options SocketOptions, settings ...Setting) (*Socket, error) {
+	raw := make([]ffi.SocketOption, len(settings))
+	for i, setting := range settings {
+		raw[i] = setting.raw
+	}
 	file, err := e.open(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
-		return native.Socket(uint32(family), uint32(kind), uint32(options), tag)
+		if len(raw) == 0 {
+			return native.Socket(uint32(family), uint32(kind), uint32(options), tag)
+		}
+		return native.SocketWithOptions(uint32(family), uint32(kind), uint32(options), raw, tag)
 	})
 	if err != nil {
 		return nil, err
