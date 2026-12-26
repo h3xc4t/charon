@@ -1888,6 +1888,12 @@ pub(crate) trait Driver {
 
     /// Moves terminal events into `out`.
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error>;
+
+    /// Moves the terminal events known without a system call into `out`.
+    /// Before a wait, which asks the kernel anyway, that is enough.
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        self.poll(out, Wait::No)
+    }
 }
 
 /// Wakes a primary driver from another thread.
@@ -2517,6 +2523,15 @@ impl<'env> Primary<'env> {
     )]
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
+    }
+
+    /// See [`Driver::poll_known`].
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
+        expect(unused_variables, reason = "no primary is built for this target")
+    )]
+    pub(crate) fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        with_primary!(self, driver => driver.poll_known(out), None => Ok(()))
     }
 
     /// IOCP admits at most one association per pair. Other primaries can

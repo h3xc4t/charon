@@ -74,7 +74,7 @@ fn receive<'e>(
     buf: IoBuf<Heap, Unsubmitted>,
 ) {
     let ticket =
-        engine.submit(SyscallOp::Recv { target: ids[pair][end].into(), buf }).expect("receive");
+        engine.queue(SyscallOp::Recv { target: ids[pair][end].into(), buf }).expect("receive");
     places[ticket.cookie().slot_index()] = [pair, end];
 }
 
@@ -96,7 +96,7 @@ fn bare(engine: &mut Engine<'_, Heap>, connections: usize, trips: usize) -> f64 
     let start = Instant::now();
     for [client, _] in &ids {
         let _ticket =
-            engine.submit(SyscallOp::Send { target: (*client).into(), buf: byte() }).expect("send");
+            engine.queue(SyscallOp::Send { target: (*client).into(), buf: byte() }).expect("send");
     }
     let mut left = trips;
     let mut spare = Vec::new();
@@ -115,7 +115,7 @@ fn bare(engine: &mut Engine<'_, Heap>, connections: usize, trips: usize) -> f64 
                     buf
                 });
                 let _ticket = engine
-                    .submit(SyscallOp::Send { target: ids[pair][end].into(), buf })
+                    .queue(SyscallOp::Send { target: ids[pair][end].into(), buf })
                     .expect("send");
             }
             other => panic!("{other:?}"),

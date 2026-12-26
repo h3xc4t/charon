@@ -872,6 +872,11 @@ impl DriverTrait for Driver<'_> {
         }
     }
 
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        Ok(())
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "rustix's `EventFilter` is foreign and non-exhaustive"

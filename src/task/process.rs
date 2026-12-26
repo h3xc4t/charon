@@ -79,7 +79,7 @@ impl PipeReader {
     pub fn read(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::read(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Read { target, buf, offset: None })
+            engine.queue(SyscallOp::Read { target, buf, offset: None })
         }))
     }
 }
@@ -95,7 +95,7 @@ impl PipeWriter {
     pub fn write(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::write(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Write { target, buf, offset: None })
+            engine.queue(SyscallOp::Write { target, buf, offset: None })
         }))
     }
 
@@ -133,7 +133,7 @@ pub async fn pipe(handle: &Handle) -> Result<(PipeReader, PipeWriter), Failure> 
     let place = || handle.place().map_err(Failure::refused);
     let (reading, writing) = (place()?, place()?);
     let created = handle.submit_with([], (), |(), engine, []| {
-        engine.submit(SyscallOp::Pipe { setup: PipeSetup::new() })
+        engine.queue(SyscallOp::Pipe { setup: PipeSetup::new() })
     });
     let Done::Pipe(Some((reader, writer))) = finish(created).await? else {
         return Err(mismatched());
@@ -181,7 +181,7 @@ impl Child {
     /// The system's error, also that of the program not being found.
     pub async fn spawn(handle: &Handle, command: ChildCommand) -> Result<Self, Failure> {
         let spawned = handle.submit_with([], command, |command, engine, []| {
-            engine.submit(SyscallOp::Spawn { command })
+            engine.queue(SyscallOp::Spawn { command })
         });
         let Done::Spawn { child: Some(child), .. } = finish(spawned).await? else {
             return Err(mismatched());
@@ -241,7 +241,7 @@ impl Child {
 
     fn start(&mut self, child: ChildHandle) -> Result<(), Failure> {
         let submitted = self.handle.submit_with([], child, |child, engine, []| {
-            engine.submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            engine.queue(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
         });
         match submitted {
             Ok(submission) => {

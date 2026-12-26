@@ -2302,6 +2302,13 @@ impl DriverTrait for Driver<'_> {
         self.push_cancel(cookie);
     }
 
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        // Staged entries stay staged: the wait submits them.
+        self.collect(out);
+        Ok(())
+    }
+
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.append(&mut self.ready);
         self.arm_wake();

@@ -365,6 +365,12 @@ impl DriverTrait for Driver<'_> {
         }
     }
 
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        self.expire(out);
+        Ok(())
+    }
+
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.append(&mut self.ready);
         self.expire(out);

@@ -7405,6 +7405,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Takes one finished operation, without blocking.
     pub fn reap(&mut self) -> Option<Completion<S>> {
+        self.reap_with(Self::collect)
+    }
+
+    fn reap_with(&mut self, collect: fn(&mut Self)) -> Option<Completion<S>> {
         loop {
             self.run_repeaters();
             if let Some(event) = self.ready.pop_front() {
@@ -7413,7 +7417,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     None => continue,
                 }
             }
-            self.collect();
+            collect(self);
             self.progress_stream_graphs();
             if self.ready.is_empty() {
                 return None;
@@ -7546,6 +7550,35 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.sort_incoming();
     }
 
+    /// Like [`collect`](Self::collect), but asks the kernel only if a
+    /// backend has something already. Otherwise the caller waits, which asks
+    /// it too, or collects in full before it does anything else.
+    fn collect_known(&mut self) {
+        if let Some(inline) = &mut self.inline {
+            inline.poll(&mut self.incoming, Wait::No).ok();
+        }
+        // The order is that of `collect`, for the same reason.
+        self.drivers.primary_mut().poll_known(&mut self.incoming).ok();
+        #[cfg(windows)]
+        {
+            let wakes = self.drivers.primary_mut().take_secondary_wakes();
+            self.drivers.poll_secondaries(wakes, &mut self.incoming);
+        }
+        #[cfg(not(windows))]
+        self.drivers.poll_secondaries(&mut self.incoming);
+        if let Some(pool) = &mut self.pool {
+            pool.poll(&mut self.incoming, Wait::No).ok();
+        }
+        if let Some(cpu) = &mut self.cpu {
+            cpu.poll(&mut self.incoming, Wait::No).ok();
+        }
+        if !self.incoming.is_empty() {
+            // Work that always has a result at hand must not keep the
+            // kernel's results, or staged entries, waiting.
+            self.collect();
+        }
+    }
+
     /// Takes one finished operation, blocking until there is one.
     ///
     /// Returns `Ok(None)` if nothing is in flight. [`Remote`] wakeups are
@@ -7576,15 +7609,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// If waiting in the kernel fails.
     pub fn wait_or_wake(&mut self) -> Result<Wakeup<S>, Error> {
         loop {
-            if let Some(completion) = self.reap() {
+            if let Some(completion) = self.reap_with(Self::collect_known) {
                 return Ok(Wakeup::Completion(completion));
             }
-            if self.take_remote_wakeup() {
-                return Ok(Wakeup::Remote);
-            }
-            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
-            if self.slots.len() <= background {
-                return Ok(Wakeup::Idle);
+            if (self.has_remote_wakeup() || self.only_background_runs())
+                && let Some(wakeup) = self.wakeup_without_wait()
+            {
+                return Ok(wakeup);
             }
             // No backend that waits is active, so nothing can have been
             // accepted.
@@ -7608,20 +7639,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// If waiting in the kernel fails.
     pub fn wait_event(&mut self) -> Result<Activity<S>, Error> {
         loop {
-            if let Some(completion) = self.reap() {
+            if let Some(completion) = self.reap_with(Self::collect_known) {
                 return Ok(Activity::Completion(completion));
-            }
-            if self.take_remote_wakeup() {
-                return Ok(Activity::Remote);
             }
             // A stream that waited for a buffer must run before the wait.
             self.rearm_fallback_streams();
-            if self.has_deliverable_stream_event() {
-                return Ok(Activity::Stream);
-            }
-            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
-            if self.slots.len() <= background && !self.has_unclaimed_stream() {
-                return Ok(Activity::Idle);
+            if (self.has_remote_wakeup()
+                || self.has_deliverable_stream_event()
+                || self.nothing_to_wait_for())
+                && let Some(activity) = self.activity_without_wait()
+            {
+                return Ok(activity);
             }
             if !self.wait_any()? {
                 return Ok(Activity::Idle);
@@ -7697,6 +7725,50 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         self.sort_incoming();
         Ok(true)
+    }
+
+    /// What [`wait_or_wake`](Self::wait_or_wake) returns if it need not
+    /// wait, after a full collection.
+    fn wakeup_without_wait(&mut self) -> Option<Wakeup<S>> {
+        if let Some(completion) = self.reap() {
+            return Some(Wakeup::Completion(completion));
+        }
+        if self.take_remote_wakeup() {
+            return Some(Wakeup::Remote);
+        }
+        self.only_background_runs().then_some(Wakeup::Idle)
+    }
+
+    /// What [`wait_event`](Self::wait_event) returns if it need not wait,
+    /// after a full collection.
+    fn activity_without_wait(&mut self) -> Option<Activity<S>> {
+        if let Some(completion) = self.reap() {
+            return Some(Activity::Completion(completion));
+        }
+        if self.take_remote_wakeup() {
+            return Some(Activity::Remote);
+        }
+        self.rearm_fallback_streams();
+        if self.has_deliverable_stream_event() {
+            return Some(Activity::Stream);
+        }
+        self.nothing_to_wait_for().then_some(Activity::Idle)
+    }
+
+    /// Whether every operation in flight is a stream or a repeater's.
+    fn only_background_runs(&self) -> bool {
+        let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
+        self.slots.len() <= background
+    }
+
+    fn nothing_to_wait_for(&self) -> bool {
+        self.only_background_runs() && !self.has_unclaimed_stream()
+    }
+
+    fn has_remote_wakeup(&self) -> bool {
+        // Acquire as in `take_remote_wakeup`: what was posted before the
+        // wakeup is then collected before it is reported.
+        self.remote.requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_remote_wakeup(&self) -> bool {

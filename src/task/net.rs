@@ -71,27 +71,27 @@ impl Socket {
     fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::read(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Recv { target, buf })
+            engine.queue(SyscallOp::Recv { target, buf })
         }))
     }
 
     fn send(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::write(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Send { target, buf })
+            engine.queue(SyscallOp::Send { target, buf })
         }))
     }
 
     fn shutdown(&self, how: Shutdown) -> Result<Submission, (Error, Shutdown)> {
         self.handle.submit_with([self.descriptor.clone()], how, |how, engine, [target]| {
-            engine.submit(SyscallOp::Shutdown { target, how })
+            engine.queue(SyscallOp::Shutdown { target, how })
         })
     }
 
     async fn set_option(&self, option: SocketOption) -> Result<(), Failure> {
         let target = [self.descriptor.clone()];
         finish(self.handle.submit_with(target, option, |option, engine, [target]| {
-            engine.submit(SyscallOp::SetOption { target, option })
+            engine.queue(SyscallOp::SetOption { target, option })
         }))
         .await
         .map(drop)
@@ -133,7 +133,7 @@ impl Socket {
     ) -> Result<(Self, SocketName), Failure> {
         let place = handle.place().map_err(Failure::refused)?;
         let created = handle.submit_with([], domain, |domain, engine, []| {
-            engine.submit(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
+            engine.queue(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
         });
         let Done::Socket(Some(socket)) = finish(created).await? else { return Err(mismatched()) };
         let attached = place.attach(socket, Some(ResourceKind::Sequential)).await;
@@ -174,7 +174,7 @@ impl Accept {
         let started = handle.place().and_then(|place| {
             handle
                 .submit_with([listener.descriptor.clone()], (), |(), engine, [target]| {
-                    engine.submit(SyscallOp::Accept { target, setup: None })
+                    engine.queue(SyscallOp::Accept { target, setup: None })
                 })
                 .map(|submission| Step::Accepting(submission, Some(place)))
                 .map_err(|(error, ())| error)
@@ -588,7 +588,7 @@ impl UdpSocket {
         if buf.is_empty() {
             // The operation takes no empty buffer.
             let sent = self.socket.handle.submit_with(target, (), move |(), engine, [target]| {
-                engine.submit(message(target, heapless::Vec::new(), destination))
+                engine.queue(message(target, heapless::Vec::new(), destination))
             });
             return Transfer::empty(sent, buf);
         }
@@ -596,7 +596,7 @@ impl UdpSocket {
             target,
             buf,
             move |buf, engine, [target]| {
-                engine.submit(message(target, core::iter::once(buf).collect(), destination))
+                engine.queue(message(target, core::iter::once(buf).collect(), destination))
             },
         ))
     }
@@ -606,7 +606,7 @@ impl UdpSocket {
     pub fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Receiving {
         let target = [self.socket.descriptor.clone()];
         let received = self.socket.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::RecvMsg {
+            engine.queue(SyscallOp::RecvMsg {
                 target,
                 bufs: core::iter::once(buf).collect(),
                 control: ReceiveControl::Ignore,

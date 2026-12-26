@@ -49,7 +49,7 @@ impl File {
     pub fn read_at(&self, buf: IoBuf<Heap, Unsubmitted>, position: u64) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::read(self.handle.submit_with(target, buf, move |buf, engine, [target]| {
-            engine.submit(SyscallOp::Read { target, buf, offset: Some(position) })
+            engine.queue(SyscallOp::Read { target, buf, offset: Some(position) })
         }))
     }
 
@@ -57,7 +57,7 @@ impl File {
     pub fn write_at(&self, buf: IoBuf<Heap, Unsubmitted>, position: u64) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::write(self.handle.submit_with(target, buf, move |buf, engine, [target]| {
-            engine.submit(SyscallOp::Write { target, buf, offset: Some(position) })
+            engine.queue(SyscallOp::Write { target, buf, offset: Some(position) })
         }))
     }
 
@@ -96,7 +96,7 @@ impl File {
     async fn sync(&self, data_only: bool) -> Result<(), Failure> {
         let target = [self.descriptor.clone()];
         finish(self.handle.submit_with(target, (), move |(), engine, [target]| {
-            engine.submit(SyscallOp::FsSync { target, data_only })
+            engine.queue(SyscallOp::FsSync { target, data_only })
         }))
         .await
         .map(drop)
@@ -110,7 +110,7 @@ impl File {
     pub async fn set_len(&self, len: u64) -> Result<(), Failure> {
         let target = [self.descriptor.clone()];
         finish(self.handle.submit_with(target, (), move |(), engine, [target]| {
-            engine.submit(SyscallOp::Truncate { target, len })
+            engine.queue(SyscallOp::Truncate { target, len })
         }))
         .await
         .map(drop)
@@ -198,7 +198,7 @@ mod unix {
             let path = kernel_path(path)?;
             let place = handle.place().map_err(Failure::refused)?;
             let opened = handle.submit_with([], path, move |path, engine, []| {
-                engine.submit(SyscallOp::OpenAt { dir: None, path, access, disposition, setup })
+                engine.queue(SyscallOp::OpenAt { dir: None, path, access, disposition, setup })
             });
             let Done::OpenAt { file: Some(file), .. } = finish(opened).await? else {
                 return Err(mismatched());
@@ -218,7 +218,7 @@ mod unix {
         let buf = MetadataBuf::try_new().map_err(Failure::refused)?;
         let payload = (kernel_path(path)?, buf);
         let found = handle.submit_with([], payload, |(path, buf), engine, []| {
-            engine.submit(SyscallOp::Statx { dir: None, path, symlinks: Symlinks::Follow, buf })
+            engine.queue(SyscallOp::Statx { dir: None, path, symlinks: Symlinks::Follow, buf })
         });
         let Done::Statx { metadata: Some(metadata), .. } = finish(found).await? else {
             return Err(mismatched());
@@ -233,14 +233,14 @@ mod unix {
     /// The system's error.
     pub async fn create_dir(handle: &Handle, path: &Path) -> Result<(), Failure> {
         let created = handle.submit_with([], kernel_path(path)?, |path, engine, []| {
-            engine.submit(SyscallOp::MkdirAt { dir: None, path })
+            engine.queue(SyscallOp::MkdirAt { dir: None, path })
         });
         finish(created).await.map(drop)
     }
 
     async fn unlink(handle: &Handle, path: &Path, kind: UnlinkKind) -> Result<(), Failure> {
         let removed = handle.submit_with([], kernel_path(path)?, move |path, engine, []| {
-            engine.submit(SyscallOp::UnlinkAt { dir: None, path, kind })
+            engine.queue(SyscallOp::UnlinkAt { dir: None, path, kind })
         });
         finish(removed).await.map(drop)
     }
@@ -271,7 +271,7 @@ mod unix {
     pub async fn rename(handle: &Handle, from: &Path, to: &Path) -> Result<(), Failure> {
         let paths = (kernel_path(from)?, kernel_path(to)?);
         let renamed = handle.submit_with([], paths, |(from, to), engine, []| {
-            engine.submit(SyscallOp::RenameAt { from_dir: None, from, to_dir: None, to })
+            engine.queue(SyscallOp::RenameAt { from_dir: None, from, to_dir: None, to })
         });
         finish(renamed).await.map(drop)
     }
