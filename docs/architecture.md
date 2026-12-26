@@ -904,6 +904,18 @@ runtime. `Driver::block_on_async_io` uses the `async-io` feature.
 `Readiness::run` also works inside an existing Tokio or Smol local executor.
 The driver and operation futures stay on the engine owner thread.
 
+`task::EngineThread` runs an engine on a thread of its own for tasks that are
+`Send` or `'static`. Its `Handle` sends the closure of one operation to that
+thread, which builds and submits it there, and the result wakes the future
+through its ordinary waker. A handle admits as many operations as the engine
+has room for and declines more with `Busy`. A place is free again once the
+operation has ended and its result was taken or its future dropped. `Descriptor`
+counts the users of a registered descriptor, and the engine unregisters and
+closes it after the last one. Dropping a future asks for cancellation. Dropping
+the `EngineThread` cancels everything, blocks until it has ended and leaves the
+results to their futures. If a wait fails or a closure panics, every future ends
+with an error and no buffer.
+
 Prove pure state transitions and arithmetic with Kani. Exercise kernel claims
 with native tests and distinguish execution from cross-target type checking.
 Use loom for concurrent state and Miri for Rust-side memory safety. See

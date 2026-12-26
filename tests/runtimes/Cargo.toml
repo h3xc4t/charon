@@ -1,0 +1,20 @@
+# Tasks of other runtimes that use an engine on a thread of its own. A package
+# of its own, so that charon gets no dependency on a runtime it has no code for.
+[package]
+name = "charon-runtimes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+charon-io = { path = "../.." }
+compio = { version = "0.19.2", default-features = false, features = ["runtime"] }
+smol = "2.0.2"
+tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+monoio = { version = "0.2.4", features = ["sync"] }
