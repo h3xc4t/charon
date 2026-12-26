@@ -147,7 +147,28 @@ public enum StreamOption {
     /** Use only the interface with this index. Apple systems. */
     BOUND_INTERFACE(55),
     /** Let other processes of the same user share the port: 0 or 1. Apple systems. */
-    SHARE_WITH_USER(56);
+    SHARE_WITH_USER(56),
+    /**
+     * Give several datagrams of one sender at once: 0 or 1. The segment size of the details then
+     * divides them. Linux.
+     */
+    COALESCE(57),
+    /** Report the TTL or the hop limit of each datagram: 0 or 1. */
+    REPORT_HOP_LIMIT(58),
+    /** Report the type of service or the traffic class of each datagram: 0 or 1. */
+    REPORT_TRAFFIC_CLASS(59),
+    /** Report when the system received each datagram: 0 or 1. */
+    REPORT_TIMESTAMP(60),
+    /** Report the address and the interface where each datagram arrived: 0 or 1. Unix systems. */
+    REPORT_DESTINATION(61),
+    /** Report when each datagram was sent: 0 or 1. Linux. */
+    TRANSMIT_REPORTS(62),
+    /**
+     * Take a time to send with each datagram: 1 for the time of day, 2 for the monotonic clock, 3
+     * for the time since the start of the machine or 4 for TAI, plus 16 if it is the latest time,
+     * and 32 to report a missed one as an error of the socket. Linux.
+     */
+    TRANSMIT_CLOCK(63);
 
     /** The system sends what is left after closing. */
     public static final long LINGER_OFF = -1;

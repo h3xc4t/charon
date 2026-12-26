@@ -156,6 +156,18 @@ class Engine(Computing):
         - `"bound interface"`: Use only the interface with this index. Apple systems.
         - `"share with user"`: Let other processes of the same user share the port: 0 or 1. Apple
           systems.
+        - `"coalesce"`: Give several datagrams of one sender at once: 0 or 1. The segment size of
+          the details then divides them. Linux.
+        - `"report hop limit"`: Report the TTL or the hop limit of each datagram: 0 or 1.
+        - `"report traffic class"`: Report the type of service or the traffic class of each
+          datagram: 0 or 1.
+        - `"report timestamp"`: Report when the system received each datagram: 0 or 1.
+        - `"report destination"`: Report the address and the interface where each datagram arrived:
+          0 or 1. Unix systems.
+        - `"transmit reports"`: Report when each datagram was sent: 0 or 1. Linux.
+        - `"transmit clock"`: Take a time to send with each datagram: 1 for the time of day, 2 for
+          the monotonic clock, 3 for the time since the start of the machine or 4 for TAI, plus 16
+          if it is the latest time, and 32 to report a missed one as an error of the socket. Linux.
         - `"device"`: The name of the only network interface to use, up to 15 bytes. Linux.
 
         `group` is a multicast group to join and an interface: 0 for one that the system takes, else

@@ -91,6 +91,13 @@ type StreamOption = Literal[
     "routing table",
     "bound interface",
     "share with user",
+    "coalesce",
+    "report hop limit",
+    "report traffic class",
+    "report timestamp",
+    "report destination",
+    "transmit reports",
+    "transmit clock",
 ]
 type MulticastGroup = tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]
 type NameOption = Literal["congestion", "tcp stack", "device"]
@@ -164,6 +171,13 @@ _STREAM_OPTIONS = {
     "routing table": 54,
     "bound interface": 55,
     "share with user": 56,
+    "coalesce": 57,
+    "report hop limit": 58,
+    "report traffic class": 59,
+    "report timestamp": 60,
+    "report destination": 61,
+    "transmit reports": 62,
+    "transmit clock": 63,
 }
 _NAME_OPTIONS = {"congestion": 1, "tcp stack": 2, "device": 3}
 _MULTICAST_GROUP = 4
@@ -288,6 +302,67 @@ def _address(raw: tuple[int, int, int, bytes]) -> Address | None:
             raise UnsupportedError
 
 
+type TransmitStage = Literal["scheduled", "sent", "acknowledged"]
+
+_STAGES: dict[int, TransmitStage] = {1: "scheduled", 2: "sent", 3: "acknowledged"}
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SendDetails:
+    """How to send a datagram. A system without one of them refuses it."""
+
+    source: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    """The address of this machine to send from.
+
+    On FreeBSD the socket must be bound to a port of the unspecified address.
+    """
+    interface: int = 0
+    """The index of the interface to use, or 0. For IPv4 not on FreeBSD."""
+    segment_size: int = 0
+    """Not 0 if the system cuts the data into datagrams of this size. Linux."""
+    transmit_time: int = 0
+    """When to send it, in nanoseconds of the clock of the setting `"transmit clock"`. Linux."""
+    zero_copy: bool = False
+    """Send without the copy of the kernel, as for `send_zero_copy`."""
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class TransmitReport:
+    """When a datagram was sent."""
+
+    id: int
+    """Counts the sends of the socket from 0 on."""
+    stage: TransmitStage
+    """It entered the packet scheduler, the driver of the device got it, or for TCP the peer did."""
+    time: int
+    """Nanoseconds since 1970."""
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class DatagramDetails:
+    """What a socket reports of a datagram, if its settings turned it on."""
+
+    timestamp: int | None = None
+    """When the system received it, in nanoseconds since 1970."""
+    hop_limit: int | None = None
+    """The TTL of IPv4 or the hop limit of IPv6."""
+    traffic_class: int | None = None
+    """The type of service of IPv4 or the traffic class of IPv6."""
+    destination: Address | None = None
+    """The address to which it was sent, with port 0."""
+    interface: int = 0
+    """The index of the interface where it arrived, or 0."""
+    segment_size: int = 0
+    """Not 0 if the data is several datagrams, each of this size but the last, maybe shorter."""
+    incomplete: bool = False
+    """The system had more details than there was room for."""
+    undivided: bool = False
+    """It is lost where one datagram ends and the next one begins."""
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class Datagram:
@@ -298,6 +373,7 @@ class Datagram:
     """Who sent it, if the system told."""
     truncated: bool
     """The datagram was longer. The rest is gone."""
+    details: DatagramDetails = DatagramDetails()
 
 
 @final
@@ -318,7 +394,28 @@ class ReceivedFiles:
 
 def _datagram(completion: native.Completion) -> Datagram:
     sender = _address(completion.addresses[0]) if completion.addresses else None
-    return Datagram(completion.data or b"", sender, bool(completion.value))
+    data = completion.data or b""
+    if completion.datagram is None:
+        return Datagram(data, sender, bool(completion.value))
+    (time, known, hops, traffic, segment, interface, _, _), raw = completion.datagram
+    details = DatagramDetails(
+        timestamp=time if known & 1 else None,
+        hop_limit=hops if known & 2 else None,
+        traffic_class=traffic if known & 4 else None,
+        destination=None if raw is None else _address(raw),
+        interface=interface,
+        segment_size=segment,
+        incomplete=bool(known & 32),
+        undivided=bool(known & 64),
+    )
+    return Datagram(data, sender, bool(completion.value), details)
+
+
+def _report(completion: native.Completion) -> TransmitReport | None:
+    if completion.datagram is None:
+        return None
+    (time, *_, number, stage), _ = completion.datagram
+    return TransmitReport(number, _STAGES[stage], time) if stage in _STAGES else None
 
 
 def look_up(
@@ -560,6 +657,58 @@ class Socket:
                 data=raw,
             ),
             lambda _: None,
+        )
+
+    def send_message(
+        self,
+        data: Buffer,
+        address: Address | None,
+        details: SendDetails,
+    ) -> Operation[None]:
+        """Send as `send_to`, with details."""
+        source = details.source
+        numbers = [
+            details.interface,
+            details.segment_size,
+            int(details.zero_copy),
+            details.transmit_time,
+        ]
+        if not all(0 <= each <= _LINGER_OFF for each in numbers):
+            raise InvalidInputError
+        family, port, number, raw = (0, 0, 0, b"") if address is None else _raw(address)
+        copy = memoryview(data).tobytes()
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner,
+                "send_message",
+                tag,
+                file=self.file.number,
+                offset=port,
+                size=number,
+                flags=family,
+                path=b"" if source is None else str(source).encode(),
+                second=copy,
+                data=raw,
+                files=numbers,
+            ),
+            lambda _: None,
+        )
+
+    def receive_transmit_report(self) -> Operation[TransmitReport | None]:
+        """Wait for the time at which a datagram was sent.
+
+        The setting `"transmit reports"` turns that on. The result is `None` for an error of the
+        socket instead. Linux.
+        """
+        return Operation(
+            self._inner,
+            self._pending,
+            lambda tag: native.start(
+                self._inner, "receive_transmit_report", tag, file=self.file.number
+            ),
+            _report,
         )
 
     def receive_from(self, size: int) -> Operation[Datagram]:

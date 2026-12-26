@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import ipaddress
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,6 +166,46 @@ def test_sockets() -> None:
             _ = client.connect(charon.VsockAddress(-1, 0))
         client.close()
         listener.close()
+
+
+def test_datagram_details() -> None:
+    with charon.Engine() as engine:
+        linux = sys.platform == "linux"
+        home = ipaddress.IPv4Address("127.0.0.1")
+        receiver = engine.socket(
+            "ipv4",
+            "datagram",
+            settings={
+                "report hop limit": 1,
+                "report traffic class": 1,
+                "report timestamp": 1,
+                "report destination": 1,
+            },
+        ).result(LIMIT)
+        receiver.bind(charon.IPAddress(home, 0)).result(LIMIT)
+        sender = engine.socket(
+            "ipv4", "datagram", settings={"ttl": 9, "transmit reports": 1} if linux else {"ttl": 9}
+        ).result(LIMIT)
+        sender.send_message(
+            b"hello", receiver.local_address(), charon.SendDetails(source=home)
+        ).result(LIMIT)
+        message = receiver.receive_from(9).result(LIMIT)
+        details = message.details
+        assert (message.data, details.hop_limit, details.traffic_class) == (b"hello", 9, 0)
+        assert (details.destination, details.segment_size) == (charon.IPAddress(home, 0), 0)
+        assert abs(time.time() - (details.timestamp or 0) / 1e9) < 3600
+        if linux:
+            report = sender.receive_transmit_report().result(LIMIT)
+            assert report is not None
+            assert report.id == 0
+            assert abs(time.time() - report.time / 1e9) < 3600
+        else:
+            with pytest.raises(errors.UnsupportedError):
+                _ = sender.receive_transmit_report()
+        with pytest.raises(errors.InvalidInputError):
+            _ = sender.send_message(b"", None, charon.SendDetails(interface=1))
+        with pytest.raises(errors.InvalidInputError):
+            _ = sender.send_message(b"", None, charon.SendDetails(segment_size=65536))
 
 
 def test_datagrams_names_and_options() -> None:

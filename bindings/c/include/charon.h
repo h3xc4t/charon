@@ -113,7 +113,7 @@
 
 /**
  * `data` has a datagram, `value` is 1 if it was cut short, and charon_completion_address() with
- * the index 0 has its sender.
+ * the index 0 has its sender. charon_completion_datagram() has the rest.
  */
 #define CHARON_CARRIES_DATAGRAM 8
 
@@ -643,6 +643,61 @@
  * The key is a DER record: PKCS #8 for a secret key, SPKI for a public one.
  */
 #define CHARON_KEY_DER 1
+
+/**
+ * `timestamp` is known.
+ */
+#define CHARON_DATAGRAM_TIMESTAMP 1
+
+/**
+ * `hop_limit` is known.
+ */
+#define CHARON_DATAGRAM_HOP_LIMIT 2
+
+/**
+ * `traffic_class` is known.
+ */
+#define CHARON_DATAGRAM_TRAFFIC_CLASS 4
+
+/**
+ * `destination` and `network_interface` are known.
+ */
+#define CHARON_DATAGRAM_DESTINATION 8
+
+/**
+ * `transmit_id` and `transmit_stage` are known.
+ */
+#define CHARON_DATAGRAM_TRANSMIT 16
+
+/**
+ * The system had more details than there was room for, or invalid ones. What is known is valid.
+ */
+#define CHARON_DATAGRAM_INCOMPLETE 32
+
+/**
+ * Where one datagram ends and the next one begins is lost.
+ */
+#define CHARON_DATAGRAM_UNDIVIDED 64
+
+/**
+ * The time when a datagram entered the packet scheduler.
+ */
+#define CHARON_TRANSMIT_SCHEDULED 1
+
+/**
+ * The time when the driver of the device got a datagram.
+ */
+#define CHARON_TRANSMIT_SENT 2
+
+/**
+ * The time when the peer acknowledged the data. TCP.
+ */
+#define CHARON_TRANSMIT_ACKNOWLEDGED 3
+
+/**
+ * The kernel reads the library's copy in place, as for charon_send_to_zero_copy().
+ */
+#define CHARON_SEND_ZERO_COPY 1
 
 /**
  * No parity bit.
@@ -1534,6 +1589,73 @@
 #define CHARON_OPTION_SHARE_WITH_USER 56
 
 /**
+ * Give several datagrams of one sender at once: 0 or 1. The `segment_size` of charon_datagram then
+ * divides them. Linux.
+ */
+#define CHARON_OPTION_COALESCE 57
+
+/**
+ * Report the TTL or the hop limit of each datagram: 0 or 1.
+ */
+#define CHARON_OPTION_REPORT_HOP_LIMIT 58
+
+/**
+ * Report the type of service or the traffic class of each datagram: 0 or 1.
+ */
+#define CHARON_OPTION_REPORT_TRAFFIC_CLASS 59
+
+/**
+ * Report when the system received each datagram: 0 or 1.
+ */
+#define CHARON_OPTION_REPORT_TIMESTAMP 60
+
+/**
+ * Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+ */
+#define CHARON_OPTION_REPORT_DESTINATION 61
+
+/**
+ * Report when each datagram was sent, for charon_receive_transmit_report(): 0 or 1. Linux.
+ */
+#define CHARON_OPTION_TRANSMIT_REPORTS 62
+
+/**
+ * Take a time to send with each datagram: one of CHARON_CLOCK_*, plus CHARON_CLOCK_DEADLINE and
+ * CHARON_CLOCK_REPORT_ERRORS. Linux.
+ */
+#define CHARON_OPTION_TRANSMIT_CLOCK 63
+
+/**
+ * The time of day.
+ */
+#define CHARON_CLOCK_REALTIME 1
+
+/**
+ * The time since some start, without the time that the machine slept.
+ */
+#define CHARON_CLOCK_MONOTONIC 2
+
+/**
+ * The time since the start of the machine.
+ */
+#define CHARON_CLOCK_BOOTTIME 3
+
+/**
+ * International Atomic Time.
+ */
+#define CHARON_CLOCK_TAI 4
+
+/**
+ * The time is the latest one, and not the earliest.
+ */
+#define CHARON_CLOCK_DEADLINE 16
+
+/**
+ * Report a datagram that missed its time as an error of the socket.
+ */
+#define CHARON_CLOCK_REPORT_ERRORS 32
+
+/**
  * The name of the only network interface to use, up to 15 bytes. Linux.
  */
 #define CHARON_NAME_DEVICE 3
@@ -2113,6 +2235,107 @@ typedef struct {
 } charon_input;
 
 /**
+ * The address of a socket. Set what the family does not use to 0.
+ */
+typedef struct {
+    /**
+     * One of CHARON_ADDRESS_*.
+     */
+    uint32_t family;
+    /**
+     * The port, in the byte order of the machine.
+     */
+    uint32_t port;
+    /**
+     * The scope of an IPv6 address, or the context identifier (CID) of a VM socket.
+     */
+    uint32_t number;
+    /**
+     * The flow information of an IPv6 address.
+     */
+    uint32_t flow;
+    /**
+     * Number of bytes of a path or a name.
+     */
+    uint32_t len;
+    /**
+     * 4 bytes of IPv4 or 16 of IPv6 as they are on the network, or a path or a name.
+     */
+    uint8_t bytes[108];
+} charon_address;
+
+/**
+ * The details of a datagram. A socket reports those that its options turned on.
+ */
+typedef struct {
+    /**
+     * When the system received it or sent it, in nanoseconds since 1970.
+     */
+    uint64_t timestamp;
+    /**
+     * CHARON_DATAGRAM_*: what is known. The rest is 0.
+     */
+    uint32_t known;
+    /**
+     * The TTL of IPv4 or the hop limit of IPv6.
+     */
+    uint32_t hop_limit;
+    /**
+     * The type of service of IPv4 or the traffic class of IPv6.
+     */
+    uint32_t traffic_class;
+    /**
+     * Not 0 if the data is several datagrams, each of this size but the last, which may be shorter.
+     */
+    uint32_t segment_size;
+    /**
+     * The index of the interface where it arrived, or 0.
+     */
+    uint32_t network_interface;
+    /**
+     * Which send it was, from 0 on.
+     */
+    uint32_t transmit_id;
+    /**
+     * One of CHARON_TRANSMIT_*.
+     */
+    uint32_t transmit_stage;
+    /**
+     * The address to which it was sent, without a port.
+     */
+    charon_address destination;
+} charon_datagram;
+
+/**
+ * How to send a datagram. Set what you do not use to 0.
+ */
+typedef struct {
+    /**
+     * The time to send it, in nanoseconds of the clock that CHARON_OPTION_TRANSMIT_CLOCK chose.
+     * Linux.
+     */
+    uint64_t transmit_time;
+    /**
+     * 0 or CHARON_SEND_ZERO_COPY.
+     */
+    uint32_t flags;
+    /**
+     * The system cuts the data into datagrams of this size, up to 65535, of which the last may be
+     * shorter. Linux.
+     */
+    uint32_t segment_size;
+    /**
+     * The index of the interface to use. For IPv4 not on FreeBSD.
+     */
+    uint32_t network_interface;
+    /**
+     * The address of this machine to send from. Its port must be 0. On FreeBSD the socket must be
+     * bound to a port of the unspecified address.
+     */
+    charon_address source;
+} charon_send_details;
+
+/**
  * How a serial line sends and receives.
  */
 typedef struct {
@@ -2292,36 +2515,6 @@ typedef struct {
      */
     uint64_t pointer;
 } charon_signal;
-
-/**
- * The address of a socket. Set what the family does not use to 0.
- */
-typedef struct {
-    /**
-     * One of CHARON_ADDRESS_*.
-     */
-    uint32_t family;
-    /**
-     * The port, in the byte order of the machine.
-     */
-    uint32_t port;
-    /**
-     * The scope of an IPv6 address, or the context identifier (CID) of a VM socket.
-     */
-    uint32_t number;
-    /**
-     * The flow information of an IPv6 address.
-     */
-    uint32_t flow;
-    /**
-     * Number of bytes of a path or a name.
-     */
-    uint32_t len;
-    /**
-     * 4 bytes of IPv4 or 16 of IPv6 as they are on the network, or a path or a name.
-     */
-    uint8_t bytes[108];
-} charon_address;
 
 /**
  * What a file that was opened with CHARON_OPEN_DIRECT needs of each read and write. The library
@@ -2796,6 +2989,53 @@ charon_error charon_checksum(const charon_engine *engine,
                              const charon_input *input,
                              uint64_t tag,
                              uint64_t *operation);
+
+/**
+ * Write the details of a datagram to `*details`. The error is CHARON_ERROR_NOT_FOUND if the
+ * completion has no datagram.
+ *
+ * # Safety
+ *
+ * `completion` is null, or a record from charon_wait() that was not released. `details` is null or
+ * writable.
+ */
+CHARON_NODISCARD
+charon_error charon_completion_datagram(const charon_completion *completion,
+                                        charon_datagram *details);
+
+/**
+ * Start to send a copy of a datagram as charon_send_to() does, with the details in `*details`. With
+ * an interface but no source, `address` is not null. A system without one of the details refuses it
+ * with CHARON_ERROR_UNSUPPORTED.
+ *
+ * # Safety
+ *
+ * As for charon_send_to(), and `details` is readable.
+ */
+CHARON_NODISCARD
+charon_error charon_send_message(const charon_engine *engine,
+                                 uint64_t socket,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 const charon_address *address,
+                                 const charon_send_details *details,
+                                 uint64_t tag,
+                                 uint64_t *operation);
+
+/**
+ * Start to wait for the time at which a datagram was sent, which CHARON_OPTION_TRANSMIT_REPORTS
+ * turns on. charon_completion_datagram() has it. Without CHARON_DATAGRAM_TRANSMIT it was an error of
+ * the socket instead. Linux.
+ *
+ * # Safety
+ *
+ * As for charon_read().
+ */
+CHARON_NODISCARD
+charon_error charon_receive_transmit_report(const charon_engine *engine,
+                                            uint64_t socket,
+                                            uint64_t tag,
+                                            uint64_t *operation);
 
 /**
  * Start to put a serial line in raw mode with these settings. If the system does not take all of them,

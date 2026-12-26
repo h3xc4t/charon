@@ -339,6 +339,36 @@ test "datagrams, names and options" {
     const group: Socket.Setting = .{ .multicast_group = .{ .address = &.{ 239, 1, 2, 3 }, .interface = 0x7f000001 } };
     try (try (try Socket.openWithSettings(&engine, io, .ipv4, .datagram, .{}, &.{group})).get()).close();
 
+    const linux = @import("builtin").os.tag == .linux;
+    const receiver = try (try Socket.openWithSettings(&engine, io, .ipv4, .datagram, .{}, &.{
+        .{ .number = .{ .report_hop_limit, 1 } },
+        .{ .number = .{ .report_traffic_class, 1 } },
+        .{ .number = .{ .report_timestamp, 1 } },
+        .{ .number = .{ .report_destination, 1 } },
+    })).get();
+    const home: Address = .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    try (try receiver.bind(io, home)).get();
+    const from: []const Socket.Setting = &.{ .{ .number = .{ .ttl, 9 } }, .{ .number = .{ .transmit_reports, 1 } } };
+    const sender = try (try Socket.openWithSettings(&engine, io, .ipv4, .datagram, .{}, from[0..if (linux) 2 else 1])).get();
+    try (try sender.sendMessage(io, "hello", try receiver.localAddress(), .{ .source = home })).get();
+    var bytes: [9]u8 = undefined;
+    const message = try (try receiver.receiveFrom(io, &bytes)).get();
+    try testing.expectEqual(5, message.len);
+    try testing.expectEqual(9, message.details.hop_limit);
+    try testing.expectEqual(0, message.details.traffic_class);
+    try testing.expectEqual(home, message.details.destination);
+    try testing.expectEqual(0, message.details.segment_size);
+    try testing.expect(message.details.timestamp.? > 1_700_000_000_000_000_000);
+    const report = try sender.receiveTransmitReport(io);
+    if (linux) {
+        const sent = (try report.get()).?;
+        try testing.expectEqual(0, sent.id);
+        try testing.expect(sent.time > 1_700_000_000_000_000_000);
+    } else try testing.expectError(error.Unsupported, report.get());
+    try testing.expectError(error.InvalidInput, (try sender.sendMessage(io, "", null, .{ .interface = 1 })).get());
+    try receiver.close();
+    try sender.close();
+
     const socket = try (try Socket.open(&engine, io, .ipv4, .datagram, .{})).get();
     found[0].ipv4.port = 0;
     try (try socket.bind(io, found[0])).get();

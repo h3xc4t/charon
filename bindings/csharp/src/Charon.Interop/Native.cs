@@ -117,6 +117,32 @@ internal struct RawAddress
     public AddressBytes Bytes;
 }
 
+/// <summary>The structure <c>charon_datagram</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RawDatagram
+{
+    public ulong Timestamp;
+    public uint Known;
+    public uint HopLimit;
+    public uint TrafficClass;
+    public uint SegmentSize;
+    public uint NetworkInterface;
+    public uint TransmitId;
+    public uint TransmitStage;
+    public RawAddress Destination;
+}
+
+/// <summary>The structure <c>charon_send_details</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RawSendDetails
+{
+    public ulong TransmitTime;
+    public uint Flags;
+    public uint SegmentSize;
+    public uint NetworkInterface;
+    public RawAddress Source;
+}
+
 /// <summary>The structure <c>charon_completion</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly struct Completion
@@ -538,6 +564,19 @@ internal static partial class Native
     internal static partial Status SendToZeroCopy(
         EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length,
         ReadOnlySpan<RawAddress> address, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_send_message")]
+    internal static partial Status SendMessage(
+        EngineHandle engine, ulong socket, ReadOnlySpan<byte> data, nuint length,
+        ReadOnlySpan<RawAddress> address, in RawSendDetails details, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_receive_transmit_report")]
+    internal static partial Status ReceiveTransmitReport(
+        EngineHandle engine, ulong socket, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_completion_datagram")]
+    internal static partial Status CompletionDatagram(
+        in Completion completion, out RawDatagram datagram);
 
     [LibraryImport(Library, EntryPoint = "charon_receive_from")]
     internal static partial Status ReceiveFrom(

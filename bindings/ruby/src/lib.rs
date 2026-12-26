@@ -307,6 +307,35 @@ impl Native {
         }
     }
 
+    /// Send a datagram with details: a source as text, and an interface, the size of a segment, the
+    /// flags and a time.
+    #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
+    fn send_message(
+        &self,
+        socket: u64,
+        (flags, port, number, address): RawAddress,
+        data: RString,
+        source: RString,
+        details: Vec<u64>,
+        tag: u64,
+    ) -> Answer {
+        let request = FileRequest {
+            file: socket,
+            offset: port.into(),
+            len: number.into(),
+            flags,
+            data: &address.to_bytes(),
+            second: &data.to_bytes(),
+            path: &source.to_bytes(),
+            files: &details,
+            ..FileRequest::default()
+        };
+        match request.operation("send_message") {
+            Ok(operation) => self.submit(operation, tag),
+            Err(error) => answer(Err(error)),
+        }
+    }
+
     /// Send open files and a byte over a socket.
     #[expect(clippy::needless_pass_by_value, reason = "magnus converts arguments by value")]
     fn send_files(&self, socket: u64, marker: u32, files: Vec<u64>, tag: u64) -> Answer {
@@ -613,9 +642,16 @@ impl Native {
             array.push((what, one, other))?;
         } else if let Some(writer) = writer {
             array.push(writer.0)?;
-        } else if let Output::Datagram { bytes, truncated, .. } = &finished.output {
+        } else if let Output::Datagram { bytes, message } = &finished.output {
             let sender = addresses(ruby, &finished.output)?.into_iter().next();
-            array.push((ruby.str_from_slice(bytes.as_slice()), *truncated, sender))?;
+            let details = finished.output.datagram().map_err(|error| {
+                magnus::Error::new(ruby.exception_no_mem_error(), Failure::from(error).0)
+            })?;
+            let details = details.map(|(numbers, address)| {
+                (numbers.to_vec(), address.map(|address| raw(ruby, &address)))
+            });
+            let data = ruby.str_from_slice(bytes.as_slice());
+            array.push((data, message.payload_truncated, sender, details))?;
         } else if let Output::Files { marker, files } = &finished.output {
             let files: Vec<u64> = files.iter().map(|file| file.0).collect();
             array.push((*marker, files))?;
@@ -673,6 +709,7 @@ fn init(ruby: &Ruby) -> Result<(), magnus::Error> {
     class.define_method("file", method!(Native::file, 6))?;
     class.define_method("compute", method!(Native::compute, 6))?;
     class.define_method("close_file", method!(Native::close_file, 2))?;
+    class.define_method("send_message", method!(Native::send_message, 6))?;
     class.define_method("send_files", method!(Native::send_files, 4))?;
     class.define_method("spawn", method!(Native::spawn, 6))?;
     class.define_method("signal_child", method!(Native::signal_child, 2))?;

@@ -64,6 +64,7 @@ export interface Completion {
   readonly file?: bigint;
   readonly second?: bigint;
   readonly addresses?: NativeAddress[];
+  readonly datagram?: NativeDatagram;
   readonly files?: bigint[];
   readonly ready?: number;
   readonly value?: bigint;
@@ -78,6 +79,11 @@ export interface NativeAddress {
   readonly number: number;
   readonly text: string;
   readonly bytes: Uint8Array<ArrayBuffer>;
+}
+
+export interface NativeDatagram {
+  readonly numbers: bigint[];
+  readonly destination?: NativeAddress;
 }
 
 export interface Started {

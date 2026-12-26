@@ -827,6 +827,127 @@ static void datagrams(const charon_engine *const engine) {
     ok(charon_file_close(engine, ends[1]));
 }
 
+/* What a datagram brings with it, and how one can be sent. */
+static void details(const charon_engine *const engine) {
+    const charon_socket_option reports[] = {
+        {CHARON_OPTION_REPORT_HOP_LIMIT, 1, NULL, 0},
+        {CHARON_OPTION_REPORT_TRAFFIC_CLASS, 1, NULL, 0},
+        {CHARON_OPTION_REPORT_TIMESTAMP, 1, NULL, 0},
+        {CHARON_OPTION_REPORT_DESTINATION, 1, NULL, 0},
+        {CHARON_OPTION_COALESCE, 1, NULL, 0}};
+    const charon_socket_option times[] = {
+        {CHARON_OPTION_TTL, 9, NULL, 0},
+        {CHARON_OPTION_TRANSMIT_REPORTS, 1, NULL, 0},
+        {CHARON_OPTION_TRANSMIT_CLOCK, CHARON_CLOCK_MONOTONIC | CHARON_CLOCK_DEADLINE, NULL, 0}};
+    const uint32_t ipv4 = CHARON_ADDRESS_IPV4;
+    const uint32_t kind = CHARON_SOCKET_DATAGRAM;
+    const int on_linux = SYSTEM == ON_LINUX;
+    charon_address address = {.family = ipv4, .bytes = {127, 0, 0, 1}};
+    uint64_t operation = 0;
+    const charon_error made = charon_socket_with_options(
+        engine, ipv4, kind, 0, reports, on_linux ? 5 : 4, TAG, &operation);
+    if (made.kind == CHARON_ERROR_UNSUPPORTED) {
+        return; /* Windows */
+    }
+    ok(made);
+    const uint64_t receiver = opened(engine, operation);
+    ok(charon_bind(engine, receiver, &address, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_socket_address(engine, receiver, 0, &address));
+    ok(charon_socket_with_options(engine, ipv4, kind, 0, times, on_linux ? 3 : 1, TAG, &operation));
+    const uint64_t sender = opened(engine, operation);
+    /* FreeBSD takes a source only with a port of the unspecified address. */
+    const charon_address anywhere = {.family = ipv4};
+    ok(charon_bind(engine, sender, &anywhere, TAG, &operation));
+    (void)value(engine, operation);
+
+    /* From an address, and on Linux as datagrams of 4 bytes at a time that has passed. */
+    const uint8_t *const data = (const uint8_t *)"0123456789";
+    charon_send_details how = {.source = {.family = ipv4, .bytes = {127, 0, 0, 1}}};
+    if (on_linux) {
+        how.segment_size = 4;
+        how.transmit_time = 1;
+    }
+    ok(charon_send_message(engine, sender, data, 10, &address, &how, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_receive_from(engine, receiver, 100, TAG, &operation));
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED && done.carries == CHARON_CARRIES_DATAGRAM);
+    CHECK(done.data_len == 10);
+    charon_datagram found;
+    ok(charon_completion_datagram(&done, &found));
+    CHECK(
+        found.known == (CHARON_DATAGRAM_TIMESTAMP | CHARON_DATAGRAM_HOP_LIMIT |
+                        CHARON_DATAGRAM_TRAFFIC_CLASS | CHARON_DATAGRAM_DESTINATION));
+    CHECK(found.hop_limit == 9 && found.traffic_class == 0);
+    CHECK(found.timestamp > UINT64_C(1700000000) * 1000000000);
+    CHECK(found.segment_size == how.segment_size);
+    CHECK(found.destination.family == ipv4 && found.destination.port == 0);
+    CHECK(memcmp(found.destination.bytes, address.bytes, 4) == 0);
+    CHECK(
+        charon_completion_datagram(&done, NULL).kind == CHARON_ERROR_INVALID_INPUT &&
+        charon_completion_datagram(NULL, &found).kind == CHARON_ERROR_INVALID_INPUT);
+    charon_completion_free(&done);
+
+    const charon_error report = charon_receive_transmit_report(engine, sender, TAG, &operation);
+    if (on_linux) {
+        ok(report);
+        done = take(engine, operation);
+        ok(charon_completion_datagram(&done, &found));
+        CHECK((found.known & CHARON_DATAGRAM_TRANSMIT) != 0 && found.transmit_id == 0);
+        CHECK((found.known & CHARON_DATAGRAM_TIMESTAMP) != 0);
+        CHECK(
+            found.transmit_stage == CHARON_TRANSMIT_SCHEDULED ||
+            found.transmit_stage == CHARON_TRANSMIT_SENT);
+    } else {
+        CHECK(report.kind == CHARON_ERROR_UNSUPPORTED);
+        ok(charon_sleep(engine, 1, TAG, &operation));
+        done = take(engine, operation);
+        CHECK(charon_completion_datagram(&done, &found).kind == CHARON_ERROR_NOT_FOUND);
+    }
+    charon_completion_free(&done);
+
+    /* Zero copy may be missing, and wrong details are refused. */
+    how = (charon_send_details){.flags = CHARON_SEND_ZERO_COPY};
+    const charon_error zero =
+        charon_send_message(engine, sender, data, 10, &address, &how, TAG, &operation);
+    if (zero.kind == CHARON_ERROR_NONE) {
+        done = take(engine, operation);
+        CHECK(done.outcome == CHARON_COMPLETED || done.error.kind == CHARON_ERROR_UNSUPPORTED);
+        charon_completion_free(&done);
+    } else {
+        CHECK(zero.kind == CHARON_ERROR_UNSUPPORTED);
+    }
+    const charon_send_details wrong[] = {
+        {.flags = 2},
+        {.segment_size = 65536},
+        {.source = {.family = ipv4, .port = 1}},
+        {.source = {.family = 77}}};
+    for (size_t index = 0; index < sizeof wrong / sizeof wrong[0]; index++) {
+        const charon_error refused =
+            charon_send_message(engine, sender, data, 10, &address, &wrong[index], TAG, &operation);
+        CHECK(refused.kind == CHARON_ERROR_INVALID_INPUT);
+    }
+    how = (charon_send_details){.network_interface = 1};
+    CHECK(
+        charon_send_message(engine, sender, data, 10, NULL, &how, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_send_message(engine, sender, data, 10, &address, NULL, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    const charon_socket_option no_clocks[] = {
+        {CHARON_OPTION_TRANSMIT_CLOCK, 0, NULL, 0},
+        {CHARON_OPTION_TRANSMIT_CLOCK, 5, NULL, 0},
+        {CHARON_OPTION_TRANSMIT_CLOCK, 65, NULL, 0}};
+    for (size_t index = 0; index < 3; index++) {
+        CHECK(
+            charon_socket_with_options(engine, ipv4, kind, 0, &no_clocks[index], 1, TAG, &operation)
+                .kind == CHARON_ERROR_INVALID_INPUT);
+    }
+    ok(charon_file_close(engine, receiver));
+    ok(charon_file_close(engine, sender));
+}
+
 /* The options of a socket from its start. */
 static void setups(const charon_engine *const engine) {
     enum { SECOND = 1000000000 };
@@ -934,7 +1055,7 @@ static void setups(const charon_engine *const engine) {
     const charon_socket_option wrong[][2] = {
         {{CHARON_OPTION_NO_DELAY, 1, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
         {{0, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
-        {{57, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
+        {{64, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
         {{UINT32_MAX, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
         {{CHARON_OPTION_MULTICAST_TTL, 256, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
         {{CHARON_OPTION_KEEP_ALIVE_COUNT, 0, NULL, 0}, {CHARON_OPTION_NO_DELAY, 1, NULL, 0}},
@@ -1671,6 +1792,7 @@ int main(const int count, char *const *const arguments) {
     passing(arguments[1]);
     datagrams(engine);
     names_and_options(engine);
+    details(engine);
     setups(engine);
     processes(engine, arguments[0]);
 

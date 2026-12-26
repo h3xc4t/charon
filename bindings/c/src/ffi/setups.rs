@@ -11,6 +11,8 @@ use charon::options::apple::{AppleFlags, AppleOption};
 use charon::options::freebsd::FreeBsdOption;
 #[cfg(target_os = "linux")]
 use charon::options::linux::{InterfaceName, LinuxFlags, LinuxOption, Steering};
+#[cfg(target_os = "linux")]
+use charon::options::linux::{TxTime, TxTimeClock, TxTimeFlags};
 #[cfg(unix)]
 use charon::options::unix::{UnixFlags, UnixOption};
 #[cfg(windows)]
@@ -75,6 +77,35 @@ pub const CHARON_OPTION_ROUTING_TABLE: u32 = 54;
 pub const CHARON_OPTION_BOUND_INTERFACE: u32 = 55;
 /// Let other processes of the same user share the port: 0 or 1. Apple systems.
 pub const CHARON_OPTION_SHARE_WITH_USER: u32 = 56;
+/// Give several datagrams of one sender at once: 0 or 1. The `segment_size` of charon_datagram then
+/// divides them. Linux.
+pub const CHARON_OPTION_COALESCE: u32 = 57;
+/// Report the TTL or the hop limit of each datagram: 0 or 1.
+pub const CHARON_OPTION_REPORT_HOP_LIMIT: u32 = 58;
+/// Report the type of service or the traffic class of each datagram: 0 or 1.
+pub const CHARON_OPTION_REPORT_TRAFFIC_CLASS: u32 = 59;
+/// Report when the system received each datagram: 0 or 1.
+pub const CHARON_OPTION_REPORT_TIMESTAMP: u32 = 60;
+/// Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+pub const CHARON_OPTION_REPORT_DESTINATION: u32 = 61;
+/// Report when each datagram was sent, for charon_receive_transmit_report(): 0 or 1. Linux.
+pub const CHARON_OPTION_TRANSMIT_REPORTS: u32 = 62;
+/// Take a time to send with each datagram: one of CHARON_CLOCK_*, plus CHARON_CLOCK_DEADLINE and
+/// CHARON_CLOCK_REPORT_ERRORS. Linux.
+pub const CHARON_OPTION_TRANSMIT_CLOCK: u32 = 63;
+
+/// The time of day.
+pub const CHARON_CLOCK_REALTIME: u32 = 1;
+/// The time since some start, without the time that the machine slept.
+pub const CHARON_CLOCK_MONOTONIC: u32 = 2;
+/// The time since the start of the machine.
+pub const CHARON_CLOCK_BOOTTIME: u32 = 3;
+/// International Atomic Time.
+pub const CHARON_CLOCK_TAI: u32 = 4;
+/// The time is the latest one, and not the earliest.
+pub const CHARON_CLOCK_DEADLINE: u32 = 16;
+/// Report a datagram that missed its time as an error of the socket.
+pub const CHARON_CLOCK_REPORT_ERRORS: u32 = 32;
 /// The name of the only network interface to use, up to 15 bytes. Linux.
 pub const CHARON_NAME_DEVICE: u32 = 3;
 /// A multicast group to join, the 4 or 16 bytes of its address. `value` is the interface: 0 for
@@ -137,6 +168,16 @@ fn add_common(setup: &mut SocketSetup<'static>, option: u32, value: u64) -> Resu
             keep_alive(&mut common.keepalive).count = Some(nonzero(value)?);
         }
         CHARON_OPTION_FAST_OPEN => common.flags.set(SocketFlags::TCP_FASTOPEN, switch(value)?),
+        CHARON_OPTION_COALESCE => common.flags.set(SocketFlags::UDP_GRO, switch(value)?),
+        CHARON_OPTION_REPORT_HOP_LIMIT => {
+            common.flags.set(SocketFlags::RECV_HOP_LIMIT, switch(value)?);
+        }
+        CHARON_OPTION_REPORT_TRAFFIC_CLASS => {
+            common.flags.set(SocketFlags::RECV_TRAFFIC_CLASS, switch(value)?);
+        }
+        CHARON_OPTION_REPORT_TIMESTAMP => {
+            common.flags.set(SocketFlags::RX_TIMESTAMP, switch(value)?);
+        }
         CHARON_OPTION_SEGMENT_SIZE => {
             let size = u16::try_from(value).ok().and_then(NonZeroU16::new);
             common.udp_gso_size = Some(size.ok_or_else(invalid)?);
@@ -170,6 +211,15 @@ fn add_system(setup: &mut SocketSetup<'static>, option: u32, value: u64) -> Resu
         }),
         CHARON_OPTION_TRANSPARENT => put!(unix, switch(value)?, |on| {
             setup.unix.flags.set(UnixFlags::TRANSPARENT, on);
+        }),
+        CHARON_OPTION_REPORT_DESTINATION => put!(unix, switch(value)?, |on| {
+            setup.unix.flags.set(UnixFlags::PKTINFO, on);
+        }),
+        CHARON_OPTION_TRANSMIT_REPORTS => put!(target_os = "linux", switch(value)?, |on| {
+            setup.linux.flags.set(LinuxFlags::TX_TIMESTAMP, on);
+        }),
+        CHARON_OPTION_TRANSMIT_CLOCK => put!(target_os = "linux", clock(value)?, |parts| {
+            setup.linux.txtime = Some(transmit_clock(parts)?);
         }),
         CHARON_OPTION_TCP_TIMESTAMPS => put!(windows, switch(value)?, |on| {
             setup.windows.tcp_timestamps = Some(on);
@@ -211,6 +261,32 @@ fn add_system(setup: &mut SocketSetup<'static>, option: u32, value: u64) -> Resu
         }),
         _ => Err(invalid()),
     }
+}
+
+/// The clock, `CHARON_CLOCK_DEADLINE` and `CHARON_CLOCK_REPORT_ERRORS`.
+fn clock(value: u64) -> Result<(u32, bool, bool), HostError> {
+    let all = number(value)?;
+    let clock = all & 15;
+    let [deadline, errors] =
+        [CHARON_CLOCK_DEADLINE, CHARON_CLOCK_REPORT_ERRORS].map(|flag| all & flag != 0);
+    let rest = all & !(15 | CHARON_CLOCK_DEADLINE | CHARON_CLOCK_REPORT_ERRORS);
+    let known = (CHARON_CLOCK_REALTIME..=CHARON_CLOCK_TAI).contains(&clock) && rest == 0;
+    known.then_some((clock, deadline, errors)).ok_or_else(invalid)
+}
+
+#[cfg(target_os = "linux")]
+fn transmit_clock((clock, deadline, errors): (u32, bool, bool)) -> Result<TxTime, HostError> {
+    let mut flags = TxTimeFlags::empty();
+    flags.set(TxTimeFlags::DEADLINE_MODE, deadline);
+    flags.set(TxTimeFlags::REPORT_ERRORS, errors);
+    let clock = match clock {
+        CHARON_CLOCK_REALTIME => TxTimeClock::Realtime,
+        CHARON_CLOCK_MONOTONIC => TxTimeClock::Monotonic,
+        CHARON_CLOCK_BOOTTIME => TxTimeClock::Boottime,
+        CHARON_CLOCK_TAI => TxTimeClock::Tai,
+        _ => return Err(invalid()),
+    };
+    Ok(TxTime { clock, flags })
 }
 
 /// The group, NUMA node and number of a processor.

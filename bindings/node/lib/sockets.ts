@@ -2,7 +2,13 @@
 
 import { CharonError, invalid } from "./errors.ts";
 import { File, numbered } from "./files.ts";
-import type { FileArguments, NativeAddress, NativeEngine, Started } from "./native.ts";
+import type {
+  FileArguments,
+  NativeAddress,
+  NativeDatagram,
+  NativeEngine,
+  Started,
+} from "./native.ts";
 import { act, chunks, type OperationOptions, run, stream, U32, whole } from "./run.ts";
 
 // The numbers of the C API.
@@ -76,6 +82,13 @@ const STREAM_OPTIONS = {
   routingTable: 54,
   boundInterface: 55,
   shareWithUser: 56,
+  coalesce: 57,
+  reportHopLimit: 58,
+  reportTrafficClass: 59,
+  reportTimestamp: 60,
+  reportDestination: 61,
+  transmitReports: 62,
+  transmitClock: 63,
 } as const;
 const NAME_OPTIONS = { congestion: 1, tcpStack: 2, device: 3 } as const;
 
@@ -173,6 +186,17 @@ const LINGER_OFF = 0xffff_ffff_ffff_ffffn;
  * "routingTable": The routing table. FreeBSD.
  * "boundInterface": Use only the interface with this index. Apple systems.
  * "shareWithUser": Let other processes of the same user share the port: 0 or 1. Apple systems.
+ * "coalesce": Give several datagrams of one sender at once: 0 or 1. The segment size of the
+ * details then divides them. Linux.
+ * "reportHopLimit": Report the TTL or the hop limit of each datagram: 0 or 1.
+ * "reportTrafficClass": Report the type of service or the traffic class of each datagram: 0 or 1.
+ * "reportTimestamp": Report when the system received each datagram: 0 or 1.
+ * "reportDestination": Report the address and the interface where each datagram arrived: 0 or 1.
+ * Unix systems.
+ * "transmitReports": Report when each datagram was sent: 0 or 1. Linux.
+ * "transmitClock": Take a time to send with each datagram: 1 for the time of day, 2 for the
+ * monotonic clock, 3 for the time since the start of the machine or 4 for TAI, plus 16 if it is
+ * the latest time, and 32 to report a missed one as an error of the socket. Linux.
  */
 export type StreamOption = keyof typeof STREAM_OPTIONS;
 /**
@@ -228,6 +252,55 @@ export interface SocketOptions extends OperationOptions {
   readonly multicastGroup?: { readonly address: string; readonly interface?: number };
 }
 
+/** How to send a datagram. A system without one of them refuses it. */
+export interface SendDetails {
+  /**
+   * The IP address of this machine to send from. On FreeBSD the socket must be bound to a port of the
+   * unspecified address.
+   */
+  readonly source?: string;
+  /** The index of the interface to use, or 0. For IPv4 not on FreeBSD. */
+  readonly interface?: number;
+  /** Not 0 if the system cuts the data into datagrams of this size. Linux. */
+  readonly segmentSize?: number;
+  /** When to send it, in nanoseconds of the clock of the setting "transmitClock". Linux. */
+  readonly transmitTime?: bigint;
+  /** Send without the copy of the kernel, as for `sendZeroCopy`. */
+  readonly zeroCopy?: boolean;
+}
+
+const STAGES = { scheduled: 1n, sent: 2n, acknowledged: 3n } as const;
+
+/** When a datagram was sent. */
+export interface TransmitReport {
+  /** Counts the sends of the socket from 0 on. */
+  readonly id: number;
+  /** It entered the packet scheduler, the driver of the device got it, or for TCP the peer did. */
+  readonly stage: keyof typeof STAGES;
+  /** Nanoseconds since 1970. */
+  readonly time: bigint;
+}
+
+/** What a socket reports of a datagram, if its settings turned it on. */
+export interface DatagramDetails {
+  /** When the system received it, in nanoseconds since 1970. */
+  readonly timestamp?: bigint;
+  /** The TTL of IPv4 or the hop limit of IPv6. */
+  readonly hopLimit?: number;
+  /** The type of service of IPv4 or the traffic class of IPv6. */
+  readonly trafficClass?: number;
+  /** The address to which it was sent, with port 0. */
+  readonly destination?: Address;
+  /** The index of the interface where it arrived, or 0. */
+  readonly interface: number;
+  /** Not 0 if the data is several datagrams, each of this size but the last, maybe shorter. */
+  readonly segmentSize: number;
+  /** The system had more details than there was room for. */
+  readonly incomplete: boolean;
+  /** It is lost where one datagram ends and the next one begins. */
+  readonly undivided: boolean;
+}
+
 /** A datagram that was received. */
 export interface Datagram {
   readonly data: Uint8Array<ArrayBuffer>;
@@ -235,6 +308,8 @@ export interface Datagram {
   readonly sender?: Address;
   /** The datagram was longer. The rest is gone. */
   readonly truncated: boolean;
+  /** What else the socket reports. */
+  readonly details: DatagramDetails;
 }
 
 /** Open files that came over a Unix-domain socket. Close them. */
@@ -284,6 +359,22 @@ function pathOf(bytes: Uint8Array): string {
   } catch (error) {
     throw new CharonError({ kind: "Unsupported", osCode: 0 }, undefined, { cause: error });
   }
+}
+
+function detailed(found: NativeDatagram | undefined): DatagramDetails {
+  const [timestamp = 0n, known = 0n, ...rest] = found?.numbers ?? [];
+  const [hopLimit = 0, trafficClass = 0, segmentSize = 0, index = 0] = rest.map(Number);
+  const destination = found?.destination && described(found.destination);
+  return {
+    ...(known & 1n ? { timestamp } : {}),
+    ...(known & 2n ? { hopLimit } : {}),
+    ...(known & 4n ? { trafficClass } : {}),
+    ...(destination ? { destination } : {}),
+    interface: index,
+    segmentSize,
+    incomplete: (known & 32n) !== 0n,
+    undivided: (known & 64n) !== 0n,
+  };
 }
 
 function described(found: NativeAddress): Address | undefined {
@@ -513,12 +604,47 @@ export class Socket implements AsyncDisposable {
     data: Uint8Array,
     address: Address | undefined,
     options: OperationOptions,
+    more: FileArguments = {},
   ): Promise<void> {
     if (!(data instanceof Uint8Array)) throw invalid();
     const family = address?.family ?? "ipv4";
     if (family !== "ipv4" && family !== "ipv6") throw invalid();
     const to = address === undefined ? {} : raw(address);
-    await act(this.#native, options.signal, name, { ...to, file: this.#number, data });
+    await act(this.#native, options.signal, name, { ...more, ...to, file: this.#number, data });
+  }
+
+  /** As `sendTo`, with details. */
+  async sendMessage(
+    data: Uint8Array,
+    address: Address | undefined,
+    details: SendDetails,
+    options: OperationOptions = {},
+  ): Promise<void> {
+    const time = details.transmitTime ?? 0n;
+    if (typeof time !== "bigint" || BigInt.asUintN(64, time) !== time) throw invalid();
+    const files = [
+      BigInt(whole(details.interface ?? 0, U32)),
+      BigInt(whole(details.segmentSize ?? 0, PORTS)),
+      details.zeroCopy === true ? 1n : 0n,
+      time,
+    ];
+    const more = { second: details.source ?? "", files };
+    await this.#sendTo("send_message", data, address, options, more);
+  }
+
+  /**
+   * Waits for the time at which a datagram was sent, which the setting "transmitReports" turns on.
+   * It gives nothing for an error of the socket instead. Linux.
+   */
+  async receiveTransmitReport(options: OperationOptions = {}): Promise<TransmitReport | undefined> {
+    const request = { file: this.#number };
+    const start = (): Started => this.#native.file("receive_transmit_report", request);
+    const { datagram } = await run(this.#native, options.signal, start);
+    const [time = 0n, , , , , , id = 0n, reached] = datagram?.numbers ?? [];
+    for (const stage of ["scheduled", "sent", "acknowledged"] as const) {
+      if (STAGES[stage] === reached) return { id: Number(id), stage, time };
+    }
+    return undefined;
   }
 
   /** Receives up to `size` bytes, at least 1, of one datagram. */
@@ -528,7 +654,11 @@ export class Socket implements AsyncDisposable {
     const ended = await run(this.#native, options.signal, start);
     const [found] = ended.addresses ?? [];
     const sender = found === undefined ? undefined : described(found);
-    const datagram = { data: ended.data ?? new Uint8Array(), truncated: ended.ready === 1 };
+    const datagram = {
+      data: ended.data ?? new Uint8Array(),
+      truncated: ended.ready === 1,
+      details: detailed(ended.datagram),
+    };
     return sender === undefined ? datagram : { ...datagram, sender };
   }
 

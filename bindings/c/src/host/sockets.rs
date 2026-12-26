@@ -1,12 +1,15 @@
 //! Operations on sockets.
 
 use core::net::SocketAddr;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU16, NonZeroU32};
+use core::time::Duration;
 use std::net::Shutdown;
 
 use charon::buf::{Heap, IoBuf};
 use charon::error::{Error, ErrorKind};
-use charon::net::{HandleReceipt, ReceiveControl, SendSegmentation, SocketAddress, SocketName};
+use charon::net::{
+    HandleReceipt, ReceiveControl, SendPacketInfo, SendSegmentation, SocketAddress, SocketName,
+};
 use charon::op::{
     BorrowedDescriptor, FailureEffect, IpFamily, OwnedDescriptor, PollInterest, SocketDomain,
     SocketType, SyscallOp, TargetDescriptor, TerminalOutcome,
@@ -63,14 +66,23 @@ pub enum SocketOperation {
     Shutdown(FileId, Shutdown),
     /// Wait until a socket, pipe or device is ready.
     Poll(FileId, PollInterest),
-    /// Send a datagram to an address, or to the peer of a connected socket.
-    SendTo(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
+    /// Send a datagram.
+    SendMessage {
+        /// The socket.
+        socket: FileId,
+        /// Its bytes.
+        buf: IoBuf<Heap, Unsubmitted>,
+        /// Where it goes, or `None` for the peer of a connected socket.
+        to: Option<SocketAddr>,
+        /// How to send it.
+        details: SendDetails,
+    },
     /// As `Send`, but the kernel reads the bytes in place. It ends once the kernel has let go of them.
     SendZeroCopy(FileId, IoBuf<Heap, Unsubmitted>),
-    /// As `SendTo`, but the kernel reads the bytes in place, as for `SendZeroCopy`.
-    SendToZeroCopy(FileId, IoBuf<Heap, Unsubmitted>, Option<SocketAddr>),
     /// Receive a datagram of up to this many bytes, and who sent it.
     ReceiveFrom(FileId, usize),
+    /// Receive the time at which a datagram was sent.
+    ReceiveTransmitReport(FileId),
     /// Send a byte and copies of one to 16 open files over a connected Unix-domain socket.
     SendFiles {
         /// The socket.
@@ -94,6 +106,32 @@ pub enum SocketOperation {
         /// Only addresses of this family.
         family: Option<IpFamily>,
     },
+}
+
+/// How to send a datagram.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SendDetails {
+    /// The address and the interface to send from.
+    pub packet_info: Option<SendPacketInfo>,
+    /// The size of the datagrams that the system cuts the bytes into.
+    pub segment: Option<NonZeroU16>,
+    /// When to send it, on the clock of the socket.
+    pub transmit_time: Option<Duration>,
+    /// The kernel reads the bytes in place. It ends once the kernel has let go of them.
+    pub zero_copy: bool,
+}
+
+impl SocketOperation {
+    pub(crate) const fn send_to(
+        socket: u64,
+        buf: IoBuf<Heap, Unsubmitted>,
+        to: Option<SocketAddr>,
+        zero_copy: bool,
+    ) -> Self {
+        let details =
+            SendDetails { packet_info: None, segment: None, transmit_time: None, zero_copy };
+        Self::SendMessage { socket: FileId(socket), buf, to, details }
+    }
 }
 
 fn borrowed(descriptor: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
@@ -158,10 +196,10 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             | SocketOperation::Send(..)
             | SocketOperation::Shutdown(..)
             | SocketOperation::Poll(..)
-            | SocketOperation::SendTo(..)
+            | SocketOperation::SendMessage { .. }
             | SocketOperation::SendZeroCopy(..)
-            | SocketOperation::SendToZeroCopy(..)
             | SocketOperation::ReceiveFrom(..)
+            | SocketOperation::ReceiveTransmitReport(..)
             | SocketOperation::SetOption(..)
             | SocketOperation::Resolve { .. }) => {
                 let op = self.socket_op(operation)?;
@@ -207,42 +245,53 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
                 let target = self.target(file)?;
                 SyscallOp::PollReady { target, interest }
             }
-            SocketOperation::SendTo(socket, buf, destination) => {
+            SocketOperation::SendMessage { socket, buf, to: destination, details } => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
                 let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
                 let bufs = bufs.into_iter().collect();
-                SyscallOp::SendMsg {
-                    target,
-                    bufs,
-                    destination,
-                    packet_info: None,
-                    segmentation: SendSegmentation::Socket,
-                    transmit_time: None,
+                let SendDetails { packet_info, segment, transmit_time, zero_copy } = details;
+                let segmentation =
+                    segment.map_or(SendSegmentation::Socket, SendSegmentation::Offload);
+                if zero_copy {
+                    SyscallOp::SendMsgZeroCopy {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                        transmit_time,
+                    }
+                } else {
+                    SyscallOp::SendMsg {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                        transmit_time,
+                    }
                 }
             }
             SocketOperation::SendZeroCopy(socket, buf) => {
                 let target = self.target(socket)?;
                 SyscallOp::SendZeroCopy { target, buf: buf.widen() }
             }
-            SocketOperation::SendToZeroCopy(socket, buf, destination) => {
-                let target = self.target(socket)?;
-                // An empty datagram has no buffer.
-                let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
-                let bufs = bufs.into_iter().collect();
-                SyscallOp::SendMsgZeroCopy {
-                    target,
-                    bufs,
-                    destination,
-                    packet_info: None,
-                    segmentation: SendSegmentation::Socket,
-                    transmit_time: None,
-                }
-            }
             SocketOperation::ReceiveFrom(socket, len) => {
                 let target = self.target(socket)?;
                 let bufs = core::iter::once(IoBuf::try_heap(len)?.widen()).collect();
-                SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::Ignore }
+                // Redox has no packet info.
+                let control = if cfg!(target_os = "redox") {
+                    ReceiveControl::Ignore
+                } else {
+                    ReceiveControl::PacketInfo
+                };
+                SyscallOp::RecvMsg { target, bufs, control }
+            }
+            SocketOperation::ReceiveTransmitReport(socket) => {
+                let target = self.target(socket)?;
+                let bufs = core::iter::once(IoBuf::try_heap(1)?.widen()).collect();
+                SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::TransmitTimestamps }
             }
             SocketOperation::SetOption(socket, option) => {
                 let target = self.target(socket)?;

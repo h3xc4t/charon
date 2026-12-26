@@ -288,6 +288,16 @@ pub fn addressOf(completion: *const Completion, index: usize) ?Address {
     return if (failed(status) == null) found else null;
 }
 
+pub const Datagram = c.charon_datagram;
+pub const SendDetails = c.charon_send_details;
+
+/// What a socket reports of a datagram, or null for another operation.
+pub fn datagramOf(completion: *const Completion) ?Datagram {
+    var found: Datagram = undefined;
+    const status = c.charon_completion_datagram(completion, &found);
+    return if (failed(status) == null) found else null;
+}
+
 /// File `index` that `receive_files` brought.
 pub fn fileOf(completion: *const Completion, index: usize) ?u64 {
     var found: u64 = 0;

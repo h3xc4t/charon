@@ -1,3 +1,4 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Charon.Interop;
@@ -343,6 +344,36 @@ public enum StreamOption
     /// Let other processes of the same user share the port: 0 or 1. Apple systems.
     /// </summary>
     ShareWithUser = 56,
+
+    /// <summary>
+    /// Give several datagrams of one sender at once: 0 or 1. The segment size of the details then
+    /// divides them. Linux.
+    /// </summary>
+    Coalesce = 57,
+
+    /// <summary>Report the TTL or the hop limit of each datagram: 0 or 1.</summary>
+    ReportHopLimit = 58,
+
+    /// <summary>Report the type of service or the traffic class of each datagram: 0 or 1.</summary>
+    ReportTrafficClass = 59,
+
+    /// <summary>Report when the system received each datagram: 0 or 1.</summary>
+    ReportTimestamp = 60,
+
+    /// <summary>
+    /// Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+    /// </summary>
+    ReportDestination = 61,
+
+    /// <summary>Report when each datagram was sent: 0 or 1. Linux.</summary>
+    TransmitReports = 62,
+
+    /// <summary>
+    /// Take a time to send with each datagram: 1 for the time of day, 2 for the monotonic clock, 3
+    /// for the time since the start of the machine or 4 for TAI, plus 16 if it is the latest time,
+    /// and 32 to report a missed one as an error of the socket. Linux.
+    /// </summary>
+    TransmitClock = 63,
 }
 
 /// <summary>The values of <see cref="StreamOption.ServiceType"/>.</summary>
@@ -398,7 +429,90 @@ public enum NameOption
 /// <param name="Length">The number of bytes in the buffer.</param>
 /// <param name="Sender">Who sent it, if the system told.</param>
 /// <param name="Truncated">Whether the datagram was longer, and the rest is gone.</param>
-public readonly record struct Datagram(int Length, Address? Sender, bool Truncated);
+/// <param name="Details">What else the socket reports.</param>
+public readonly record struct Datagram(
+    int Length, Address? Sender, bool Truncated, DatagramDetails Details);
+
+/// <summary>What a socket reports of a datagram, if its options turned it on.</summary>
+/// <param name="Timestamp">When the system received it.</param>
+/// <param name="HopLimit">The TTL of IPv4 or the hop limit of IPv6.</param>
+/// <param name="TrafficClass">The type of service of IPv4 or the traffic class of IPv6.</param>
+/// <param name="Destination">The address to which it was sent, with port 0.</param>
+/// <param name="NetworkInterface">The index of the interface where it arrived, or 0.</param>
+/// <param name="SegmentSize">
+/// Not 0 if the data is several datagrams, each of this size but the last, which may be shorter.
+/// </param>
+/// <param name="Incomplete">Whether the system had more details than there was room for.</param>
+/// <param name="Undivided">
+/// Whether it is lost where one datagram ends and the next one begins.
+/// </param>
+public readonly record struct DatagramDetails(
+    DateTimeOffset? Timestamp, uint? HopLimit, uint? TrafficClass, Address? Destination,
+    uint NetworkInterface, uint SegmentSize, bool Incomplete, bool Undivided)
+{
+    internal static DatagramDetails From(in RawDatagram raw)
+    {
+        uint known = raw.Known;
+        return new(
+            (known & 1) != 0 ? Time(raw.Timestamp) : null,
+            (known & 2) != 0 ? raw.HopLimit : null,
+            (known & 4) != 0 ? raw.TrafficClass : null,
+            (known & 8) != 0 ? Address.From(raw.Destination) : null,
+            raw.NetworkInterface, raw.SegmentSize, (known & 32) != 0, (known & 64) != 0);
+    }
+
+    internal static DateTimeOffset Time(ulong nanoseconds) =>
+        DateTimeOffset.UnixEpoch.AddTicks((long)(nanoseconds / TimeSpan.NanosecondsPerTick));
+}
+
+/// <summary>How to send a datagram. A system without one of them refuses it.</summary>
+public sealed record SendDetails
+{
+    /// <summary>
+    /// The address of this machine to send from. On FreeBSD the socket must be bound to a port of
+    /// the unspecified address.
+    /// </summary>
+    public IPAddress? Source { get; init; }
+
+    /// <summary>The index of the interface to use, or 0. For IPv4 not on FreeBSD.</summary>
+    public uint NetworkInterface { get; init; }
+
+    /// <summary>
+    /// Not 0 if the system cuts the data into datagrams of this size. Linux.
+    /// </summary>
+    public ushort SegmentSize { get; init; }
+
+    /// <summary>
+    /// When to send it, in nanoseconds of the clock that <see cref="StreamOption.TransmitClock"/>
+    /// chose, or 0. Linux.
+    /// </summary>
+    public ulong TransmitTime { get; init; }
+
+    /// <summary>
+    /// Whether to send without the copy of the kernel, as for
+    /// <see cref="CharonSocket.SendZeroCopyAsync"/>.
+    /// </summary>
+    public bool ZeroCopy { get; init; }
+}
+
+/// <summary>Where the system took the time of a send.</summary>
+public enum TransmitStage
+{
+    /// <summary>It entered the packet scheduler.</summary>
+    Scheduled,
+
+    /// <summary>The driver of the device got it.</summary>
+    Sent,
+
+    /// <summary>The peer acknowledged it. TCP.</summary>
+    Acknowledged,
+}
+
+/// <summary>When a datagram was sent.</summary>
+/// <param name="Id">Counts the sends of the socket from 0 on.</param>
+/// <param name="Stage">Where the time was taken.</param>
+/// <param name="Time">That time.</param>
+public readonly record struct TransmitReport(uint Id, TransmitStage Stage, DateTimeOffset Time);
 
 /// <summary>A socket of an engine, which closes it at the latest.</summary>
 public sealed class CharonSocket : IDisposable
@@ -617,6 +731,61 @@ public sealed class CharonSocket : IDisposable
             cancellationToken);
     }
 
+    /// <summary>As <see cref="SendToAsync"/>, with details.</summary>
+    /// <param name="data">What to send.</param>
+    /// <param name="address">
+    /// An IPv4 or IPv6 address, or null for the peer of a connected socket.
+    /// </param>
+    /// <param name="details">How to send it.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public Task SendMessageAsync(
+        ReadOnlyMemory<byte> data, Address? address, SendDetails details,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(details);
+        RawAddress[]? raw = address is null ? null : [address.ToRaw()];
+        RawSendDetails how = new()
+        {
+            TransmitTime = details.TransmitTime,
+            Flags = details.ZeroCopy ? 1u : 0u,
+            SegmentSize = details.SegmentSize,
+            NetworkInterface = details.NetworkInterface,
+        };
+        if (details.Source is IPAddress source)
+        {
+            how.Source = Address.FromIPEndPoint(new IPEndPoint(source, 0)).ToRaw();
+        }
+
+        return RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SendMessage(
+                engine, File.Number, data.Span, (nuint)data.Length, raw, how, tag, out operation),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Waits for the time at which a datagram was sent, which
+    /// <see cref="StreamOption.TransmitReports"/> turns on. Linux.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    /// <returns>The time, or null for an error of the socket instead.</returns>
+    public async Task<TransmitReport?> ReceiveTransmitReportAsync(
+        CancellationToken cancellationToken = default)
+    {
+        Engine.Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) =>
+                Native.ReceiveTransmitReport(engine, File.Number, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return ended.Datagram is RawDatagram { TransmitStage: >= 1 and <= 3 } found
+            ? new TransmitReport(
+                found.TransmitId, (TransmitStage)(found.TransmitStage - 1),
+                DatagramDetails.Time(found.Timestamp))
+            : null;
+    }
+
     /// <summary>Receives one datagram into the start of a buffer.</summary>
     /// <param name="buffer">Where the bytes go once the operation has ended. Not empty.</param>
     /// <param name="cancellationToken">
@@ -631,7 +800,9 @@ public sealed class CharonSocket : IDisposable
             cancellationToken).ConfigureAwait(false);
         ended.Data.CopyTo(buffer);
         Address? sender = ended.Addresses is [RawAddress first, ..] ? Address.From(first) : null;
-        return new Datagram(ended.Data.Length, sender, ended.Value != 0);
+        DatagramDetails details =
+            ended.Datagram is RawDatagram raw ? DatagramDetails.From(raw) : default;
+        return new Datagram(ended.Data.Length, sender, ended.Value != 0, details);
     }
 
     /// <summary>

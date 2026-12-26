@@ -54,7 +54,9 @@ module Charon
       multicast_hops: 41, multicast_interface: 42, multicast_interface_ipv6: 43, defer_accept: 44,
       free_bind: 45, transparent: 46, tcp_timestamps: 47, processor: 48, fail_on_icmp_error: 49,
       random_port: 50, reuse_unicast_port: 51, port_scalability: 52, incoming_cpu: 53,
-      routing_table: 54, bound_interface: 55, share_with_user: 56
+      routing_table: 54, bound_interface: 55, share_with_user: 56,
+      coalesce: 57, report_hop_limit: 58, report_traffic_class: 59, report_timestamp: 60,
+      report_destination: 61, transmit_reports: 62, transmit_clock: 63
     }.freeze #: Hash[Symbol, Integer]
     NAME_OPTION = { congestion: 1, tcp_stack: 2, device: 3 }.freeze #: Hash[Symbol, Integer]
     LINGER_OFF = 0xffff_ffff_ffff_ffff

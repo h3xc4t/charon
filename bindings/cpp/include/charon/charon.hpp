@@ -316,6 +316,23 @@ enum class StreamOption : std::uint32_t {
     bound_interface = CHARON_OPTION_BOUND_INTERFACE,
     /// Let other processes of the same user share the port: 0 or 1. Apple systems.
     share_with_user = CHARON_OPTION_SHARE_WITH_USER,
+    /// Give several datagrams of one sender at once: 0 or 1. The segment size of the details then
+    /// divides them. Linux.
+    coalesce = CHARON_OPTION_COALESCE,
+    /// Report the TTL or the hop limit of each datagram: 0 or 1.
+    report_hop_limit = CHARON_OPTION_REPORT_HOP_LIMIT,
+    /// Report the type of service or the traffic class of each datagram: 0 or 1.
+    report_traffic_class = CHARON_OPTION_REPORT_TRAFFIC_CLASS,
+    /// Report when the system received each datagram: 0 or 1.
+    report_timestamp = CHARON_OPTION_REPORT_TIMESTAMP,
+    /// Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+    report_destination = CHARON_OPTION_REPORT_DESTINATION,
+    /// Report when each datagram was sent: 0 or 1. Linux.
+    transmit_reports = CHARON_OPTION_TRANSMIT_REPORTS,
+    /// Take a time to send with each datagram: 1 for the time of day, 2 for the monotonic clock, 3
+    /// for the time since the start of the machine or 4 for TAI, plus 16 if it is the latest time,
+    /// and 32 to report a missed one as an error of the socket. Linux.
+    transmit_clock = CHARON_OPTION_TRANSMIT_CLOCK,
 };
 /// The values of StreamOption::service_type.
 enum class ServiceType : std::uint64_t {
@@ -1045,6 +1062,16 @@ class [[nodiscard]] Completion {
         }
         return Address{raw};
     }
+    /// The details of a datagram, of which a socket reports what its options turned on. The bits of
+    /// `known` tell what is there. The error is CHARON_ERROR_NOT_FOUND for another operation.
+    [[nodiscard]] Result<charon_datagram> datagram() const noexcept {
+        charon_datagram raw{};
+        const charon_error error = charon_completion_datagram(&raw_, &raw);
+        if (error.kind != CHARON_ERROR_NONE) {
+            return std::unexpected{Error{error.kind, error.os_code}};
+        }
+        return raw;
+    }
     /// What Engine::stat found, or CHARON_ERROR_INVALID_INPUT for another operation.
     [[nodiscard]] Result<Metadata> metadata() const noexcept {
         charon_metadata raw{};
@@ -1744,8 +1771,38 @@ class [[nodiscard]] Engine {
                 operation);
         });
     }
+    /// As send_to(), with details: a source, an interface, a time, or a size into which the system
+    /// cuts the data. Set the others to 0.
+    [[nodiscard]] Result<Operation> send_message(
+        const File socket,
+        const std::span<const std::byte> data,
+        const std::optional<Address> &to,
+        const charon_send_details &details,
+        const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_send_message(
+                raw_.get(),
+                std::to_underlying(socket),
+                detail::octets(data),
+                data.size(),
+                to ? &to->raw() : nullptr,
+                &details,
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to wait for the time at which a datagram was sent, which
+    /// StreamOption::transmit_reports turns on. Completion::datagram() has it. Linux.
+    [[nodiscard]] Result<Operation>
+    receive_transmit_report(const File socket, const Tag tag) const noexcept {
+        return submit([&](std::uint64_t *const operation) {
+            return charon_receive_transmit_report(
+                raw_.get(), std::to_underlying(socket), std::to_underlying(tag), operation);
+        });
+    }
     /// Start to receive one datagram of up to `length` bytes, which is not 0. Completion::address()
-    /// gives its sender, and Completion::truncated() tells whether it was longer.
+    /// gives its sender, Completion::datagram() its details, and Completion::truncated() tells
+    /// whether it was longer.
     [[nodiscard]] Result<Operation>
     receive_from(const File socket, const std::size_t length, const Tag tag) const noexcept {
         return submit([&](std::uint64_t *const operation) {

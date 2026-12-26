@@ -31,8 +31,8 @@ use crate::ffi::{
     CHARON_OPEN_READ, CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE,
     CHARON_OPEN_WRITE, SetupName, SetupOption, advice as memory_advice, changes, charon_serial,
     direction, granules, i2c_address, inherits, interest, ip, line_events, name_option, new_socket,
-    option, position, resolve, send_files, serial_access, serial_queue, signal_set, smbus,
-    standard_files, wait_mode,
+    option, packet_info, position, resolve, send_details, send_files, serial_access, serial_queue,
+    signal_set, smbus, standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -416,12 +416,24 @@ impl FileRequest<'_> {
             "send_to" | "send_to_zero_copy" => {
                 let to = if flags == 0 { None } else { Some(ip(&address()?)?) };
                 let bytes = copy(self.second)?;
-                if name == "send_to" {
-                    SocketOperation::SendTo(socket, bytes, to)
-                } else {
-                    SocketOperation::SendToZeroCopy(socket, bytes, to)
-                }
+                SocketOperation::send_to(self.file, bytes, to, name == "send_to_zero_copy")
             }
+            // `path` is the source as text, and `files` has the interface, the size of a segment,
+            // the flags and the time.
+            "send_message" => {
+                let to = if flags == 0 { None } else { Some(ip(&address()?)?) };
+                let &[interface, segment, how, time] = self.files else { return Err(invalid()) };
+                let source = if self.path.is_empty() {
+                    None
+                } else {
+                    let text = core::str::from_utf8(self.path).map_err(|_| invalid())?;
+                    Some(text.parse().map_err(|_| invalid())?)
+                };
+                let info = packet_info(source, small(interface)?, to)?;
+                let details = send_details(time, small(how)?, small(segment)?, info)?;
+                SocketOperation::SendMessage { socket, buf: copy(self.second)?, to, details }
+            }
+            "receive_transmit_report" => SocketOperation::ReceiveTransmitReport(socket),
             "receive_from" => {
                 SocketOperation::ReceiveFrom(socket, usize::try_from(len).map_err(|_| invalid())?)
             }

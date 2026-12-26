@@ -73,12 +73,12 @@ func TestDatagramsAndNames(t *testing.T) {
 	buffer := make([]byte, 2)
 	received, err := ends[1].ReceiveFrom(ctx, buffer)
 	want(t, err, nil)
-	same(t, received, charon.Received{Len: 2, From: own[0], Truncated: true})
+	same(t, received, charon.Received{Len: 2, From: own[0], Truncated: true, Details: charon.Details{HopLimit: -1, TrafficClass: -1}})
 	want(t, ends[1].Connect(ctx, charon.IPAddress(own[0])), nil)
 	want(t, ends[1].SendDatagram(ctx, nil), nil)
 	received, err = ends[0].ReceiveFrom(ctx, buffer)
 	want(t, err, nil)
-	same(t, received, charon.Received{From: own[1]})
+	same(t, received, charon.Received{From: own[1], Details: charon.Details{HopLimit: -1, TrafficClass: -1}})
 }
 
 func TestZeroCopySends(t *testing.T) {
@@ -155,4 +155,52 @@ func expect(t *testing.T, file *charon.File, text string) {
 	n, err := file.Read(t.Context(), buffer)
 	want(t, err, nil)
 	same(t, string(buffer[:n]), text)
+}
+
+func TestDatagramDetails(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	engine := start(t, charon.Config{})
+	on := func(options ...charon.StreamOption) []charon.Setting {
+		settings := make([]charon.Setting, len(options))
+		for i, option := range options {
+			settings[i] = charon.WithOption(option, 1)
+		}
+		return settings
+	}
+	receiver, err := engine.Socket(ctx, charon.IPv4, charon.Datagram, 0, on(charon.OptionReportHopLimit,
+		charon.OptionReportTrafficClass, charon.OptionReportTimestamp, charon.OptionReportDestination)...)
+	want(t, err, nil)
+	home := netip.MustParseAddr("127.0.0.1")
+	want(t, receiver.Bind(ctx, charon.IPAddress(netip.AddrPortFrom(home, 0))), nil)
+	own, err := receiver.LocalAddress()
+	want(t, err, nil)
+	to := netip.AddrPortFrom(own.IP, uint16(own.Port)) // #nosec G115 -- a port.
+
+	settings := []charon.Setting{charon.WithOption(charon.OptionTTL, 9)}
+	linux := runtime.GOOS == "linux"
+	if linux {
+		settings = append(settings, on(charon.OptionTransmitReports)...)
+	}
+	sender, err := engine.Socket(ctx, charon.IPv4, charon.Datagram, 0, settings...)
+	want(t, err, nil)
+	want(t, sender.SendMessage(ctx, []byte("hello"), to, charon.SendDetails{Source: home}), nil)
+	received, err := receiver.ReceiveFrom(ctx, make([]byte, 9))
+	want(t, err, nil)
+	same(t, received.Len, 5)
+	same(t, received.Details.HopLimit, 9)
+	same(t, received.Details.TrafficClass, 0)
+	same(t, received.Details.Destination, home)
+	same(t, received.Details.SegmentSize, 0)
+	same(t, time.Since(received.Details.Time).Abs() < time.Hour, true)
+
+	report, err := sender.ReceiveTransmitReport(ctx)
+	if linux {
+		want(t, err, nil)
+		same(t, report.ID, 0)
+		same(t, report.Stage != 0 && !report.Time.IsZero(), true)
+	} else {
+		want(t, err, charon.Unsupported)
+	}
+	want(t, sender.SendMessage(ctx, nil, netip.AddrPort{}, charon.SendDetails{Interface: 1}), charon.InvalidInput)
 }

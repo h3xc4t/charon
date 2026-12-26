@@ -124,7 +124,9 @@ fn has_word(source: &str, word: &str) -> bool {
 fn every_binding_has_every_function_or_a_reason() {
     let list = include_str!("../inventory.txt");
     let functions = list.lines().filter_map(|line| line.split_once(" charon_"));
-    for (_, name) in functions {
+    // A second function for the same operation.
+    let more = ["send_message", "receive_transmit_report"].map(|name| ("", name));
+    for (_, name) in functions.chain(more) {
         let function = format!("charon_{name}");
         for (binding, sources) in BINDINGS {
             let forms = [format!("\"{name}\""), format!("'{name}'"), format!("fn {name}_file(")];
@@ -333,7 +335,6 @@ fn every_error_kind_has_a_name_and_a_number() {
     assert_eq!(named, kinds, "update the error table in src/ffi.rs");
 }
 
-const DETAILS: &str = "the C API does not pass the details of a datagram yet";
 const FLAGS: &str = "each flag has its own row";
 
 /// The field or flag of a new socket in Rust, and its constant or why there is none. The steering
@@ -343,10 +344,10 @@ const SETUPS: &[(&str, &str, &str)] = &[
     ("SocketFlags", "KEEPALIVE", "CHARON_OPTION_KEEP_ALIVE"),
     ("SocketFlags", "BROADCAST", "CHARON_SOCKET_BROADCAST"),
     ("SocketFlags", "TCP_FASTOPEN", "CHARON_OPTION_FAST_OPEN"),
-    ("SocketFlags", "UDP_GRO", DETAILS),
-    ("SocketFlags", "RECV_HOP_LIMIT", DETAILS),
-    ("SocketFlags", "RECV_TRAFFIC_CLASS", DETAILS),
-    ("SocketFlags", "RX_TIMESTAMP", DETAILS),
+    ("SocketFlags", "UDP_GRO", "CHARON_OPTION_COALESCE"),
+    ("SocketFlags", "RECV_HOP_LIMIT", "CHARON_OPTION_REPORT_HOP_LIMIT"),
+    ("SocketFlags", "RECV_TRAFFIC_CLASS", "CHARON_OPTION_REPORT_TRAFFIC_CLASS"),
+    ("SocketFlags", "RX_TIMESTAMP", "CHARON_OPTION_REPORT_TIMESTAMP"),
     ("CommonSocketSetup", "flags", FLAGS),
     ("CommonSocketSetup", "reuse", "CHARON_SOCKET_REUSE_ADDRESS"),
     ("CommonSocketSetup", "ipv6_v6only", "CHARON_SOCKET_IPV6_ONLY"),
@@ -368,7 +369,7 @@ const SETUPS: &[(&str, &str, &str)] = &[
     ("CommonSocketSetup", "udp_gso_size", "CHARON_OPTION_SEGMENT_SIZE"),
     ("UnixFlags", "FREEBIND", "CHARON_OPTION_FREE_BIND"),
     ("UnixFlags", "TRANSPARENT", "CHARON_OPTION_TRANSPARENT"),
-    ("UnixFlags", "PKTINFO", DETAILS),
+    ("UnixFlags", "PKTINFO", "CHARON_OPTION_REPORT_DESTINATION"),
     ("UnixSocketSetup", "flags", FLAGS),
     ("UnixSocketSetup", "defer_accept", "CHARON_OPTION_DEFER_ACCEPT"),
     ("UnixSocketSetup", "congestion", "CHARON_NAME_CONGESTION"),
@@ -386,13 +387,13 @@ const SETUPS: &[(&str, &str, &str)] = &[
     ("WindowsSocketSetup", "keepalive_vals", "CHARON_OPTION_KEEP_ALIVE_TIMES"),
     ("LinuxFlags", "PREFER_BUSY_POLL", "CHARON_OPTION_PREFER_BUSY_POLL"),
     ("LinuxFlags", "THIN_LINEAR_TIMEOUTS", "CHARON_OPTION_THIN_LINEAR_TIMEOUTS"),
-    ("LinuxFlags", "TX_TIMESTAMP", DETAILS),
+    ("LinuxFlags", "TX_TIMESTAMP", "CHARON_OPTION_TRANSMIT_REPORTS"),
     ("LinuxSocketSetup", "flags", FLAGS),
     ("LinuxSocketSetup", "steering", "CHARON_OPTION_INCOMING_CPU"),
     ("LinuxSocketSetup", "busy_poll", "CHARON_OPTION_BUSY_POLL"),
     ("LinuxSocketSetup", "busy_poll_budget", "CHARON_OPTION_BUSY_POLL_BUDGET"),
     ("LinuxSocketSetup", "max_pacing_rate", "CHARON_OPTION_MAX_PACING_RATE"),
-    ("LinuxSocketSetup", "txtime", DETAILS),
+    ("LinuxSocketSetup", "txtime", "CHARON_OPTION_TRANSMIT_CLOCK"),
     ("LinuxSocketSetup", "mark", "CHARON_OPTION_MARK"),
     ("LinuxSocketSetup", "priority", "CHARON_OPTION_PRIORITY"),
     ("LinuxSocketSetup", "bind_to_device", "CHARON_NAME_DEVICE"),
@@ -436,7 +437,7 @@ fn every_setup_of_a_socket_has_its_option_or_a_reason() {
     }
     for (structure, name, constant) in SETUPS {
         let defined = header.contains(&format!("#define {constant} "));
-        assert!(defined || [DETAILS, FLAGS].contains(constant), "{structure}::{name}: {constant}");
+        assert!(defined || *constant == FLAGS, "{structure}::{name}: {constant}");
     }
     let systems = source.split("pub struct ").filter_map(|rest| rest.split_once("SocketSetup"));
     for (system, _) in systems.filter(|(system, _)| system.chars().all(char::is_alphanumeric)) {

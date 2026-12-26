@@ -34,7 +34,9 @@ type Status struct {
 
 // Completion is how one operation ended. Data is a copy in Go memory.
 type Completion struct {
-	Tag uint64
+	// Datagram is nil for another operation.
+	Datagram *Datagram
+	Tag      uint64
 	// Value is what the operation gave: the number of an opened file, or 0.
 	Value uint64
 	// Second is the end of a pipe to write.
@@ -239,6 +241,7 @@ func (e Engine) Wait(limit uint64) (Completion, Status) {
 		Second:      uint64(raw.second),
 		Files:       received(&raw),
 		Addresses:   addresses(&raw),
+		Datagram:    datagram(&raw),
 		Metadata:    metadata(&raw),
 		Data:        data,
 		Parts:       parts(&raw),

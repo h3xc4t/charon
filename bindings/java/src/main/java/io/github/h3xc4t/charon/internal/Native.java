@@ -198,6 +198,24 @@ public final class Native {
                     MemoryLayout.sequenceLayout(5, JAVA_INT),
                     MemoryLayout.sequenceLayout(MAX_NAME, JAVA_BYTE));
     private static final MethodHandle SOCKET = start("charon_socket", JAVA_INT, JAVA_INT, JAVA_INT);
+    private static final StructLayout DATAGRAM =
+            MemoryLayout.structLayout(
+                    JAVA_LONG.withName("timestamp"),
+                    MemoryLayout.sequenceLayout(7, JAVA_INT),
+                    ADDRESS_RECORD.withName("destination"),
+                    MemoryLayout.paddingLayout(4));
+    private static final StructLayout SEND_DETAILS =
+            MemoryLayout.structLayout(
+                    JAVA_LONG.withName("transmit_time"),
+                    MemoryLayout.sequenceLayout(3, JAVA_INT),
+                    ADDRESS_RECORD.withName("source"),
+                    MemoryLayout.paddingLayout(4));
+    private static final MethodHandle DATAGRAM_OF =
+            call("charon_completion_datagram", ADDRESS, ADDRESS);
+    private static final MethodHandle SEND_MESSAGE =
+            start("charon_send_message", JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS);
+    private static final MethodHandle RECEIVE_TRANSMIT_REPORT =
+            start("charon_receive_transmit_report", JAVA_LONG);
     private static final StructLayout SOCKET_OPTION =
             MemoryLayout.structLayout(
                     JAVA_INT.withName("option"),
@@ -516,6 +534,28 @@ public final class Native {
                     }
                     var _ = found.add(taken(place));
                 }
+            } catch (Throwable error) {
+                throw unexpected(error);
+            }
+        }
+
+        /** What a socket reports of a datagram. */
+        public Details datagram() {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment found = arena.allocate(DATAGRAM);
+                check(
+                        (MemorySegment)
+                                DATAGRAM_OF.invokeExact((SegmentAllocator) arena, raw, found));
+                return new Details(
+                        found.get(JAVA_LONG, 0),
+                        found.get(JAVA_INT, 8),
+                        found.get(JAVA_INT, 12),
+                        found.get(JAVA_INT, 16),
+                        found.get(JAVA_INT, 20),
+                        found.get(JAVA_INT, 24),
+                        found.get(JAVA_INT, 28),
+                        found.get(JAVA_INT, 32),
+                        taken(found.asSlice(36, ADDRESS_RECORD)));
             } catch (Throwable error) {
                 throw unexpected(error);
             }
@@ -1558,6 +1598,51 @@ public final class Native {
         });
     }
 
+    /** As {@link #sendTo}, with details. */
+    public long sendMessage(
+            long socket,
+            byte[] data,
+            @Nullable Address to,
+            @Nullable Address source,
+            int networkInterface,
+            int segmentSize,
+            long transmitTime,
+            boolean zeroCopy,
+            long tag)
+            throws Refused {
+        return start((arena, operation) -> {
+            MemorySegment bytes = arena.allocateFrom(JAVA_BYTE, data);
+            MemorySegment address = to == null ? MemorySegment.NULL : place(arena, to);
+            MemorySegment details = arena.allocate(SEND_DETAILS);
+            details.set(JAVA_LONG, 0, transmitTime);
+            details.set(JAVA_INT, 8, zeroCopy ? 1 : 0);
+            details.set(JAVA_INT, 12, segmentSize);
+            details.set(JAVA_INT, 16, networkInterface);
+            if (source != null) {
+                var _ = details.asSlice(20, ADDRESS_RECORD).copyFrom(place(arena, source));
+            }
+            return (MemorySegment)
+                    SEND_MESSAGE.invokeExact(
+                            (SegmentAllocator) arena,
+                            engine,
+                            socket,
+                            bytes,
+                            (long) data.length,
+                            address,
+                            details,
+                            tag,
+                            operation);
+        });
+    }
+
+    /** Starts to wait for the time at which a datagram was sent. */
+    public long receiveTransmitReport(long socket, long tag) throws Refused {
+        return start((arena, operation) ->
+                (MemorySegment)
+                        RECEIVE_TRANSMIT_REPORT.invokeExact(
+                                (SegmentAllocator) arena, engine, socket, tag, operation));
+    }
+
     /** Starts to receive one datagram. */
     public long receiveFrom(long socket, long size, long tag) throws Refused {
         return start((arena, operation) ->
@@ -1830,6 +1915,18 @@ public final class Native {
      */
     @SuppressWarnings("ArrayRecordComponent") // It only carries the bytes to the public class.
     public record Address(int family, int port, int number, byte[] bytes) {}
+
+    /** The record {@code charon_datagram}. The bits of {@code known} tell what is there. */
+    public record Details(
+            long timestamp,
+            int known,
+            int hopLimit,
+            int trafficClass,
+            int segmentSize,
+            int networkInterface,
+            int transmitId,
+            int transmitStage,
+            Address destination) {}
 
     private static MemorySegment place(Arena arena, Address address) throws Refused {
         byte[] bytes = address.bytes();

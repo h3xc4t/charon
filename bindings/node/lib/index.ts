@@ -92,6 +92,9 @@ export { Word } from "./words.ts";
 export type {
   Address,
   Datagram,
+  DatagramDetails,
+  SendDetails,
+  TransmitReport,
   Direction,
   Family,
   NameOption,

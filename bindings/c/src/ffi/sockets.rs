@@ -204,7 +204,7 @@ pub struct charon_address {
     pub bytes: [u8; 108],
 }
 
-const EMPTY: charon_address =
+pub(crate) const EMPTY: charon_address =
     charon_address { family: 0, port: 0, number: 0, flow: 0, len: 0, bytes: [0; 108] };
 
 impl TryFrom<&charon_address> for SocketName {
@@ -658,7 +658,7 @@ impl TryFrom<&SocketName> for Address<Vec<u8>> {
 /// # Safety
 ///
 /// `address` is null or readable.
-unsafe fn name(address: *const charon_address) -> Result<SocketName, HostError> {
+pub(super) unsafe fn name(address: *const charon_address) -> Result<SocketName, HostError> {
     // SAFETY: as the caller promises.
     unsafe { address.as_ref() }.ok_or_else(invalid)?.try_into()
 }
@@ -1045,7 +1045,7 @@ pub unsafe extern "C" fn charon_send_to(
         let data = copy(unsafe { bytes(data, len) }?)?;
         // SAFETY: as the caller promises.
         let to = if address.is_null() { None } else { Some(ip(&unsafe { name(address) }?)?) };
-        Ok(Operation::Socket(SocketOperation::SendTo(FileId(socket), data, to)))
+        Ok(Operation::Socket(SocketOperation::send_to(socket, data, to, false)))
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
@@ -1073,7 +1073,7 @@ pub unsafe extern "C" fn charon_send_to_zero_copy(
         let data = copy(unsafe { bytes(data, len) }?)?;
         // SAFETY: as the caller promises.
         let to = if address.is_null() { None } else { Some(ip(&unsafe { name(address) }?)?) };
-        Ok(Operation::Socket(SocketOperation::SendToZeroCopy(FileId(socket), data, to)))
+        Ok(Operation::Socket(SocketOperation::send_to(socket, data, to, true)))
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, start) }
