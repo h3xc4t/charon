@@ -165,8 +165,9 @@ impl<'env> Driver<'env> {
         }
         self.polled.clear();
         self.polled.push(entry(self.notifier, PollInterest::IN));
-        for (cookie, pending) in
-            (0..self.pending.capacity()).filter_map(|i| self.pending.get_slot(i))
+        for (cookie, pending) in (0..self.pending.capacity())
+            .filter_map(|i| self.pending.get_slot(i))
+            .take(self.pending.len())
         {
             self.polled.push(entry(pending.descriptor.borrow(), pending.interest()));
             self.cookies.push(cookie);

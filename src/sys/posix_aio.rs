@@ -1018,7 +1018,7 @@ impl Drop for Driver<'_> {
     fn drop(&mut self) {
         // Engine teardown drains every request first. If it could not, the
         // kernel may still write through a control block or buffer.
-        if (0..self.pending.capacity()).any(|index| self.pending.get_slot(index).is_some()) {
+        if !self.pending.is_empty() {
             self.pending.leak();
         }
     }

@@ -257,6 +257,19 @@ impl<'env> Driver<'env> {
         Ok(())
     }
 
+    /// Whether a poll would report nothing and leave nothing readable
+    /// behind. An inotify descriptor may hold events of ended watches, which
+    /// only a poll takes.
+    pub(super) fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+            && self.child_waits.is_empty()
+            && self.moves.is_empty()
+            && self.timers.is_empty()
+            && !self.timer_armed
+            && self.inotify.is_none()
+            && self.ready.is_empty()
+    }
+
     fn ensure_inotify(&mut self) -> Result<&mut super::inotify::Inotify, Error> {
         if self.inotify.is_none() {
             let created = super::inotify::Inotify::new(self.capacity)?;

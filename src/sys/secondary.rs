@@ -958,6 +958,17 @@ impl<'env> Drivers<'env> {
     pub(crate) fn poll_secondaries(&mut self, out: &mut VecDeque<Event>) {
         let mut failure = None;
         for driver in self.secondaries_mut() {
+            // Most engines never use them, and a poll is a system call.
+            #[cfg(target_os = "linux")]
+            if match driver {
+                DriverEntry::Epoll(driver) => driver.is_idle(),
+                DriverEntry::Libaio(driver) => driver.is_idle(),
+                DriverEntry::Primary(_) => false,
+                #[cfg(all(test, not(miri)))]
+                DriverEntry::Prototype(_) => false,
+            } {
+                continue;
+            }
             if let Err(error) = driver.poll(out) {
                 failure = Some(error);
             }

@@ -53,6 +53,12 @@ impl Timers {
         true
     }
 
+    /// Whether no timer waits.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
     /// Stops a timer. Returns whether it was still pending.
     pub(crate) fn cancel(&mut self, cookie: CompletionCookie) -> bool {
         self.live.remove(cookie).is_some()
@@ -60,6 +66,11 @@ impl Timers {
 
     /// Moves every timer that is due into `out`.
     pub(crate) fn expire(&mut self, out: &mut VecDeque<Event>) {
+        if self.live.is_empty() {
+            // Only canceled timers can be left.
+            self.heap.clear();
+            return;
+        }
         let now = Instant::now();
         while let Some(cookie) = self.due(now) {
             out.push_back(Event::new(cookie, Ok(0)));
