@@ -22,8 +22,10 @@ import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -260,6 +262,52 @@ final class FilesTest {
             assertEquals(ErrorKind.INVALID_INPUT, failure(() -> client.receiveFiles(17)));
             assertEquals(
                     ErrorKind.INVALID_INPUT, failure(() -> client.sendFiles((byte) 0, List.of())));
+        }
+    }
+
+    @Test
+    void datagramDetails() {
+        boolean linux = System.getProperty("os.name").equals("Linux");
+        InetAddress home = InetAddress.ofLiteral("127.0.0.1");
+        SocketSetting ttl = SocketSetting.of(StreamOption.TTL, 9);
+        SocketSetting reports = SocketSetting.of(StreamOption.TRANSMIT_REPORTS, 1);
+        try (Engine engine = new Engine();
+                Socket receiver =
+                        setSocket(
+                                engine,
+                                SocketKind.DATAGRAM,
+                                SocketSetting.of(StreamOption.REPORT_HOP_LIMIT, 1),
+                                SocketSetting.of(StreamOption.REPORT_TRAFFIC_CLASS, 1),
+                                SocketSetting.of(StreamOption.REPORT_TIMESTAMP, 1),
+                                SocketSetting.of(StreamOption.REPORT_DESTINATION, 1));
+                Socket sender =
+                        linux
+                                ? setSocket(engine, SocketKind.DATAGRAM, ttl, reports)
+                                : setSocket(engine, SocketKind.DATAGRAM, ttl)) {
+            done(() -> receiver.bind(Address.of(home, 0)));
+            byte[] hello = "hello".getBytes(UTF_8);
+            Address own = receiver.localAddress();
+            done(() -> sender.sendMessage(hello, own, SendDetails.NONE.withSource(home)));
+            Datagram message = receiver.receiveDatagram(9).join();
+            assertArrayEquals(hello, message.data());
+            DatagramDetails details = message.details();
+            assertEquals(OptionalInt.of(9), details.hopLimit());
+            assertEquals(OptionalInt.of(0), details.trafficClass());
+            assertEquals(home, details.destination());
+            assertEquals(0, details.segmentSize());
+            Instant start = Instant.ofEpochSecond(1_700_000_000);
+            assertTrue(requireNonNull(details.timestamp()).isAfter(start));
+            if (linux) {
+                TransmitReport report = requireNonNull(sender.receiveTransmitReport().join());
+                assertEquals(0, report.id());
+                assertTrue(report.time().isAfter(start));
+            } else {
+                assertEquals(ErrorKind.UNSUPPORTED, failure(sender::receiveTransmitReport));
+            }
+            SendDetails wrong = SendDetails.NONE.withNetworkInterface(1);
+            assertEquals(
+                    ErrorKind.INVALID_INPUT,
+                    failure(() -> sender.sendMessage(new byte[0], null, wrong)));
         }
     }
 

@@ -13,7 +13,9 @@ use charon::engine::Config;
 use charon::error::ErrorKind;
 use charon::op::{SyscallOpKind, TerminalOutcome};
 use charon::quirks::Quirks;
-use charon_c::host::{FileId, Finished, Host, HostError, Operation, SocketOperation, copy};
+use charon_c::host::{
+    FileId, Finished, Host, HostError, Operation, SendDetails, SocketOperation, copy,
+};
 
 const LIMIT: Option<Duration> = Some(Duration::from_secs(20));
 const HOME: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
@@ -77,8 +79,12 @@ fn a_datagram_arrives_whole_with_and_without_an_address() {
             if address.is_some() && !cfg!(target_os = "linux") {
                 continue;
             }
-            let send =
-                SocketOperation::SendToZeroCopy(socket, copy(data).expect("memory"), address);
+            let send = SocketOperation::SendMessage {
+                socket,
+                buf: copy(data).expect("memory"),
+                to: address,
+                details: SendDetails { zero_copy: true, ..SendDetails::default() },
+            };
             let Some(ended) = run(host, sends, send) else { return };
             assert!(matches!(ended.outcome, TerminalOutcome::Completed(_)), "{ended:?}");
             let mut room = [0; 100];

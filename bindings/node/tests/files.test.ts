@@ -182,6 +182,45 @@ void suite("files", { timeout: 60_000 }, () => {
     await using member = await engine.socket("ipv4", { kind: "datagram", multicastGroup });
     assert.ok(member.localAddress() !== undefined);
 
+    const linux = process.platform === "linux";
+    await using receiver = await engine.socket("ipv4", {
+      kind: "datagram",
+      settings: {
+        reportHopLimit: 1,
+        reportTrafficClass: 1,
+        reportTimestamp: 1,
+        reportDestination: 1,
+      },
+    });
+    await receiver.bind({ family: "ipv4", address: "127.0.0.1", port: 0 });
+    await using sender = await engine.socket("ipv4", {
+      kind: "datagram",
+      settings: linux ? { ttl: 9, transmitReports: 1 } : { ttl: 9 },
+    });
+    const hello = new TextEncoder().encode("hello");
+    await sender.sendMessage(hello, receiver.localAddress(), { source: "127.0.0.1" });
+    const message = await receiver.receiveFrom(9);
+    assert.deepEqual(message.data, hello);
+    const { timestamp = 0n, interface: index, ...details } = message.details;
+    assert.ok(timestamp > 1_700_000_000_000_000_000n && index > 0);
+    assert.deepEqual(details, {
+      hopLimit: 9,
+      trafficClass: 0,
+      destination: { family: "ipv4", address: "127.0.0.1", port: 0 },
+      segmentSize: 0,
+      incomplete: false,
+      undivided: false,
+    });
+    if (linux) {
+      const report = await sender.receiveTransmitReport();
+      assert.ok(report?.id === 0 && report.time > 1_700_000_000_000_000_000n);
+    } else {
+      await fails("Unsupported", sender.receiveTransmitReport());
+    }
+    for (const wrong of [{ interface: 1 }, { source: "one" }, { segmentSize: 65536 }]) {
+      await fails("InvalidInput", sender.sendMessage(new Uint8Array(), undefined, wrong));
+    }
+
     await using socket = await engine.socket("ipv4", { kind: "datagram" });
     await socket.bind(found);
     const own = socket.localAddress();
@@ -192,6 +231,7 @@ void suite("files", { timeout: 60_000 }, () => {
       data: new TextEncoder().encode("he"),
       sender: own,
       truncated: true,
+      details: { interface: 0, segmentSize: 0, incomplete: false, undivided: false },
     });
     await fails(
       "InvalidInput",

@@ -23,6 +23,8 @@ struct Completion: Sendable {
     let files: [UInt64]
     /// Those that a lookup found, or the sender of a datagram.
     let addresses: [SocketAddress]
+    /// What a socket reports of a datagram.
+    let datagram: charon_datagram?
     let data: [UInt8]
     /// The parts of a vectored read.
     let parts: [[UInt8]]
@@ -492,6 +494,35 @@ struct Completion: Sendable {
         }
     }
 
+    /// As `send(to:)`, with details.
+    func send(
+        _ socket: UInt64, _ data: [UInt8], to address: SocketAddress?,
+        _ details: Socket.SendDetails, tag: UInt64
+    ) throws(CharonError) -> UInt64 {
+        let record = try address.map { address throws(CharonError) in try Charon.record(of: address)
+        }
+        var how = charon_send_details()
+        if let source = details.source { how.source = try Charon.record(of: source) }
+        how.transmit_time = details.transmitTime
+        how.flags = details.isZeroCopy ? UInt32(CHARON_SEND_ZERO_COPY) : 0
+        how.segment_size = UInt32(details.segmentSize)
+        how.network_interface = details.interface
+        return try unsafe start { engine, operation in
+            data.withUnsafeBufferPointer { data in
+                guard var target = record else {
+                    return unsafe charon_send_message(
+                        engine, socket, data.baseAddress, data.count, nil, &how, tag, operation)
+                }
+                return unsafe charon_send_message(
+                    engine, socket, data.baseAddress, data.count, &target, &how, tag, operation)
+            }
+        }
+    }
+
+    func receiveTransmitReport(_ socket: UInt64, tag: UInt64) throws(CharonError) -> UInt64 {
+        try unsafe start { unsafe charon_receive_transmit_report($0, socket, tag, $1) }
+    }
+
     func receiveFrom(_ socket: UInt64, _ count: Int, tag: UInt64) throws(CharonError) -> UInt64 {
         try unsafe start { unsafe charon_receive_from($0, socket, count, tag, $1) }
     }
@@ -865,6 +896,7 @@ struct Completion: Sendable {
             hasFile: taken.carries == UInt32(CHARON_CARRIES_FILE), value: taken.value,
             second: taken.second,
             files: files(of: &taken), addresses: addresses(of: &taken),
+            datagram: datagram(of: &taken),
             data: Array(UnsafeBufferPointer(start: taken.data, count: taken.data_len)),
             parts: parts(of: &taken), metadata: metadata(of: &taken),
             signal: signal(of: &taken))
@@ -940,7 +972,7 @@ private func record(of address: SocketAddress) throws(CharonError) -> charon_add
     return record
 }
 
-private func socketAddress(of record: charon_address) throws(CharonError) -> SocketAddress {
+func socketAddress(of record: charon_address) throws(CharonError) -> SocketAddress {
     let all = withUnsafeBytes(of: record.bytes) { unsafe Array($0) }
     let port = UInt16(truncatingIfNeeded: record.port)
     switch Int32(bitPattern: record.family) {
@@ -970,6 +1002,27 @@ private func addresses(of completion: inout charon_completion) -> [SocketAddress
         found.append(address)
     }
     return found
+}
+
+extension Socket.DatagramDetails {
+    init(_ datagram: charon_datagram?) {
+        let found = datagram ?? charon_datagram()
+        let known = { (what: UInt32) in found.known & what != 0 }
+        timestamp = known(1) ? found.timestamp : nil
+        hopLimit = known(2) ? found.hop_limit : nil
+        trafficClass = known(4) ? found.traffic_class : nil
+        destination = known(8) ? try? socketAddress(of: found.destination) : nil
+        interface = found.network_interface
+        segmentSize = found.segment_size
+        isIncomplete = known(32)
+        isUndivided = known(64)
+    }
+}
+
+private func datagram(of completion: inout charon_completion) -> charon_datagram? {
+    var found = charon_datagram()
+    let status = unsafe charon_completion_datagram(&completion, &found)
+    return status.kind == 0 ? found : nil
 }
 
 private func files(of completion: inout charon_completion) -> [UInt64] {

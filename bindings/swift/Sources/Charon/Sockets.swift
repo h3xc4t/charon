@@ -158,12 +158,92 @@ public struct Socket: Sendable {
         }
     }
 
+    /// How to send a datagram. A system without one of them refuses it.
+    public struct SendDetails: Sendable, Hashable {
+        /// The address of this machine to send from, with port 0. On FreeBSD the socket must be
+        /// bound to a port of the unspecified address.
+        public var source: SocketAddress?
+        /// The index of the interface to use, or 0. For IPv4 not on FreeBSD.
+        public var interface: UInt32 = 0
+        /// Not 0 if the system cuts the data into datagrams of this size. Linux.
+        public var segmentSize: UInt16 = 0
+        /// When to send it, in nanoseconds of the clock that `Option.transmitClock` chose, or 0.
+        /// Linux.
+        public var transmitTime: UInt64 = 0
+        /// Sends without the copy of the kernel, as for `sendZeroCopy(_:)`.
+        public var isZeroCopy = false
+
+        public init() {}
+    }
+
+    /// Sends one datagram with details.
+    public func send(
+        _ data: [UInt8], to address: SocketAddress?, _ details: SendDetails
+    ) async throws(CharonError) {
+        try await file.run { native, number, tag throws(CharonError) in
+            try native.send(number, data, to: address, details, tag: tag)
+        }
+    }
+
+    /// When a datagram was sent.
+    public struct TransmitReport: Sendable, Hashable {
+        public enum Stage: UInt32, Sendable {
+            /// It entered the packet scheduler.
+            case scheduled = 1
+            /// The driver of the device got it.
+            case sent = 2
+            /// The peer acknowledged it. TCP.
+            case acknowledged = 3
+        }
+
+        /// Counts the sends of the socket from 0 on.
+        public let id: UInt32
+        public let stage: Stage
+        /// Nanoseconds since 1970.
+        public let time: UInt64
+    }
+
+    /// Waits for the time at which a datagram was sent, which `Option.transmitReports` turns on. It
+    /// returns nil for an error of the socket instead. Linux.
+    public func receiveTransmitReport() async throws(CharonError) -> TransmitReport? {
+        let ended = try await file.run { native, number, tag throws(CharonError) in
+            try native.receiveTransmitReport(number, tag: tag)
+        }
+        guard let found = ended.datagram,
+            let stage = TransmitReport.Stage(rawValue: found.transmit_stage)
+        else { return nil }
+        return TransmitReport(id: found.transmit_id, stage: stage, time: found.timestamp)
+    }
+
+    /// What a socket reports of a datagram, if its options turned it on.
+    public struct DatagramDetails: Sendable, Hashable {
+        /// When the system received it, in nanoseconds since 1970.
+        public let timestamp: UInt64?
+        /// The TTL of IPv4 or the hop limit of IPv6.
+        public let hopLimit: UInt32?
+        /// The type of service of IPv4 or the traffic class of IPv6.
+        public let trafficClass: UInt32?
+        /// The address to which it was sent, with port 0.
+        public let destination: SocketAddress?
+        /// The index of the interface where it arrived, or 0.
+        public let interface: UInt32
+        /// Not 0 if the data is several datagrams, each of this size but the last, which may be
+        /// shorter.
+        public let segmentSize: UInt32
+        /// The system had more details than there was room for.
+        public let isIncomplete: Bool
+        /// It is lost where one datagram ends and the next one begins.
+        public let isUndivided: Bool
+    }
+
     public struct Datagram: Sendable, Hashable {
         public let data: [UInt8]
         /// The sender, if the system told.
         public let sender: SocketAddress?
         /// The datagram was longer. The rest is gone.
         public let isTruncated: Bool
+        /// What else the socket reports.
+        public let details: DatagramDetails
     }
 
     /// Receives up to `count` bytes, at least 1, of one datagram.
@@ -173,7 +253,8 @@ public struct Socket: Sendable {
             try native.receiveFrom(number, count, tag: tag)
         }
         return Datagram(
-            data: ended.data, sender: ended.addresses.first, isTruncated: ended.value != 0)
+            data: ended.data, sender: ended.addresses.first, isTruncated: ended.value != 0,
+            details: DatagramDetails(ended.datagram))
     }
 
     /// Sends copies of 1 to 16 open files and a byte over a connected Unix-domain socket. The files
@@ -333,6 +414,23 @@ public struct Socket: Sendable {
         case boundInterface = 55
         /// Let other processes of the same user share the port: 0 or 1. Apple systems.
         case shareWithUser = 56
+        /// Give several datagrams of one sender at once: 0 or 1. The segment size of the details
+        /// then divides them. Linux.
+        case coalesce = 57
+        /// Report the TTL or the hop limit of each datagram: 0 or 1.
+        case reportHopLimit = 58
+        /// Report the type of service or the traffic class of each datagram: 0 or 1.
+        case reportTrafficClass = 59
+        /// Report when the system received each datagram: 0 or 1.
+        case reportTimestamp = 60
+        /// Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+        case reportDestination = 61
+        /// Report when each datagram was sent: 0 or 1. Linux.
+        case transmitReports = 62
+        /// Take a time to send with each datagram: 1 for the time of day, 2 for the monotonic
+        /// clock, 3 for the time since the start of the machine or 4 for TAI, plus 16 if it is the
+        /// latest time, and 32 to report a missed one as an error of the socket. Linux.
+        case transmitClock = 63
     }
 
     /// The values of `Option.serviceType`.

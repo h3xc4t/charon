@@ -374,6 +374,63 @@ Task messages(const charon::Loop &loop) {
         }
         CHECK(engine.close(socket));
     }
+    if (made || made.error().kind != CHARON_ERROR_UNSUPPORTED) { // Windows
+        using charon::StreamOption;
+#ifdef __linux__
+        constexpr bool linux_only = true;
+#else
+        constexpr bool linux_only = false;
+#endif
+        const std::array reports{
+            SocketSetting{StreamOption::report_hop_limit, 1},
+            SocketSetting{StreamOption::report_traffic_class, 1},
+            SocketSetting{StreamOption::report_timestamp, 1},
+            SocketSetting{StreamOption::report_destination, 1}};
+        const std::array from{
+            SocketSetting{StreamOption::ttl, 9}, SocketSetting{StreamOption::transmit_reports, 1}};
+        const auto make = [&](const std::span<const SocketSetting> settings) {
+            return loop.run([=](auto &e, auto tag) {
+                return e.socket(
+                    charon::Family::ipv4,
+                    charon::SocketKind::datagram,
+                    charon::SocketOption::none,
+                    settings,
+                    tag);
+            });
+        };
+        const auto one = co_await make(reports);
+        const auto other = co_await make(std::span{from}.first(linux_only ? 2 : 1));
+        const auto receiver = one.value().file().value();
+        const auto sender = other.value().file().value();
+        charon_send_details details{};
+        details.source = any.raw();
+        CHECK(completed(
+            co_await loop.run([=](auto &e, auto tag) { return e.bind(receiver, any, tag); })));
+        // FreeBSD takes a source only with a port of the unspecified address.
+        const auto anywhere = charon::Address::ipv4({0, 0, 0, 0}, 0);
+        CHECK(completed(
+            co_await loop.run([=](auto &e, auto tag) { return e.bind(sender, anywhere, tag); })));
+        const auto own = engine.address(receiver).value();
+        const std::string text = "hello";
+        const auto data = std::as_bytes(std::span{text});
+        CHECK(completed(co_await loop.run([=](auto &e, auto tag) {
+            return e.send_message(sender, data, own, details, tag);
+        })));
+        const auto got =
+            co_await loop.run([=](auto &e, auto tag) { return e.receive_from(receiver, 9, tag); });
+        CHECK(completed(got) && std::ranges::equal(got.value().bytes(), data));
+        const charon_datagram told = got.value().datagram().value();
+        constexpr std::uint32_t all = CHARON_DATAGRAM_TIMESTAMP | CHARON_DATAGRAM_HOP_LIMIT |
+                                      CHARON_DATAGRAM_TRAFFIC_CLASS | CHARON_DATAGRAM_DESTINATION;
+        CHECK((told.known & all) == all && told.hop_limit == 9 && told.traffic_class == 0);
+        const auto report = co_await loop.run(
+            [=](auto &e, auto tag) { return e.receive_transmit_report(sender, tag); });
+        CHECK(completed(report) == linux_only);
+        if (linux_only) {
+            CHECK(report.value().datagram().value().transmit_id == 0);
+        }
+        CHECK(engine.close(receiver) && engine.close(sender));
+    }
 
     const auto pipe = co_await loop.pipe();
     CHECK(pipe.value().parts() == 0 && pipe.value().addresses() == 0);

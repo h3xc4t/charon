@@ -191,6 +191,15 @@ pub struct NativeAddress {
     pub bytes: Uint8Array,
 }
 
+/// The details of a datagram.
+#[napi(object, object_from_js = false)]
+pub struct NativeDatagram {
+    /// The numbers of the C record `charon_datagram`, in their order.
+    pub numbers: Vec<BigInt>,
+    /// Where it was sent, if that is known.
+    pub destination: Option<NativeAddress>,
+}
+
 impl From<Address<Vec<u8>>> for NativeAddress {
     fn from(Address { family, port, number, bytes }: Address<Vec<u8>>) -> Self {
         let text = if let Ok(ip) = <[u8; 4]>::try_from(bytes.as_slice())
@@ -231,6 +240,8 @@ pub struct Completion {
     pub second: Option<BigInt>,
     /// The addresses of a host, or the sender of a datagram.
     pub addresses: Option<Vec<NativeAddress>>,
+    /// What a socket reports of a datagram.
+    pub datagram: Option<NativeDatagram>,
     /// The files that a message brought.
     pub files: Option<Vec<BigInt>>,
     /// What a file is ready for, 1 if a datagram was longer, or the byte that came with files.
@@ -264,6 +275,7 @@ impl Completion {
             file: None,
             second: None,
             addresses: None,
+            datagram: None,
             files: None,
             ready: None,
             value: None,
@@ -302,7 +314,7 @@ impl Completion {
         };
         let ready = match finished.output {
             Output::Value(value) => value.try_into().ok(),
-            Output::Datagram { truncated, .. } => Some(u32::from(truncated)),
+            Output::Datagram { ref message, .. } => Some(u32::from(message.payload_truncated)),
             Output::Files { marker, .. } => marker.map(u32::from),
             Output::None
             | Output::Bytes(_)
@@ -332,6 +344,7 @@ impl Completion {
             file: file.map(|file| file.0.into()),
             second: second.map(|file| file.0.into()),
             addresses: None,
+            datagram: None,
             files: Some(finished.output.received().iter().map(|file| file.0.into()).collect()),
             ready,
             value: finished.output.value().map(BigInt::from),
@@ -347,9 +360,16 @@ impl Completion {
         let parts = (!parts.is_empty())
             .then(|| parts.iter().map(|part| copied(part.as_slice())).collect())
             .transpose();
-        if let (Ok(data), Ok(parts), Ok(found)) = (data, parts, finished.output.raw_addresses()) {
+        let details = finished.output.datagram();
+        if let (Ok(data), Ok(parts), Ok(found), Ok(details)) =
+            (data, parts, finished.output.raw_addresses(), details)
+        {
             let addresses = Some(found.into_iter().map(Into::into).collect());
-            return Self { data, parts, addresses, ..done };
+            let datagram = details.map(|(numbers, destination)| NativeDatagram {
+                numbers: numbers.map(BigInt::from).into(),
+                destination: destination.map(Into::into),
+            });
+            return Self { data, parts, addresses, datagram, ..done };
         }
         let refusal = Some(Error::new(ErrorKind::OutOfMemory).into());
         Self { refusal, effect: String::from("partialLoss"), lost: transferred, ..done }
@@ -977,7 +997,7 @@ impl NativeEngine {
         let long = |value: &Option<BigInt>| value.as_ref().map_or(0, number);
         let flags = arguments.flags.unwrap_or(0);
         // The text of an IP address, which JavaScript has no way to parse.
-        let datagram = matches!(name.as_str(), "send_to" | "send_to_zero_copy");
+        let datagram = matches!(name.as_str(), "send_to" | "send_to_zero_copy" | "send_message");
         let addressed = datagram || matches!(name.as_str(), "bind" | "connect");
         let ip = if addressed && matches!(flags, IPV4 | IPV6) {
             arguments.path.as_deref().and_then(|text| text.parse::<IpAddr>().ok())
@@ -1002,7 +1022,12 @@ impl NativeEngine {
             environment: arguments.environment.as_deref().unwrap_or_default(),
             file: long(&arguments.file),
             directory: long(&arguments.directory),
-            path: arguments.path.as_deref().unwrap_or_default().as_bytes(),
+            // The address is in `data` by now, and this is the source.
+            path: if name == "send_message" {
+                text
+            } else {
+                arguments.path.as_deref().unwrap_or_default().as_bytes()
+            },
             second,
             offset: long(&arguments.offset),
             len: long(&arguments.size),

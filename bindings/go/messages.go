@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"time"
 
 	"github.com/h3xc4t/charon/bindings/go/internal/ffi"
 )
@@ -152,6 +153,25 @@ const (
 	// OptionShareWithUser: let other processes of the same user share the port: 0 or 1. Apple
 	// systems.
 	OptionShareWithUser StreamOption = 56
+	// OptionCoalesce: give several datagrams of one sender at once: 0 or 1. The segment size of the
+	// details then divides them. Linux.
+	OptionCoalesce StreamOption = 57
+	// OptionReportHopLimit: report the TTL or the hop limit of each datagram: 0 or 1.
+	OptionReportHopLimit StreamOption = 58
+	// OptionReportTrafficClass: report the type of service or the traffic class of each datagram: 0
+	// or 1.
+	OptionReportTrafficClass StreamOption = 59
+	// OptionReportTimestamp: report when the system received each datagram: 0 or 1.
+	OptionReportTimestamp StreamOption = 60
+	// OptionReportDestination: report the address and the interface where each datagram arrived: 0
+	// or 1. Unix systems.
+	OptionReportDestination StreamOption = 61
+	// OptionTransmitReports: report when each datagram was sent: 0 or 1. Linux.
+	OptionTransmitReports StreamOption = 62
+	// OptionTransmitClock: take a time to send with each datagram: 1 for the time of day, 2 for the
+	// monotonic clock, 3 for the time since the start of the machine or 4 for TAI, plus 16 if it is
+	// the latest time, and 32 to report a missed one as an error of the socket. Linux.
+	OptionTransmitClock StreamOption = 63
 )
 
 // The values of OptionServiceType.
@@ -267,6 +287,151 @@ func (s *Socket) SendDatagramZeroCopy(ctx context.Context, p []byte) error {
 	})
 }
 
+// SendDetails tells how to send a datagram. A system without one of them refuses it.
+type SendDetails struct {
+	// Source is the address of this machine to send from. The zero value leaves it to the system.
+	// On FreeBSD the socket must be bound to a port of the unspecified address.
+	Source netip.Addr
+	// Interface is the index of the interface to use, or 0. For IPv4 not on FreeBSD.
+	Interface uint32
+	// SegmentSize is not 0 if the system cuts the data into datagrams of this size. Linux.
+	SegmentSize uint16
+	// TransmitTime is when to send it, in nanoseconds of the clock that OptionTransmitClock chose, or
+	// 0. Linux.
+	TransmitTime uint64
+	// ZeroCopy sends without the copy of the kernel, as for SendZeroCopy.
+	ZeroCopy bool
+}
+
+// SendMessage sends p as one datagram with details. If to is not valid, it goes to the peer.
+func (s *Socket) SendMessage(ctx context.Context, p []byte, to netip.AddrPort, details SendDetails) error {
+	how := ffi.SendDetails{
+		TransmitTime:     details.TransmitTime,
+		SegmentSize:      uint32(details.SegmentSize),
+		NetworkInterface: details.Interface,
+	}
+	if details.ZeroCopy {
+		how.Flags = 1
+	}
+	if details.Source.IsValid() {
+		source, err := IPAddress(netip.AddrPortFrom(details.Source, 0)).native()
+		if err != nil {
+			return err
+		}
+		how.Source = &source
+	}
+	var target *ffi.Address
+	if to.IsValid() {
+		native, err := IPAddress(to).native()
+		if err != nil {
+			return err
+		}
+		target = &native
+	}
+	return s.engine.do(ctx, func(engine ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return engine.SendMessage(s.number, p, target, how, tag)
+	})
+}
+
+// TransmitStage is where the system took the time of a send.
+type TransmitStage uint32
+
+// The stages of a send.
+const (
+	// TransmitScheduled: it entered the packet scheduler.
+	TransmitScheduled TransmitStage = 1
+	// TransmitSent: the driver of the device got it.
+	TransmitSent TransmitStage = 2
+	// TransmitAcknowledged: the peer acknowledged it. TCP.
+	TransmitAcknowledged TransmitStage = 3
+)
+
+// TransmitReport tells when a datagram was sent.
+type TransmitReport struct {
+	// ID counts the sends of the socket from 0 on.
+	ID uint32
+	// Stage is where the time was taken, or 0 if this was an error of the socket instead.
+	Stage TransmitStage
+	// Time is that time.
+	Time time.Time
+}
+
+// ReceiveTransmitReport waits for the time at which a datagram was sent, which OptionTransmitReports
+// turns on. Linux.
+func (s *Socket) ReceiveTransmitReport(ctx context.Context) (TransmitReport, error) {
+	done, err := s.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
+		return native.ReceiveTransmitReport(s.number, tag)
+	})
+	if err != nil || done.Datagram == nil {
+		return TransmitReport{}, err
+	}
+	found := done.Datagram
+	report := TransmitReport{ID: found.TransmitID, Stage: TransmitStage(found.TransmitStage)}
+	if found.Known&datagramTimestamp != 0 {
+		report.Time = nanoseconds(found.Timestamp)
+	}
+	return report, nil
+}
+
+const (
+	datagramTimestamp = 1 << iota
+	datagramHopLimit
+	datagramTrafficClass
+	datagramDestination
+	_
+	datagramIncomplete
+	datagramUndivided
+)
+
+func nanoseconds(since1970 uint64) time.Time {
+	return time.Unix(int64(since1970/1e9), int64(since1970%1e9)) // #nosec G115 -- both fit.
+}
+
+// Details is what a socket reports of a datagram, if its options turned it on.
+type Details struct {
+	// Time is when the system received it. It is zero if that is not known.
+	Time time.Time
+	// HopLimit is the TTL of IPv4 or the hop limit of IPv6, or -1.
+	HopLimit int
+	// TrafficClass is the type of service of IPv4 or the traffic class of IPv6, or -1.
+	TrafficClass int
+	// Destination is the address to which it was sent. It is not valid if that is not known.
+	Destination netip.Addr
+	// Interface is the index of the interface where it arrived, or 0.
+	Interface uint32
+	// SegmentSize is not 0 if the data is several datagrams, each of this size but the last, which
+	// may be shorter.
+	SegmentSize int
+	// Incomplete tells that the system had more details than there was room for.
+	Incomplete bool
+	// Undivided tells that it is lost where one datagram ends and the next one begins.
+	Undivided bool
+}
+
+func details(found *ffi.Datagram) Details {
+	told := Details{HopLimit: -1, TrafficClass: -1}
+	if found == nil {
+		return told
+	}
+	known := func(what uint32) bool { return found.Known&what != 0 }
+	if known(datagramTimestamp) {
+		told.Time = nanoseconds(found.Timestamp)
+	}
+	if known(datagramHopLimit) {
+		told.HopLimit = int(found.HopLimit)
+	}
+	if known(datagramTrafficClass) {
+		told.TrafficClass = int(found.TrafficClass)
+	}
+	if known(datagramDestination) {
+		told.Destination = address(found.Destination).IP
+	}
+	told.Interface = found.Interface
+	told.SegmentSize = int(found.SegmentSize)
+	told.Incomplete, told.Undivided = known(datagramIncomplete), known(datagramUndivided)
+	return told
+}
+
 // Received is a datagram.
 type Received struct {
 	// Len is its number of bytes.
@@ -275,6 +440,8 @@ type Received struct {
 	From netip.AddrPort
 	// Truncated tells that the datagram was longer. The rest is gone.
 	Truncated bool
+	// Details is what else the socket reports.
+	Details Details
 }
 
 // ReceiveFrom receives one datagram into p, which is not empty.
@@ -282,7 +449,7 @@ func (s *Socket) ReceiveFrom(ctx context.Context, p []byte) (Received, error) {
 	done, err := s.engine.run(ctx, func(native ffi.Engine, tag uint64) (uint64, ffi.Status) {
 		return native.ReceiveFrom(s.number, len(p), tag)
 	})
-	received := Received{Len: copy(p, done.Data), Truncated: done.Value != 0}
+	received := Received{Len: copy(p, done.Data), Truncated: done.Value != 0, Details: details(done.Datagram)}
 	if len(done.Addresses) != 0 {
 		received.From = addrPort(done.Addresses[0])
 	}

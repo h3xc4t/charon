@@ -227,6 +227,70 @@ func (e Engine) SendToZeroCopy(socket uint64, data []byte, to *Address, tag uint
 	return uint64(operation), status(started)
 }
 
+// SendDetails is the record charon_send_details. Source is nil for none.
+type SendDetails struct {
+	TransmitTime                         uint64
+	Flags, SegmentSize, NetworkInterface uint32
+	Source                               *Address
+}
+
+// SendMessage is SendTo with details.
+func (e Engine) SendMessage(socket uint64, data []byte, to *Address, details SendDetails, tag uint64) (uint64, Status) {
+	var raw C.charon_address
+	var target *C.charon_address
+	if to != nil {
+		raw = to.native()
+		target = &raw
+	}
+	how := C.charon_send_details{
+		transmit_time:     C.uint64_t(details.TransmitTime),
+		flags:             C.uint32_t(details.Flags),
+		segment_size:      C.uint32_t(details.SegmentSize),
+		network_interface: C.uint32_t(details.NetworkInterface),
+	}
+	if details.Source != nil {
+		how.source = details.Source.native()
+	}
+	var operation C.uint64_t
+	started := C.charon_send_message(e.raw, C.uint64_t(socket), (*C.uint8_t)(unsafe.SliceData(data)),
+		C.size_t(len(data)), target, &how, C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// ReceiveTransmitReport starts to wait for the time at which a datagram was sent.
+func (e Engine) ReceiveTransmitReport(socket, tag uint64) (uint64, Status) {
+	var operation C.uint64_t
+	started := C.charon_receive_transmit_report(e.raw, C.uint64_t(socket), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// Datagram is the record charon_datagram.
+type Datagram struct {
+	Timestamp                                         uint64
+	Known, HopLimit, TrafficClass                     uint32
+	SegmentSize, Interface, TransmitID, TransmitStage uint32
+	Destination                                       Address
+}
+
+// datagram is nil for another operation.
+func datagram(completion *C.charon_completion) *Datagram {
+	var raw C.charon_datagram
+	if completion.carries != C.CHARON_CARRIES_DATAGRAM || C.charon_completion_datagram(completion, &raw).kind != 0 {
+		return nil
+	}
+	return &Datagram{
+		Timestamp:     uint64(raw.timestamp),
+		Known:         uint32(raw.known),
+		HopLimit:      uint32(raw.hop_limit),
+		TrafficClass:  uint32(raw.traffic_class),
+		SegmentSize:   uint32(raw.segment_size),
+		Interface:     uint32(raw.network_interface),
+		TransmitID:    uint32(raw.transmit_id),
+		TransmitStage: uint32(raw.transmit_stage),
+		Destination:   address(&raw.destination),
+	}
+}
+
 // ReceiveFrom starts to receive a datagram.
 func (e Engine) ReceiveFrom(socket uint64, size int, tag uint64) (uint64, Status) {
 	var operation C.uint64_t

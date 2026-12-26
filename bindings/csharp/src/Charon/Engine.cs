@@ -300,7 +300,7 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
     internal sealed record Ended(
         CharonException? Failure, uint Transferred, byte[] Data, ulong Value = 0, Found? Found = null, byte[][]? Parts = null,
         ulong Second = 0, RawAddress[]? Addresses = null, ulong[]? Files = null,
-        bool More = false)
+        bool More = false, RawDatagram? Datagram = null)
     {
         /// <summary>Copies what is needed, and releases the completion.</summary>
         internal static Ended From(ref Completion completion)
@@ -311,11 +311,13 @@ public sealed partial class Engine : IDisposable, IAsyncDisposable
                     completion.Outcome == Native.Completed ? null : new CharonException(completion);
                 Found? found =
                     Native.CompletionMetadata(completion, out Found told).Kind == 0 ? told : null;
+                RawDatagram? datagram =
+                    Native.CompletionDatagram(completion, out RawDatagram details).Kind == 0 ? details : null;
                 return new Ended(
                     failure, completion.Transferred, Native.Data(completion), completion.Value, found,
                     Native.Parts(completion), completion.Second, Native.Addresses(completion),
                     Native.Files(completion),
-                    completion.More != 0);
+                    completion.More != 0, datagram);
             }
             catch (OutOfMemoryException)
             {

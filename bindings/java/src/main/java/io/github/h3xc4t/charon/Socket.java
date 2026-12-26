@@ -13,7 +13,9 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.time.Instant;
 import java.util.List;
+import java.util.OptionalInt;
 
 /** A socket of an engine, which closes it at the latest. */
 public final class Socket implements AutoCloseable {
@@ -150,8 +152,68 @@ public final class Socket implements AutoCloseable {
                     return new Datagram(
                             completion.data(),
                             sender.isEmpty() ? null : address(sender.getFirst()),
-                            completion.value() != 0);
+                            completion.value() != 0,
+                            details(completion.datagram()));
                 });
+    }
+
+    /** Sends one datagram with details to an address, or without one to the peer. */
+    public Operation<@Nullable Void> sendMessage(
+            byte[] data, @Nullable Address to, SendDetails details) {
+        Native.Address target = to == null ? null : raw(to);
+        InetAddress from = details.source();
+        Native.Address source = from == null ? null : raw(Address.of(from, 0));
+        return engine.act((api, tag) ->
+                api.sendMessage(
+                        file.number,
+                        data,
+                        target,
+                        source,
+                        details.networkInterface(),
+                        details.segmentSize(),
+                        details.transmitTime(),
+                        details.zeroCopy(),
+                        tag));
+    }
+
+    /**
+     * Waits for the time at which a datagram was sent, which {@link StreamOption#TRANSMIT_REPORTS}
+     * turns on. It is null for an error of the socket instead. Linux.
+     */
+    public Operation<@Nullable TransmitReport> receiveTransmitReport() {
+        return engine.run(
+                (api, tag) -> api.receiveTransmitReport(file.number, tag),
+                completion -> {
+                    Native.Details found = completion.datagram();
+                    TransmitReport.Stage stage =
+                            switch (found.transmitStage()) {
+                                case 1 -> TransmitReport.Stage.SCHEDULED;
+                                case 2 -> TransmitReport.Stage.SENT;
+                                case 3 -> TransmitReport.Stage.ACKNOWLEDGED;
+                                default -> null;
+                            };
+                    return stage == null
+                            ? null
+                            : new TransmitReport(
+                                    found.transmitId(), stage, instant(found.timestamp()));
+                });
+    }
+
+    private static Instant instant(long nanoseconds) {
+        return Instant.ofEpochSecond(0, nanoseconds);
+    }
+
+    private static DatagramDetails details(Native.Details found) {
+        int known = found.known();
+        return new DatagramDetails(
+                (known & 1) == 0 ? null : instant(found.timestamp()),
+                (known & 2) == 0 ? OptionalInt.empty() : OptionalInt.of(found.hopLimit()),
+                (known & 4) == 0 ? OptionalInt.empty() : OptionalInt.of(found.trafficClass()),
+                (known & 8) == 0 ? null : ip(found.destination()),
+                found.networkInterface(),
+                found.segmentSize(),
+                (known & 32) != 0,
+                (known & 64) != 0);
     }
 
     /**

@@ -22,7 +22,7 @@ use charon::cookie::CompletionCookie;
 use charon::direct::DirectAlign;
 use charon::engine::{Activity, Config, Engine, Remote};
 use charon::error::{Error, ErrorKind};
-use charon::net::SocketName;
+use charon::net::{ReceivedMessage, SocketName};
 use charon::offload::{OffloadPlaces, OffloadTicket};
 use charon::op::{
     Done, FailureEffect, Metadata, OwnedDescriptor, Signal, SignalInfo, SignalSet, SyscallOp,
@@ -61,7 +61,7 @@ pub use processes::{ChildId, ProcessOperation, command};
 pub use raw::{RawArgument, RawOperation, RawPayload};
 pub use request::{FileRequest, file_kind_name};
 pub use settings::{Settings, backends, quirks};
-pub use sockets::SocketOperation;
+pub use sockets::{SendDetails, SocketOperation};
 use streams::Streams;
 pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 
@@ -338,10 +338,8 @@ pub enum Output {
     Datagram {
         /// Its bytes.
         bytes: IoBuf<Heap, Completed>,
-        /// Who sent it, if the system told.
-        source: Option<SocketAddr>,
-        /// There was no room for the rest of it, which is gone.
-        truncated: bool,
+        /// Who sent it, whether there was no room for the rest of it, and its details.
+        message: ReceivedMessage,
     },
     /// The addresses of a host.
     Addresses(AddrBuf),
@@ -352,6 +350,9 @@ pub enum Output {
     /// A signal that came.
     Signal(SignalInfo),
 }
+
+/// What [`Output::datagram`] gives.
+pub type DatagramDetails = ([u64; 8], Option<Address<Vec<u8>>>);
 
 impl Output {
     /// The bytes that were read, or none.
@@ -375,8 +376,8 @@ impl Output {
     pub fn addresses(&self) -> &[SocketAddr] {
         if let Self::Addresses(found) = self {
             found.addresses()
-        } else if let Self::Datagram { source, .. } = self {
-            source.as_slice()
+        } else if let Self::Datagram { message, .. } = self {
+            message.source.as_slice()
         } else {
             &[]
         }
@@ -394,6 +395,32 @@ impl Output {
             raw.push(Address::try_from(&SocketName::Ip(*address))?);
         }
         Ok(raw)
+    }
+
+    /// The numbers of the C record `charon_datagram` in their order, and the destination if it is
+    /// known.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`].
+    pub fn datagram(&self) -> Result<Option<DatagramDetails>, HostError> {
+        let Self::Datagram { message, .. } = self else { return Ok(None) };
+        let found = crate::ffi::charon_datagram::from(message);
+        let numbers = [
+            found.timestamp,
+            found.known.into(),
+            found.hop_limit.into(),
+            found.traffic_class.into(),
+            found.segment_size.into(),
+            found.network_interface.into(),
+            found.transmit_id.into(),
+            found.transmit_stage.into(),
+        ];
+        let there = found.known & crate::ffi::CHARON_DATAGRAM_DESTINATION != 0;
+        let destination = there
+            .then(|| Address::try_from(&SocketName::try_from(&found.destination)?))
+            .transpose()?;
+        Ok(Some((numbers, destination)))
     }
 
     /// The files of a message, or none.
@@ -1300,11 +1327,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             }
             Done::RecvMsg { bufs, message } => {
                 match (bufs.into_iter().next().map(IoBuf::narrow), message) {
-                    (Some(Ok(bytes)), Some(message)) => Output::Datagram {
-                        bytes,
-                        source: message.source,
-                        truncated: message.payload_truncated,
-                    },
+                    (Some(Ok(bytes)), Some(message)) => Output::Datagram { bytes, message },
                     _ => Output::None,
                 }
             }

@@ -55,6 +55,33 @@ class SocketsTest < Minitest::Test
     end
   end
 
+  def test_datagram_details
+    linux = RUBY_PLATFORM.include?('linux')
+    home = Charon::IPAddress.new(ip: '127.0.0.1', port: 0)
+    Charon::Engine.open do |engine|
+      reports = { report_hop_limit: 1, report_traffic_class: 1, report_timestamp: 1, report_destination: 1 }
+      receiver = engine.socket(:ipv4, :datagram, settings: reports).value
+      receiver.bind(home).value
+      sender = engine.socket(:ipv4, :datagram, settings: linux ? { ttl: 9, transmit_reports: 1 } : { ttl: 9 }).value
+      sender.send_message('hello', receiver.local_address, source: '127.0.0.1').value
+      message = receiver.receive_from(9).value
+      details = message.details
+      assert_equal ['hello', 9, 0, home, 0],
+                   [message.data, details.hop_limit, details.traffic_class, details.destination, details.segment_size]
+      assert_operator details.timestamp, :>, 1_700_000_000_000_000_000
+      if linux
+        report = sender.receive_transmit_report.value
+        assert_equal 0, report.id
+        assert_operator report.time, :>, 1_700_000_000_000_000_000
+      else
+        assert_kind(:unsupported) { sender.receive_transmit_report.value }
+      end
+      [{ interface: 1 }, { source: 'one' }, { segment_size: 65_536 }, { transmit_time: -1 }].each do |wrong|
+        assert_kind(:invalid_input) { sender.send_message('', **wrong).value }
+      end
+    end
+  end
+
   def test_datagrams_names_and_options
     Charon::Engine.open(quirks: [:dns_may_block]) do |engine|
       found = engine.resolve('127.0.0.1').value.first
@@ -86,7 +113,9 @@ class SocketsTest < Minitest::Test
       socket.bind(found).value
       own = socket.local_address
       socket.send_to('hello', own).value
-      assert_equal Charon::Datagram.new(data: 'he', sender: own, truncated: true), socket.receive_from(2).value
+      got = socket.receive_from(2).value
+      assert_equal ['he', own, true], [got.data, got.sender, got.truncated]
+      assert_equal [nil, 0], [got.details.timestamp, got.details.interface]
       socket.connect(own).value
       socket.send_to('').value
       assert_empty socket.receive_from(2).value.data

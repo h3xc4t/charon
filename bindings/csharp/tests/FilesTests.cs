@@ -258,13 +258,50 @@ public sealed class FilesTests
             SocketKind.Datagram,
             SocketSetting.MulticastGroup(IPAddress.Parse("239.1.2.3"), 0x7f000001))).Dispose();
 
+        using CharonSocket receiver = await CreateAsync(
+            SocketKind.Datagram,
+            new SocketSetting(StreamOption.ReportHopLimit, 1),
+            new SocketSetting(StreamOption.ReportTrafficClass, 1),
+            new SocketSetting(StreamOption.ReportTimestamp, 1),
+            new SocketSetting(StreamOption.ReportDestination, 1));
+        Address home = new IPEndPoint(IPAddress.Loopback, 0);
+        await receiver.BindAsync(home, token);
+        SocketSetting ttl = new(StreamOption.TimeToLive, 9);
+        using CharonSocket sender = await (OperatingSystem.IsLinux()
+            ? CreateAsync(SocketKind.Datagram, ttl, new SocketSetting(StreamOption.TransmitReports, 1))
+            : CreateAsync(SocketKind.Datagram, ttl));
+        await sender.SendMessageAsync(
+            "hello"u8.ToArray(), receiver.LocalAddress(), new SendDetails { Source = IPAddress.Loopback }, token);
+        Datagram message = await receiver.ReceiveFromAsync(new byte[9], token);
+        Assert.AreEqual(5, message.Length);
+        Assert.AreEqual(9u, message.Details.HopLimit);
+        Assert.AreEqual(0u, message.Details.TrafficClass);
+        Assert.AreEqual(home, message.Details.Destination);
+        Assert.AreEqual(0u, message.Details.SegmentSize);
+        DateTimeOffset start = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000);
+        Assert.IsTrue(message.Details.Timestamp > start);
+        if (OperatingSystem.IsLinux())
+        {
+            TransmitReport? report = await sender.ReceiveTransmitReportAsync(token);
+            Assert.AreEqual(0u, report?.Id);
+            Assert.IsTrue(report?.Time > start);
+        }
+        else
+        {
+            await FailsAsync(ErrorKind.Unsupported, () => sender.ReceiveTransmitReportAsync(token));
+        }
+
+        await FailsAsync(
+            ErrorKind.InvalidInput,
+            () => sender.SendMessageAsync(default, null, new SendDetails { NetworkInterface = 1 }, token));
+
         using CharonSocket socket = await engine.CreateSocketAsync(
             AddressKind.IPv4, SocketKind.Datagram, cancellationToken: token);
         await socket.BindAsync(new IPEndPoint(IPAddress.Loopback, 0), token);
         Address own = socket.LocalAddress();
         await socket.SendToAsync("hello"u8.ToArray(), own, token);
         byte[] buffer = new byte[2];
-        Assert.AreEqual(new Datagram(2, own, true), await socket.ReceiveFromAsync(buffer, token));
+        Assert.AreEqual(new Datagram(2, own, true, default), await socket.ReceiveFromAsync(buffer, token));
         CollectionAssert.AreEqual("he"u8.ToArray(), buffer);
         await socket.ConnectAsync(own, token);
         await socket.SendToAsync(ReadOnlyMemory<byte>.Empty, null, token);

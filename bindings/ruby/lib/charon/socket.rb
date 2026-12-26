@@ -68,7 +68,36 @@ module Charon
 
   # A datagram that was received. The sender is nil if the system did not tell. If it was `truncated`,
   # the datagram was longer, and the rest is gone.
-  Datagram = Data.define(:data, :sender, :truncated)
+  # `details` is a `DatagramDetails`.
+  Datagram = Data.define(:data, :sender, :truncated, :details)
+
+  # What a socket reports of a datagram, if its settings turned it on, or else nil: the `timestamp` of
+  # its arrival in nanoseconds since 1970, the `hop_limit` or TTL, the `traffic_class` or type of
+  # service, and the `destination` to which it was sent, with port 0. The `interface` is the index of
+  # the one where it arrived, or 0. If the `segment_size` is not 0, the data is several datagrams, each
+  # of this size but the last, which may be shorter. If it is `incomplete`, the system had more details
+  # than there was room for. If it is `undivided`, it is lost where one datagram ends and the next one
+  # begins.
+  DatagramDetails = Data.define(:timestamp, :hop_limit, :traffic_class, :destination, :interface,
+                                :segment_size, :incomplete, :undivided)
+  class DatagramDetails
+    # @dynamic timestamp, hop_limit, traffic_class, destination, interface, segment_size, incomplete
+    # @dynamic undivided
+
+    # @api private
+    def self.from(raw)
+      (time, known, hops, traffic, segment, interface), destination = raw
+      new(timestamp: known.anybits?(1) ? time : nil, hop_limit: known.anybits?(2) ? hops : nil,
+          traffic_class: known.anybits?(4) ? traffic : nil,
+          destination: destination && Addresses.from(destination), interface: interface,
+          segment_size: segment, incomplete: known.anybits?(32), undivided: known.anybits?(64))
+    end
+  end
+
+  # When a datagram was sent: the `id` counts the sends of the socket from 0 on, the `stage` is
+  # :scheduled for the packet scheduler, :sent for the driver of the device or :acknowledged for the
+  # peer of TCP, and the `time` is in nanoseconds since 1970.
+  TransmitReport = Data.define(:id, :stage, :time)
 
   # Open files that came over a Unix-domain socket, and the byte that came with them. Close the files.
   # `File#socket` makes a socket of one.
@@ -170,10 +199,44 @@ module Charon
       send_datagram('send_to_zero_copy', data, address)
     end
 
+    # As `send_to`, with details, of which a system refuses those that it does not have:
+    # - source: The IP address of this machine to send from, as text. On FreeBSD the socket must be
+    #   bound to a port of the unspecified address.
+    # - interface: The index of the interface to use. For IPv4 not on FreeBSD.
+    # - segment_size: The system cuts the data into datagrams of this size. Linux.
+    # - transmit_time: When to send it, in nanoseconds of the clock of the setting :transmit_clock.
+    #   Linux.
+    # - zero_copy: Send without the copy of the kernel, as for `send_zero_copy`.
+    def send_message(data, address = nil, source: '', interface: 0, segment_size: 0, transmit_time: 0, # rubocop:disable Metrics/ParameterLists
+                     zero_copy: false)
+      family, port, number, bytes = address ? address.numbers : [nil, 0, 0, '']
+      details = [interface, segment_size, zero_copy ? 1 : 0, transmit_time]
+      valid = [port, number].all?(0..0xffff_ffff) && details.all?(0..0xffff_ffff_ffff_ffff)
+      raise Error, :invalid_input unless valid
+
+      flags = family ? Numbers.of(Numbers::FAMILY, family) : 0
+      @engine.start(->(*) {}) do |native, tag|
+        native.send_message(@file.number, [flags, port, number, bytes], data, source, details, tag)
+      end
+    end
+
+    # Waits for the time at which a datagram was sent, which the setting :transmit_reports turns on. The
+    # value is a `TransmitReport`, or nil for an error of the socket instead. Linux.
+    def receive_transmit_report
+      run('receive_transmit_report') do |_, _, (_, _, _, details)|
+        numbers = details.first
+        # @type var stages: Hash[Integer, transmit_stage]
+        stages = { 1 => :scheduled, 2 => :sent, 3 => :acknowledged }
+        stage = stages[numbers[7]]
+        stage && TransmitReport.new(id: numbers[6], stage: stage, time: numbers[0])
+      end
+    end
+
     # Receives up to `size` bytes, at least 1, of one datagram. The value is a `Datagram`.
     def receive_from(size)
-      run('receive_from', size: size) do |_, _, (data, truncated, sender)|
-        Datagram.new(data: data, sender: sender && Addresses.from(sender), truncated: truncated)
+      run('receive_from', size: size) do |_, _, (data, truncated, sender, details)|
+        Datagram.new(data: data, sender: sender && Addresses.from(sender), truncated: truncated,
+                     details: DatagramDetails.from(details))
       end
     end
 
@@ -349,6 +412,18 @@ module Charon
     # - :bound_interface: Use only the interface with this index. Apple systems.
     # - :share_with_user: Let other processes of the same user share the port: 0 or 1. Apple
     #   systems.
+    # - :coalesce: Give several datagrams of one sender at once: 0 or 1. The segment size of the
+    #   details then divides them. Linux.
+    # - :report_hop_limit: Report the TTL or the hop limit of each datagram: 0 or 1.
+    # - :report_traffic_class: Report the type of service or the traffic class of each datagram: 0
+    #   or 1.
+    # - :report_timestamp: Report when the system received each datagram: 0 or 1.
+    # - :report_destination: Report the address and the interface where each datagram arrived: 0 or
+    #   1. Unix systems.
+    # - :transmit_reports: Report when each datagram was sent: 0 or 1. Linux.
+    # - :transmit_clock: Take a time to send with each datagram: 1 for the time of day, 2 for the
+    #   monotonic clock, 3 for the time since the start of the machine or 4 for TAI, plus 16 if it
+    #   is the latest time, and 32 to report a missed one as an error of the socket. Linux.
     # - :device: The name of the only network interface to use, up to 15 bytes. Linux.
     #
     # `group` is a multicast group to join, an IPAddr, and an interface: 0 for one that the system takes,

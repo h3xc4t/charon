@@ -36,6 +36,8 @@ module Charon
                      | :fail_on_icmp_error | :random_port | :reuse_unicast_port
                      | :port_scalability | :incoming_cpu | :routing_table | :bound_interface
                      | :share_with_user
+                     | :coalesce | :report_hop_limit | :report_traffic_class | :report_timestamp
+                     | :report_destination | :transmit_reports | :transmit_clock
   type name_option = :congestion | :tcp_stack | :device
   type direction = :receive | :send | :both
   type address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
@@ -263,8 +265,35 @@ module Charon
     attr_reader data: String
     attr_reader sender: address?
     attr_reader truncated: bool
+    attr_reader details: DatagramDetails
 
-    def self.new: (data: String, sender: address?, truncated: bool) -> instance
+    def self.new: (data: String, sender: address?, truncated: bool, details: DatagramDetails) -> instance
+  end
+
+  class DatagramDetails < Data
+    attr_reader timestamp: Integer?
+    attr_reader hop_limit: Integer?
+    attr_reader traffic_class: Integer?
+    attr_reader destination: address?
+    attr_reader interface: Integer
+    attr_reader segment_size: Integer
+    attr_reader incomplete: bool
+    attr_reader undivided: bool
+
+    def self.new: (timestamp: Integer?, hop_limit: Integer?, traffic_class: Integer?, destination: address?, interface: Integer, segment_size: Integer, incomplete: bool, undivided: bool) -> instance
+
+    # Private.
+    def self.from: (untyped raw) -> instance
+  end
+
+  type transmit_stage = :scheduled | :sent | :acknowledged
+
+  class TransmitReport < Data
+    attr_reader id: Integer
+    attr_reader stage: transmit_stage
+    attr_reader time: Integer
+
+    def self.new: (id: Integer, stage: transmit_stage, time: Integer) -> instance
   end
 
   class ReceivedFiles < Data
@@ -298,6 +327,8 @@ module Charon
     def send_zero_copy: (String data) -> Operation[Integer]
     def send_to: (String data, ?address? address) -> Operation[nil]
     def send_to_zero_copy: (String data, ?address? address) -> Operation[nil]
+    def send_message: (String data, ?address? address, ?source: String, ?interface: Integer, ?segment_size: Integer, ?transmit_time: Integer, ?zero_copy: boolish) -> Operation[nil]
+    def receive_transmit_report: () -> Operation[TransmitReport?]
     def receive_from: (Integer size) -> Operation[Datagram]
     def send_files: (Array[File] files, ?Integer marker) -> Operation[nil]
     def receive_files: (?Integer most) -> Operation[ReceivedFiles?]
@@ -585,6 +616,7 @@ module Charon
     def file: (String name, place first, place second, numbers numbers, String data, Integer tag) -> answer
     def compute: (String name, Integer algorithm, bool der, Integer number, Array[String] parts, Integer tag) -> answer
     def close_file: (Integer file, Integer tag) -> answer
+    def send_message: (Integer socket, raw_address address, String data, String source, Array[Integer] details, Integer tag) -> answer
     def send_files: (Integer socket, Integer marker, Array[Integer] files, Integer tag) -> answer
     def spawn: (String program, String directory, Array[String] texts, Array[Integer] files, Integer flags, Integer tag) -> answer
     def signal_child: (Integer child, Integer signal) -> answer

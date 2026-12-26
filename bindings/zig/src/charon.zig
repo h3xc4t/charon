@@ -2122,12 +2122,110 @@ pub const Socket = struct {
         return socket.file.engine.do(io, "send_to_zero_copy", .{ socket.file.number, data.ptr, data.len, target });
     }
 
+    /// How to send a datagram. A system without one of them refuses it.
+    pub const SendDetails = struct {
+        /// The address of this machine to send from, with port 0. On FreeBSD the socket must be bound to
+        /// a port of the unspecified address.
+        source: ?Address = null,
+        /// The index of the interface to use, or 0. For IPv4 not on FreeBSD.
+        interface: u32 = 0,
+        /// Not 0 if the system cuts the data into datagrams of this size. Linux.
+        segment_size: u16 = 0,
+        /// When to send it, in nanoseconds of the clock that `Option.transmit_clock` chose, or 0. Linux.
+        transmit_time: u64 = 0,
+        /// Send without the copy of the kernel, as for `sendZeroCopy`.
+        zero_copy: bool = false,
+    };
+
+    /// Sends one datagram as `sendTo` does, with details.
+    pub fn sendMessage(socket: Socket, io: Io, data: []const u8, to: ?Address, details: SendDetails) Io.Cancelable!Outcome(void) {
+        const raw: native_api.Address = if (to) |address| address.toNative() else undefined;
+        const target: ?*const native_api.Address = if (to == null) null else &raw;
+        var how = std.mem.zeroes(native_api.SendDetails);
+        how.transmit_time = details.transmit_time;
+        how.flags = @intFromBool(details.zero_copy);
+        how.segment_size = details.segment_size;
+        how.network_interface = details.interface;
+        if (details.source) |source| how.source = source.toNative();
+        const pointer: *const native_api.SendDetails = &how;
+        return socket.file.engine.do(io, "send_message", .{ socket.file.number, data.ptr, data.len, target, pointer });
+    }
+
+    pub const TransmitReport = struct {
+        pub const Stage = enum(u32) {
+            /// It entered the packet scheduler.
+            scheduled = 1,
+            /// The driver of the device got it.
+            sent = 2,
+            /// The peer acknowledged it. TCP.
+            acknowledged = 3,
+        };
+
+        /// Counts the sends of the socket from 0 on.
+        id: u32,
+        stage: Stage,
+        /// Nanoseconds since 1970.
+        time: u64,
+    };
+
+    /// Waits for the time at which a datagram was sent, which `Option.transmit_reports` turns on. It is
+    /// null for an error of the socket instead. Linux.
+    pub fn receiveTransmitReport(socket: Socket, io: Io) Io.Cancelable!Outcome(?TransmitReport) {
+        const engine = socket.file.engine;
+        switch (try engine.run(io, Native.start, .{ engine.native, "receive_transmit_report", .{socket.file.number} })) {
+            .failed => |failed| return .{ .failed = failed },
+            .completed => |ended| {
+                var completion = ended;
+                defer native_api.release(&completion);
+                const found = native_api.datagramOf(&completion) orelse return .{ .completed = null };
+                const stage = std.enums.fromInt(TransmitReport.Stage, found.transmit_stage) orelse
+                    return .{ .completed = null };
+                return .{ .completed = .{ .id = found.transmit_id, .stage = stage, .time = found.timestamp } };
+            },
+        }
+    }
+
+    /// What a socket reports of a datagram, if its options turned it on.
+    pub const DatagramDetails = struct {
+        /// When the system received it, in nanoseconds since 1970.
+        timestamp: ?u64 = null,
+        /// The TTL of IPv4 or the hop limit of IPv6.
+        hop_limit: ?u32 = null,
+        /// The type of service of IPv4 or the traffic class of IPv6.
+        traffic_class: ?u32 = null,
+        /// The address to which it was sent, with port 0.
+        destination: ?Address = null,
+        /// The index of the interface where it arrived, or 0.
+        interface: u32 = 0,
+        /// Not 0 if the data is several datagrams, each of this size but the last, which may be shorter.
+        segment_size: u32 = 0,
+        /// The system had more details than there was room for.
+        incomplete: bool = false,
+        /// It is lost where one datagram ends and the next one begins.
+        undivided: bool = false,
+
+        fn fromNative(raw: native_api.Datagram) DatagramDetails {
+            return .{
+                .timestamp = if (raw.known & 1 != 0) raw.timestamp else null,
+                .hop_limit = if (raw.known & 2 != 0) raw.hop_limit else null,
+                .traffic_class = if (raw.known & 4 != 0) raw.traffic_class else null,
+                .destination = if (raw.known & 8 != 0) Address.fromNative(raw.destination) catch null else null,
+                .interface = raw.network_interface,
+                .segment_size = raw.segment_size,
+                .incomplete = raw.known & 32 != 0,
+                .undivided = raw.known & 64 != 0,
+            };
+        }
+    };
+
     pub const Received = struct {
         len: usize,
         /// The sender, if the system told.
         from: ?Address,
         /// The datagram was longer. The rest is gone.
         truncated: bool,
+        /// What else the socket reports.
+        details: DatagramDetails = .{},
     };
 
     /// Receives one datagram into `buffer`, which is not empty.
@@ -2146,6 +2244,7 @@ pub const Socket = struct {
                     .len = data.len,
                     .from = if (raw) |from| Address.fromNative(from) catch null else null,
                     .truncated = completion.value != 0,
+                    .details = if (native_api.datagramOf(&completion)) |found| .fromNative(found) else .{},
                 } };
             },
         }
@@ -2320,6 +2419,23 @@ pub const Socket = struct {
         bound_interface = 55,
         /// Let other processes of the same user share the port: 0 or 1. Apple systems.
         share_with_user = 56,
+        /// Give several datagrams of one sender at once: 0 or 1. The segment size of the details
+        /// then divides them. Linux.
+        coalesce = 57,
+        /// Report the TTL or the hop limit of each datagram: 0 or 1.
+        report_hop_limit = 58,
+        /// Report the type of service or the traffic class of each datagram: 0 or 1.
+        report_traffic_class = 59,
+        /// Report when the system received each datagram: 0 or 1.
+        report_timestamp = 60,
+        /// Report the address and the interface where each datagram arrived: 0 or 1. Unix systems.
+        report_destination = 61,
+        /// Report when each datagram was sent: 0 or 1. Linux.
+        transmit_reports = 62,
+        /// Take a time to send with each datagram: 1 for the time of day, 2 for the monotonic
+        /// clock, 3 for the time since the start of the machine or 4 for TAI, plus 16 if it is the
+        /// latest time, and 32 to report a missed one as an error of the socket. Linux.
+        transmit_clock = 63,
     };
 
     /// The values of `Option.service_type`.

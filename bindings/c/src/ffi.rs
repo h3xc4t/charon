@@ -25,6 +25,7 @@ use crate::host::{
 
 mod chains;
 pub(crate) mod compute;
+mod datagrams;
 mod devices;
 mod files;
 mod memory;
@@ -41,6 +42,7 @@ mod words;
 use chains::add;
 pub use chains::*;
 pub use compute::*;
+pub use datagrams::*;
 pub use devices::*;
 pub use files::*;
 pub use memory::*;
@@ -98,7 +100,7 @@ pub const CHARON_CARRIES_METADATA: u32 = 6;
 /// `second` is the number of addresses, for charon_completion_address().
 pub const CHARON_CARRIES_ADDRESSES: u32 = 7;
 /// `data` has a datagram, `value` is 1 if it was cut short, and charon_completion_address() with
-/// the index 0 has its sender.
+/// the index 0 has its sender. charon_completion_datagram() has the rest.
 pub const CHARON_CARRIES_DATAGRAM: u32 = 8;
 /// `second` is the number of files, for charon_completion_file(). `value` is the byte that came
 /// with them.
@@ -886,7 +888,7 @@ fn completion(finished: Finished, room: Box<MaybeUninit<charon_buffer>>) -> char
         Output::Value(value) | Output::File(FileId(value)) | Output::Pipe(FileId(value), _) => {
             value
         }
-        Output::Datagram { truncated, .. } => truncated.into(),
+        Output::Datagram { message, .. } => message.payload_truncated.into(),
         Output::Files { marker, .. } => marker.map_or(0, u64::from),
         Output::Child(child, _) => child.0,
         Output::Exit(status) => ended(status).0,

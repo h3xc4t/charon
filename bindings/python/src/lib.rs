@@ -89,6 +89,8 @@ struct Completion {
     value: Option<u64>,
     /// The addresses of a host, or the sender of a datagram.
     addresses: Vec<RawAddress>,
+    /// The numbers of the details of a datagram, as in the C API, and its destination.
+    datagram: Option<(Vec<u64>, Option<RawAddress>)>,
     metadata: Option<Py<Metadata>>,
     /// The number of a child and that of the system, or its exit code and the signal that ended it.
     child: Option<(u64, u64)>,
@@ -137,7 +139,7 @@ impl Completion {
         let (file, second) = finished.output.files();
         let value = match finished.output {
             Output::Value(value) => Some(value),
-            Output::Datagram { truncated, .. } => Some(u64::from(truncated)),
+            Output::Datagram { message, .. } => Some(u64::from(message.payload_truncated)),
             Output::Files { marker, .. } => marker.map(u64::from),
             Output::None
             | Output::Bytes(_)
@@ -154,6 +156,9 @@ impl Completion {
             | Output::Signal(_) => None,
         };
         let addresses = finished.output.raw_addresses().map_err(|error| failure(py, error))?;
+        let datagram = finished.output.datagram().map_err(|error| failure(py, error))?;
+        let datagram = datagram
+            .map(|(numbers, address)| (numbers.to_vec(), address.map(|address| raw(py, &address))));
         let metadata = if let Output::Metadata(found) = &finished.output {
             Some(Py::new(py, Metadata::from(found))?)
         } else {
@@ -177,6 +182,7 @@ impl Completion {
             files: finished.output.received().iter().map(|file| file.0).collect(),
             value,
             addresses: addresses.iter().map(|address| raw(py, address)).collect(),
+            datagram,
             metadata,
             child: finished.output.child(),
             signal: finished.output.signal().map(|it| {

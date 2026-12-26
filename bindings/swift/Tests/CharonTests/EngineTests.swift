@@ -191,12 +191,48 @@ private func expect<T>(
         let group = Socket.Setting.multicastGroup(address: [239, 1, 2, 3], interface: 0x7f00_0001)
         try await engine.socket(.ipv4, .datagram, settings: [group]).close()
 
+        let reports: [Socket.Option] = [
+            .reportHopLimit, .reportTrafficClass, .reportTimestamp, .reportDestination,
+        ]
+        let receiver = try await engine.socket(
+            .ipv4, .datagram, settings: reports.map { .number($0, 1) })
+        try await receiver.bind(to: .ipv4([127, 0, 0, 1], port: 0))
+        var from: [Socket.Setting] = [.number(.ttl, 9)]
+        #if os(Linux)
+            from.append(.number(.transmitReports, 1))
+        #endif
+        let sender = try await engine.socket(.ipv4, .datagram, settings: from)
+        var how = Socket.SendDetails()
+        how.source = .ipv4([127, 0, 0, 1], port: 0)
+        try await sender.send([1, 2, 3], to: receiver.localAddress(), how)
+        let message = try await receiver.receiveDatagram(9)
+        #expect(message.data == [1, 2, 3] && message.details.hopLimit == 9)
+        #expect(message.details.trafficClass == 0 && message.details.segmentSize == 0)
+        #expect(message.details.destination == how.source)
+        #expect((message.details.timestamp ?? 0) > 1_700_000_000_000_000_000)
+        #if os(Linux)
+            let report = try await sender.receiveTransmitReport()
+            #expect(report?.id == 0 && (report?.time ?? 0) > 1_700_000_000_000_000_000)
+        #else
+            await expect(.unsupported) { () async throws(CharonError) in
+                try await sender.receiveTransmitReport()
+            }
+        #endif
+        how = Socket.SendDetails()
+        how.interface = 1
+        await expect(.invalidInput) { [how] () async throws(CharonError) in
+            try await sender.send([], to: nil, how)
+        }
+        try await receiver.close()
+        try await sender.close()
+
         let socket = try await engine.socket(.ipv4, .datagram)
         try await socket.bind(to: .ipv4([127, 0, 0, 1], port: 0))
         let own = try socket.localAddress()
         try await socket.send(Array("hello".utf8), to: own)
-        let cut = Socket.Datagram(data: Array("he".utf8), sender: own, isTruncated: true)
-        #expect(try await socket.receiveDatagram(2) == cut)
+        let cut = try await socket.receiveDatagram(2)
+        #expect(cut.data == Array("he".utf8) && cut.sender == own && cut.isTruncated)
+        #expect(cut.details.hopLimit == nil && cut.details.destination == nil)
         try await socket.connect(to: own)
         try await socket.send([], to: nil)
         #expect(try await socket.receiveDatagram(2).data.isEmpty)
