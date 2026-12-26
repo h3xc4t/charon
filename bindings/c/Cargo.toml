@@ -15,6 +15,10 @@ name = "charon_c"
 # `lib` serves the bindings that link to Rust themselves.
 crate-type = ["lib", "staticlib", "cdylib"]
 
+[features]
+# Computing and, if a program asks for it, its functions on the threads of rayon's global pool.
+rayon = ["charon/rayon"]
+
 [dependencies]
 charon = { package = "charon-io", version = "0.1.0", path = "../..", features = ["checksum", "compression", "crypto"] }
 # Wipes the copies of keys and plain text. The feature `crypto` of charon brings it anyway.

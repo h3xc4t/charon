@@ -54,6 +54,19 @@ test "canceling a task cancels its operation" {
     }
 }
 
+test "canceling races with the end" {
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .capacity = 1 });
+    defer engine.deinit(io);
+    for (0..200) |turn| {
+        var task = try io.concurrent(Engine.sleep, .{ &engine, io, .fromNanoseconds(@intCast(turn * 1000)) });
+        if (turn % 2 == 0) try std.Thread.yield();
+        if (task.cancel(io)) |ended| try ended.get() else |err| try testing.expectEqual(error.Canceled, err);
+        // Its place is free again.
+        try (try engine.sleep(io, .zero)).get();
+    }
+}
+
 test "the end of the engine ends what runs" {
     var engine: Engine = undefined;
     try engine.init(io, .{});

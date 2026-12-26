@@ -325,6 +325,18 @@
 #define CHARON_ERROR_PANIC 1001
 
 /**
+ * A place for offloaded functions: the workers of the engine, which needs
+ * CHARON_QUIRK_OFFLOAD_MAY_BLOCK.
+ */
+#define CHARON_OFFLOAD_LOCAL 1
+
+/**
+ * The threads of rayon's global pool, for functions that compute. One thread stays free of them.
+ * Only in a library that was built with the feature `rayon`.
+ */
+#define CHARON_OFFLOAD_RAYON 2
+
+/**
  * AES-128-GCM.
  */
 #define CHARON_AES_128_GCM 257
@@ -2116,6 +2128,29 @@ typedef struct {
 typedef uint64_t (*charon_function)(void *context);
 
 /**
+ * A function for charon_scoped_offload(), and what came of it.
+ */
+typedef struct {
+    /**
+     * What to call.
+     */
+    charon_function function;
+    /**
+     * What it gets.
+     */
+    void *context;
+    /**
+     * What it returned.
+     */
+    uint64_t result;
+    /**
+     * Why it was not called, or CHARON_ERROR_NONE. CHARON_ERROR_CANCELED means that the engine shut
+     * down first.
+     */
+    charon_error error;
+} charon_call;
+
+/**
  * How one operation ended, or with `more` what a stream gave so far. Release it with charon_completion_free().
  */
 typedef struct {
@@ -2677,8 +2712,8 @@ charon_error charon_sleep(const charon_engine *engine,
                           uint64_t *operation);
 
 /**
- * Call `function(context)` on a worker of the engine. The completion has its result in
- * `value`. The engine needs CHARON_QUIRK_OFFLOAD_MAY_BLOCK, or this is
+ * Call `function(context)` in one of `places`, a combination of CHARON_OFFLOAD_*. The completion
+ * has its result in `value`. A place that the engine does not have is
  * CHARON_ERROR_UNSUPPORTED. CHARON_CANCELED means that it was never called. One that runs cannot be stopped.
  *
  * # Safety
@@ -2688,10 +2723,32 @@ charon_error charon_sleep(const charon_engine *engine,
  */
 CHARON_NODISCARD
 charon_error charon_offload(const charon_engine *engine,
+                            uint32_t places,
                             charon_function function,
                             void *context,
                             uint64_t tag,
                             uint64_t *operation);
+
+/**
+ * Call `count` functions in `places`, as charon_offload() does, and wait until all that were
+ * accepted have returned. So a context can be on the stack of the caller. There are no completions:
+ * each record gets its own result. The return value is the first error in the records.
+ *
+ * The operations of the engine go on, and other threads can use it. The calls take places of the
+ * engine, so with more than its capacity some are CHARON_ERROR_BUSY. Calling this from a function
+ * that itself holds a worker can wait for ever.
+ *
+ * # Safety
+ *
+ * `engine` is an engine that no thread frees during the call. `calls` points to `count` records,
+ * which nothing else uses until this returns. Each function may run on another thread with its
+ * context.
+ */
+CHARON_NODISCARD
+charon_error charon_scoped_offload(const charon_engine *engine,
+                                   uint32_t places,
+                                   charon_call *calls,
+                                   size_t count);
 
 /**
  * Ask the engine to stop an operation. Its completion still comes and tells what happened: it

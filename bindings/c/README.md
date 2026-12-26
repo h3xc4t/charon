@@ -9,6 +9,7 @@ compression, checksums, timers, offloaded functions, cancellation and capability
 cargo build --release   # target/release: a shared and a static library
 clang-format --dry-run -Werror tests/client.c    # version 23
 cargo test              # Rust tests, header check, and a C client in C11, C17 and C23
+cargo test --features rayon    # the same, with rayon as a place for functions
 ```
 
 [`include/charon.h`](include/charon.h) documents each function, and
@@ -41,7 +42,7 @@ cargo test              # Rust tests, header check, and a C client in C11, C17 a
 | Named pipes | `charon_pipe_server` creates a server end of a Windows pipe for clients of the same computer. `charon_pipe_connect` waits for a client and `charon_pipe_disconnect` ends it. Other systems have `CHARON_ERROR_UNSUPPORTED` |
 | Computing | `charon_encrypt`, `charon_hash`, `charon_sign`, `charon_compress`, `charon_checksum` and their like run on the workers of the engine. Each copies its `charon_input` before it returns. The library wipes its copies of keys, input and results of cryptography, but not those of the caller |
 | Signals | `charon_block_signals` at the start of `main` keeps signals for `charon_wait_signal`, and `charon_completion_signal` tells which came and who sent it. Every thread must block them, so C#, Go, Java, Kotlin, Node and Ruby have no signal waits |
-| Offload | Refused unless the engine has `CHARON_QUIRK_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)) |
+| Offload | `charon_offload` and `charon_scoped_offload` name the places where a function may run. `CHARON_OFFLOAD_LOCAL` needs `CHARON_QUIRK_OFFLOAD_MAY_BLOCK` ([quirks](../../docs/quirks.md)), and `CHARON_OFFLOAD_RAYON` a library built with `--features rayon`. `charon_scoped_offload` waits until all its functions have returned, so they can use the stack of the caller |
 | Direct I/O | A file opened with `CHARON_OPEN_DIRECT` gets direct reads and writes from the same functions. The library aligns the memory; `charon_direct_alignment()` tells what offsets and lengths must be |
 | Settings | `charon_config` takes `CHARON_QUIRK_*`, which allow what the engine refuses by default ([quirks](../../docs/quirks.md)), and `CHARON_BACKEND_*`, which limit what it uses. Their numbers are those of the Rust API |
 | Versions | Compare `charon_abi_version()` with `CHARON_ABI_VERSION`. `charon_config` states its size. The library refuses settings that it does not know |

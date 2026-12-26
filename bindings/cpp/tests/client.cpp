@@ -798,6 +798,25 @@ void abandoned_opens() {
     CHECK(loop.engine().open(".", charon::Open::read));
 }
 
+void scoped_offloads(const charon::Engine &engine) {
+    std::string text;
+    int number = 0;
+    const auto local = charon::OffloadPlace::local;
+    CHECK(engine.scoped_offload(local, [&] { text = "borrowed"; }, [&] { number = 7; }));
+    CHECK(text == "borrowed" && number == 7);
+    bool caught = false;
+    try {
+        static_cast<void>(engine.scoped_offload(
+            local, [] [[noreturn]] { throw std::runtime_error{"no"}; }, [&] { number = 8; }));
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    CHECK(caught && number == 8);
+    // Only a library with the feature `rayon` has the place.
+    const auto rayon = engine.scoped_offload(charon::OffloadPlace::rayon, [&] { number = 9; });
+    CHECK(rayon ? number == 9 : rayon.error().kind == CHARON_ERROR_UNSUPPORTED && number == 8);
+}
+
 Task offloads(const charon::Loop &loop) {
     const auto text = co_await loop.offload([] { return std::string(100, 'x'); });
     CHECK(text.value().size() == 100);
@@ -813,13 +832,26 @@ Task offloads(const charon::Loop &loop) {
     CHECK(caught);
 }
 
+bool canceled(const charon::Result<charon::Completion> &result) {
+    return result && std::holds_alternative<charon::Canceled>(result->outcome());
+}
+
+/// Each operation ends once, also if it ends as it is canceled.
+void cancel_races(const charon::Engine &engine) {
+    for (int turn = 0; turn < 200; ++turn) {
+        const auto operation =
+            engine.sleep(std::chrono::microseconds{turn}, charon::Tag{0}).value();
+        const auto asked = engine.cancel(operation);
+        CHECK(asked || asked.error().kind == CHARON_ERROR_NOT_FOUND);
+        const auto ended = engine.wait(20s);
+        CHECK(completed(ended) || (asked && canceled(ended)));
+    }
+    CHECK(engine.wait(0s).error().kind == CHARON_ERROR_TIMED_OUT);
+}
+
 Task sleep_long(const charon::Loop &loop, bool &resumed) {
     static_cast<void>(co_await loop.sleep(std::chrono::hours{1'000'000'000}));
     resumed = true;
-}
-
-bool canceled(const charon::Result<charon::Completion> &result) {
-    return result && std::holds_alternative<charon::Canceled>(result->outcome());
 }
 
 Task chains(const charon::Loop &loop, const std::string path) {
@@ -1046,6 +1078,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, passed);
         const Task datagrams = messages(loop);
         finish(loop, datagrams);
+        scoped_offloads(loop.engine());
+        cancel_races(loop.engine());
         const Task work = offloads(loop);
         finish(loop, work);
         const Task ordered = chains(loop, std::string{arguments[1]} + ".chains");

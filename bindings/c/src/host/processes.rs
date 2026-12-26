@@ -163,6 +163,7 @@ impl Owner<'_, '_, '_> {
             | Request::Release(child, _)
             | Request::Submit(Operation::Process(ProcessOperation::Wait(child, _)), ..) => *child,
             Request::Submit(..)
+            | Request::Run(..)
             | Request::Chain(..)
             | Request::Cancel(..)
             | Request::CancelTag(..)

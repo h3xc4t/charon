@@ -119,8 +119,10 @@ other languages run code on the threads of their own runtime, with `asyncio.to_t
 - Report an exception as the result. Never unwind across the ABI.
 - Keep the function and what it uses alive until it returns, even after cancellation.
 
-`scoped_offload` and the place flags are planned for both. `scoped_offload` is a blocking
-call. Only Rust checks its borrows, so C and C++ state the rule in their documentation.
+Both name the places of a function, of which rayon's threads need a library built with the feature
+`rayon`. `scoped_offload` is a blocking call. It blocks only its caller, so other threads can use
+the engine meanwhile. Only Rust checks its borrows, so C and C++ state the rule in their
+documentation.
 
 Choose minimum runtime versions and supported OS/architecture pairs after
 the native verification phase. Publish that matrix per binding. A working C
@@ -129,19 +131,40 @@ toolchain and distribution format must also work there. Treat Android and
 Kotlin/Native, iOS, and additional Apple platforms as separate targets that
 require their own backend and packaging verification.
 
+### Library and close
+
+Every binding builds from a checkout. Those over the C header use the shared library of
+`cargo build --release` in `bindings/c`, and the others contain charon.
+
+| Binding | How a program finds the library | Close |
+| --- | --- | --- |
+| C | The linker and loader of the system, from `bindings/c/target/release` | `charon_engine_free` |
+| C++ | `find_library` of its CMake package | The destructor of `Engine` |
+| Go | cgo links it with a run path. On Windows it must be on `PATH` | `Engine.Close` |
+| Swift | `Package.swift` links it with a run path | `Engine.close`, or the last reference |
+| Zig | `build.zig` links it with a run path. On Windows it must be on `PATH` | `Engine.deinit` |
+| Java, Kotlin | `-Dcharon.library`, or `java.library.path` | `Engine.close` |
+| C# | The project copies it next to the assemblies | `Dispose` or `DisposeAsync` |
+| Python, Node, Ruby | The native module contains it | `Engine.close` |
+
+All tests of every binding but C# run on macOS (ARM64) and Linux (x86-64), and those of C# on Linux.
+Those of C and C++ also run on FreeBSD and Windows 11 (both ARM64). This is no list of supported
+platforms, which follows the native verification.
+
 ## 3. Verify the ABI, runtime behavior and artifacts
 
 - [x] Review the C ownership, thread, error and version contracts against the
   shipped engine. Repeat this for each operation added to the header.
 - [ ] Check exported symbols, record layouts, and a client built against the
   previous header once a baseline exists.
-- [ ] Run the same key lifecycle cases through C and every binding. Cover
+- [ ] Run the same key lifecycle cases through C and every binding. Their tests cover
   success, rejection with ownership intact, unsupported capabilities, stale
-  handles, capacity exhaustion, cancel/complete races, partial outcomes where
-  supported, and shutdown with work in flight. Run them through the synchronous and the
+  handles, capacity exhaustion, cancel/complete races and shutdown with work in flight.
+  Partial outcomes where supported are still to do. Run them through the synchronous and the
   asynchronous form. Exercise wrong-thread calls at
   the C boundary and dropping an async result in each managed wrapper.
-- [ ] Check every binding against the inventory test, with no unexplained gap.
+- [x] Check every binding against the inventory test, with no unexplained gap. Repeat this for
+  each operation and option added to charon.
 - [ ] Build, install and run an external smoke client on every advertised
   OS/architecture/runtime combination. Record the kernel, backend, toolchain
   and tested commit. Use native results for a platform support claim.

@@ -85,6 +85,22 @@ func TestContext(t *testing.T) {
 	}
 }
 
+func TestCancelRacesWithTheEnd(t *testing.T) {
+	t.Parallel()
+	engine := start(t, charon.Config{Capacity: 1})
+	for turn := range 200 {
+		ctx, cancel := context.WithCancel(t.Context())
+		go cancel()
+		err := engine.Sleep(ctx, time.Duration(turn)*time.Microsecond)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		cancel()
+		// Its place is free again.
+		want(t, engine.Sleep(t.Context(), 0), nil)
+	}
+}
+
 func TestCloseEndsWhatRuns(t *testing.T) {
 	t.Parallel()
 	engine := start(t, charon.Config{Capacity: 1})

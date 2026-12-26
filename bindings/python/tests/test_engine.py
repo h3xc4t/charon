@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gc
 import subprocess
 import sys
@@ -77,6 +78,17 @@ def test_cancel_and_limits() -> None:
             long.result(LIMIT)
         assert canceled.value.effect == "none"
         long.cancel()
+
+
+def test_a_cancel_races_with_the_end() -> None:
+    with charon.Engine(capacity=1) as engine:
+        for turn in range(200):
+            sleeping = engine.sleep(timedelta(microseconds=turn))
+            sleeping.cancel()
+            with contextlib.suppress(errors.CanceledError):
+                sleeping.result(LIMIT)
+            # Its place is free again.
+            engine.sleep(timedelta(0)).result(LIMIT)
 
 
 def test_closing_cancels_what_runs() -> None:

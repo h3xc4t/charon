@@ -67,7 +67,11 @@ pub use transfer::{MAX_PARTS, copy, read_vectored, write_vectored};
 
 /// What the engines of this process share. Two copies of this library have two of them,
 /// which charon does not support.
+#[cfg(not(feature = "rayon"))]
 static PCB: ProcessControlBlock = ProcessControlBlock::new();
+/// A closure goes to rayon only if its caller names that place.
+#[cfg(feature = "rayon")]
+static PCB: ProcessControlBlock = ProcessControlBlock::new().with_rayon_offload();
 
 /// Keep `signals` for the engines that this thread starts from now on. Call it before the process
 /// has any other thread.
@@ -237,8 +241,8 @@ pub enum Operation {
     Sleep(Duration),
     /// Cancel the operation before it in a chain of two, unless that ends within this time.
     Deadline(Duration),
-    /// Run a closure on a worker of the engine.
-    Offload(Box<dyn FnOnce() -> u64 + Send>),
+    /// Run a closure on another thread, in one of these places.
+    Offload(OffloadPlaces, Box<dyn FnOnce() -> u64 + Send>),
 }
 
 impl Operation {
@@ -251,13 +255,16 @@ impl Operation {
         Ok(())
     }
 
-    /// Run `closure` on a worker of the engine.
+    /// Run `closure` in one of `places`.
     ///
     /// # Errors
     ///
     /// `OutOfMemory`. The closure is then dropped.
-    pub fn offload(closure: impl FnOnce() -> u64 + Send + 'static) -> Result<Self, Error> {
-        Ok(Self::Offload(Box::write(fallible::room()?, closure)))
+    pub fn offload(
+        places: OffloadPlaces,
+        closure: impl FnOnce() -> u64 + Send + 'static,
+    ) -> Result<Self, Error> {
+        Ok(Self::Offload(places, Box::write(fallible::room()?, closure)))
     }
 }
 
@@ -283,7 +290,7 @@ impl core::fmt::Debug for Operation {
             Self::WakeWord { .. } => "WakeWord",
             Self::Sleep(_) => "Sleep",
             Self::Deadline(_) => "LinkTimeout",
-            Self::Offload(_) => "Offload",
+            Self::Offload(..) => "Offload",
             Self::Raw(_) => "Raw",
         })
     }
@@ -496,6 +503,8 @@ impl Output {
 
 enum Request {
     Submit(Operation, u64, SyncSender<Result<OperationId, Error>>),
+    /// Run a closure without a completion.
+    Run(OffloadPlaces, Box<dyn FnOnce() -> u64 + Send>, SyncSender<Result<(), Error>>),
     /// Start operations one after another.
     Chain(Vec<Step>, SyncSender<Result<Vec<OperationId>, Error>>),
     Cancel(OperationId, SyncSender<Result<(), Error>>),
@@ -807,6 +816,21 @@ impl Host {
         self.ask(|reply| Request::Submit(operation, tag, reply))
     }
 
+    /// Run `closure` in one of `places`. It has no completion: it tells its end itself, and is
+    /// dropped without a run if the host shuts down first.
+    ///
+    /// # Errors
+    ///
+    /// That of [`Engine::offload`]. The closure is then dropped.
+    pub fn run(
+        &self,
+        places: OffloadPlaces,
+        closure: impl FnOnce() -> u64 + Send + 'static,
+    ) -> Result<(), HostError> {
+        let closure = Box::write(fallible::room()?, closure);
+        self.ask(|reply| Request::Run(places, closure, reply))
+    }
+
     /// Reserve address space for `count` granules of `granule` bytes, which is a power of two and at
     /// least a page of the system. Nothing is behind them yet. It stays until the host is dropped.
     ///
@@ -922,11 +946,22 @@ struct Entry<'env> {
     files: Vec<FileId>,
     /// The memory whose address the operation has.
     lent: Option<raw::Lent>,
+    /// It has no completion for the caller.
+    quiet: bool,
 }
 
 impl<'env> Entry<'env> {
     const fn new(tag: u64, pending: Pending<'env>, place: Option<FileId>) -> Self {
-        Self { tag, pending, place, writer: None, parts: Vec::new(), files: Vec::new(), lent: None }
+        Self {
+            tag,
+            pending,
+            place,
+            writer: None,
+            parts: Vec::new(),
+            files: Vec::new(),
+            lent: None,
+            quiet: false,
+        }
     }
 }
 
@@ -1058,6 +1093,9 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
         // The caller waits for each answer, so nothing here can be undelivered.
         match request {
             Request::Submit(operation, tag, reply) => drop(reply.send(self.submit(operation, tag))),
+            Request::Run(places, closure, reply) => {
+                reply.send(self.run_closure(places, closure)).ok();
+            }
             Request::Chain(steps, reply) => drop(reply.send(self.submit_chain(steps))),
             Request::Cancel(id, reply) => drop(reply.send(self.cancel(id))),
             Request::CancelTag(tag, reply) => drop(reply.send(self.cancel_tag(tag))),
@@ -1103,11 +1141,9 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             Operation::Socket(operation) => return self.submit_socket(operation, tag),
             Operation::Process(operation) => return self.submit_process(operation, tag),
             Operation::Compute(operation) => return self.submit_compute(*operation, tag),
-            Operation::Offload(closure) => {
-                let offload = self
-                    .engine
-                    .offload(OffloadPlaces::LOCAL, closure)
-                    .map_err(|rejected| rejected.error)?;
+            Operation::Offload(places, closure) => {
+                let offload =
+                    self.engine.offload(places, closure).map_err(|rejected| rejected.error)?;
                 return Ok(self.admitted(tag, Pending::Offload(offload), None));
             }
             Operation::Raw(operation) => return self.submit_raw(operation, tag),
@@ -1179,7 +1215,7 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
             | Operation::Raw(_)
             | Operation::Process(_)
             | Operation::Compute(_)
-            | Operation::Offload(_) => return Err(Error::new(ErrorKind::Unsupported)),
+            | Operation::Offload(..) => return Err(Error::new(ErrorKind::Unsupported)),
         })
     }
 
@@ -1235,6 +1271,23 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
         id(cookie)
     }
 
+    /// Start a closure that nothing but its own end reports.
+    fn run_closure(
+        &mut self,
+        places: OffloadPlaces,
+        closure: Box<dyn FnOnce() -> u64 + Send>,
+    ) -> Result<(), Error> {
+        if self.stopping {
+            return Err(Error::new(ErrorKind::Canceled));
+        }
+        let offload = self.engine.offload(places, closure).map_err(|rejected| rejected.error)?;
+        let pending = Pending::Offload(offload);
+        if let Some(place) = self.pending.get_mut(pending.cookie().slot_index()) {
+            *place = Some(Entry { quiet: true, ..Entry::new(0, pending, None) });
+        }
+        Ok(())
+    }
+
     /// Count an accepted operation, for which `submit` made room.
     fn accepted(&self) {
         let mut queue = self.shared.queue();
@@ -1270,8 +1323,11 @@ impl<'a, 'env, 'r> Owner<'a, 'env, 'r> {
 
     fn finish(&mut self, completion: charon::op::Completion<Buffers<'r>>) {
         let entry = self.pending.get_mut(completion.cookie.slot_index()).and_then(Option::take);
+        if entry.as_ref().is_some_and(|entry| entry.quiet) {
+            return;
+        }
         let (tag, pending, place, writer, mut parts, files, lent) = match entry {
-            Some(Entry { tag, pending, place, writer, parts, files, lent }) => {
+            Some(Entry { tag, pending, place, writer, parts, files, lent, quiet: _ }) => {
                 (tag, Some(pending), place, writer, parts, files, lent)
             }
             None => (0, None, None, None, Vec::new(), Vec::new(), None),

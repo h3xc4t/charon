@@ -12,9 +12,11 @@ use std::fs::OpenOptions;
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use charon::engine::Config;
 use charon::error::{Error, ErrorKind};
+use charon::offload::OffloadPlaces;
 use charon::op::{CancelEffect, FailureEffect, SyscallOpKind, TerminalOutcome};
 use charon::process::ExitStatus;
 
@@ -778,8 +780,31 @@ impl Call {
     }
 }
 
-/// Call `function(context)` on a worker of the engine. The completion has its result in
-/// `value`. The engine needs CHARON_QUIRK_OFFLOAD_MAY_BLOCK, or this is
+/// A place for offloaded functions: the workers of the engine, which needs
+/// CHARON_QUIRK_OFFLOAD_MAY_BLOCK.
+pub const CHARON_OFFLOAD_LOCAL: u32 = 1;
+/// The threads of rayon's global pool, for functions that compute. One thread stays free of them.
+/// Only in a library that was built with the feature `rayon`.
+pub const CHARON_OFFLOAD_RAYON: u32 = 2;
+
+fn offload_places(places: u32) -> Result<OffloadPlaces, HostError> {
+    let mut found = OffloadPlaces::empty();
+    if places & CHARON_OFFLOAD_LOCAL != 0 {
+        found |= OffloadPlaces::LOCAL;
+    }
+    match places & !CHARON_OFFLOAD_LOCAL {
+        0 => {}
+        #[cfg(feature = "rayon")]
+        CHARON_OFFLOAD_RAYON => found |= OffloadPlaces::RAYON,
+        #[cfg(not(feature = "rayon"))]
+        CHARON_OFFLOAD_RAYON => return Err(ErrorKind::Unsupported.into()),
+        _ => return Err(invalid()),
+    }
+    Ok(found)
+}
+
+/// Call `function(context)` in one of `places`, a combination of CHARON_OFFLOAD_*. The completion
+/// has its result in `value`. A place that the engine does not have is
 /// CHARON_ERROR_UNSUPPORTED. CHARON_CANCELED means that it was never called. One that runs cannot be stopped.
 ///
 /// # Safety
@@ -790,6 +815,7 @@ impl Call {
 #[must_use]
 pub unsafe extern "C" fn charon_offload(
     engine: *const charon_engine,
+    places: u32,
     function: charon_function,
     context: *mut c_void,
     tag: u64,
@@ -797,10 +823,113 @@ pub unsafe extern "C" fn charon_offload(
 ) -> charon_error {
     let offload = || {
         let call = Call { function: function.ok_or_else(invalid)?, context };
-        Ok(Operation::offload(move || call.run())?)
+        Ok(Operation::offload(offload_places(places)?, move || call.run())?)
     };
     // SAFETY: as the caller promises.
     unsafe { submit(engine, tag, operation, offload) }
+}
+
+/// A function for charon_scoped_offload(), and what came of it.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct charon_call {
+    /// What to call.
+    pub function: charon_function,
+    /// What it gets.
+    pub context: *mut c_void,
+    /// What it returned.
+    pub result: u64,
+    /// Why it was not called, or CHARON_ERROR_NONE. CHARON_ERROR_CANCELED means that the engine shut
+    /// down first.
+    pub error: charon_error,
+}
+
+/// One call of a scope. Its end drops `done`, whether it ran or not.
+struct Scoped {
+    function: unsafe extern "C" fn(*mut c_void) -> u64,
+    call: charon_call,
+    record: *mut charon_call,
+    done: SyncSender<()>,
+}
+
+// SAFETY: `charon_scoped_offload` requires a function and a context that another thread may use. It
+// waits for `done` before it or its caller touches the record.
+unsafe impl Send for Scoped {}
+
+impl Scoped {
+    fn run(self) -> u64 {
+        let Self { function, call, record, done } = self;
+        let result = Call { function, context: call.context }.run();
+        // SAFETY: the record is writable, and only this call uses it until `done` is dropped.
+        unsafe { record.write(charon_call { result, error: SUCCESS, ..call }) };
+        drop(done);
+        result
+    }
+}
+
+/// Call `count` functions in `places`, as charon_offload() does, and wait until all that were
+/// accepted have returned. So a context can be on the stack of the caller. There are no completions:
+/// each record gets its own result. The return value is the first error in the records.
+///
+/// The operations of the engine go on, and other threads can use it. The calls take places of the
+/// engine, so with more than its capacity some are CHARON_ERROR_BUSY. Calling this from a function
+/// that itself holds a worker can wait for ever.
+///
+/// # Safety
+///
+/// `engine` is an engine that no thread frees during the call. `calls` points to `count` records,
+/// which nothing else uses until this returns. Each function may run on another thread with its
+/// context.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn charon_scoped_offload(
+    engine: *const charon_engine,
+    places: u32,
+    calls: *mut charon_call,
+    count: usize,
+) -> charon_error {
+    let mut first = SUCCESS;
+    let failed = guarded(|| {
+        // SAFETY: as the caller promises.
+        let host = unsafe { host(engine) }?;
+        let places = offload_places(places)?;
+        if calls.is_null() && count != 0 {
+            return Err(invalid());
+        }
+        let (done, ended) = sync_channel(1);
+        for index in 0..count {
+            // SAFETY: within the records of the caller.
+            let record = unsafe { calls.add(index) };
+            // SAFETY: readable, and nothing uses this record yet.
+            let call = unsafe { record.read() };
+            let never = HostError::from(ErrorKind::Canceled).into();
+            // SAFETY: writable, and nothing uses this record yet.
+            unsafe { record.write(charon_call { error: never, ..call }) };
+            let start = |function| {
+                let scoped = Scoped { function, call, record, done: done.clone() };
+                host.run(places, move || scoped.run())
+            };
+            if let Err(error) = call.function.ok_or_else(invalid).and_then(start) {
+                // SAFETY: it was refused, so no other thread has the record.
+                unsafe { record.write(charon_call { error: error.into(), ..call }) };
+            }
+        }
+        drop(done);
+        // Nobody sends. It fails once every call has dropped its end.
+        while ended.recv().is_ok() {}
+        for index in 0..count {
+            // SAFETY: within the records of the caller.
+            let record = unsafe { calls.add(index) };
+            // SAFETY: readable, and every call has ended.
+            let charon_call { error, .. } = unsafe { record.read() };
+            if first.kind == SUCCESS.kind {
+                first = error;
+            }
+        }
+        Ok(())
+    });
+    if failed.kind == SUCCESS.kind { first } else { failed }
 }
 
 /// Ask the engine to stop an operation. Its completion still comes and tells what happened: it

@@ -285,10 +285,18 @@ static void refusals(const charon_engine *const engine) {
         CHARON_ERROR_INVALID_INPUT);
     CHECK(charon_read(engine, 77, 0, 1, TAG, &number).kind == CHARON_ERROR_BAD_DESCRIPTOR);
     CHECK(charon_read(engine, 77, 0, 1, TAG, NULL).kind == CHARON_ERROR_INVALID_INPUT);
-    CHECK(charon_offload(engine, NULL, NULL, TAG, &number).kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_offload(engine, CHARON_OFFLOAD_LOCAL, NULL, NULL, TAG, &number).kind ==
+        CHARON_ERROR_INVALID_INPUT);
     uint64_t untouched = 1;
-    CHECK(charon_offload(engine, twice, &untouched, TAG, &number).kind == CHARON_ERROR_UNSUPPORTED);
-    CHECK(untouched == 1);
+    CHECK(
+        charon_offload(engine, CHARON_OFFLOAD_LOCAL, twice, &untouched, TAG, &number).kind ==
+        CHARON_ERROR_UNSUPPORTED);
+    charon_call refused = {.function = twice, .context = &untouched};
+    CHECK(
+        charon_scoped_offload(engine, CHARON_OFFLOAD_LOCAL, &refused, 1).kind ==
+        CHARON_ERROR_UNSUPPORTED);
+    CHECK(refused.error.kind == CHARON_ERROR_UNSUPPORTED && untouched == 1);
     CHECK(charon_cancel(engine, 12345).kind == CHARON_ERROR_NOT_FOUND);
     CHECK(charon_wait(engine, 0, NULL).kind == CHARON_ERROR_INVALID_INPUT);
     charon_completion none = {0};
@@ -1687,6 +1695,24 @@ static void words(const charon_engine *const engine) {
     charon_word_free(NULL);
 }
 
+/* Each operation ends once, also if it ends as it is canceled. */
+static void cancel_races(const charon_engine *const engine) {
+    charon_completion done;
+    for (uint64_t turn = 0; turn < 200; ++turn) {
+        uint64_t operation = 0;
+        ok(charon_sleep(engine, turn * 1000, TAG, &operation));
+        const uint32_t asked = charon_cancel(engine, operation).kind;
+        CHECK(asked == CHARON_ERROR_NONE || asked == CHARON_ERROR_NOT_FOUND);
+        done = take(engine, operation);
+        CHECK(
+            done.outcome == CHARON_COMPLETED ||
+            (done.outcome == CHARON_CANCELED && asked == CHARON_ERROR_NONE));
+        charon_completion_free(&done);
+        CHECK(charon_cancel(engine, operation).kind == CHARON_ERROR_NOT_FOUND);
+    }
+    CHECK(charon_wait(engine, 0, &done).kind == CHARON_ERROR_TIMED_OUT);
+}
+
 static void named_pipes(const charon_engine *const engine) {
     enum { BOTH = CHARON_OPEN_READ | CHARON_OPEN_WRITE };
     static const char name[] = "\\\\.\\pipe\\charon-c-client";
@@ -1794,6 +1820,7 @@ int main(const int count, char *const *const arguments) {
     names_and_options(engine);
     details(engine);
     setups(engine);
+    cancel_races(engine);
     processes(engine, arguments[0]);
 
     uint64_t operation = 0;
@@ -1805,10 +1832,35 @@ int main(const int count, char *const *const arguments) {
     CHECK(charon_cancel(engine, operation).kind == CHARON_ERROR_NOT_FOUND);
 
     uint64_t number = 21;
-    ok(charon_offload(engine, twice, &number, TAG, &operation));
+    ok(charon_offload(engine, CHARON_OFFLOAD_LOCAL, twice, &number, TAG, &operation));
     done = take(engine, operation);
     CHECK(done.outcome == CHARON_COMPLETED && done.value == 42 && number == 42);
     charon_completion_free(&done);
+    CHECK(
+        charon_offload(engine, 0, twice, &number, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(
+        charon_offload(engine, 4, twice, &number, TAG, &operation).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    /* Only a library with the feature `rayon` has the place. */
+    const uint32_t rayon = charon_scoped_offload(engine, CHARON_OFFLOAD_RAYON, NULL, 0).kind;
+    CHECK(rayon == CHARON_ERROR_UNSUPPORTED || rayon == CHARON_ERROR_NONE);
+    ok(charon_scoped_offload(engine, CHARON_OFFLOAD_LOCAL, NULL, 0));
+
+    /* The numbers are on this stack, one call has no function, and none has a completion. */
+    uint64_t numbers[] = {1, 2, 3};
+    charon_call calls[] = {
+        {.function = twice, .context = &numbers[0]},
+        {.function = NULL},
+        {.function = twice, .context = &numbers[1]},
+        {.function = twice, .context = &numbers[2]}};
+    CHECK(
+        charon_scoped_offload(engine, CHARON_OFFLOAD_LOCAL, calls, 4).kind ==
+        CHARON_ERROR_INVALID_INPUT);
+    CHECK(calls[1].error.kind == CHARON_ERROR_INVALID_INPUT);
+    CHECK(calls[0].result == 2 && calls[2].result == 4 && calls[3].result == 6);
+    CHECK(numbers[0] == 2 && numbers[1] == 4 && numbers[2] == 6);
+    CHECK(charon_wait(engine, 0, &done).kind == CHARON_ERROR_TIMED_OUT);
 
     /* After a shutdown the last completion still arrives, and then nothing more.
      */
