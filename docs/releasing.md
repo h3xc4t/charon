@@ -95,8 +95,14 @@ that upload have never run.
 | Zig | `charon-zig-X.Y.Z.tar.gz` | None: `zig fetch` takes the URL of a release file | None |
 | C, C++ | `charon-c-X.Y.Z-SYSTEM.tar.gz` | None: a release file | None |
 
+The repository is private. Go, Zig and C users can fetch nothing until it is public.
+
 `charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet. A name is free until its
 first upload, and nothing reserves it before.
+
+The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `python` and `ruby`,
+`package.json`, `pyproject.toml`, `charon-io.gemspec`, `Directory.Build.props`, `build.zig.zon` and
+`CMakeLists.txt`. Change all of them with that of `charon-io`, and update the lock files.
 
 - A Microsoft account can use GitHub as a way to sign in, once the two are linked.
 - PyPI and RubyGems take a pending trusted publisher, so their first upload can come from the
@@ -108,7 +114,9 @@ first upload, and nothing reserves it before.
 - Maven Central gives `io.github.NAME` to who signs in with the GitHub account NAME. Each file needs
   a GPG signature, whose public key is on a key server. `SIGN=1 package.py pack java` signs the
   bundle, which the portal takes as an upload.
-- Go and Zig programs get the C library from the release file of C.
+- Attach the files of C and Zig by hand: `gh release upload vX.Y.Z charon-c-*.tar.gz
+  charon-zig-*.tar.gz`, from the artifact `packages` of the workflow. Go and Zig programs get the C
+  library there.
 - Swift has no package yet. SwiftPM reads `Package.swift` only at the top of a repository, and
   refuses the `unsafeFlags` that find the library in a checkout. That takes a repository of its own
   or a manifest at the top of this one, with a binary target.
