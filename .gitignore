@@ -1,3 +1,4 @@
 /target
+/.build/
 /.serena/
 /CLAUDE_HANDOFF.md

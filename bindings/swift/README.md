@@ -51,11 +51,19 @@ await engine.close()
 The engine has a thread of its own, and the library allows calls from any thread, so there is no
 actor. All unsafe code is in `Native.swift`, under strict memory safety.
 
-It links to the shared library in `../c/target/release`:
+The manifest is at the top of the repository, because SwiftPM reads no other. A package that depends
+on it names the directory of the shared library, which a release file of the C API has in `lib`:
 
 ```sh
-(cd ../c && cargo build --release)
-swift-format lint -s -r Sources Tests Package.swift
+swift build -Xlinker "-L$LIB" -Xlinker -rpath -Xlinker "$LIB"
+```
+
+A checkout links to the shared library in `bindings/c/target/release`. Run these at the top of the
+repository:
+
+```sh
+(cd bindings/c && cargo build --release)
+swift-format lint -s -r bindings/swift Package.swift
 swift test
 swift run SignalCheck
 swift test --sanitize address --scratch-path .build/address

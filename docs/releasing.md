@@ -92,10 +92,11 @@ that upload have never run.
 | C# | `Charon.IO` and `Charon.IO.Interop` | NuGet | Microsoft account, two factors |
 | Java, Kotlin | `io.github.h3xc4t:charon` and `charon-kotlin` | Maven Central | GitHub or Google |
 | Go | `github.com/h3xc4t/charon/bindings/go` | None: the tag `bindings/go/vX.Y.Z` | None |
+| Swift | `Charon` | None: the tag `vX.Y.Z` | None |
 | Zig | `charon-zig-X.Y.Z.tar.gz` | None: `zig fetch` takes the URL of a release file | None |
 | C, C++ | `charon-c-X.Y.Z-SYSTEM.tar.gz` | None: a release file | None |
 
-The repository is private. Go, Zig and C users can fetch nothing until it is public.
+The repository is private. Go, Swift, Zig and C users can fetch nothing until it is public.
 
 `charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet. A name is free until its
 first upload, and nothing reserves it before.
@@ -117,9 +118,8 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
 - Attach the files of C and Zig by hand: `gh release upload vX.Y.Z charon-c-*.tar.gz
   charon-zig-*.tar.gz`, from the artifact `packages` of the workflow. Go and Zig programs get the C
   library there.
-- Swift has no package yet. SwiftPM reads `Package.swift` only at the top of a repository, and
-  refuses the `unsafeFlags` that find the library in a checkout. That takes a repository of its own
-  or a manifest at the top of this one, with a binary target.
+- SwiftPM takes the package from the repository, by the release tag. `Package.swift` is at the top,
+  because SwiftPM reads no other, and programs get the C library like those in Go.
 - There are no packages for Windows, FreeBSD or systems with musl. The Ruby gem and the sources of
   the Python package build on systems that have no library in the package.
 
