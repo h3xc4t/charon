@@ -4849,6 +4849,11 @@ pub(crate) fn socket_name(
         let code = std::io::Error::last_os_error().raw_os_error();
         return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
     }
+    // The peer in a socket pair on illumos.
+    #[cfg(event_ports)]
+    if len == 0 {
+        return Ok(crate::net::SocketName::Unnamed);
+    }
     // A name longer than the room is reported at its full length.
     let len = crate::num::usize_from(len).min(size_of::<NameRoom>());
     let bytes = room.0.get(..len).unwrap_or_default();

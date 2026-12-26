@@ -15,6 +15,12 @@ use crate::process::{ChildCommand, ChildHandle, ExitStatus, WaitMode};
 use crate::resource::ResourceKind;
 use crate::state::{Completed, Unsubmitted};
 
+/// Event ports take no blocking pipe.
+#[cfg(event_ports)]
+fn make_nonblocking(end: &OwnedDescriptor) -> Result<(), Error> {
+    crate::sys::unix::set_nonblocking(std::os::fd::AsFd::as_fd(end), true)
+}
+
 macro_rules! pipe_end {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -28,7 +34,8 @@ macro_rules! pipe_end {
 
         impl $name {
             /// Hands one end of a pipe to the engine, such as one that a child
-            /// has the other end of. On Windows it must be overlapped.
+            /// has the other end of. On Windows it must be overlapped. illumos
+            /// makes it nonblocking, also for duplicates of this end.
             ///
             /// # Errors
             ///
@@ -44,6 +51,10 @@ macro_rules! pipe_end {
                     Ok(place) => place,
                     Err(error) => return Err((error, end)),
                 };
+                #[cfg(event_ports)]
+                if let Err(error) = make_nonblocking(&end) {
+                    return Err((error, end));
+                }
                 let descriptor = place.attach(end, Some(ResourceKind::Sequential)).await?;
                 Ok(Self { handle: handle.clone(), descriptor })
             }
@@ -128,6 +139,10 @@ pub async fn pipe(handle: &Handle) -> Result<(PipeReader, PipeWriter), Failure> 
         return Err(mismatched());
     };
     let refused = |(error, _end)| Failure::refused(error);
+    #[cfg(event_ports)]
+    for end in [&reader, &writer] {
+        make_nonblocking(end).map_err(Failure::refused)?;
+    }
     let kind = Some(ResourceKind::Sequential);
     let (reader, writer) = (reading.attach(reader, kind), writing.attach(writer, kind));
     Ok((
@@ -195,7 +210,8 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// The system's error. After [`ErrorKind::Busy`] the call can be repeated.
+    /// The system's error, and [`ErrorKind::Unsupported`] on illumos and
+    /// Solaris. After [`ErrorKind::Busy`] the call can be repeated.
     /// After the end of the engine no call can succeed.
     pub async fn wait(&mut self) -> Result<ExitStatus, Failure> {
         poll_fn(|context| self.poll_wait(context)).await
