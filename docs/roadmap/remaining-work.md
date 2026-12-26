@@ -38,9 +38,8 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 - [ ] Release the bindings, which cover the entire inventory but are provisional and not uploaded
   ([language APIs and bindings](language-bindings.md)). They stay provisional until the native
   sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware.
-- [ ] An asynchronous Rust API above operations: files, sockets and streams on `task::Driver`, the
-  I/O traits of the ecosystem, and drivers for Tokio, smol, compio, monoio and their like that
-  need no helper thread.
+- [ ] An [asynchronous Rust API](async-api.md) that works in Tokio, smol, compio, monoio and their
+  like.
 
 ## Tests
 

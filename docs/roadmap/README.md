@@ -26,6 +26,7 @@ closed and their branches kept.
 | Work | Draft |
 |---|---|
 | Kernel zero-copy receive modes | [#55](https://github.com/h3xc4t/charon/pull/55) |
+| [Asynchronous Rust API](async-api.md) | None yet |
 | Typed SPI transactions | [#92](https://github.com/h3xc4t/charon/pull/92) |
 
 ## Final stack

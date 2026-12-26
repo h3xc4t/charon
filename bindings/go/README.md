@@ -52,7 +52,14 @@ n, err := file.ReadAt(ctx, buffer, 0)
   `SendZeroCopy` saves only the copy of the kernel.
 - There is no `offload`, because a `go` statement does the same.
 
-It links to the shared library in `../c/target/release`:
+A program outside this repository names the directory of the shared library, which a release file of
+the C API has in `lib`:
+
+```sh
+CGO_LDFLAGS="-L$LIB -Wl,-rpath,$LIB" go build
+```
+
+In a checkout it links to the shared library in `../c/target/release`:
 
 ```sh
 (cd ../c && cargo build --release)
