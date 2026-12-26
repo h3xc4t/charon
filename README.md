@@ -12,9 +12,10 @@ completion. Buffer ownership is tracked in the type system: code cannot
 touch, free or reuse memory that the kernel or a worker thread is still
 using.
 
-> **Status: pre-release.** The API changes freely until the first release
-> on crates.io. The package will be published as `charon-io`; the library
-> is imported as `charon`.
+> **Status: pre-release.** Nothing is published yet, and the API changes
+> freely until the first release on crates.io. The package will be published
+> as `charon-io`; the library is imported as `charon`. The
+> [language bindings](#language-bindings) are provisional.
 
 ## Why completions
 
@@ -41,22 +42,33 @@ Missing backends are skipped without an error.
 | macOS, FreeBSD, NetBSD, OpenBSD, DragonFly | kqueue | Kernel AIO for registered files on FreeBSD, macOS 26 and NetBSD (with a claimed signal), blocking pool, `CpuBound` (`rayon`), `Inline` |
 | illumos, Solaris | Event ports (non-blocking pipes and terminals, sockets) | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 | Redox | Event scheme (nonblocking pipes and connected stream sockets) | Blocking pool, `CpuBound` (`rayon`), `Inline` |
-| Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
+| Windows | I/O completion port | IoRing for registered files, alertable I/O (`WinApc`, opt-in), blocking pool, `CpuBound` (`rayon`), `Inline` |
 
-The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
-macOS, FreeBSD, NetBSD, OpenBSD and DragonFly (kqueue and pool-only), Windows
-(IOCP and pool-only), illumos (event ports and pool-only), and Redox (event
-scheme and pool-only). OpenBSD and
-DragonFly ran on packaged Rust below the MSRV ([native runs](docs/native-runs.md)).
+Where `Config::with_backends` does not allow the system's own primary, or
+Linux refuses both of its own, `poll` takes its place. On illumos and Solaris
+`/dev/poll` comes first. Neither exists on Redox or Windows
+([limits](docs/coverage.md#poll2)).
+
+The suite has run natively on Linux, macOS, FreeBSD, NetBSD, OpenBSD,
+DragonFly, Windows, illumos and Redox, on each system's primary and with the
+pool alone. OpenBSD and DragonFly ran on packaged Rust below the MSRV
+([native runs](docs/native-runs.md)). Nothing has been verified on Solaris.
+
+## What it covers
+
+- **Files and directories**, with explicit positions, direct I/O, locks,
+  extended attributes and change notification.
+- **Sockets**: TCP, UDP and Unix-domain sockets, ancillary messages, typed
+  options, passing handles between processes, and many further families
+  ([`docs/sockets.md`](docs/sockets.md), [`docs/options.md`](docs/options.md)).
+- **Processes and devices**: children, signals, pipes, terminals, serial
+  lines and timers.
+- **Chains and graphs** of operations, in which one uses the result of another.
+- **Offload** of a caller's blocking closures to the engine's workers.
+
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
 whether it runs natively, needs an opt-in, is planned, or has no mechanism
-there. Socket operations cover IPv4/IPv6 and Unix-domain stream and datagram
-sockets, typed setup and UDP ancillary messages, cross-process handle and
-`HandleSource` buffer transfers (`SendHandles`/`RecvHandles`), optional
-software AEAD/SHA-2 and Linux/FreeBSD kTLS (`crypto`), and an optional QUIC
-adapter (`quic`); remaining OS socket families (`AF_*`) and options are
-catalogued in [`docs/sockets.md`](docs/sockets.md) and
-[`docs/options.md`](docs/options.md).
+there. What is left to do is in the [roadmap](docs/roadmap/README.md).
 
 ## Example
 
@@ -96,13 +108,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Async
+
+`charon::task` has futures over the same engine. An `EngineThread` runs an
+engine on a thread of its own, and the futures of its `Handle` are `Send` and
+`'static`, so any executor can spawn them. Tests cover Tokio, smol, compio and
+monoio. `task::fs`, `task::net`, `task::process` and `task::time` have files,
+sockets, pipes, children and timers.
+
+```rust
+use std::path::Path;
+
+use charon::buf::IoBuf;
+use charon::engine::Config;
+use charon::process::ProcessControlBlock;
+use charon::task::fs::File;
+use charon::task::{EngineThread, Handle};
+
+static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
+// Spawn this on the executor you have.
+async fn print_start(handle: Handle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let file = File::open(&handle, Path::new("/etc/hosts")).await?;
+    let (count, buf) = file.read_at(IoBuf::try_heap(4096)?, 0).await?;
+    println!("{count} bytes: {:?}", buf.as_slice());
+    Ok(())
+}
+
+fn main() -> Result<(), charon::error::Error> {
+    // Dropping the thread ends the engine, so keep it while tasks run.
+    let engine = EngineThread::start(&PCB, &Config::default())?;
+    let _task = print_start(engine.handle());
+    Ok(())
+}
+```
+
+On Unix, `task::drive_on_tokio` and `task::drive_on_async_io` run the engine in
+a task of the executor instead of a thread. `task::Driver` has futures that stay
+on the engine's own thread. What each runtime supports is in the
+[async API notes](docs/roadmap/async-api.md).
+
+## Cargo features
+
+All are off by default.
+
+| Feature | Adds |
+|---|---|
+| `tokio` | `task::drive_on_tokio`, and Tokio's `AsyncRead` and `AsyncWrite` through `task::io::Buffered` |
+| `async-io` | `task::drive_on_async_io`, for smol |
+| `futures` | `Stream` of `futures-core`, and the traits of `futures-io` |
+| `rayon` | The `CpuBound` backend: large copies and crypto work on rayon's threads |
+| `crypto` | AEAD, hashes, MACs, key derivation, signatures, key exchange, HPKE, and software TLS 1.3 records beside kernel TLS on Linux and FreeBSD |
+| `compression` | Zstandard, LZ4, Deflate and Brotli on buffers |
+| `checksum` | CRC-32, CRC-32C, Adler-32 and xxHash on buffers |
+| `quic` | QUIC over UDP, local sockets and many other carriers, on Linux, macOS, Windows, FreeBSD, NetBSD, OpenBSD and Redox ([`docs/quic.md`](docs/quic.md)). Building it needs a C toolchain |
+| `rdma` | RDMA messages, datagrams and remote memory access through `libibverbs`, on 64-bit Linux |
+
+## Language bindings
+
+There are bindings for [C](bindings/c/README.md), [C++](bindings/cpp/README.md),
+[C#](bindings/csharp/README.md), [Go](bindings/go/README.md),
+[Java](bindings/java/README.md), [Kotlin](bindings/kotlin/README.md),
+[Node](bindings/node/README.md), [Python](bindings/python/README.md),
+[Ruby](bindings/ruby/README.md), [Swift](bindings/swift/README.md) and
+[Zig](bindings/zig/README.md). They are provisional and not published. `quic`
+is available from Rust only.
+[Language APIs and bindings](docs/roadmap/language-bindings.md) tells what each covers.
+
 ## Design in brief
 
 - **An explicit state machine.** Nothing happens unless the caller calls
   `submit`, `cancel`, `reap` or `wait`. Completions are values the caller
-  pulls out. The engine owns in-flight buffers. Drive it directly or use
-  `charon::task` with a local executor through
-  [`Driver::readiness`](docs/architecture.md#layers-and-verification).
+  pulls out. The engine owns in-flight buffers. Drive it directly or through
+  [`charon::task`](#async).
 - **Typestates.** A buffer's type says who may touch it: the caller before
   submission, only the engine while the operation is in flight. A `Ticket`
   is the caller's proof that an operation was accepted.

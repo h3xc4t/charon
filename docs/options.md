@@ -140,7 +140,7 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   the listener. Other inherited options depend on the kernel.
 
 **Source** says how the option's existence was checked here: `libc`
-0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
+0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.101.0 (its
 definition in that crate's source, for that system), or *unverified*
 (from documentation; to be checked before it becomes a field). "Not in
 libc" (and "—" in the tables of other areas) means only that the
@@ -332,8 +332,8 @@ Without a steering program, `SharedPort` uses the kernel hash.
 ## Other areas
 
 Same three tiers, each on the setup of the operation that creates or
-changes the resource. Candidates only; each becomes a field when the
-operation it belongs to is built.
+changes the resource. The tables list candidates as well as fields; the
+text after a table names what is built.
 
 ### Opening files (`OpenAt`)
 
@@ -352,8 +352,8 @@ each such open first opens a path that the flag must refuse: `/` for
 `BENEATH`, the symbolic link `/etc` for `NO_SYMLINKS`. A kernel that opens
 it gets `Unsupported` instead of an unconfined path.
 
-Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
-implemented across `src/options.md`/options & `src/direct.rs`) uses
+Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`, in
+`src/options.rs` and `src/direct.rs`) uses
 `O_DIRECT` on Linux, FreeBSD, DragonFly and NetBSD (OpenBSD has no direct
 I/O and refuses it with `Unsupported`), `fcntl(F_NOCACHE, 1)` immediately
 after opening on Apple (closing the new descriptor cleanly on error), and

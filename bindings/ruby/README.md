@@ -47,7 +47,7 @@ end
 
 The native module links to the engine host of `../c` in Rust. Its only unsafe code
 starts the commands for which the caller vouches. The
-build needs libclang. There is no gem yet, and Windows is not supported.
+build needs libclang. The gem is not published yet, and Windows is not supported.
 
 ```sh
 bundle install

@@ -23,14 +23,14 @@ pinning tests yet; until it lands, its route is refused as described.
 | Darwin POSIX AIO via a claimed process signal (`DarwinPosixAio` on macOS before 26) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal(Signal)`; without it the driver stays inactive when `SIGEV_KEVENT` is unsupported. `SignalWait` rejects collisions with `Busy`. Verified via forced fallback on macOS 27.3 arm64; macOS 15 native check pending ([kernel AIO](#kernel-aio)) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; the check for the opt-in is tested on Windows, a real close, log-off or shutdown is not |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; the check for the opt-in is tested on Windows, a real Ctrl-C is not |
-| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows IOCP needs none (it resolves natively, pending native Windows verification); the Windows pool resolves behind it through `GetAddrInfoExW` without an `OVERLAPPED`, both sides tested on Windows 11 arm64 (`the_windows_pool_resolves_behind_q5`) |
-| `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
+| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows IOCP needs none (it resolves natively, tested on Windows 11 arm64); the Windows pool resolves behind it through `GetAddrInfoExW` without an `OVERLAPPED`, both sides tested on Windows 11 arm64 (`the_windows_pool_resolves_behind_q5`) |
+| `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on the other Unix systems; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit`, and on Windows IOCP, a blocking `connect` during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup, or until a Windows listener's backlog takes the connection) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll, FreeBSD kqueue and macOS arm64 kqueue (`a_path_connect_needs_q12`), and on Windows 11 arm64 IOCP (`a_path_connect_needs_q12` without, `a_unix_stream_binds_a_path_and_connects` with) |
 | A copying send in place of `SendZeroCopy` or `SendMsgZeroCopy` where the opcode is missing or the socket family is known to lack it (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 (a copy in place of the requested zero-copy mechanism) | `Quirks::COPY_ZERO_COPY_SEND` |
 | Degrading `AF_XDP` zero-copy to copying | T1 | P10 | Refused: `XdpMode` names the one mode to use ([sockets](sockets.md#af_xdp-sockets-linux)) |
-| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, `Spawn` into a Linux control group (a frozen group holds the worker until it thaws), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). `SerialDrain` on Unix terminal devices. Modem-line waits remain refused. |
+| Peer-dependent pool work | T1 | P8 (a local worker may block until the peer acts or the deadline passes; teardown waits for it) | `Quirks::POOL_MAY_WAIT`: Unix pipes, terminals, sockets, registered waiting locks, supported readiness message and handle routes, portable timers, synchronous Windows pipes, Linux `Splice` and `Tee`, `FutexWait` (a wait nobody wakes holds teardown for ever), `PollReady` on Linux, Apple systems and the BSDs, `FenceWait` on Linux, `Spawn` into a Linux control group (a frozen group holds the worker until it thaws), Winsock sockets no completion port holds (`Recv`, `Send`, `Accept`, `Connect`, `SendMsg`, `RecvMsg`, handle frames). `SerialDrain` on Unix terminal devices. Modem-line waits on Linux ([serial devices](#serial-devices)). |
 | `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris, and on an illumos kernel without `MSG_CMSG_CLOEXEC` (Q13) | T1 | P10 (as macOS) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`. Compiled for Solaris and not run there |
 | Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
@@ -80,7 +80,7 @@ teardown.
 
 ## Kernel AIO
 
-The `BsdKernelAio` (FreeBSD) and `DarwinPosixAio` (macOS 26 and later)
+The `BsdKernelAio` (FreeBSD and NetBSD) and `DarwinPosixAio` (macOS 26 and later)
 secondaries share one driver. On FreeBSD it submits `aio_read`, `aio_write`,
 `aio_readv`, `aio_writev` (for `ReadvDirect` and `WritevDirect`, probed by
 `dlsym` and descriptor -1 and bounded by `MAX_IOV` and `_SC_IOV_MAX`), and
@@ -279,7 +279,7 @@ require a registered socket without a port attachment: stream calls block in
 the call or in `WSAPoll`, datagram messages wait on the worker's event, and
 handle frames check the `AF_UNIX` peer at submission, keep Q14 for sockets and
 the ownership vouch for a receive (T2). The pool continues to refuse
-multishot streams, linked deadlines and unexposed modem waits.
+multishot streams, linked deadlines and modem-line waits outside Linux.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -393,12 +393,12 @@ an engine runs them on its own workers (`Config::local_workers`,
 ## Q6: a commit may give access without memory
 
 Linux can populate writable pages and report allocation failure. On
-macOS, FreeBSD, DragonFly and Redox the pool can grant access only. Windows charges
+the other Unix systems the pool can grant access only. Windows charges
 the commit through `MEM_COMMIT`.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD, DragonFly and Redox have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). The other Unix systems have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
 | `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
 
 Linux decommit first removes access, then discards pages. Partial ranges
@@ -710,7 +710,7 @@ releases known mappings and retains any whose ownership is uncertain.
 The host mapping and positional I/O path are CPU-coherent; `msync(MS_SYNC)`
 and `madvise(MADV_DONTNEED)` delimit the explicit visibility transitions.
 This contract covers Linux shared file pages. Device-specific DMA and
-cache maintenance require hardware verification (#42). Constructor file
+cache maintenance require hardware verification (#161). Constructor file
 size limits follow the existing [file-size rules](#file-size).
 
 ### Packet rings (Linux)
@@ -859,8 +859,9 @@ submitting-thread masks. On FreeBSD 15.1, `tests/kernel/freebsd/engine/signals.r
 thread-directed delivery to the engine thread and to another thread,
 real-time values and order, and cancellation with a pending signal.
 Kani proves signal-number round trips.
-The console loom models check wakeups and port lifetime. Native Windows
-handling needs verification.
+The console loom models check wakeups and port lifetime. Windows tests
+deliver a real Ctrl-Break to a child process; a real Ctrl-C, close, log-off or shutdown is not
+tested.
 
 ### Signal waits in chains
 
@@ -1094,8 +1095,8 @@ a lock differs by system.
 | System | `WholeFile` | `Bytes` | Owner | Enforcement |
 | --- | --- | --- | --- | --- |
 | Linux | `flock(2)` | `F_OFD_SETLK` | Open file description | Advisory |
-| Apple, FreeBSD, NetBSD, OpenBSD, DragonFly | `flock(2)` | Refused (`Unsupported`) | Open file description | Advisory |
-| Redox | Refused (`Unsupported`) | Refused (`Unsupported`) | — | — |
+| Apple, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos | `flock(2)` | Refused (`Unsupported`) | Open file description | Advisory |
+| Solaris, Redox | Refused (`Unsupported`) | Refused (`Unsupported`) | — | — |
 | Windows | `LockFileEx` on bytes `0..u64::MAX` | `LockFileEx` | Handle | Mandatory for other handles' reads and writes |
 
 Windows Server 2025 can report a nonzero IOCP byte count when a pending
@@ -1680,7 +1681,7 @@ it supports (`docs/sockets.md`):
   (P10).
 - **`SendZeroCopy` per family:** `IORING_OP_SEND_ZC` does not run on
   every socket family (pinned as `Unsupported` for `AF_UNIX` and
-  `AF_NETLINK`; `AF_CAN` and `AF_ALG` *unverified* until built) and returns
+  `AF_NETLINK`; `AF_CAN` and `AF_ALG` are treated alike and not tested) and returns
   `Unsupported` rather than falling back to a copying send unless
   `Quirks::COPY_ZERO_COPY_SEND` is set.
 - **`RecvZeroCopy` kernel primitives:** `SyscallOp::RecvZeroCopy` models

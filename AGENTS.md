@@ -57,7 +57,7 @@ Cargo.toml and clippy.toml set policy. Keep warnings at zero. Prefer narrow expe
 Test success, refusal, stale IDs, exhaustion, cancellation and teardown on each applicable primary. Pin table changes and transactional failures. Prove pure all-input invariants with Kani and a negative control. Measure optimization claims. Report native execution separately from cross-target checks. Put suites and harnesses under `tests/<type>/<platform>/` per [proofs and test layout](docs/verification.md#test-layout). Keep gated module declarations with their implementation.
 
 ## 16. Git
-Follow [GitHub workflow](docs/github-workflow.md) for rulesets, stacks, merging, labels, milestones, projects and coordination. Major features branch from main as feature/<slug>; only feature/* accepts direct and force pushes. Sign every commit and check GitHub shows it verified. Open PRs as drafts in the one stack (hardware-blocked PRs in the hardware stack), assign yourself, and put deferred native work in #42. Commit, push, mark ready and merge when requested, with a merge commit; GitHub deletes the merged branch. After a stacked merge, fetch, reset local branches to their restacked heads and re-sign them before the next merge.
+Follow [GitHub workflow](docs/github-workflow.md) for rulesets, stacks, merging, labels, milestones, projects and coordination. Major features branch from main as feature/<slug>; only feature/* accepts direct and force pushes. Sign every commit and check GitHub shows it verified. Open PRs as drafts in the one stack (hardware-blocked PRs in the hardware stack), assign yourself, and put deferred native work in #42, or in #161 if it needs hardware. Commit, push, mark ready and merge when requested, with a merge commit; GitHub deletes the merged branch. After a stacked merge, fetch, reset local branches to their restacked heads and re-sign them before the next merge.
 
 ## 17. Review
 Check types, error effects, buffer lifetime, syscall contracts, capacity, feature gates, tests and affected catalogues.
@@ -72,7 +72,7 @@ Run all of these before calling a change done; every one must be clean.
 ```sh
 cargo fmt --check
 cargo clippy --all-targets          # zero warnings; also evaluates generic const asserts
-cargo check-targets                 # clippy for Linux, Windows, macOS, FreeBSD; zero warnings
+cargo check-targets                 # clippy for every target in .cargo/config.toml; zero warnings
 cargo test                          # unit, doc and compile_fail tests
 cargo test --release                # optimiser- and overflow-check-dependent differences
 cargo build --release

@@ -83,7 +83,7 @@ pub enum Os {
     Linux,
     /// macOS and the other Apple systems.
     Apple,
-    /// FreeBSD and DragonFly (the `kqueue` builds that are not Apple).
+    /// FreeBSD, NetBSD, OpenBSD and DragonFly (the `kqueue` builds that are not Apple).
     Bsd,
     /// Windows.
     Windows,

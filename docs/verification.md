@@ -148,7 +148,7 @@ statement, and the Lean file names the function it models. No Lean file
 exists yet, so the suite has no Lean command; the first one adds it.
 The second is proving a property of the
 design for unbounded state, such as the slot lifecycle with multishot
-streams, zero-copy notifications and DAG edges (build order 8 and later). If a model is written then, it goes in `verification/lean/`,
+streams, zero-copy notifications and DAG edges. If a model is written then, it goes in `verification/lean/`,
 names the code it models, and is updated in the same change as that code
 and `docs/architecture.md`. TLA+ is the alternative if counterexample
 traces matter more than unbounded proofs; the decision is taken when the
@@ -451,5 +451,4 @@ cargo kani --lib                # every harness
 ```
 
 Kani brings its own toolchain, so the crate's `rust-version` and the
-stable toolchain are unaffected. Version 0.68.0 was used for the results
-above.
+stable toolchain are unaffected. The current version here is 0.69.0.

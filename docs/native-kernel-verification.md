@@ -1,10 +1,10 @@
 # Native kernel verification
 
 This checklist coordinates native runs, fixtures and fixes across machines.
-Use [coverage](coverage.md) for shipped routes and the linked draft PRs for
-work in progress. Run the current code on each kernel first. Run branch tests
-once their implementation is available, then rerun affected checks on the
-integration commit.
+[#42](https://github.com/h3xc4t/charon/pull/42) lists the open checks, each with an
+ID and an owner, and [#161](https://github.com/h3xc4t/charon/issues/161) those that need
+hardware. An open box below names its ID, or #161, and adds the details of the
+fixture. Use [coverage](coverage.md) for shipped routes.
 
 ## Where to run
 
@@ -29,8 +29,7 @@ Ubuntu Slim runs formatting. [GitHub standard runner list](https://docs.github.c
 
 ## How to hand off a run
 
-Claim a checklist item in the draft PR before running to avoid duplicating
-work. For every result, link the tested commit, command and log, and record
+Claim the ID in #42 before running to avoid duplicating work. For every result, link the tested commit, command and log, and record
 the kernel release or NT build, CPU architecture, Rust toolchain, filesystem,
 privileges and active backend. On Unix collect `uname -a`, and on Windows use
 `Get-CimInstance Win32_OperatingSystem`. Record `rustc -vV` on both.
@@ -45,8 +44,7 @@ the next action and responsible PR. When refusal is the expected outcome,
 verify the precise error, ownership and lack of side effects. On failures,
 attach the smallest reproducer, iterate in the owning branch and rerun the
 reproducer plus the surrounding suite. Keep logs free of host secrets.
-Keep the PR in draft until all items below have evidence, then use the
-summary checklist in the PR body to record sign-off.
+Record the sign-off of a system in #42 once every box with its prefix is ticked.
 
 ## Linux
 
@@ -59,7 +57,7 @@ summary checklist in the PR body to record sign-off.
 - [x] Linux 6.8 ARM64 passed `bound_can_transport_names` on an isolated
   `test118` vcan link with can-isotp and can-j1939. Separate native sockets
   exchanged 1200-byte PDUs both ways on each protocol.
-- [ ] Verify physical CAN and FD bus traffic and link loss.
+- [ ] **#161** Verify physical CAN and FD bus traffic and link loss.
 - [x] #118 Linux 6.8 ARM64 passed TIPC RDM loopback and IEEE 802.15.4
   creation after loading the protocol modules. A separate native TIPC
   probe exchanged messages across two namespaces over veth.
@@ -67,13 +65,13 @@ summary checklist in the PR body to record sign-off.
   nodes on channel 15, PAN 0x4321, short addresses 0x100 and 0x101.
   Run both isolated fixtures with
   `cargo test --lib -- packet_can_kernel_tests --ignored`.
-- [ ] #133 / #42: IEEE 802.15.4 is verified on simulated radios only
+- [ ] **#161** #133: IEEE 802.15.4 is verified on simulated radios only
   ([native runs](native-runs.md), row #133). Run the ignored
   `engine::shared_tests::quic::radio` tests as root over two physical radios,
   with `CHARON_RADIO` naming both interfaces on PAN 0x4321 with short addresses
   0x100 and 0x101. Add acknowledgement loss at the edge of range, link-layer
   security and an unplugged adapter, which simulated radios cannot produce.
-- [ ] #134 / #42: TIPC is verified on Linux 6.8 ARM64 and 7.3 x86_64, on one
+- [ ] **LNX-5** #134: TIPC is verified on Linux 6.8 ARM64 and 7.3 x86_64, on one
   machine between two namespaces over a veth pair ([native runs](native-runs.md),
   row #134). Load `tipc`, give two linked network namespaces an identity and an
   Ethernet bearer, name them and the second one's device in `CHARON_TIPC`, and
@@ -86,7 +84,7 @@ summary checklist in the PR body to record sign-off.
 - [x] Linux 7.3.9 x86_64 passed pinned vectored transfers with both
   fixed opcodes enabled, ring clamping and copying-send tests. See
   [#42](https://github.com/h3xc4t/charon/pull/42) for setup flag measurements.
-- [ ] Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
+- [ ] **LNX-3, LNX-4, HW-1** Buffer backings: verify positive 2 MiB and 1 GiB hugetlb allocations,
   multi-node NUMA placement (including
   `numa_huge_pages_are_exact_or_out_of_memory` with huge pages free on
   another node only, which must fail with `OutOfMemory`), and `dax_reservation_maps_and_unmaps_persistent_memory`
@@ -101,12 +99,13 @@ summary checklist in the PR body to record sign-off.
   replacement, cancellation and retention of uncertain addresses at teardown.
 - [x] Linux 7.3.9 x86_64 without `CONFIG_ANON_VMA_NAME` verified sparse
   refusal in debug and release.
-- [ ] Repeat positive x86_64 sparse tests with anonymous VMA naming enabled.
-- [ ] Verify hardware sparse bindings on a GPU with native bind, flush and
+- [x] Positive sparse tests on x86_64 with anonymous VMA naming passed 10 of 10 in
+  debug and release at 4e9b6469 on Linux 7.0.0 (Ubuntu 26.04 virtual machine).
+- [ ] **#161** Verify hardware sparse bindings on a GPU with native bind, flush and
   invalidate operations. Verify DMA visibility and ownership, cancellation
   after submission, partial changes and quiescent teardown before exposing
   the hardware route (#42).
-- [ ] Workstation and hosted x64/arm64. Run debug and release with io_uring,
+- [ ] **LNX-1, CI-1** Workstation and hosted x64/arm64. Run debug and release with io_uring,
   epoll and pool-only. Verify the selected backend, cancellation, teardown
   and resource limits. Run limit tests as an unprivileged user. On a
   disposable kernel, have root lower `fs.file-max` just above
@@ -131,7 +130,7 @@ summary checklist in the PR body to record sign-off.
   atomic close-on-exec and descriptor-count checks across hosted Linux images.
   Done: every hosted Ubuntu x64 and arm64 image passed both profiles in
   [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
-- [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
+- [ ] **CI-1, #161** On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then `XdpSocket` in zero-copy mode on a spare interface whose
   driver supports it, with `XdpReceived::forward` between two cards, `XdpSocket::open_stamped`
   with `charon-xdp-timestamps` on a card that stamps every frame, and
@@ -161,7 +160,7 @@ summary checklist in the PR body to record sign-off.
   pool-only, with and without `Inline`, in debug and release (648 library
   tests; 661 with `quic` in release, where the debug run hit the
   reservation-naming race #96 fixes).
-- [ ] Verify `I2C_RDWR` combined transfers, NACK, arbitration loss,
+- [ ] **#161** Verify `I2C_RDWR` combined transfers, NACK, arbitration loss,
   timeouts, SMBus block transfers, packet error checking and adapter
   removal on an adapter with `I2C_FUNC_I2C` and a controlled device. The
   local `i2c-stub` adapter reports SMBus functions only.
@@ -169,7 +168,7 @@ summary checklist in the PR body to record sign-off.
 - [x] #68: verify software ETF transmit-time pacing on Linux 6.8 ARM64
   through io_uring and epoll in both profiles. Hardware offload remains
   a separate fixture.
-- [ ] #42: script the guest reset under a connected Linux vhost socket and
+- [ ] **LNX-6** script the guest reset under a connected Linux vhost socket and
   record how long the host's connection stays established, for stream and
   sequenced packet. One manual run each exists ([quirks](quirks.md)).
 - [x] #76: verify VM sockets (`AF_VSOCK`, `SocketDomain::Vsock`,
@@ -188,7 +187,7 @@ summary checklist in the PR body to record sign-off.
   and `SendZeroCopy` refusals, unprivileged `RTM_NEWLINK` `PermissionDenied`,
   cancellation, teardown and duplicate blocking-mode restoration (plus
   x86_64 hosted re-check below with hosted images).
-- [ ] #79: Linux is verified over a real link, with and without pairing
+- [ ] **#161** #79: Linux is verified over a real link, with and without pairing
   ([native runs](native-runs.md), row #131). Verify Bluetooth RFCOMM and
   L2CAP independently on each available BSD adapter, including socket creation, address/name
   conversion, missing-adapter and permission refusal, peer loss,
@@ -196,14 +195,14 @@ summary checklist in the PR body to record sign-off.
   `ConnectEx`/`AcceptEx` capability refusal with a radio; Windows L2CAP and
   Bluetooth datagram sockets are intentionally unsupported. Record
   cross-target checks separately from native adapter evidence.
-- [ ] #42: check the two entries that [the option catalogue](options.md) marks *unverified*:
+- [ ] **NT-7, ALL-2** check the two entries that [the option catalogue](options.md) marks *unverified*:
   whether Windows honours `IP_TOS`, and what `TCP_FASTOPEN` means on each system.
-- [ ] #42: run the socket options that need hardware or a host
+- [ ] **LNX-7, #161** run the socket options that need hardware or a host
   ([native runs](native-runs.md) has the others): `hyperv_options_reach_the_provider` on a
   Hyper-V host, `SendMtu` of `bluetooth_options_reach_the_kernel` on a Linux kernel that
   lets it be set, and `frames_cross_in_order_while_the_rings_wrap` as root on Linux 6.17 or
   later, for `XdpSocket::set_transmit_budget`. Without them the tests check only the refusals.
-- [ ] #132 / #42: Linux is verified on virtual buses only
+- [ ] **#161** #132: Linux is verified on virtual buses only
   ([native runs](native-runs.md), row #132). Run the ignored
   `engine::shared_tests::quic::can` tests as root over two CAN controllers,
   with `CHARON_CAN` naming both interfaces: at least one classical and FD
@@ -244,25 +243,25 @@ separately on a NIC that supports launch time.
 
 ## NT
 
-- [ ] Buffer backings: verify section handle transfer, AWE remapping,
+- [ ] **NT-4, HW-2** Buffer backings: verify section handle transfer, AWE remapping,
   nonpaged/large/giant page allocation, and multi-node NUMA preference on
   native x64 and arm64. Run ignored `buf::windows::tests` with the
   lock-pages privilege enabled. Set `CHARON_WINDOWS_GIANT=1` on a positive
   giant-page fixture. Verify actual D3D12 and Vulkan imported device objects
   on graphics hardware. [#111](https://github.com/h3xc4t/charon/pull/111)
-- [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
+- [ ] **NT-1, NT-6** On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
   signal delivery, cancellation and teardown. Record the native Rust host.
 - [x] IOCP DNS cancellation tests (`pending_lookup_cancellation_discards_only_its_own_result`
   and the four beside it) passed on Windows 11 ARM64 and Windows Server 2025 x86_64
   at `fa761eeb`, in debug and release.
-- [ ] Confirm the Winsock error of an expired provider wait
+- [ ] **NT-2** Confirm the Winsock error of an expired provider wait
   (`provider_abort_fails_as_a_timeout` assumes `WSA_E_CANCELLED`), and observe a
   synchronous `GetAddrInfoExW` return natively.
-- [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
+- [ ] **NT-1** Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
   on unsupported handles, native socket setup and both Windows handle-transfer
   routes across hosted Windows images (x64 and ARM64).
-- [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
+- [ ] **NT-1, NT-3, #161** Probe IoRing and registered socket I/O on capable builds. Exercise
   completion coexistence, registration lifetime and refusal when absent.
   Windows 11 Pro 25H2 arm64 (10.0.26200, NTFS, IoRing v4, virtualised QEMU
   NVMe) verified 24/24 `ioring` + `coexistence` tests in debug and release
@@ -297,7 +296,7 @@ separately on a NIC that supports launch time.
   accept, names, refusals and two-way QUIC, and connections in both
   directions with a FreeBSD guest. Windows 11 ARM64 without Hyper-V refuses
   creation with `WSAENETDOWN`. See the [fixture](#hyper-v-socket-fixture).
-- [ ] #130 / #42: run the same tests on bare-metal Hyper-V, on ARM64 and
+- [ ] **#161** #130: run the same tests on bare-metal Hyper-V, on ARM64 and
   from inside a Windows guest (`HyperVId::PARENT`).
 
 ### Hyper-V socket fixture
@@ -325,11 +324,11 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## XNU
 
-- [ ] [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
+- [ ] **ALL-3** [#119](https://github.com/h3xc4t/charon/pull/119): verify remaining
   shared TLS provider, header protection and protocol routing with native
   cross-provider interoperability on Apple, Linux, FreeBSD and NT; record
   per-direction kTLS capability separately where present.
-- [ ] [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
+- [ ] **ALL-3** [#120](https://github.com/h3xc4t/charon/pull/120): verify QUIC over
   connected and addressed Unix datagrams on applicable primaries, including
   native source identity, Retry/NEW_TOKEN policy, truncation, rights cleanup,
   cancellation and teardown. Preserve UDP interoperability.
@@ -337,20 +336,20 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] #118 Darwin arm64 passed event filtering, header validation,
   cancellation, pending teardown, controller lookup and the attach or
   permission-refusal fixture. Raw NDRV creation returned `EPERM`.
-- [ ] Verify controlled event delivery and privileged NDRV attach, traffic
+- [ ] **#161** Verify controlled event delivery and privileged NDRV attach, traffic
   and detach on an isolated interface.
 
-- [ ] Buffer backings: run `intel_superpage_slab_is_writable` on native
+- [ ] **#161, HW-3** Buffer backings: run `intel_superpage_slab_is_writable` on native
   Intel macOS with available 2 MiB pages. Verify IOSurface/Mach memory and
   Metal shared and no-copy storage on both architectures, including
   synchronized GPU access and ownership through teardown.
   [#111](https://github.com/h3xc4t/charon/pull/111)
-- [ ] Run kqueue and pool-only on the MacBook and a hosted Intel image.
+- [ ] **XNU-1, CI-1** Run kqueue and pool-only on the MacBook and a hosted Intel image.
   Close the existing `RawFcntl` support assertion, run the raw-control,
   signal and limit tests and verify fallback, wakeup and teardown.
-- [ ] Verify vnode rename, delete and content changes. Pin duplicate key
-  refusal, cancellation isolation and reuse after terminal cleanup.
-  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [x] macOS 27.3 ARM64 passed all eight vnode tests in both profiles: rename, delete and
+  content changes, independent watches on one descriptor, cancellation isolation and
+  reuse of a slot.
 - [x] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
   Done on macOS 27.2.1 arm64 at `53ca91c` in both profiles.
@@ -363,7 +362,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   (unclaimed/claimed states, `aio_cancel` + `EVFILT_USER`, `SignalWait`
   collision refusal, and stray signal delivery). See
   [recorded runs](native-runs.md#recorded-runs).
-- [ ] On macOS 15, run the same filter in both profiles with `SIGEV_KEVENT`
+- [ ] **#161** On macOS 15, run the same filter in both profiles with `SIGEV_KEVENT`
   inactive (both unclaimed pool fallback and claimed `SIGEV_SIGNAL`
   fallback).
 - [x] Verify `flock` locks and refusals (`locks::*`) with kqueue and
@@ -374,7 +373,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   `TIOCEXCL` and one-byte kqueue writes to a blocking controller. Done on
   macOS 27.3 arm64 at `72254dd` with every local gate in AGENTS.md (Kani:
   90 harnesses).
-- [ ] #76 / #42: run `AF_VSOCK` stream round trips
+- [ ] **#161** #76: run `AF_VSOCK` stream round trips
   (`a_vsock_stream_binds_connects_and_names_each_end`) inside a macOS
   Virtualization.framework guest (bare macOS hosts lack a virtio-vsock
   transport and refuse socket creation with `ENODEV`).
@@ -387,7 +386,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## FreeBSD
 
-- [ ] Buffer backings: verify shrink-sealed memfd ranges, large-page slabs
+- [ ] **FBSD-1** Buffer backings: verify shrink-sealed memfd ranges, large-page slabs
   and netmap VALE extra-buffer exhaustion and recovery on native arm64 and
   amd64. Run `buf::netmap::tests -- --ignored` with `/dev/netmap` access.
   Set `CHARON_FREEBSD_GIANT=1` on an available 1 GiB page fixture.
@@ -398,7 +397,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   Done on FreeBSD 15.1 arm64 and amd64, both filesystems and both profiles
   ([native runs](native-runs.md#recorded-runs)).
   [Fallocate](https://github.com/h3xc4t/charon/pull/13)
-- [ ] Verify file-range copy short counts and failure effects, vnode
+- [ ] **FBSD-2** Verify file-range copy short counts and failure effects, vnode
   duplicate and cancellation behavior, and thread-directed and queued
   real-time signal delivery.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
@@ -428,7 +427,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] #130: verify FreeBSD `AF_HYPERV` on an amd64 Hyper-V guest: single
   bind, names, refusals and connections in both directions with the
   [Hyper-V host](#hyper-v-socket-fixture).
-- [ ] #130 / #42: repeat on an ARM64 Hyper-V guest.
+- [ ] **#161** #130: repeat on an ARM64 Hyper-V guest.
 - [x] #77: verify FreeBSD `AF_ROUTE` (`SocketDomain::Route`, `RouteProtocol`,
   `SocketType::Raw`, `RouteRecords`, `RouteReplyTracker`) on FreeBSD 15.2
   ARM64 (UFS) across kqueue and pool-only in debug and release: loopback
@@ -438,7 +437,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## NetBSD
 
-- [ ] Run `cargo test --lib -- packet_can_kernel_tests` on NetBSD 11.1:
+- [ ] **NBSD-3** Run `cargo test --lib -- packet_can_kernel_tests` on NetBSD 11.1:
   record whether raw `AF_CAN` creation is supported and verify the address
   name when it is. The family exposes only classic raw CAN; FD, ISO-TP and
   J1939 are Linux-only.
@@ -512,7 +511,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   (`OutOfMemory`, effect `Uncertain`) in about one release run in five
   under the parallel suite: the fixed-replacement `mmap` is refused by the
   kernel, and the engine reports it as [Q7](quirks.md) requires.
-- [ ] Find why fixed replacement fails with `ENOMEM` on DragonFly under
+- [ ] **DFLY-1** Find why fixed replacement fails with `ENOMEM` on DragonFly under
   load, and decide whether the unmap should retry. It needs the kqueue
   tests running in parallel: alone the test passed 40 of 40, the module
   serially 15 of 15, and the module in parallel failed about one run in
@@ -542,7 +541,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   Rust 1.98.1 compatibility mode (`--ignore-rust-version`, `box_vec_non_null`
   enabled) in debug and release (22 focused library tests). MSRV re-check
   remains open above. [BSD readiness](https://github.com/h3xc4t/charon/pull/69)
-- [ ] #77 / #42: run `route` kernel and unit tests natively on DragonFly BSD.
+- [ ] **DFLY-4** #77: run `route` kernel and unit tests natively on DragonFly BSD.
 
 ## illumos
 
@@ -563,7 +562,7 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   (`engine::illumos_tests`). The `/dev/poll` TCG measurement is recorded
   separately ([coverage](coverage.md#event-ports)); a hardware or KVM
   measurement stays open.
-- [ ] Run the Unix engine suite (`tests/kernel/unix`), which is not built
+- [ ] **ILL-1** Run the Unix engine suite (`tests/kernel/unix`), which is not built
   for illumos. In a trial run after fixing `send_nowait`, 136 passed, 44
   failed and two hung (`locks::waiting_pool_locks_a_registered_file_after_the_holder_releases_it`
   and `repeaters::a_lane_frees_only_when_its_event_is_taken`, which waits
@@ -581,17 +580,17 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   `ptem` and `ldterm` pushed: settings apply, `TIOCEXCL` is refused with
   `EINVAL`, and the controller sees no hangup. Native Clippy is clean at
   `2b0cc49`; the Unix engine suite that holds its tests is not built for illumos.
-- [ ] #77 / #42: run `AF_ROUTE` kernel tests on OmniOS. They are not built for illumos;
+- [ ] **ILL-2** #77: run `AF_ROUTE` kernel tests on OmniOS. They are not built for illumos;
   the unit tests passed there at `fa761eeb`.
 
 ## Oracle Solaris
 
-- [ ] Provision a distinct Solaris guest or host. Record the release,
+- [ ] **#161** Provision a distinct Solaris guest or host. Record the release,
   toolchain and native build and probe event ports and `/dev/poll`.
-- [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
+- [ ] **#161** Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
   [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
-- [ ] #77 / #42: run `AF_ROUTE` unit and kernel tests natively on Oracle Solaris.
+- [ ] **#161** #77: run `AF_ROUTE` unit and kernel tests natively on Oracle Solaris.
 
 ## Redox
 
@@ -603,13 +602,13 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   errors, symlink failure effects and scoped teardown.
 - [x] #54: Probe `/scheme/event` for pipe and socket readability and
   registration removal. A dedicated readiness primary is feasible.
-- [ ] #54: repeat the zero-delay timer-order test on x86-64 KVM or hardware.
-  The serial runs passed on TCG; one parallel debug run missed an already
-  due timer. Investigate monotonic-clock behavior if it recurs.
+- [x] #54: Redox 0.5.12 build 620 on x86_64 KVM with two vCPUs passed ten timer-order
+  runs and three parallel library runs for each profile. Keep a virtual network card
+  attached: without one the TCP readiness test fails.
 - [x] Redox readiness: verify the event-scheme primary, remote/pool wakeups,
   task adapters, cancellation, stale events, exhaustion and stream EOF.
 - [x] QUIC on Redox: run the `quic` tests in debug and release on the guest.
-- [ ] QUIC on Redox: pass shared memory between processes.
+- [ ] **RDX-1** QUIC on Redox: pass shared memory between processes.
 - [x] Library tests on x86-64 KVM (image build 615, kernel 0.5.12
   `85743b65`): 260 passed in debug and release at `4e7c57b8`.
 - [x] Futex, `statx`, stream and reservation tests in debug and release on
@@ -617,11 +616,11 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 
 ## CI and sign-off
 
-- [ ] Validate the workflow locally with `actionlint` and confirm
-  the dispatch-only CI trigger and release check. Verify that PR merge
-  rules do not require CI, which never starts by itself.
-- [ ] After hosted quota returns, link a successful run of every configured
+- [x] `actionlint` passed. CI starts only by dispatch, and `main` has no required
+  status checks. A local test of the release guard accepted a successful run and
+  refused a commit without one.
+- [ ] **CI-1** After hosted quota returns, link a successful run of every configured
   image, dispatched on the PR branch.
-- [ ] Verify the release guard accepts a tag whose commit has a
+- [ ] **CI-2** Verify the release guard accepts a tag whose commit has a
   successful CI run dispatched on main and refuses a commit without one.
   Link the evidence and confirm every kernel above has completed native sign-off.

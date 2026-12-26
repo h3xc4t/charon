@@ -1,7 +1,7 @@
 # Sockets per system
 
 Catalogue of operating-system socket families (`AF_*`) and socket types
-(`SOCK_*`) that charon aims to cover, mapped onto charon's three-tier
+(`SOCK_*`), mapped onto charon's three-tier
 configuration model, operations, resource kinds and quirks
 (`docs/architecture.md`).
 
@@ -17,7 +17,10 @@ Linux packet sockets (`SocketDomain::Packet`, raw or cooked) and Linux/NetBSD
 CAN sockets (`SocketDomain::Can`, raw CAN on NetBSD; raw, ISO-TP and J1939 on
 Linux), and Bluetooth sockets (`SocketDomain::Bluetooth`): RFCOMM streams and L2CAP
 sequenced packets on Linux and the supported BSD targets, and RFCOMM streams
-on Windows. `net::BluetoothAddress` validates RFCOMM channels and L2CAP
+on Windows. Linux also has TIPC (`SocketDomain::Tipc`) and IEEE 802.15.4
+(`SocketDomain::Ieee802154`), and macOS kernel events, kernel controls and
+`AF_NDRV` (`SocketDomain::KernelEvent`, `KernelControl`, `Ndrv`).
+`net::family` lists the socket types of each family. `net::BluetoothAddress` validates RFCOMM channels and L2CAP
 PSMs; Windows L2CAP is not implemented. `Send`, `Recv`, `Shutdown` and
 `SendZeroCopy` also run on connected or registered descriptors. `Bind` and
 `Connect` take a `net::SocketAddress`: an IP address, a
@@ -210,7 +213,7 @@ socket reports the wildcard address.
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
 `SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
 Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue on a macOS
-11 or newer deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
+11 or newer deployment, illumos event ports or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
 an explicit destination or connected peer, and optional source address
 and interface packet info. An empty list
 sends a zero-byte datagram. The engine checks socket family, type and
@@ -471,7 +474,7 @@ Primary references: [Apple system socket API](https://developer.apple.com/librar
     `WSARecvMsg`. `Engine::local_address` and `Engine::peer_address`
     read either end of a socket, an accepted one included. RIO carries
     them through `RIOSendEx` and `RIOReceiveEx`. Planned: typed control
-    messages for `SIO_TIMESTAMPING` and `AF_ALG` headers. Descriptor
+    messages for `SIO_TIMESTAMPING`. Descriptor
     rights travel only through `SendHandles` and `RecvHandles`.
   - `Bind` and `Listen` run `Inline`, or on io_uring from Linux 6.11
     where `Inline` is off, only where provably O(1) and
