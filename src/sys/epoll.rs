@@ -13,8 +13,11 @@
 //! itself be non-blocking, and any other end is declined, since a file's
 //! side of a splice can wait for its disk.
 //!
-//! Each accepted operation holds its own duplicate of the descriptor, and
-//! deregisters it before closing it: epoll keys registrations by open file
+//! An operation on a registered socket is tried first if nothing waits before
+//! it. It then waits for a change that one edge-triggered registration of the
+//! engine's descriptor reports, which lasts until the descriptor leaves the
+//! engine. Every other operation holds its own duplicate of the descriptor,
+//! and deregisters it before closing it: epoll keys registrations by open file
 //! description, so closing a duplicate alone would leave a stale entry.
 
 use alloc::collections::VecDeque;
@@ -28,12 +31,14 @@ use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
 };
 
-use super::pending::{self, Keys, Lines, Place};
+use super::pending::{self, Lines, Place, Sides, Tried};
 use super::unix::{PipeMove, Readiness};
 use super::{
     Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Medium, Request, Start,
     Target, Wait,
 };
+use arbitrary_int::u24;
+
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
@@ -42,6 +47,8 @@ use crate::op::{PollInterest, SyscallOpKind};
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
+/// Tag of the registrations of registered descriptors, whose place is the slot.
+const FILE: u8 = 4;
 /// Tag of the eventfd registration.
 const WAKE: u8 = 1;
 const TIMER: u8 = 2;
@@ -116,6 +123,29 @@ impl Moving<'_> {
 
     fn disarm(&self, epoll: &OwnedFd) {
         epoll::delete(epoll, self.pipes.end(self.armed)).ok();
+    }
+}
+
+/// Has epoll report each change of a registered descriptor in the directions
+/// `watched` and `more`, until it leaves the engine.
+fn watch(
+    epoll: &OwnedFd,
+    target: &Target<'_>,
+    file: u32,
+    watched: Sides,
+    more: Sides,
+) -> Result<(), Errno> {
+    let sides = watched.union(more);
+    let mut flags = EventFlags::ET | EventFlags::RDHUP;
+    flags.set(EventFlags::IN, sides.contains(Sides::READ));
+    flags.set(EventFlags::OUT, sides.contains(Sides::WRITE));
+    let slot = u24::try_new(file).map_err(|_| Errno::OVERFLOW)?;
+    let cookie = CompletionCookie::internal(FILE).with_slot(slot);
+    let data = EventData::new_u64(cookie.raw_value());
+    if watched.is_empty() {
+        epoll::add(epoll, target.descriptor, data, flags)
+    } else {
+        epoll::modify(epoll, target.descriptor, data, flags)
     }
 }
 
@@ -218,10 +248,11 @@ impl<'env> Driver<'env> {
     pub(crate) fn new_secondary(
         eventfd: BorrowedFd<'env>,
         capacity: usize,
-        files: u32,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
-        let mut driver = Self::new(eventfd, capacity, files, modes)?;
+        // The primary runs the usual operations on registered descriptors,
+        // which can leave the engine while one waits here.
+        let mut driver = Self::new(eventfd, capacity, 0, modes)?;
         let timerfd = timerfd_create(
             TimerfdClockId::Monotonic,
             TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
@@ -299,11 +330,39 @@ impl<'env> Driver<'env> {
     /// Ends a pending transfer: deregister, then close the duplicate.
     fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
-        // Failure means the registration is already gone; either way the
-        // duplicate is closed next, with no entry left behind.
-        epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
-        self.lines.leave(&pending.place);
+        self.end(&pending);
         Some(pending)
+    }
+
+    fn end(&mut self, pending: &Pending<'_>) {
+        if !pending.place.is_watched() {
+            // Failure means the registration is already gone; either way the
+            // duplicate is closed next, with no entry left behind.
+            epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
+        }
+        self.lines.leave(&pending.place);
+    }
+
+    /// Tries the operations that wait for what epoll reports of a registered
+    /// descriptor. One that finds the socket not ready after all waits on:
+    /// the next change is reported again.
+    fn on_change(&mut self, file: u32, flags: EventFlags, out: &mut VecDeque<Event>) {
+        let failed = EventFlags::HUP | EventFlags::ERR;
+        let reading = flags.intersects(EventFlags::IN | EventFlags::RDHUP | failed);
+        let writing = flags.intersects(EventFlags::OUT | failed);
+        for (side, is_ready) in [(Sides::READ, reading), (Sides::WRITE, writing)] {
+            if is_ready && let Some(cookie) = self.lines.first(file, side) {
+                self.on_ready(cookie, out);
+            }
+        }
+    }
+
+    /// Ends the watch of a descriptor that leaves the engine. A duplicate of
+    /// it would keep the registration in the kernel.
+    pub(super) fn forget(&mut self, file: u32, descriptor: BorrowedFd<'_>) {
+        if !self.lines.unwatch(file, Sides::all()).is_empty() {
+            epoll::delete(&self.epoll, descriptor).ok();
+        }
     }
 
     /// Starts the connect of an accepted, registered `Connect`. Its result
@@ -399,6 +458,7 @@ impl<'env> Driver<'env> {
             return;
         };
         let result = match pending.attempt() {
+            Err(Errno::AGAIN) if pending.place.is_watched() => return,
             Err(Errno::AGAIN) => {
                 // Not ready after all: wait again.
                 let flags = pending.flags();
@@ -468,11 +528,18 @@ impl DriverTrait for Driver<'_> {
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        if let Some(result) = self.lines.try_first(&target, &attempt) {
-            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
-            return Start::Accepted;
-        }
-        let entered = self.lines.enter(&target, attempt.interest(), Keys::Descriptor);
+        let interest = attempt.interest();
+        let entered = match self.lines.try_first(&target, &attempt) {
+            Tried::Ended(result) => {
+                self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+                return Start::Accepted;
+            }
+            Tried::NotReady => {
+                let watch = |file, watched, more| watch(&self.epoll, &target, file, watched, more);
+                self.lines.enter_watched(&target, interest, cookie, watch)
+            }
+            Tried::No => self.lines.enter_apart(&target, interest),
+        };
         let (descriptor, place) = match entered {
             Ok(entered) => entered,
             Err(error) => return Start::Rejected(error),
@@ -492,12 +559,12 @@ impl DriverTrait for Driver<'_> {
             }
         };
         let pending = Pending { descriptor, place, attempt, hold };
-        let registered = epoll::add(
-            &self.epoll,
-            pending.descriptor.borrow(),
-            EventData::new_u64(cookie.raw_value()),
-            pending.flags(),
-        );
+        let registered = if pending.place.is_watched() {
+            Ok(())
+        } else {
+            let data = EventData::new_u64(cookie.raw_value());
+            epoll::add(&self.epoll, pending.descriptor.borrow(), data, pending.flags())
+        };
         match registered {
             Ok(()) => match self.pending.insert(cookie, pending) {
                 Ok(()) if let Request::Connect { address, .. } = *request => {
@@ -507,8 +574,7 @@ impl DriverTrait for Driver<'_> {
                 Ok(()) => Start::Accepted,
                 Err(pending) => {
                     // The engine never reuses a live slot; undo and refuse.
-                    epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
-                    self.lines.leave(&pending.place);
+                    self.end(&pending);
                     Start::Rejected(Error::new(ErrorKind::Busy))
                 }
             },
@@ -589,6 +655,8 @@ impl DriverTrait for Driver<'_> {
             let cookie = CompletionCookie::new_with_raw_value(event.data.u64());
             if !cookie.is_internal() {
                 self.on_ready(cookie, out);
+            } else if cookie.kind_index() == FILE {
+                self.on_change(cookie.slot().value(), event.flags, out);
             } else if cookie.kind_index() == INOTIFY
                 && let Some(inotify) = &mut self.inotify
             {

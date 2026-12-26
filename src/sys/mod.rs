@@ -2356,13 +2356,8 @@ impl<'env> Primary<'env> {
                 return None;
             }
             let capacity = capacity.min(crate::num::usize_from(ring.capacity()));
-            let driver = epoll::Driver::new_secondary(
-                ring.eventfd(),
-                capacity,
-                config.registered_files,
-                pcb.modes(),
-            )
-            .ok()?;
+            let driver =
+                epoll::Driver::new_secondary(ring.eventfd(), capacity, pcb.modes()).ok()?;
             ring.watch_epoll(driver.readiness_fd().ok()?);
             Some(driver)
         })();
@@ -2710,6 +2705,22 @@ impl<'env> Primary<'env> {
         match self {
             Self::Uring(driver) => driver.pins(buf),
             Self::None | Self::Epoll(_) | Self::Poll(_) | Self::_Phantom(..) => false,
+        }
+    }
+
+    /// Lets go of what an operation left behind on the registered
+    /// `descriptor`, which leaves the engine and on which none waits.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "only epoll and kqueue watch on")
+    )]
+    pub(crate) fn forget(&mut self, index: u32, descriptor: &OwnedDescriptor) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.forget(index, std::os::fd::AsFd::as_fd(descriptor)),
+            #[cfg(kqueue)]
+            Self::Kqueue(driver) => driver.forget(index, std::os::fd::AsFd::as_fd(descriptor)),
+            _ => _ = (index, descriptor),
         }
     }
 

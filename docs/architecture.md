@@ -537,6 +537,21 @@ readiness path forces per-call nonblocking mode. Relibc supplies directory-relat
 namespace operations. Direct I/O and locks are unavailable, and vectored
 transfers run on the pool only.
 
+The readiness drivers try an operation on a registered socket before they wait, if
+the call cannot block and no earlier operation waits in the same direction. This
+covers `Recv`, `Send`, `SendMsg` and `RecvMsg`, and `Accept` on a nonblocking
+listener. If the socket is not ready, the operation waits on the engine's own
+descriptor. epoll and kqueue then keep watching the socket and report each change
+(`EPOLLET`, `EV_CLEAR`), so later operations register nothing. The next one tries
+first, so it also finds what arrived while none waited. The watch ends when the
+descriptor leaves the engine. kqueue also ends the watch of a direction whose change
+no operation waits for. On both, every other
+operation waits on a duplicate of its own: a further one in the same direction, one
+on a descriptor that is not registered or is no socket, `Connect` and `PollReady`.
+Event ports, `/dev/poll` and `poll` register each wait, one at a time on the
+engine's descriptor and the others on duplicates.
+io_uring uses none of this.
+
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace
 each other. It completes with the requested events seen, plus `REVOKE`. This

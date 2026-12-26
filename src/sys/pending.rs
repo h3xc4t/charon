@@ -8,6 +8,7 @@ use rustix::io::Errno;
 
 use super::unix::Readiness;
 use super::{Attempt, HeldDescriptor, Medium, Target, Transfer};
+use crate::cookie::CompletionCookie;
 use crate::coverage::KindSet;
 use crate::error::Error;
 use crate::num::usize_from;
@@ -16,13 +17,15 @@ use crate::op::{PollInterest, SyscallOpKind};
 bitflags::bitflags! {
     /// The directions an operation waits for.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    struct Sides: u8 {
+    pub(super) struct Sides: u8 {
         const READ = 1;
         const WRITE = 1 << 1;
     }
 }
 
 impl Sides {
+    const EACH: [Self; 2] = [Self::READ, Self::WRITE];
+
     fn of(interest: PollInterest) -> Self {
         let mut sides = Self::empty();
         sides.set(Self::READ, interest.intersects(PollInterest::IN.union(PollInterest::PRI)));
@@ -49,39 +52,59 @@ pub(super) const fn takes(native: KindSet, kind: SyscallOpKind) -> bool {
     matches!(kind, K::RecvHandles) || native.contains(kind)
 }
 
-/// How many registrations of one descriptor number the poller tells apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Keys {
-    /// One, whatever it waits for: epoll, event ports and `/dev/poll`.
-    Descriptor,
-    /// One for each direction: the filters of kqueue.
-    #[cfg(kqueue)]
-    Direction,
-}
-
 /// What waits on the registered descriptors, by their place in the engine's
 /// table. An operation that is the first in its direction is tried before it
-/// waits, and waits on the engine's own descriptor instead of a duplicate if
-/// the poller has no other registration of it.
+/// waits, and then waits on the engine's own descriptor instead of a
+/// duplicate if no other does.
 #[derive(Debug)]
 pub(super) struct Lines(Box<[Line]>);
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Line {
     /// Operations waiting to read and to write. Bounded by the slot table.
     waiting: [u32; 2],
-    /// The directions in which one waits on the engine's own descriptor.
+    /// Which of them waits on the engine's own descriptor, where `own` says
+    /// that one does.
+    first: [CompletionCookie; 2],
     own: Sides,
+    /// The directions the poller reports without being asked again.
+    watched: Sides,
 }
 
 impl Line {
+    const EMPTY: Self = Self {
+        waiting: [0; 2],
+        first: [CompletionCookie::DEFAULT; 2],
+        own: Sides::empty(),
+        watched: Sides::empty(),
+    };
+
     fn count(&mut self, sides: Sides, change: impl Fn(u32) -> u32) {
-        for (side, waiting) in [Sides::READ, Sides::WRITE].into_iter().zip(&mut self.waiting) {
+        for (side, waiting) in Sides::EACH.into_iter().zip(&mut self.waiting) {
             if sides.contains(side) {
                 *waiting = change(*waiting);
             }
         }
     }
+
+    /// Whether an operation waits in one of the directions `sides`.
+    fn is_busy(&self, sides: Sides) -> bool {
+        Sides::EACH
+            .into_iter()
+            .zip(self.waiting)
+            .any(|(side, waiting)| sides.contains(side) && waiting != 0)
+    }
+}
+
+/// What came of an operation before it waits.
+pub(super) enum Tried {
+    /// It has ended.
+    Ended(Result<super::Ready, Errno>),
+    /// The socket is not ready, and nothing waits before the operation.
+    #[cfg_attr(event_ports, expect(dead_code, reason = "event ports report once"))]
+    NotReady,
+    /// Not tried: it could wait, or overtake another.
+    No,
 }
 
 /// The place of a waiting operation, to be given back with [`Lines::leave`].
@@ -94,35 +117,45 @@ pub(super) struct Place {
     own: Sides,
 }
 
+impl Place {
+    /// Whether the operation waits for what the poller watches anyway, so
+    /// that it needs no registration of its own.
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) const fn is_watched(&self) -> bool {
+        !self.own.is_empty()
+    }
+}
+
 impl Lines {
     /// Room for `files` registered descriptors, as many as the engine takes.
     pub(super) fn new(files: u32) -> Result<Self, Error> {
-        crate::fallible::boxed_slice(usize_from(files), |_| Line::default()).map(Self)
+        crate::fallible::boxed_slice(usize_from(files), |_| Line::EMPTY).map(Self)
+    }
+
+    fn line(&mut self, target: &Target<'_>) -> Option<(u32, &mut Line)> {
+        let index = target.registered?.index;
+        self.0.get_mut(usize_from(index)).map(|line| (index, line))
     }
 
     /// Performs `attempt` if it cannot wait and overtakes no earlier
-    /// operation. `None` if it is to wait for readiness first.
-    pub(super) fn try_first(
-        &self,
-        target: &Target<'_>,
-        attempt: &Attempt,
-    ) -> Option<Result<super::Ready, Errno>> {
-        let file = target.registered.filter(|file| file.medium == Medium::Socket)?;
-        let line = self.0.get(usize_from(file.index))?;
-        let mut before = *line;
+    /// operation.
+    pub(super) fn try_first(&mut self, target: &Target<'_>, attempt: &Attempt) -> Tried {
         let sides = Sides::of(attempt.interest());
-        before.count(Sides::all().difference(sides), |_| 0);
-        if before.waiting != [0; 2] || !never_waits(target.descriptor, attempt) {
-            return None;
+        let is_first = is_socket(target)
+            && self.line(target).is_some_and(|(_, line)| !line.is_busy(sides))
+            && never_waits(target.descriptor, attempt);
+        if !is_first {
+            return Tried::No;
         }
         match super::unix::attempt_ready(attempt, target.descriptor, None) {
-            Err(Errno::AGAIN) => None,
-            result => Some(result),
+            Err(Errno::AGAIN) => Tried::NotReady,
+            result => Tried::Ended(result),
         }
     }
 
     /// Counts an operation that waits on `target`, and finds the descriptor
-    /// it waits on.
+    /// to register for it alone: the engine's own if no other operation waits
+    /// on that, as the poller knows one registration of a descriptor.
     ///
     /// # Errors
     ///
@@ -131,29 +164,93 @@ impl Lines {
         &mut self,
         target: &Target<'_>,
         interest: PollInterest,
-        keys: Keys,
     ) -> Result<(HeldDescriptor, Place), Error> {
         let sides = Sides::of(interest);
-        let Some((file, line)) = target
-            .registered
-            .and_then(|file| Some((file.index, self.0.get_mut(usize_from(file.index))?)))
-        else {
-            let place = Place { file: None, sides, own: Sides::empty() };
-            return Ok((target.duplicate()?, place));
+        let Some((file, line)) = self.line(target).filter(|(_, line)| line.own.is_empty()) else {
+            return self.enter_apart(target, interest);
         };
-        let wanted = match keys {
-            Keys::Descriptor => Sides::all(),
-            #[cfg(kqueue)]
-            Keys::Direction => sides,
-        };
-        let (descriptor, own) = if line.own.intersects(wanted) {
-            (target.duplicate()?, Sides::empty())
-        } else {
-            (target.persist()?, wanted)
-        };
-        line.own.insert(own);
+        let descriptor = target.persist()?;
+        line.own = Sides::all();
         line.count(sides, |waiting| waiting.saturating_add(1));
-        Ok((descriptor, Place { file: Some(file), sides, own }))
+        Ok((descriptor, Place { file: Some(file), sides, own: Sides::all() }))
+    }
+
+    /// Like [`enter`](Self::enter), on a duplicate.
+    ///
+    /// # Errors
+    ///
+    /// If the descriptor cannot be duplicated; nothing is then counted.
+    pub(super) fn enter_apart(
+        &mut self,
+        target: &Target<'_>,
+        interest: PollInterest,
+    ) -> Result<(HeldDescriptor, Place), Error> {
+        let sides = Sides::of(interest);
+        let descriptor = target.duplicate()?;
+        let file = self.line(target).map(|(file, line)| {
+            line.count(sides, |waiting| waiting.saturating_add(1));
+            file
+        });
+        Ok((descriptor, Place { file, sides, own: Sides::empty() }))
+    }
+
+    /// Counts the operation `cookie`, which was just [tried](Self::try_first)
+    /// and found the socket not ready. The poller reports the next change of
+    /// the socket, so the operation needs no registration of its own once
+    /// `watch` has the poller report `sides`, given with those it reports
+    /// already.
+    ///
+    /// # Errors
+    ///
+    /// That of `watch`, or if the descriptor cannot be duplicated, for want
+    /// of a free place. Nothing is then counted.
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) fn enter_watched(
+        &mut self,
+        target: &Target<'_>,
+        interest: PollInterest,
+        cookie: CompletionCookie,
+        watch: impl FnOnce(u32, Sides, Sides) -> Result<(), Errno>,
+    ) -> Result<(HeldDescriptor, Place), Error> {
+        let sides = Sides::of(interest);
+        let free = self
+            .line(target)
+            .filter(|(file, line)| *file <= WATCHED_FILES && !line.own.intersects(sides));
+        let Some((file, line)) = free else {
+            return self.enter_apart(target, interest);
+        };
+        let descriptor = target.persist()?;
+        if !line.watched.contains(sides) {
+            watch(file, line.watched, sides)?;
+            line.watched.insert(sides);
+        }
+        line.own.insert(sides);
+        for (side, first) in Sides::EACH.into_iter().zip(&mut line.first) {
+            if sides.contains(side) {
+                *first = cookie;
+            }
+        }
+        line.count(sides, |waiting| waiting.saturating_add(1));
+        Ok((descriptor, Place { file: Some(file), sides, own: sides }))
+    }
+
+    /// The operation to try now that the poller reports `side` of `file`.
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) fn first(&self, file: u32, side: Sides) -> Option<CompletionCookie> {
+        let line = self.0.get(usize_from(file)).filter(|line| line.own.contains(side))?;
+        Sides::EACH.into_iter().zip(line.first).find(|(each, _)| *each == side).map(|(_, it)| it)
+    }
+
+    /// Takes note that the poller no longer reports `sides` of `file`, and
+    /// returns those of them that it did.
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) fn unwatch(&mut self, file: u32, sides: Sides) -> Sides {
+        let Some(line) = self.0.get_mut(usize_from(file)) else {
+            return Sides::empty();
+        };
+        let ended = line.watched.intersection(sides);
+        line.watched.remove(ended);
+        ended
     }
 
     /// Counts an operation out that no longer waits.
@@ -165,6 +262,11 @@ impl Lines {
         }
     }
 }
+
+/// The last registered descriptor that a poller can report by its place: the
+/// room in a cookie. Operations on later ones wait on a duplicate.
+#[cfg(any(target_os = "linux", kqueue))]
+const WATCHED_FILES: u32 = CompletionCookie::MAX_SLOT;
 
 /// Whether `attempt` on a registered socket returns at once, ready or not,
 /// and what `ready_check` would refuse is left to it.
@@ -258,7 +360,7 @@ impl<'env> Pending<'env> {
             return Err(Refusal::Declined);
         }
         let (descriptor, place) =
-            lines.enter(target, attempt.interest(), Keys::Descriptor).map_err(Refusal::Rejected)?;
+            lines.enter(target, attempt.interest()).map_err(Refusal::Rejected)?;
         // On the descriptor the pending operation keeps, which its hold
         // is released through; the mode is the same open file's.
         let refusal = match check(target, descriptor.borrow(), attempt, modes) {

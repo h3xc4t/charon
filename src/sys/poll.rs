@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use rustix::io::Errno;
 
-use super::pending::{Lines, Pending, Refusal};
+use super::pending::{Lines, Pending, Refusal, Tried};
 use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -243,7 +243,7 @@ impl DriverTrait for Driver<'_> {
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        if let Some(result) = self.lines.try_first(&target, &attempt) {
+        if let Tried::Ended(result) = self.lines.try_first(&target, &attempt) {
             self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
             return Start::Accepted;
         }

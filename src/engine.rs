@@ -4615,6 +4615,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.primary_mut().forget(id.index, &registered.descriptor);
         self.drivers.unregister_file(&registered.descriptor, &mut registered.secondary);
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
@@ -4964,6 +4965,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(mut file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        self.drivers.primary_mut().forget(id.index, &file.descriptor);
         self.drivers.unregister_file(&file.descriptor, &mut file.secondary);
         #[cfg(target_os = "linux")]
         self.uncount(&file.load);

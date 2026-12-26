@@ -9,7 +9,12 @@
 //! descriptors always report ready and would block on the disk instead, so
 //! they are declined and go to the blocking pool.
 //!
-//! Every registration carries its operation's engine slot in `udata`, and
+//! An operation on a registered socket is tried first if nothing waits before
+//! it. It then waits for a change that an `EV_CLEAR` registration of the
+//! engine's descriptor reports, which stays for later operations and carries
+//! the descriptor's place in the engine's table.
+//!
+//! Every other registration carries its operation's engine slot in `udata`, and
 //! timers use the slot as their identifier, so an event leads straight to
 //! the slot-indexed state. Signal waits are the exception: one
 //! `EVFILT_SIGNAL` registration per signal serves every wait for it, and
@@ -36,7 +41,7 @@ use rustix::event::kqueue::{UserDefinedFlags, UserFlags};
 use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
-use super::pending::{self, Keys, Lines, Place};
+use super::pending::{self, Lines, Place, Sides, Tried};
 use super::signal::{self, Taken};
 use super::unix::Readiness;
 use super::{
@@ -150,6 +155,20 @@ pub(super) fn drain(kq: BorrowedFd<'_>) -> Result<(), Error> {
 /// The `udata` that carries an operation's slot through the kernel.
 const fn slot_data(cookie: CompletionCookie) -> *mut core::ffi::c_void {
     ptr::without_provenance_mut(usize_from(cookie.slot().value()))
+}
+
+/// Added to the place of a registered descriptor in the `udata` of its watch:
+/// more than any slot, and with the place less than the AIO queue's.
+const FILE: usize = 1 << 25;
+
+const _: () = assert!(FILE > usize_from(CompletionCookie::MAX_SLOT));
+
+/// The change `action` of the watch on one direction of a registered
+/// descriptor. Once added it reports each change, until it is deleted.
+fn watch_event(file: u32, fd: i32, side: Sides, action: EventFlags) -> KEvent {
+    let filter = if side == Sides::READ { EventFilter::Read(fd) } else { EventFilter::Write(fd) };
+    let data = ptr::without_provenance_mut(FILE.saturating_add(usize_from(file)));
+    KEvent::new(filter, action, data)
 }
 
 /// The longest timer, 34 years. rustix casts a much longer one to a negative number of
@@ -388,6 +407,32 @@ impl<'env> Driver<'env> {
         apply(self.kq, &[change])
     }
 
+    /// Tries the operation that waits for what kqueue reports of a registered
+    /// descriptor. If none does, kqueue need not report more: a socket that
+    /// is written to becomes writable with every answer of the peer.
+    fn on_change(&mut self, side: Sides, event: &KEvent, fd: i32, out: &mut VecDeque<Event>) {
+        let Some(file) = event.udata().addr().checked_sub(FILE).and_then(|it| it.try_into().ok())
+        else {
+            return;
+        };
+        if let Some(cookie) = self.lines.first(file, side) {
+            let seen = if side == Sides::READ { PollEvents::IN } else { PollEvents::OUT };
+            let (flags, data) = (event.flags(), event.data());
+            self.on_ready(usize_from(cookie.slot().value()), seen, flags, data, out);
+        } else if !self.lines.unwatch(file, side).is_empty() {
+            apply(self.kq, &[watch_event(file, fd, side, EventFlags::DELETE)]).ok();
+        }
+    }
+
+    /// Ends the watch of a descriptor that leaves the engine. A caller that
+    /// gets it back could register it with a kqueue of its own.
+    pub(super) fn forget(&mut self, file: u32, descriptor: BorrowedFd<'_>) {
+        for side in self.lines.unwatch(file, Sides::all()).iter() {
+            let event = watch_event(file, descriptor.as_raw_fd(), side, EventFlags::DELETE);
+            apply(self.kq, &[event]).ok();
+        }
+    }
+
     /// Ends the wait of a transfer.
     fn take_pending(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
@@ -397,6 +442,9 @@ impl<'env> Driver<'env> {
 
     /// Registers every filter of `pending`, or none.
     fn arm(&self, pending: &Pending<'_>, cookie: CompletionCookie) -> Result<(), Errno> {
+        if pending.place.is_watched() {
+            return Ok(());
+        }
         for filter in pending.filters() {
             if let Err(errno) = self.register(filter, cookie) {
                 self.disarm(pending);
@@ -407,6 +455,9 @@ impl<'env> Driver<'env> {
     }
 
     fn disarm(&self, pending: &Pending<'_>) {
+        if pending.place.is_watched() {
+            return;
+        }
         for filter in pending.filters() {
             self.deregister(filter);
         }
@@ -813,7 +864,8 @@ impl DriverTrait for Driver<'_> {
         if attempt.interest().contains(PollInterest::PRI) {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
-        if let Some(result) = self.lines.try_first(&target, &attempt) {
+        let tried = self.lines.try_first(&target, &attempt);
+        if let Tried::Ended(result) = tried {
             self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
             return Start::Accepted;
         }
@@ -827,7 +879,15 @@ impl DriverTrait for Driver<'_> {
             Ok(None) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         };
-        let entered = self.lines.enter(&target, attempt.interest(), Keys::Direction);
+        let entered = if matches!(tried, Tried::NotReady) {
+            let fd = target.descriptor.as_raw_fd();
+            let watch = |file, _, sides| {
+                apply(self.kq, &[watch_event(file, fd, sides, EventFlags::ADD | EventFlags::CLEAR)])
+            };
+            self.lines.enter_watched(&target, attempt.interest(), cookie, watch)
+        } else {
+            self.lines.enter_apart(&target, attempt.interest())
+        };
         let (descriptor, place) = match entered {
             Ok(entered) => entered,
             Err(error) => return Start::Rejected(error),
@@ -944,6 +1004,12 @@ impl DriverTrait for Driver<'_> {
             }
             match event.filter() {
                 EventFilter::Timer { .. } => self.on_timer(index, out),
+                EventFilter::Read(fd) if index >= FILE => {
+                    self.on_change(Sides::READ, event, fd, out);
+                }
+                EventFilter::Write(fd) if index >= FILE => {
+                    self.on_change(Sides::WRITE, event, fd, out);
+                }
                 EventFilter::Read(_) => {
                     self.on_ready(index, PollEvents::IN, event.flags(), event.data(), out);
                 }

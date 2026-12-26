@@ -155,8 +155,9 @@ The shared engine tests run on it beside each system's own primary.
 `Config::with_backends` does not allow event ports. It comes before `PosixPoll`
 and shares its driver, its operations and the limits above but one: the kernel
 keeps the set of waiting descriptors, so a wait costs time in proportion to those
-that are ready. The set knows an entry by descriptor number, so each operation
-waits on its own duplicate, which leaves the set before it closes. A forked child
+that are ready. The set knows an entry by descriptor number, so an operation waits
+on its own duplicate, or on the engine's descriptor if no other operation does.
+The entry leaves the set before the duplicate closes. A forked child
 cannot use the set (`EACCES`).
 
 ### Alertable I/O
