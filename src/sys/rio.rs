@@ -574,7 +574,7 @@ impl<'env> Driver<'env> {
         rq: RIO_RQ,
         msg: &SendMsg,
     ) -> Start {
-        let Some(domain) = message::udp_domain(target.descriptor) else {
+        let Ok(domain) = target.udp_domain() else {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         };
         if let Err(error) = message::Operation::Send(msg).check(target.descriptor, domain) {
@@ -672,7 +672,7 @@ impl<'env> Driver<'env> {
         rq: RIO_RQ,
         msg: &RecvMsg,
     ) -> Start {
-        if message::udp_domain(target.descriptor).is_none()
+        if target.udp_domain().is_err()
             || msg.bufs.count() != 1
             || msg.control == ReceiveControl::TransmitTimestamps
         {

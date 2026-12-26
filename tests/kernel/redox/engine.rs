@@ -1,7 +1,7 @@
 //! Pool and event-scheme readiness contracts on the Redox kernel.
 
 use super::*;
-use crate::buf::Heap;
+use crate::buf::{Heap, IoBufs};
 use crate::op::{Disposition, FileAccess, FileKind, Symlinks, UnlinkKind};
 use crate::options::OpenSetup;
 use std::io::{Seek as _, SeekFrom};
@@ -597,8 +597,9 @@ fn reservations_commit_and_decommit_only_behind_their_opt_ins() {
     .expect("engine");
 }
 
-fn segments<const N: usize>(sizes: [usize; N]) -> heapless::Vec<IoBuf<Heap, Unsubmitted>, MAX_IOV> {
-    sizes.into_iter().filter_map(|size| IoBuf::try_heap(size).ok()).collect()
+fn segments<const N: usize>(sizes: [usize; N]) -> Result<IoBufs<Heap, Unsubmitted>, Error> {
+    let bufs = sizes.into_iter().filter_map(|size| IoBuf::try_heap(size).ok());
+    IoBufs::try_from_iter(bufs)
 }
 
 #[test]
@@ -614,7 +615,7 @@ fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
         .with_quirks(Quirks::POOL_MAY_WAIT);
     Engine::<Heap>::scope(&PCB, &config, |engine| {
         let words = || {
-            let mut bufs = segments([3, 2]);
+            let mut bufs = segments([3, 2]).expect("list");
             bufs[0].fill_from(b"abc");
             bufs[1].fill_from(b"de");
             bufs
@@ -625,8 +626,11 @@ fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
         assert_eq!(file.stream_position().expect("cursor"), 0);
 
         let mut read = |offset| {
-            let op =
-                SyscallOp::Readv { target: file.as_fd().into(), bufs: segments([4, 3, 9]), offset };
+            let op = SyscallOp::Readv {
+                target: file.as_fd().into(),
+                bufs: segments([4, 3, 9]).expect("list"),
+                offset,
+            };
             let _ticket = engine.submit(op).expect("readv");
             let done = engine.wait().expect("wait").expect("completion");
             let Done::Readv(bufs) = done.done else { panic!("another operation") };
@@ -645,8 +649,11 @@ fn vectored_transfers_fill_segments_in_order_on_regular_files_only() {
         let done = engine.wait().expect("wait").expect("completion");
         core::assert_matches!(done.outcome, TerminalOutcome::Failed { .. });
         let (rx, _tx) = std::io::pipe().expect("pipe");
-        let op =
-            SyscallOp::Readv { target: rx.as_fd().into(), bufs: segments([1, 1]), offset: None };
+        let op = SyscallOp::Readv {
+            target: rx.as_fd().into(),
+            bufs: segments([1, 1]).expect("list"),
+            offset: None,
+        };
         let refused = engine.submit(op).expect_err("a pipe could wait between segments");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
     })
@@ -663,11 +670,11 @@ fn vectored_transfers_on_a_pipe_stop_where_they_would_wait() {
     Engine::<Heap>::scope(&PCB, &config, |engine| {
         let readv = |sizes| SyscallOp::Readv {
             target: rx.as_fd().into(),
-            bufs: segments::<3>(sizes),
+            bufs: segments::<3>(sizes).expect("list"),
             offset: None,
         };
         let waiting = engine.submit(readv([2, 2, 4])).expect("readv");
-        let mut bufs = segments([3, 2]);
+        let mut bufs = segments([3, 2]).expect("list");
         bufs[0].fill_from(b"abc");
         bufs[1].fill_from(b"de");
         let writev = SyscallOp::Writev { target: tx.as_fd().into(), bufs, offset: None };

@@ -9,24 +9,31 @@
 //! the constructors here leave alone. `from_std` gives a socket back if it
 //! refuses it.
 
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use alloc::sync::Arc;
 use core::fmt;
 use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::net::Shutdown;
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use std::os::fd::AsFd as _;
+use std::path::Path;
 use std::sync::mpsc::sync_channel;
 
 use super::handle::{Attaching, Descriptor, Handle, Place, Submission};
 use super::io::{
     ByteSink, ByteSource, Chunks, Failure, Sealed, Transfer, check, finish, mismatched, refusal,
 };
-use crate::buf::{Heap, IoBuf};
+use crate::buf::{Heap, IoBuf, IoBufs};
 use crate::error::{Error, ErrorKind};
-use crate::net::{ReceiveControl, ReceivedMessage, SendSegmentation, SocketAddress, SocketName};
-use crate::op::{
-    Done, MAX_IOV, OwnedDescriptor, SocketDomain, SocketType, SyscallOp, TargetDescriptor,
+use crate::net::{
+    ReceiveControl, ReceivedMessage, SendSegmentation, SocketAddress, SocketName, UnixAddress,
 };
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use crate::op::PollInterest;
+use crate::op::{Done, OwnedDescriptor, SocketDomain, SocketType, SyscallOp, TargetDescriptor};
 use crate::options::SocketOption;
 use crate::resource::ResourceKind;
 use crate::state::{Completed, Unsubmitted};
@@ -71,27 +78,27 @@ impl Socket {
     fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::read(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Recv { target, buf })
+            engine.queue(SyscallOp::Recv { target, buf })
         }))
     }
 
     fn send(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         let target = [self.descriptor.clone()];
         Transfer::write(self.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::Send { target, buf })
+            engine.queue(SyscallOp::Send { target, buf })
         }))
     }
 
     fn shutdown(&self, how: Shutdown) -> Result<Submission, (Error, Shutdown)> {
         self.handle.submit_with([self.descriptor.clone()], how, |how, engine, [target]| {
-            engine.submit(SyscallOp::Shutdown { target, how })
+            engine.queue(SyscallOp::Shutdown { target, how })
         })
     }
 
     async fn set_option(&self, option: SocketOption) -> Result<(), Failure> {
         let target = [self.descriptor.clone()];
         finish(self.handle.submit_with(target, option, |option, engine, [target]| {
-            engine.submit(SyscallOp::SetOption { target, option })
+            engine.queue(SyscallOp::SetOption { target, option })
         }))
         .await
         .map(drop)
@@ -124,6 +131,15 @@ impl Socket {
         answered.try_recv().map_err(|_| mismatched())?.map_err(Failure::refused)
     }
 
+    /// A new stream socket, not registered.
+    async fn create(handle: &Handle, domain: SocketDomain) -> Result<OwnedDescriptor, Failure> {
+        let created = handle.submit_with([], domain, |domain, engine, []| {
+            engine.queue(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
+        });
+        let Done::Socket(Some(socket)) = finish(created).await? else { return Err(mismatched()) };
+        Ok(socket)
+    }
+
     /// A new socket, connected, and the name it got.
     async fn connected<A: Send + 'static>(
         handle: &Handle,
@@ -132,10 +148,7 @@ impl Socket {
         borrow: fn(&A) -> SocketAddress<'_>,
     ) -> Result<(Self, SocketName), Failure> {
         let place = handle.place().map_err(Failure::refused)?;
-        let created = handle.submit_with([], domain, |domain, engine, []| {
-            engine.submit(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
-        });
-        let Done::Socket(Some(socket)) = finish(created).await? else { return Err(mismatched()) };
+        let socket = Self::create(handle, domain).await?;
         let attached = place.attach(socket, Some(ResourceKind::Sequential)).await;
         let descriptor = attached.map_err(|(error, _socket)| Failure::refused(error))?;
         let socket = Self { handle: handle.clone(), descriptor };
@@ -174,7 +187,7 @@ impl Accept {
         let started = handle.place().and_then(|place| {
             handle
                 .submit_with([listener.descriptor.clone()], (), |(), engine, [target]| {
-                    engine.submit(SyscallOp::Accept { target, setup: None })
+                    engine.queue(SyscallOp::Accept { target, setup: None })
                 })
                 .map(|submission| Step::Accepting(submission, Some(place)))
                 .map_err(|(error, ())| error)
@@ -367,7 +380,7 @@ macro_rules! connection {
             ///
             /// # Errors
             ///
-            /// The system's error, or [`ErrorKind::Busy`](crate::error::ErrorKind::Busy)
+            /// The system's error, or [`ErrorKind::Busy`]
             /// if the engine is full.
             pub async fn shutdown(&self, how: Shutdown) -> Result<(), Failure> {
                 finish(self.socket.shutdown(how)).await.map(drop)
@@ -377,9 +390,9 @@ macro_rules! connection {
             ///
             /// # Errors
             ///
-            /// The system's error, [`ErrorKind::Busy`](crate::error::ErrorKind::Busy)
+            /// The system's error, [`ErrorKind::Busy`]
             /// if the engine is full, and
-            /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported) on
+            /// [`ErrorKind::Unsupported`] on
             /// illumos and Solaris.
             pub async fn set_option(&self, option: SocketOption) -> Result<(), Failure> {
                 self.socket.set_option(option).await
@@ -513,7 +526,7 @@ impl Future for Receiving {
 
 const fn message<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
-    bufs: heapless::Vec<IoBuf<Heap, Unsubmitted>, MAX_IOV>,
+    bufs: IoBufs<Heap, Unsubmitted>,
     destination: Option<SocketAddr>,
 ) -> SyscallOp<'e, 'fd, Heap> {
     SyscallOp::SendMsg {
@@ -588,7 +601,7 @@ impl UdpSocket {
         if buf.is_empty() {
             // The operation takes no empty buffer.
             let sent = self.socket.handle.submit_with(target, (), move |(), engine, [target]| {
-                engine.submit(message(target, heapless::Vec::new(), destination))
+                engine.queue(message(target, IoBufs::new(), destination))
             });
             return Transfer::empty(sent, buf);
         }
@@ -596,7 +609,7 @@ impl UdpSocket {
             target,
             buf,
             move |buf, engine, [target]| {
-                engine.submit(message(target, core::iter::once(buf).collect(), destination))
+                engine.queue(message(target, IoBufs::from(buf), destination))
             },
         ))
     }
@@ -606,9 +619,9 @@ impl UdpSocket {
     pub fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Receiving {
         let target = [self.socket.descriptor.clone()];
         let received = self.socket.handle.submit_with(target, buf, |buf, engine, [target]| {
-            engine.submit(SyscallOp::RecvMsg {
+            engine.queue(SyscallOp::RecvMsg {
                 target,
-                bufs: core::iter::once(buf).collect(),
+                bufs: IoBufs::from(buf),
                 control: ReceiveControl::Ignore,
             })
         });
@@ -687,164 +700,308 @@ impl Datagrams {
     }
 }
 
-#[cfg(unix)]
-pub use unix::{UnixListener, UnixStream};
+/// A Unix-domain stream socket that accepts connections.
+#[derive(Debug, Clone)]
+pub struct UnixListener {
+    socket: Socket,
+    local: SocketName,
+}
 
-#[cfg(unix)]
-mod unix {
-    use std::path::Path;
-
-    use super::{
-        Accept, Accepted, ByteSink, ByteSource, Chunks, Completed, Error, Failure, Handle, Heap,
-        Incoming, IoBuf, NameSide, OwnedDescriptor, ResourceKind, Sealed, Shutdown, Socket,
-        SocketDomain, SocketName, SocketOption, Transfer, Unsubmitted, finish, name,
-    };
-    use crate::net::UnixAddress;
-
-    /// A Unix-domain stream socket that accepts connections.
-    #[derive(Debug, Clone)]
-    pub struct UnixListener {
-        socket: Socket,
-        local: SocketName,
+impl UnixListener {
+    /// Creates the socket file `path` and listens, as
+    /// `std::os::unix::net::UnixListener::bind` does. The file stays
+    /// after the listener is closed.
+    ///
+    /// The calling thread looks up the path, which can take long on a
+    /// network file system.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or those of [`Handle::attach`].
+    pub async fn bind(handle: &Handle, path: &Path) -> Result<Self, Error> {
+        #[cfg(unix)]
+        let listener = std::os::unix::net::UnixListener::bind(path)?.into();
+        #[cfg(windows)]
+        let listener = {
+            use windows_sys::Win32::Networking::WinSock::SOMAXCONN;
+            let address = UnixAddress::path(path)?;
+            let listener = Socket::create(handle, SocketDomain::Unix).await?;
+            crate::sys::os::bind_unix(listener.as_handle(), &address)?;
+            crate::sys::os::listen(listener.as_handle(), SOMAXCONN)?;
+            listener
+        };
+        Self::from_owned(handle, listener).await.map_err(|(error, _listener)| error)
     }
 
-    impl UnixListener {
-        /// Creates the socket file `path` and listens, as
-        /// [`std::os::unix::net::UnixListener::bind`] does. The file stays
-        /// after the listener is closed.
-        ///
-        /// The calling thread looks up the path, which can take long on a
-        /// network file system.
-        ///
-        /// # Errors
-        ///
-        /// The system's error, or those of [`Handle::attach`].
-        pub async fn bind(handle: &Handle, path: &Path) -> Result<Self, Error> {
-            let listener = std::os::unix::net::UnixListener::bind(path)?;
-            Self::from_std(handle, listener).await.map_err(|(error, _listener)| error)
-        }
-
-        /// Hands a listener to the engine.
-        ///
-        /// # Errors
-        ///
-        /// Gives the listener back with the errors of [`Handle::attach`].
-        pub async fn from_std(
-            handle: &Handle,
-            listener: std::os::unix::net::UnixListener,
-        ) -> Result<Self, (Error, OwnedDescriptor)> {
-            let listener = OwnedDescriptor::from(listener);
-            let local = match name(&listener, NameSide::Local) {
-                Ok(local) => local,
-                Err(error) => return Err((error, listener)),
-            };
-            let socket = Socket::attach(handle, listener, ResourceKind::Listener).await?;
-            Ok(Self { socket, local })
-        }
-
-        /// The path or abstract name it listens on.
-        #[must_use]
-        pub const fn local_addr(&self) -> SocketName {
-            self.local
-        }
-
-        /// Accepts one connection, as
-        /// [`TcpListener::accept`](super::TcpListener::accept) does.
-        ///
-        /// # Errors
-        ///
-        /// Those of [`TcpListener::accept`](super::TcpListener::accept).
-        pub async fn accept(&self) -> Result<UnixStream, Failure> {
-            let accepted = Accept::new(&self.socket).await?;
-            UnixStream::accepted(accepted).map_err(Failure::refused)
-        }
-
-        /// All connections from now on.
-        pub fn incoming(&self) -> Incoming<UnixStream> {
-            Incoming::new(self.socket.clone(), UnixStream::accepted)
-        }
+    /// Hands a listener to the engine.
+    ///
+    /// # Errors
+    ///
+    /// Gives the listener back with the errors of [`Handle::attach`].
+    #[cfg(unix)]
+    pub async fn from_std(
+        handle: &Handle,
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        Self::from_owned(handle, listener.into()).await
     }
 
-    /// A Unix-domain stream connection.
-    #[derive(Debug, Clone)]
-    pub struct UnixStream {
-        socket: Socket,
-        local: SocketName,
-        peer: SocketName,
+    async fn from_owned(
+        handle: &Handle,
+        listener: OwnedDescriptor,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        let local = match name(&listener, NameSide::Local) {
+            Ok(local) => local,
+            Err(error) => return Err((error, listener)),
+        };
+        let socket = Socket::attach(handle, listener, ResourceKind::Listener).await?;
+        Ok(Self { socket, local })
     }
 
-    connection!(UnixStream);
+    /// The path or abstract name it listens on.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketName {
+        self.local
+    }
 
-    impl UnixStream {
-        /// Connects to `address`.
-        ///
-        /// # Errors
-        ///
-        /// Those of [`TcpStream::connect`](super::TcpStream::connect).
-        /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
-        /// for a path, unless the engine runs with
-        /// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK).
-        pub async fn connect(handle: &Handle, address: UnixAddress) -> Result<Self, Failure> {
-            let (socket, local) =
-                Socket::connected(handle, SocketDomain::Unix, address, |address| address.into())
-                    .await?;
-            Ok(Self { socket, local, peer: SocketName::Unix(address) })
-        }
+    /// Accepts one connection, as
+    /// [`TcpListener::accept`] does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`TcpListener::accept`].
+    pub async fn accept(&self) -> Result<UnixStream, Failure> {
+        let accepted = Accept::new(&self.socket).await?;
+        UnixStream::accepted(accepted).map_err(Failure::refused)
+    }
 
-        /// Two connected sockets.
-        ///
-        /// # Errors
-        ///
-        /// The system's error, or those of [`Handle::attach`].
-        pub async fn pair(handle: &Handle) -> Result<(Self, Self), Error> {
+    /// All connections from now on.
+    pub fn incoming(&self) -> Incoming<UnixStream> {
+        Incoming::new(self.socket.clone(), UnixStream::accepted)
+    }
+}
+
+/// A Unix-domain stream connection.
+#[derive(Debug, Clone)]
+pub struct UnixStream {
+    socket: Socket,
+    local: SocketName,
+    peer: SocketName,
+}
+
+connection!(UnixStream);
+
+impl UnixStream {
+    /// Connects to `address`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`TcpStream::connect`].
+    /// [`ErrorKind::Unsupported`]
+    /// for a path, unless the engine runs with
+    /// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK).
+    pub async fn connect(handle: &Handle, address: UnixAddress) -> Result<Self, Failure> {
+        let (socket, local) =
+            Socket::connected(handle, SocketDomain::Unix, address, |address| address.into())
+                .await?;
+        Ok(Self { socket, local, peer: SocketName::Unix(address) })
+    }
+
+    /// Two connected sockets.
+    ///
+    /// Windows has no call for it. There the calling thread binds a listener
+    /// to a file with a random name in [`std::env::temp_dir`], and removes the
+    /// file once the two are connected. Their names tell that path.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or those of [`Handle::attach`]. On Windows
+    /// [`ErrorKind::PermissionDenied`] if another process took one of the ends,
+    /// and [`ErrorKind::InvalidInput`] if the path is too long for an address.
+    pub async fn pair(handle: &Handle) -> Result<(Self, Self), Error> {
+        #[cfg(unix)]
+        let (one, other) = {
             let (one, other) = std::os::unix::net::UnixStream::pair()?;
-            let one = Self::from_std(handle, one).await.map_err(|(error, _socket)| error)?;
-            let other = Self::from_std(handle, other).await.map_err(|(error, _socket)| error)?;
-            Ok((one, other))
-        }
+            (one.into(), other)
+        };
+        #[cfg(windows)]
+        let (one, other) = {
+            let create = || Socket::create(handle, SocketDomain::Unix);
+            let (listener, one) = (create().await?, create().await?);
+            let other = crate::sys::os::connect_pair(listener.as_handle(), one.as_handle())?;
+            (one, other)
+        };
+        let one = Self::from_owned(handle, one).await.map_err(|(error, _socket)| error)?;
+        let other =
+            Self::from_owned(handle, other.into()).await.map_err(|(error, _socket)| error)?;
+        Ok((one, other))
+    }
 
-        /// Hands a connected socket to the engine.
-        ///
-        /// # Errors
-        ///
-        /// Gives the socket back with the errors of [`Handle::attach`], or
-        /// with [`ErrorKind::NotConnected`](crate::error::ErrorKind::NotConnected).
-        pub async fn from_std(
-            handle: &Handle,
-            stream: std::os::unix::net::UnixStream,
-        ) -> Result<Self, (Error, OwnedDescriptor)> {
-            let stream = OwnedDescriptor::from(stream);
-            let names = name(&stream, NameSide::Local)
-                .and_then(|local| Ok((local, name(&stream, NameSide::Peer)?)));
-            let (local, peer) = match names {
-                Ok(names) => names,
-                Err(error) => return Err((error, stream)),
-            };
-            let socket = Socket::attach(handle, stream, ResourceKind::Sequential).await?;
-            Ok(Self { socket, local, peer })
-        }
+    /// Hands a connected socket to the engine.
+    ///
+    /// # Errors
+    ///
+    /// Gives the socket back with the errors of [`Handle::attach`], or
+    /// with [`ErrorKind::NotConnected`].
+    #[cfg(unix)]
+    pub async fn from_std(
+        handle: &Handle,
+        stream: std::os::unix::net::UnixStream,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        Self::from_owned(handle, stream.into()).await
+    }
 
-        #[expect(clippy::unnecessary_wraps, reason = "of one type with TCP, which can fail")]
-        fn accepted(accepted: Accepted) -> Result<Self, Error> {
-            let Accepted { socket, local, peer } = accepted;
-            Ok(Self { socket, local, peer })
-        }
+    async fn from_owned(
+        handle: &Handle,
+        stream: OwnedDescriptor,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        let names = name(&stream, NameSide::Local)
+            .and_then(|local| Ok((local, name(&stream, NameSide::Peer)?)));
+        let (local, peer) = match names {
+            Ok(names) => names,
+            Err(error) => return Err((error, stream)),
+        };
+        let socket = Socket::attach(handle, stream, ResourceKind::Sequential).await?;
+        Ok(Self { socket, local, peer })
+    }
 
-        /// The name of this end.
-        #[must_use]
-        pub const fn local_addr(&self) -> SocketName {
-            self.local
-        }
+    #[expect(clippy::unnecessary_wraps, reason = "of one type with TCP, which can fail")]
+    fn accepted(accepted: Accepted) -> Result<Self, Error> {
+        let Accepted { socket, local, peer } = accepted;
+        Ok(Self { socket, local, peer })
+    }
 
-        /// The name of the other end.
-        #[must_use]
-        pub const fn peer_addr(&self) -> SocketName {
-            self.peer
-        }
+    /// The name of this end.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketName {
+        self.local
+    }
 
-        /// What the peer sends, up to `capacity` bytes at a time.
-        pub fn received(&self, capacity: usize) -> Chunks<Self> {
-            self.clone().chunks(capacity)
+    /// The name of the other end.
+    #[must_use]
+    pub const fn peer_addr(&self) -> SocketName {
+        self.peer
+    }
+
+    /// What the peer sends, up to `capacity` bytes at a time.
+    pub fn received(&self, capacity: usize) -> Chunks<Self> {
+        self.clone().chunks(capacity)
+    }
+}
+
+/// A connected Unix-domain datagram socket.
+///
+/// A datagram without a byte cannot be sent. One of a longer length than the
+/// buffer it is received into loses the rest, which only `receive_from` tells.
+/// Redox does not have that method.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct UnixDatagram {
+    socket: Socket,
+    /// A duplicate for `receive_from`.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+    own: Arc<std::os::unix::net::UnixDatagram>,
+}
+
+/// A datagram that a [`UnixDatagram`] received.
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+#[derive(Debug)]
+pub struct UnixReceived {
+    /// Its payload is the filled part.
+    pub buf: IoBuf<Heap, Completed>,
+    /// The name of the socket that sent it. `None` if that was never bound,
+    /// as the sockets of a [`pair`](UnixDatagram::pair).
+    pub sender: Option<UnixAddress>,
+    /// Whether the datagram was longer than the buffer, and lost the rest.
+    pub is_cut: bool,
+}
+
+#[cfg(unix)]
+impl UnixDatagram {
+    /// Two connected sockets.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or those of [`Handle::attach`].
+    pub async fn pair(handle: &Handle) -> Result<(Self, Self), Error> {
+        let (one, other) = std::os::unix::net::UnixDatagram::pair()?;
+        let one = Self::from_std(handle, one).await.map_err(|(error, _socket)| error)?;
+        let other = Self::from_std(handle, other).await.map_err(|(error, _socket)| error)?;
+        Ok((one, other))
+    }
+
+    /// Hands a socket to the engine. To send it must be connected, and to
+    /// receive from a socket other than that of [`pair`](Self::pair) it must
+    /// be bound.
+    ///
+    /// # Errors
+    ///
+    /// Gives the socket back with the errors of [`Handle::attach`], or with
+    /// the system's if it cannot be duplicated.
+    pub async fn from_std(
+        handle: &Handle,
+        socket: std::os::unix::net::UnixDatagram,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+        let own = match socket.try_clone() {
+            Ok(own) => Arc::new(own),
+            Err(error) => return Err((error.into(), socket.into())),
+        };
+        let socket = Socket::attach(handle, socket.into(), ResourceKind::Datagram).await?;
+        Ok(Self {
+            socket,
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+            own,
+        })
+    }
+
+    /// Sends the filled part of `buf` as one datagram.
+    pub fn send(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
+        self.socket.send(buf)
+    }
+
+    /// Receives one datagram into `buf`, without descriptors that were sent along.
+    pub fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
+        self.socket.receive(buf)
+    }
+
+    /// Receives as [`receive`](Self::receive) does, and tells the sender and
+    /// whether the datagram was cut.
+    ///
+    /// The calling thread receives, and the engine waits if there is nothing
+    /// yet. Dropping the future loses no datagram.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, with the buffer. [`ErrorKind::InvalidInput`] if it
+    /// has no room, and [`ErrorKind::Busy`] if the engine cannot wait now.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+    pub async fn receive_from(
+        &self,
+        mut buf: IoBuf<Heap, Unsubmitted>,
+    ) -> Result<UnixReceived, Failure> {
+        let failed = |mut failure: Failure, buf: IoBuf<Heap, Unsubmitted>| {
+            failure.buf = Some(buf.unread());
+            failure
+        };
+        if buf.capacity() == 0 {
+            return Err(failed(Failure::refused(Error::new(ErrorKind::InvalidInput)), buf));
+        }
+        loop {
+            match crate::sys::os::message::receive_unix(self.own.as_fd(), &mut buf) {
+                Ok((sender, is_cut)) => {
+                    return Ok(UnixReceived { buf: buf.unsent(), sender, is_cut });
+                }
+                Err(rustix::io::Errno::AGAIN) => {}
+                Err(error) => return Err(failed(Failure::refused(error.into()), buf)),
+            }
+            let target = [self.socket.descriptor.clone()];
+            let ready = self.socket.handle.submit_with(target, (), |(), engine, [target]| {
+                engine.queue(SyscallOp::PollReady { target, interest: PollInterest::IN })
+            });
+            if let Err(failure) = finish(ready).await {
+                return Err(failed(failure, buf));
+            }
         }
     }
 }

@@ -72,6 +72,7 @@
     reason = "OpaqueSource, KernelSource, HandleSource, MemorySource, CpuAccessible and CpuWritable contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
 )]
 
+use arbitrary_int::{u6, u57};
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -85,7 +86,9 @@ use crate::state::{
 use crate::vm::VmSlice;
 
 mod external;
+mod list;
 pub use external::{DeviceMemory, ExternalHostMemory, ExternalReadMemory, ExternalWriteMemory};
+pub use list::{IntoIter, IoBufs};
 
 #[cfg(target_os = "linux")]
 mod dma;
@@ -584,18 +587,43 @@ mod memfd_tests;
 /// [`Heap::zeroed`], [`Heap::try_aligned_zeroed`], or [`Heap::zero_init`]
 /// when eager zero-initialisation is required.
 pub struct Heap {
-    // Raw pointer + length rather than `Box` (moving a `Box` invalidates
-    // pointers derived from it) and shift + flag rather than `Layout` so
-    // `Heap` stays three words wide alongside `IoBuf`'s `initialized` count.
+    // Raw pointer rather than `Box`: moving a `Box` invalidates pointers
+    // derived from it. A vectored operation carries sixteen buffers, so the
+    // rest shares one word.
     ptr: NonNull<MaybeUninit<u8>>,
-    len: usize,
-    align_shift: u8,
-    zeroed: bool,
+    extent: Extent,
 }
 
-const _: () = assert!(size_of::<Heap>() <= 3 * size_of::<usize>());
+const _: () = assert!(size_of::<Heap>() <= 16);
+
+use extent::Extent;
+
+mod extent {
+    #![expect(unreachable_pub, reason = "the macro makes the accessors public")]
+
+    use arbitrary_int::{u6, u57};
+
+    /// What a [`Heap`](super::Heap) knows of its allocation besides the
+    /// address.
+    #[bitbybit::bitfield(u64, default = 0)]
+    pub(super) struct Extent {
+        /// The size in bytes. No address space has more than it can hold.
+        #[bits(0..=56, rw)]
+        len: u57,
+        /// The alignment, as a power of two.
+        #[bits(57..=62, rw)]
+        align_shift: u6,
+        /// Whether every byte is initialised.
+        #[bit(63, rw)]
+        zeroed: bool,
+    }
+}
 
 impl Heap {
+    const fn len(&self) -> usize {
+        crate::num::usize_from_u64(self.extent.len().value())
+    }
+
     fn alloc_with(
         capacity: usize,
         align: usize,
@@ -604,12 +632,17 @@ impl Heap {
         let Ok(layout) = core::alloc::Layout::from_size_align(capacity, align) else {
             return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
         };
-        let Ok(align_shift) = u8::try_from(layout.align().trailing_zeros()) else {
+        let align_shift = u8::try_from(layout.align().trailing_zeros());
+        let Some(align_shift) = align_shift.ok().and_then(|shift| u6::try_new(shift).ok()) else {
             return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
         };
+        let Ok(len) = u57::try_new(crate::num::u64_from_usize(capacity)) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::OutOfMemory));
+        };
+        let extent = Extent::DEFAULT.with_len(len).with_align_shift(align_shift);
         if capacity == 0 {
             let ptr = layout.dangling_ptr().cast::<MaybeUninit<u8>>();
-            return Ok(Self { ptr, len: 0, align_shift, zeroed: false });
+            return Ok(Self { ptr, extent });
         }
         let raw = if zeroed {
             // SAFETY: `layout.size() == capacity > 0` and `layout.align()` is a
@@ -623,7 +656,7 @@ impl Heap {
         let Some(ptr) = NonNull::new(raw.cast::<MaybeUninit<u8>>()) else {
             return Err(crate::error::Error::new(crate::error::ErrorKind::OutOfMemory));
         };
-        Ok(Self { ptr, len: capacity, align_shift, zeroed })
+        Ok(Self { ptr, extent: extent.with_zeroed(zeroed) })
     }
 
     fn alloc_or_abort(capacity: usize, zeroed: bool) -> Self {
@@ -743,29 +776,29 @@ impl Heap {
     /// After this call, [`OpaqueSource::initially_initialized`] returns
     /// [`OpaqueSource::capacity`].
     pub const fn zero_init(&mut self) {
-        if self.len > 0 {
-            // SAFETY: `self.ptr` uniquely owns `self.len` writable bytes of
+        if self.len() > 0 {
+            // SAFETY: `self.ptr` uniquely owns `self.len()` writable bytes of
             // this allocation; writing zeroes initialises every byte.
             unsafe {
-                self.ptr.as_ptr().cast::<u8>().write_bytes(0, self.len);
+                self.ptr.as_ptr().cast::<u8>().write_bytes(0, self.len());
             }
-            self.zeroed = true;
+            self.extent = self.extent.with_zeroed(true);
         }
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        if self.len == 0 {
+        if self.len() == 0 {
             return;
         }
-        let Some(align) = 1_usize.checked_shl(u32::from(self.align_shift)) else {
+        let Some(align) = 1_usize.checked_shl(u32::from(self.extent.align_shift().value())) else {
             return;
         };
-        let Ok(layout) = core::alloc::Layout::from_size_align(self.len, align) else {
+        let Ok(layout) = core::alloc::Layout::from_size_align(self.len(), align) else {
             return;
         };
-        // SAFETY: `self.len > 0` and `self.ptr` came from `alloc(layout)` or
+        // SAFETY: `self.len() > 0` and `self.ptr` came from `alloc(layout)` or
         // `alloc_zeroed(layout)` with this exact `layout` and is freed only here.
         unsafe { alloc::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
     }
@@ -777,7 +810,7 @@ mod heap_aligned_tests;
 
 impl fmt::Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Heap").field("capacity", &self.len).finish_non_exhaustive()
+        f.debug_struct("Heap").field("capacity", &self.len()).finish_non_exhaustive()
     }
 }
 
@@ -803,11 +836,11 @@ unsafe impl KernelSource for Heap {
 // `capacity` only when allocated via `alloc_zeroed` or zeroed by `zero_init`.
 unsafe impl OpaqueSource for Heap {
     fn capacity(&self) -> usize {
-        self.len
+        self.len()
     }
 
     fn initially_initialized(&self) -> usize {
-        if self.zeroed { self.len } else { 0 }
+        if self.extent.zeroed() { self.len() } else { 0 }
     }
 }
 
@@ -1127,6 +1160,7 @@ macro_rules! buffer_set {
 /// buffer, and what a read/recv wrote into it. `initialized` is the
 /// high-water mark of bytes known to be initialised, always preserving the
 /// invariant `0 <= len <= initialized <= capacity`.
+#[repr(C)]
 pub struct IoBuf<S: OpaqueSource, St: BufState> {
     source: S,
     len: usize,
@@ -1172,6 +1206,12 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
 }
 
 impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
+    /// Notes `len` bytes written, no more than fit.
+    fn record(&mut self, len: usize) {
+        self.len = len.min(self.source.capacity());
+        self.initialized = self.initialized.max(self.len);
+    }
+
     fn retag<To: BufState>(self) -> IoBuf<S, To> {
         IoBuf {
             source: self.source,
@@ -1606,11 +1646,7 @@ impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
     /// been initialised by the completed operation (or already initialised
     /// prior to submission).
     pub(crate) unsafe fn complete_with_len(mut self, len: usize) -> IoBuf<S, Completed> {
-        let clamped = len.min(self.source.capacity());
-        self.len = clamped;
-        if clamped > self.initialized {
-            self.initialized = clamped;
-        }
+        self.record(len);
         self.retag()
     }
 }

@@ -65,7 +65,8 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
 
         for payload in [b"abc".as_slice(), b""] {
             let (graph, receive_node) = OpGraph::build_with(|graph| {
-                let bufs = (!payload.is_empty()).then(|| filled(payload)).into_iter().collect();
+                let bufs = (!payload.is_empty()).then(|| filled(payload));
+                let bufs = crate::buf::IoBufs::try_from_iter(bufs).expect("list");
                 let send = graph.add(
                     NetOp::SendDatagram {
                         socket: sender,
@@ -81,7 +82,7 @@ fn net_op_udp_graph_preserves_short_and_empty_datagrams() {
                 let receive = graph.add(
                     NetOp::ReceiveDatagram {
                         socket: receiver,
-                        bufs: [IoBuf::try_heap(1).expect("heap")].into_iter().collect(),
+                        bufs: crate::buf::IoBufs::from(IoBuf::try_heap(1).expect("heap")),
                         control: ReceiveControl::Ignore,
                     }
                     .lower(),
@@ -125,7 +126,7 @@ fn redox_udp_refuses_what_the_scheme_loses_and_waits_for_the_rest() {
         let sender = engine.register_as::<Datagram>(sender).expect("register sender");
         let send = |bytes: &[u8], peer| NetOp::SendDatagram {
             socket: sender,
-            bufs: [filled(bytes)].into_iter().collect(),
+            bufs: crate::buf::IoBufs::from(filled(bytes)),
             peer: Some(peer),
             packet_info: None,
             segmentation: SendSegmentation::Socket,
@@ -133,9 +134,11 @@ fn redox_udp_refuses_what_the_scheme_loses_and_waits_for_the_rest() {
         };
         let receive = || NetOp::ReceiveDatagram {
             socket: receiver,
-            bufs: [IoBuf::try_heap(4).expect("heap"), IoBuf::try_heap(2000).expect("heap")]
-                .into_iter()
-                .collect(),
+            bufs: crate::buf::IoBufs::try_from_iter([
+                IoBuf::try_heap(4).expect("heap"),
+                IoBuf::try_heap(2000).expect("heap"),
+            ])
+            .expect("list"),
             control: ReceiveControl::PacketInfo,
         };
 

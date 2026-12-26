@@ -261,13 +261,9 @@ fn the_aio_signal_is_claimed_once_and_in_range() {
     claim();
 }
 
-/// Builds a `heapless::Vec` of aligned filled buffers for `WritevDirect`.
-fn filled_iov(
-    align: usize,
-    unit: usize,
-    bytes: &[u8],
-) -> heapless::Vec<IoBuf<Heap, Unsubmitted>, { MAX_IOV }> {
-    let mut bufs = heapless::Vec::new();
+/// Builds a list of aligned filled buffers for `WritevDirect`.
+fn filled_iov(align: usize, unit: usize, bytes: &[u8]) -> IoBufs<Heap, Unsubmitted> {
+    let mut bufs = IoBufs::new();
     for &byte in bytes {
         let mut buf = IoBuf::try_heap_aligned(unit, align).expect("aligned heap");
         buf.fill_from(&vec![byte; unit]);
@@ -276,13 +272,9 @@ fn filled_iov(
     bufs
 }
 
-/// Builds a `heapless::Vec` of aligned empty buffers for `ReadvDirect`.
-fn empty_iov(
-    align: usize,
-    unit: usize,
-    count: usize,
-) -> heapless::Vec<IoBuf<Heap, Unsubmitted>, { MAX_IOV }> {
-    let mut bufs = heapless::Vec::new();
+/// Builds a list of aligned empty buffers for `ReadvDirect`.
+fn empty_iov(align: usize, unit: usize, count: usize) -> IoBufs<Heap, Unsubmitted> {
+    let mut bufs = IoBufs::new();
     for _ in 0..count {
         bufs.push(IoBuf::try_heap_aligned(unit, align).expect("aligned heap"))
             .expect("fits MAX_IOV");

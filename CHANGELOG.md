@@ -268,6 +268,25 @@ pushed (docs/releasing.md).
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
   across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.
 
+- `task::net::UnixDatagram` for connected Unix-domain datagram sockets. Its `receive_from` tells the
+  sender and whether the datagram was cut. Windows: the functions of `task::fs` that take a path,
+  `UnixListener`, `UnixStream` and `task::process::pipe`. illumos and Solaris: `WaitChild` and
+  `SetOption`.
+
+### Changed
+
+- `graph::PlanCaps` is a set of bit flags instead of seven `bool` fields.
+- Vectored operations and messages take and return `buf::IoBufs` instead of a `heapless::Vec`. Make
+  one from a buffer with `IoBufs::from`, or from several with `IoBufs::try_from_iter`. Without
+  crypto features a `SyscallOp` takes 136 bytes instead of 736 on 64-bit Unix systems.
+- `OpGraph::into_ops` returns a `Vec`, and adding a node to a graph can fail with `OutOfMemory`. With
+  io_uring on Linux a graph of two writes to `/dev/null` takes 3.9 µs instead of 13.1.
+- epoll, kqueue, event ports, `/dev/poll` and `poll` try an operation on a registered socket before
+  they wait. epoll and kqueue keep watching the socket, so later operations register nothing. A lone
+  loopback round trip takes 8.5 µs instead of 14.5 with epoll, and 14.4 instead of 21.8 on macOS.
+- `SendMsg` and `RecvMsg` on a registered socket no longer ask the system what the socket is. With
+  io_uring on Linux a loopback datagram takes 4.7 µs instead of 7.4.
+
 ### Fixed
 
 - Options with millisecond or microsecond resolution, such as `TCP_USER_TIMEOUT` and

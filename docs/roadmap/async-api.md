@@ -17,13 +17,15 @@ takes it. Types on `Driver` alone would therefore work only within the one futur
 
 ## Open
 
-The API works in the four runtimes below. The types leave out:
+The API works in the four runtimes below. What the types leave out:
 
-- **Windows:** opening files and other operations on paths, which the engine takes only below an open
-  directory, anonymous pipes, which are not overlapped, and Unix-domain sockets, which no backend
-  binds or connects.
-- **illumos and Solaris:** socket options and waiting for children, which have no route there.
-- **Everywhere:** Unix-domain datagrams, whose `RecvMsg` and `SendMsg` take only UDP.
+- **Windows:** `UnixStream` and `UnixListener` have no `from_std`, since `std` has no such types there.
+  The ends of `process::pipe` are overlapped, which most programs cannot use as a standard stream.
+- **Unix-domain datagrams:** `UnixDatagram` sends only to the socket it is connected to. An
+  unconnected send could not wait for room: `poll` tells only about a connected peer.
+
+`UnixDatagram::receive_from` does not use `RecvMsg`, which [refuses these sockets](../sockets.md). It
+receives on the calling thread without waiting, and uses the engine to wait.
 
 Multishot accept and receive behind `Incoming` and `Chunks` are not planned. On Linux 7.3 x86_64 with
 io_uring, sending 64 bytes over loopback TCP and receiving them in the engine took 5.9 to 7.0 µs with

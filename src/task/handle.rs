@@ -44,7 +44,7 @@ use atomic_waker::AtomicWaker;
 
 use crate::buf::Heap;
 use crate::cookie::CompletionCookie;
-use crate::engine::{Config, Engine, Remote, Wakeup, unstarted_syscall};
+use crate::engine::{Config, Engine, Rejected, Remote, Wakeup, unstarted_syscall};
 use crate::error::{Error, ErrorKind};
 use crate::fallible;
 use crate::net::SocketName;
@@ -54,7 +54,7 @@ use crate::op::{
     TerminalOutcome, Ticket,
 };
 use crate::process::ProcessControlBlock;
-use crate::resource::{ResourceId, ResourceKind};
+use crate::resource::{Resource, ResourceId, ResourceKind};
 use crate::slots::BySlot;
 use crate::state::Running;
 
@@ -91,10 +91,6 @@ pub struct Submitter<'a, 'env> {
 pub struct Started<'env>(Start<'env>);
 
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "lives on the stack of the engine thread for one submission"
-)]
 enum Start<'env> {
     Running(Ticket<'env, Running>),
     Ended(Finished),
@@ -120,10 +116,30 @@ impl<'env> Submitter<'_, 'env> {
     /// before its turn, the future gives back its buffers with that outcome.
     pub fn submit(self, op: SyscallOp<'env, '_, Heap>) -> Started<'env> {
         if self.canceled {
-            let outcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
-            return Started(Start::Ended(Finished { outcome, done: unstarted_syscall(op) }));
+            return Started::canceled(op);
         }
-        Started(match self.engine.submit(op) {
+        Started::by_engine(self.engine.submit(op))
+    }
+
+    /// Like [`submit`](Self::submit), as [`Engine::queue`] does it: on
+    /// io_uring, operations that other tasks start at the same time share one
+    /// system call. The engine hands them to the kernel before it waits.
+    pub fn queue(self, op: SyscallOp<'env, 'static, Heap>) -> Started<'env> {
+        if self.canceled {
+            return Started::canceled(op);
+        }
+        Started::by_engine(self.engine.queue(op))
+    }
+}
+
+impl<'env> Started<'env> {
+    fn canceled(op: SyscallOp<'env, '_, Heap>) -> Self {
+        let outcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
+        Self(Start::Ended(Finished { outcome, done: unstarted_syscall(op) }))
+    }
+
+    fn by_engine(admitted: Result<Ticket<'env, Running>, Rejected<'env, '_, Heap>>) -> Self {
+        Self(match admitted {
             Ok(ticket) => Start::Running(ticket),
             Err(rejected) => Start::Ended(Finished {
                 outcome: TerminalOutcome::Failed {
@@ -198,6 +214,10 @@ struct Queue {
     closed: bool,
     /// The engine thread takes no requests any more.
     ended: bool,
+    /// The engine thread found no request and is about to wait, or waits. The
+    /// next request must wake it; until then a wakeup would only cost a system
+    /// call.
+    asleep: bool,
 }
 
 /// What the handles and the engine thread share.
@@ -233,14 +253,17 @@ impl Shared {
     /// Queues a request that has its room, or gives it back after the end of
     /// the engine thread.
     fn push(&self, request: Request) -> Result<(), Request> {
-        {
+        let asleep = {
             let mut queue = lock(&self.queue);
             if queue.ended {
                 return Err(request);
             }
             queue.requests.push_back(request);
+            core::mem::take(&mut queue.asleep)
+        };
+        if asleep || self.task.is_some() {
+            self.wake();
         }
-        self.wake();
         Ok(())
     }
 
@@ -798,6 +821,9 @@ struct Pending<'env> {
 struct Owner<'a, 'env> {
     engine: &'a mut Engine<'env, Heap>,
     pending: BySlot<Pending<'env>>,
+    /// Requests taken from the queue, all at once, and not handled yet. It has
+    /// the same room, as it changes places with the queue's.
+    taken: VecDeque<Request>,
     /// The operation whose closure runs, which may panic.
     starting: Option<Arc<dyn Job>>,
     shared: Arc<Shared>,
@@ -814,7 +840,8 @@ impl<'a, 'env> Owner<'a, 'env> {
         let operations = engine.capacity();
         let room =
             operations.checked_mul(3).and_then(|room| room.checked_add(files.checked_mul(2)?));
-        let requests = fallible::deque(room.ok_or(Error::new(ErrorKind::InvalidInput))?)?;
+        let room = room.ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let requests = fallible::deque(room)?;
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 requests,
@@ -822,6 +849,7 @@ impl<'a, 'env> Owner<'a, 'env> {
                 files: 0,
                 closed: false,
                 ended: false,
+                asleep: false,
             }),
             ready: Condvar::new(),
             task,
@@ -833,6 +861,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         Ok(Self {
             engine,
             pending,
+            taken: fallible::deque(room)?,
             starting: None,
             shared,
             failure: Error::new(ErrorKind::Canceled),
@@ -843,7 +872,14 @@ impl<'a, 'env> Owner<'a, 'env> {
         let mut canceled = false;
         loop {
             let more = self.requests();
-            if !canceled && lock(&self.shared.queue).closed {
+            // Under one lock with the test for requests, so that none is left
+            // without a wakeup.
+            let (more, closed) = {
+                let mut queue = lock(&self.shared.queue);
+                queue.asleep = !more && queue.requests.is_empty();
+                (!queue.asleep, queue.closed)
+            };
+            if !canceled && closed {
                 canceled = true;
                 self.cancel_all();
             }
@@ -877,6 +913,7 @@ impl<'a, 'env> Owner<'a, 'env> {
                 queue.ended = true;
                 return true;
             }
+            queue.asleep = true;
             queue = self.shared.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
         false
@@ -884,12 +921,14 @@ impl<'a, 'env> Owner<'a, 'env> {
 
     /// Handles what waits, up to a limit, and tells whether more may wait.
     fn requests(&mut self) -> bool {
+        if self.taken.is_empty() {
+            core::mem::swap(&mut lock(&self.shared.queue).requests, &mut self.taken);
+        }
         for _ in 0..TURN {
-            let request = lock(&self.shared.queue).requests.pop_front();
-            let Some(request) = request else { return false };
+            let Some(request) = self.taken.pop_front() else { return false };
             self.handle(request);
         }
-        true
+        !self.taken.is_empty()
     }
 
     fn handle(&mut self, request: Request) {
@@ -951,7 +990,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         let Some(descriptor) = descriptor else {
             return self.shared.release_file();
         };
-        match self.engine.register_expecting(descriptor, expected) {
+        match register(self.engine, descriptor, expected) {
             Ok(resource) => {
                 let id = resource.id();
                 let key = (id.index, id.generation);
@@ -974,6 +1013,39 @@ impl<'a, 'env> Owner<'a, 'env> {
     }
 }
 
+/// Registers a descriptor. NetBSD and OpenBSD do not tell internet sockets
+/// apart, so the engine cannot count who made one non-blocking and refuses a
+/// blocking one. The typed API, which names the kind it expects, is the only
+/// owner of its sockets and changes the mode for good.
+fn register<'env>(
+    engine: &mut Engine<'env, Heap>,
+    descriptor: OwnedDescriptor,
+    expected: Option<ResourceKind>,
+) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    {
+        use crate::sys::os::set_nonblocking;
+        use std::os::fd::AsFd as _;
+
+        let refused = match engine.register_expecting(descriptor, expected) {
+            Err((error, socket))
+                if error.kind() == ErrorKind::Unsupported && expected.is_some() =>
+            {
+                socket
+            }
+            result => return result,
+        };
+        if let Err(error) = set_nonblocking(refused.as_fd(), true) {
+            return Err((error, refused));
+        }
+        engine.register_expecting(refused, expected).inspect_err(|(_, socket)| {
+            set_nonblocking(socket.as_fd(), false).ok();
+        })
+    }
+    #[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+    engine.register_expecting(descriptor, expected)
+}
+
 impl Drop for Owner<'_, '_> {
     /// Also after a failed wait or a panic, no future may wait for ever.
     fn drop(&mut self) {
@@ -986,7 +1058,8 @@ impl Drop for Owner<'_, '_> {
             job.end(Err(self.failure));
         }
         loop {
-            let request = lock(&self.shared.queue).requests.pop_front();
+            let next = self.taken.pop_front();
+            let request = next.or_else(|| lock(&self.shared.queue).requests.pop_front());
             match request {
                 Some(Request::Start(job)) => job.end(Err(self.failure)),
                 Some(Request::Attach(attachment)) => attachment.refuse(self.failure),
@@ -1085,14 +1158,14 @@ impl Owner<'_, '_> {
         Poll::Pending
     }
 
-    fn is_idle(&self) -> bool {
-        (0..self.pending.capacity()).all(|slot| self.pending.get_slot(slot).is_none())
+    const fn is_idle(&self) -> bool {
+        self.pending.is_empty()
     }
 
     /// Takes no more requests, unless some wait.
     fn closes(&self) -> bool {
         let mut queue = lock(&self.shared.queue);
-        queue.ended = queue.requests.is_empty();
+        queue.ended = self.taken.is_empty() && queue.requests.is_empty();
         queue.ended
     }
 }

@@ -221,6 +221,12 @@ impl<'env> Driver<'env> {
         Ok(Event::new(cookie, result))
     }
 
+    /// Whether a poll would report nothing: no request is in the kernel and
+    /// no result or error is kept.
+    pub(super) fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.ready.is_empty() && self.cancel_error.is_none()
+    }
+
     fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
         loop {
             let event_count = libc::c_long::try_from(self.events.len())

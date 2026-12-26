@@ -155,8 +155,9 @@ The shared engine tests run on it beside each system's own primary.
 `Config::with_backends` does not allow event ports. It comes before `PosixPoll`
 and shares its driver, its operations and the limits above but one: the kernel
 keeps the set of waiting descriptors, so a wait costs time in proportion to those
-that are ready. The set knows an entry by descriptor number, so each operation
-waits on its own duplicate, which leaves the set before it closes. A forked child
+that are ready. The set knows an entry by descriptor number, so an operation waits
+on its own duplicate, or on the engine's descriptor if no other operation does.
+The entry leaves the set before the duplicate closes. A forked child
 cannot use the set (`EACCES`).
 
 ### Alertable I/O
@@ -263,7 +264,7 @@ operation's admission and routing as shown in the matrix.
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
+| `WaitChild` | – | – | N | N | – | – | N | N | – | – | N | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
 | `FutexWait` | – | – | N | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
 | `FutexWake` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -675,7 +676,8 @@ cross-checked with Clippy only.
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | A primary of its own, `SolarisDevPoll` ([below](#devpoll)) |
 
-`SignalWait` and `WaitChild` have no event-port route.
+`WaitChild` associates the `psinfo` file of the child
+([quirks](quirks.md#child-waits-on-event-ports)). `SignalWait` has no event-port route.
 
 Event ports stay the default over [`/dev/poll`](#devpoll), which costs a removal
 write after each operation where event ports drop the association on delivery.

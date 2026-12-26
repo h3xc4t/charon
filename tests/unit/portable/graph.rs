@@ -86,12 +86,8 @@ fn empty_graph_plans_to_empty() {
     let graph = Shape::build(|_| Ok(())).expect("empty build");
     assert!(graph.is_empty());
     assert_eq!(graph.len(), 0);
-    let planned = graph.plan(&PlanCaps {
-        has_splice: true,
-        has_copy_file_range: true,
-        cpu_bound: true,
-        ..PlanCaps::default()
-    });
+    let planned =
+        graph.plan(&PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE).union(PlanCaps::CPU_BOUND));
     assert!(planned.is_empty());
     assert_eq!(planned.original_len(), 0);
     assert!(planned.resolve_outcomes(&[]).expect("empty outcomes").is_empty());
@@ -110,7 +106,7 @@ fn fuse_read_send_into_splice_with_descriptors_and_stream_order() {
     })
     .expect("valid graph");
 
-    let caps = PlanCaps { has_splice: true, ..PlanCaps::default() };
+    let caps = PlanCaps::SPLICE;
     let planned = graph.plan(&caps);
 
     // file(0), sock(1), splice1(2), splice2(3)
@@ -186,16 +182,12 @@ fn all_four_rewrite_rules_and_disabled_controls() {
 
     // Control: no plan capabilities -> only the kTLS rule, which rests
     // on the descriptor, fuses: 10 nodes lower to 9.
-    let unoptimized = graph.plan(&PlanCaps::default());
+    let unoptimized = graph.plan(&PlanCaps::empty());
     assert_eq!(unoptimized.len(), 9);
 
     // All capabilities enabled -> 4 fusions, 10 nodes lower to 6 nodes.
-    let optimized = graph.plan(&PlanCaps {
-        has_splice: true,
-        has_copy_file_range: true,
-        cpu_bound: true,
-        ..PlanCaps::default()
-    });
+    let optimized =
+        graph.plan(&PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE).union(PlanCaps::CPU_BOUND));
     assert_eq!(optimized.len(), 6);
     assert_eq!(optimized.nodes()[0].op, NodeOp::Splice);
     assert_eq!(optimized.nodes()[1].op, NodeOp::CopyFileRange);
@@ -234,12 +226,7 @@ fn ktls_rewrite_follows_each_descriptor() {
         Ok(())
     })
     .expect("graph");
-    let caps = PlanCaps {
-        has_splice: true,
-        has_copy_file_range: true,
-        cpu_bound: true,
-        ..PlanCaps::default()
-    };
+    let caps = PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE).union(PlanCaps::CPU_BOUND);
     let planned = graph.plan(&caps);
     assert_eq!(planned.len(), graph.len() - 1, "only the kTLS send fuses");
     let encrypts =
@@ -316,12 +303,8 @@ fn observed_and_fanout_buffers_are_never_elided() {
     })
     .expect("graph");
 
-    let planned = graph.plan(&PlanCaps {
-        has_splice: true,
-        has_copy_file_range: true,
-        cpu_bound: true,
-        ..PlanCaps::default()
-    });
+    let planned =
+        graph.plan(&PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE).union(PlanCaps::CPU_BOUND));
     assert_eq!(planned.len(), graph.len());
 }
 
@@ -337,7 +320,7 @@ fn dependency_sandwich_blocks_unsafe_deferral_and_keeps_topological_order() {
     })
     .expect("graph");
 
-    let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+    let planned = graph.plan(&PlanCaps::SPLICE);
     assert_eq!(planned.len(), 3);
     assert!(planned.edges().iter().all(|e| e.src < e.dst));
 }
@@ -376,7 +359,7 @@ fn resolve_outcomes_rejects_mismatched_lengths() {
         Ok(())
     })
     .expect("graph");
-    let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+    let planned = graph.plan(&PlanCaps::SPLICE);
     assert_eq!(planned.len(), 1);
     assert_eq!(planned.resolve_outcome(0, &[]), None);
     assert_eq!(
@@ -409,7 +392,7 @@ fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
     })
     .expect("build");
     assert_eq!(graph.len(), 4);
-    let instance = graph.instance();
+    let instance = graph.instance(Vec::new()).expect("instance");
     assert_eq!(instance.ops()[0].cookie_kind(), SyscallOpKind::Recv);
     assert!(
         matches!(instance.ops()[3], GraphOp::SendSequential { stream, source: 0 } if stream == a)
@@ -448,7 +431,12 @@ fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
     })
     .expect("full");
     assert_eq!(full.len(), MAX_NODES);
-    assert_eq!(full.instance().len(), MAX_NODES);
+    let instance = full.instance(Vec::new()).expect("instance");
+    assert_eq!(instance.len(), MAX_NODES);
+    // A running repeater hands the same memory to every instance.
+    let place = instance.ops().as_ptr();
+    let again = graph.instance(instance.into_ops()).expect("instance");
+    assert_eq!((again.len(), again.ops().as_ptr()), (4, place));
 }
 
 #[test]
@@ -464,8 +452,7 @@ fn handoff_op_graph_shapes_match_planner_fusion_and_reject_bad_offsets() {
         Ok::<_, Error>(())
     })
     .expect("copy graph");
-    let planned_copy =
-        copy_graph.shape().plan(&PlanCaps { has_copy_file_range: true, ..PlanCaps::default() });
+    let planned_copy = copy_graph.shape().plan(&PlanCaps::COPY_FILE_RANGE);
     assert_eq!(planned_copy.len(), 1);
     assert_eq!(planned_copy.nodes()[0].op, NodeOp::CopyFileRange);
     assert_eq!(copy_graph.buffer_holders()[..2], [0b11, 0]);
@@ -480,8 +467,7 @@ fn handoff_op_graph_shapes_match_planner_fusion_and_reject_bad_offsets() {
         Ok::<_, Error>(())
     })
     .expect("splice graph");
-    let planned_splice =
-        splice_graph.shape().plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+    let planned_splice = splice_graph.shape().plan(&PlanCaps::SPLICE);
     assert_eq!(planned_splice.len(), 2);
     assert_eq!(planned_splice.nodes()[0].op, NodeOp::Splice);
     assert_eq!(planned_splice.nodes()[1].op, NodeOp::Splice);
@@ -513,7 +499,7 @@ fn handoff_op_graph_shapes_match_planner_fusion_and_reject_bad_offsets() {
 
 #[test]
 fn splice_rules_fuse_all_sequential_variants_only_with_eligible_pipe_mask() {
-    let caps = PlanCaps { has_splice: true, ..PlanCaps::default() };
+    let caps = PlanCaps::SPLICE;
 
     // RecvSequential -> WriteSeekable and RecvSequential -> SendSequential fuse when eligible.
     let recv_to_file = Shape::build(|b| {
@@ -576,11 +562,11 @@ fn linear_read_write_chains_merge_up_to_max_iov() {
     })
     .expect("shape");
 
-    let unmerged = linear_reads.plan(&PlanCaps::default());
+    let unmerged = linear_reads.plan(&PlanCaps::empty());
     assert_eq!(unmerged.len(), 3);
     core::assert_matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read));
 
-    let caps = PlanCaps { vectored_read: true, vectored_write: true, ..PlanCaps::default() };
+    let caps = PlanCaps::VECTORED_READ.union(PlanCaps::VECTORED_WRITE);
     let merged = linear_reads.plan(&caps);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged.nodes()[0].op, NodeOp::Readv);
@@ -637,8 +623,7 @@ fn linear_read_write_chains_merge_up_to_max_iov() {
         Ok(())
     })
     .expect("direct chain");
-    let dcaps =
-        PlanCaps { vectored_read_direct: true, vectored_write_direct: true, ..PlanCaps::default() };
+    let dcaps = PlanCaps::VECTORED_READ_DIRECT.union(PlanCaps::VECTORED_WRITE_DIRECT);
     let dmerged = direct_chain.plan_for_engine(dcaps, u64::MAX, u64::MAX, 0b1010, KtlsMask::NONE);
     assert_eq!(dmerged.len(), 2);
     assert_eq!(dmerged.nodes()[0].op, NodeOp::ReadvDirect);
@@ -647,7 +632,7 @@ fn linear_read_write_chains_merge_up_to_max_iov() {
 
 #[test]
 fn ktls_tx_and_rx_lower_independently_per_descriptor() {
-    let caps = PlanCaps::default();
+    let caps = PlanCaps::empty();
     let build = |tls: KernelTls| {
         Shape::build(|b| {
             let sock = b.sequential_source(tls, &[])?;

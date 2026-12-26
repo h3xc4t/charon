@@ -88,7 +88,7 @@ impl ExitStatus {
     /// between driver and engine.
     #[must_use]
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
+        not(any(target_os = "linux", kqueue, event_ports, windows)),
         expect(dead_code, reason = "this target has no child wait route")
     )]
     pub(crate) const fn encode(self) -> u32 {

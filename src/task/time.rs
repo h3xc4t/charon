@@ -39,7 +39,7 @@ impl Handle {
     /// the timer, and with [`ErrorKind::Canceled`] if the engine ends first.
     pub fn sleep(&self, duration: Duration) -> Sleep {
         let submitted = self.submit_with([], duration, |duration, engine, []| {
-            engine.submit(SyscallOp::Timeout { duration })
+            engine.queue(SyscallOp::Timeout { duration })
         });
         Sleep(submitted.map_err(|(error, _)| Some(Failure::refused(error))))
     }

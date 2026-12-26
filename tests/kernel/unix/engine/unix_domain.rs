@@ -60,7 +60,7 @@ fn pollers() -> [BackendMask; POLLERS.len()] {
 /// `sockaddr_un` length, which rustix's decoder rejects in debug builds.
 fn local_path(fd: &OwnedFd) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd as _;
-    let mut raw = core::mem::MaybeUninit::<libc::sockaddr_un>::zeroed();
+    let mut raw = MaybeUninit::<libc::sockaddr_un>::zeroed();
     let mut len = libc::socklen_t::try_from(size_of::<libc::sockaddr_un>()).expect("fits");
     // SAFETY: `raw` is writable storage of `len` bytes for one address.
     let rc = unsafe { libc::getsockname(fd.as_raw_fd(), raw.as_mut_ptr().cast(), &raw mut len) };

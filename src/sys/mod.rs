@@ -456,6 +456,12 @@ pub(crate) struct RecvMsg {
 /// A descriptor registered with the engine.
 #[derive(Debug)]
 pub(crate) struct RegisteredFile {
+    /// Its place in the engine's table.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, event_ports)),
+        expect(dead_code, reason = "no readiness driver on this target")
+    )]
+    pub(crate) index: u32,
     pub(crate) descriptor: Arc<OwnedDescriptor>,
     /// How the primary driver holds it.
     pub(crate) attachment: Attachment,
@@ -478,6 +484,9 @@ pub(crate) struct RegisteredFile {
     /// What carries its bytes, found at registration: what a
     /// [`Transfer`](crate::op::SyscallOp::Transfer) lowers to.
     pub(crate) medium: Medium,
+    /// The domain of a UDP socket, which stays the same.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports, windows))]
+    pub(crate) udp: Option<SocketDomain>,
     /// Direct I/O alignment constraints if the descriptor is in direct mode,
     /// probed at registration.
     pub(crate) direct: Option<crate::direct::DirectAlign>,
@@ -667,6 +676,20 @@ pub(crate) struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// The domain of an IPv4 or IPv6 UDP socket, known since the registration
+    /// or asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] for another socket, or the system's error.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports, windows))]
+    pub(crate) fn udp_domain(&self) -> Result<SocketDomain, Error> {
+        match self.registered {
+            Some(registered) => registered.udp.ok_or(Error::new(ErrorKind::Unsupported)),
+            None => os::udp_domain(self.descriptor),
+        }
+    }
+
     /// A reference to the descriptor that stays valid however long the
     /// operation runs: the engine's own for registered targets, a duplicate
     /// otherwise.
@@ -982,7 +1005,7 @@ pub(crate) enum Request<'a> {
     SetOption {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "SetOption is refused on this target")
         )]
         option: crate::options::SocketOption,
@@ -1402,14 +1425,17 @@ pub(crate) enum Request<'a> {
         command: crate::spawn::RawCommand,
     },
     WaitChild {
-        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue waits by PID"))]
+        #[cfg_attr(
+            not(any(kqueue, event_ports)),
+            expect(dead_code, reason = "only kqueue and event ports wait by PID")
+        )]
         pid: u32,
         #[cfg(target_os = "linux")]
         pidfd: std::os::fd::BorrowedFd<'a>,
         #[cfg(windows)]
         handle: std::os::windows::io::BorrowedHandle<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, event_ports)),
             expect(
                 dead_code,
                 reason = "Windows handles WaitMode in the engine; other targets lack a wait route"
@@ -1885,6 +1911,12 @@ pub(crate) trait Driver {
 
     /// Moves terminal events into `out`.
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error>;
+
+    /// Moves the terminal events known without a system call into `out`.
+    /// Before a wait, which asks the kernel anyway, that is enough.
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        self.poll(out, Wait::No)
+    }
 }
 
 /// Wakes a primary driver from another thread.
@@ -2065,6 +2097,13 @@ impl Primary<'_> {
             crate::backend::BackendMask::empty()
         }
     }
+
+    /// Whether the POSIX AIO driver may have events. A kqueue primary
+    /// watches its queue and knows; others do not.
+    #[cfg(posix_aio)]
+    pub(crate) const fn take_aio_ready(&mut self) -> bool {
+        if let Self::Kqueue(driver) = self { driver.take_aio_ready() } else { true }
+    }
 }
 
 /// Takes what made the platform's notifier readable, so that it polls idle
@@ -2199,7 +2238,13 @@ impl<'env> Primary<'env> {
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
+                Self::Kqueue(kqueue::Driver::new(
+                    kq.as_fd(),
+                    capacity,
+                    config.registered_files,
+                    config.quirks,
+                    pcb.modes(),
+                )?)
             }
             #[cfg(event_ports)]
             Notifier::EventPort(port)
@@ -2214,6 +2259,7 @@ impl<'env> Primary<'env> {
                 Self::EventPorts(event_ports::Driver::new(
                     port.as_fd(),
                     capacity,
+                    config.registered_files,
                     pcb.modes(),
                     config.quirks,
                 )?)
@@ -2275,12 +2321,13 @@ impl<'env> Primary<'env> {
             return Self::Uring(driver);
         }
         if config.backends.contains(BackendMask::LINUX_EPOLL)
-            && let Ok(driver) = epoll::Driver::new(eventfd, capacity, modes)
+            && let Ok(driver) =
+                epoll::Driver::new(eventfd, capacity, config.registered_files, modes)
         {
             return Self::Epoll(driver);
         }
         if config.backends.contains(BackendMask::POSIX_POLL)
-            && let Ok(driver) = poll::Driver::new(eventfd, capacity, modes)
+            && let Ok(driver) = poll::Driver::new(eventfd, capacity, config.registered_files, modes)
         {
             return Self::Poll(driver);
         }
@@ -2298,14 +2345,15 @@ impl<'env> Primary<'env> {
     ) -> Result<Self, Error> {
         #[cfg(event_ports)]
         if config.backends.contains(crate::backend::BackendMask::SOLARIS_DEVPOLL)
-            && let Ok(driver) = poll::Driver::with_devpoll(notifier, capacity, pcb.modes())
+            && let Ok(driver) =
+                poll::Driver::with_devpoll(notifier, capacity, config.registered_files, pcb.modes())
         {
             return Ok(Self::Poll(driver));
         }
         if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
             return Ok(Self::None);
         }
-        poll::Driver::new(notifier, capacity, pcb.modes()).map(Self::Poll)
+        poll::Driver::new(notifier, capacity, config.registered_files, pcb.modes()).map(Self::Poll)
     }
 
     /// Registers epoll's readiness fd with io_uring before the first ring
@@ -2516,6 +2564,15 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
+    /// See [`Driver::poll_known`].
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, event_ports, windows, target_os = "redox")),
+        expect(unused_variables, reason = "no primary is built for this target")
+    )]
+    pub(crate) fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        with_primary!(self, driver => driver.poll_known(out), None => Ok(()))
+    }
+
     /// IOCP admits at most one association per pair. Other primaries can
     /// install a pair as ordinary descriptors after any readiness changes.
     #[cfg_attr(
@@ -2665,6 +2722,22 @@ impl<'env> Primary<'env> {
         match self {
             Self::Uring(driver) => driver.pins(buf),
             Self::None | Self::Epoll(_) | Self::Poll(_) | Self::_Phantom(..) => false,
+        }
+    }
+
+    /// Lets go of what an operation left behind on the registered
+    /// `descriptor`, which leaves the engine and on which none waits.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "only epoll and kqueue watch on")
+    )]
+    pub(crate) fn forget(&mut self, index: u32, descriptor: &OwnedDescriptor) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.forget(index, std::os::fd::AsFd::as_fd(descriptor)),
+            #[cfg(kqueue)]
+            Self::Kqueue(driver) => driver.forget(index, std::os::fd::AsFd::as_fd(descriptor)),
+            _ => _ = (index, descriptor),
         }
     }
 

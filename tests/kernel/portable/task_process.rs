@@ -34,16 +34,6 @@ fn adopt(engine: &EngineThread, mut command: Command) -> Child {
     Child::from_handle(&engine.handle(), child)
 }
 
-#[cfg(event_ports)]
-#[test]
-fn a_child_cannot_be_waited_for() {
-    let engine = start();
-    let mut child = adopt(&engine, command("exit 7", "exit 7"));
-    let refused = local(child.wait()).expect_err("no route");
-    assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-}
-
-#[cfg(not(event_ports))]
 #[test]
 fn a_child_tells_its_status_again() {
     let engine = start();
@@ -53,7 +43,30 @@ fn a_child_tells_its_status_again() {
     local(child.kill()).expect("nothing to do");
 }
 
-#[cfg(not(event_ports))]
+/// The end that `std` keeps is overlapped on Windows.
+#[test]
+fn the_output_of_a_child_of_std_is_read() {
+    use crate::buf::IoBuf;
+    use crate::task::io::ByteSource as _;
+    use crate::task::process::PipeReader;
+
+    let engine = start();
+    let mut command = command("echo obol", "echo obol");
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn().expect("child");
+    let output = child.stdout.take().expect("piped");
+    #[cfg(unix)]
+    let output = std::os::fd::OwnedFd::from(output);
+    #[cfg(windows)]
+    let output = std::os::windows::io::OwnedHandle::from(output);
+    local(async {
+        let reader = PipeReader::from_descriptor(&engine.handle(), output).await.expect("pipe");
+        let room = IoBuf::try_heap(9).expect("buffer");
+        let (_, read) = reader.read_from(0, room).await.expect("read");
+        assert!(read.as_slice().starts_with(b"obol"), "{read:?}");
+    });
+    assert!(child.wait().expect("ended").success());
+}
+
 #[test]
 fn a_child_can_be_killed_after_an_abandoned_wait() {
     let engine = start();
@@ -94,13 +107,36 @@ fn timers_tick() {
     });
 }
 
+#[test]
+fn a_pipe_ends_with_its_last_writer() {
+    use super::{PipeReader, PipeWriter, pipe};
+    use crate::buf::IoBuf;
+    use crate::task::io::ByteSource as _;
+
+    let engine = start();
+    let handle = engine.handle();
+    local(async {
+        let (reader, writer): (PipeReader, PipeWriter) = pipe(&handle).await.expect("pipe");
+        // It does not look like the end to the reader.
+        let empty = IoBuf::try_heap(1).expect("buffer");
+        assert_eq!(writer.write(empty).await.expect("nothing written").0, 0);
+        let mut buf = IoBuf::try_heap(5).expect("buffer");
+        buf.put_slice(b"ferry");
+        writer.write_all(buf).await.expect("written");
+        let mut chunks = reader.chunks(9);
+        let chunk = chunks.next().await.expect("a chunk").expect("read");
+        assert_eq!(chunk.as_slice(), b"ferry");
+        drop(writer);
+        assert!(chunks.next().await.is_none());
+    });
+}
+
 #[cfg(unix)]
 mod unix {
     use alloc::ffi::CString;
 
-    use super::super::{PipeReader, PipeWriter, pipe};
+    use super::super::PipeReader;
     use super::{Child, ErrorKind, ExitStatus, local, start};
-    use crate::buf::IoBuf;
     use crate::path::KernelPath;
     use crate::process::ChildCommand;
     use crate::task::io::ByteSource as _;
@@ -111,23 +147,6 @@ mod unix {
         command.arg("-c").expect("argument");
         command.arg(script).expect("argument");
         command
-    }
-
-    #[test]
-    fn a_pipe_ends_with_its_last_writer() {
-        let engine = start();
-        let handle = engine.handle();
-        local(async {
-            let (reader, writer): (PipeReader, PipeWriter) = pipe(&handle).await.expect("pipe");
-            let mut buf = IoBuf::try_heap(5).expect("buffer");
-            buf.put_slice(b"ferry");
-            writer.write_all(buf).await.expect("written");
-            let mut chunks = reader.chunks(9);
-            let chunk = chunks.next().await.expect("a chunk").expect("read");
-            assert_eq!(chunk.as_slice(), b"ferry");
-            drop(writer);
-            assert!(chunks.next().await.is_none());
-        });
     }
 
     #[test]
@@ -147,12 +166,7 @@ mod unix {
                 found.extend_from_slice(chunk.expect("chunk").as_slice());
             }
             assert_eq!(found, b"ferry");
-            let ended = child.wait().await;
-            if cfg!(event_ports) {
-                assert_eq!(ended.expect_err("no route").error.kind(), ErrorKind::Unsupported);
-            } else {
-                assert_eq!(ended.expect("ended"), ExitStatus::Exited(3));
-            }
+            assert_eq!(child.wait().await.expect("ended"), ExitStatus::Exited(3));
         });
     }
 
@@ -171,7 +185,12 @@ mod unix {
         let engine = start();
         let handle = engine.handle();
         local(async {
-            let mut child = Child::spawn(&handle, shell("exec sleep 60")).await.expect("spawned");
+            // Not through a shell: that of OpenBSD exits with 143 instead if
+            // the signal finds it before its `exec`.
+            let program = CString::new("/bin/sleep").expect("path");
+            let mut command = ChildCommand::try_new(KernelPath::from(program)).expect("command");
+            command.arg("60").expect("argument");
+            let mut child = Child::spawn(&handle, command).await.expect("spawned");
             child.signal(crate::op::Signal::Terminate).await.expect("sent");
             let ended = child.wait().await.expect("ended");
             assert_eq!(ended, ExitStatus::Signaled(libc::SIGTERM));

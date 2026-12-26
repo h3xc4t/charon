@@ -2008,6 +2008,75 @@ fn an_immediately_failing_connect_completes() {
     });
 }
 
+/// Submits a receive of up to eight bytes on `socket`.
+fn receive<'e>(
+    engine: &mut Engine<'e, Heap>,
+    socket: Registered<'e, crate::resource::Sequential>,
+) -> Ticket<'e, Running> {
+    let buf = IoBuf::try_heap(8).expect("heap");
+    engine.submit(SyscallOp::Recv { target: socket.into(), buf }).expect("receive")
+}
+
+/// The poller goes on watching a registered socket after a receive that had
+/// to wait. Neither a cancelled receive nor a byte that came while none
+/// waited may cost a later one its wakeup.
+#[test]
+fn a_registered_socket_wakes_every_receive() {
+    use std::io::Write;
+    each(&POLLERS, |engine| {
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        ours.set_nonblocking(true).expect("mode");
+        let socket = engine
+            .register_as::<crate::resource::Sequential>(OwnedFd::from(ours))
+            .expect("register");
+        for _ in 0..3 {
+            let ticket = receive(engine, socket);
+            let _canceling = engine.cancel(ticket);
+            assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+            // Came while none waited.
+            peer.write_all(b"a").expect("write");
+            let _first = receive(engine, socket);
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+            // Comes while one waits.
+            let _second = receive(engine, socket);
+            engine.flush().expect("flush");
+            assert!(engine.reap().is_none(), "nothing came");
+            peer.write_all(b"bc").expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        }
+        drop(engine.unregister(socket).expect("unregister"));
+    });
+}
+
+/// A socket that leaves the engine takes its watch along: the next one in its
+/// place gets its own events, and the first works with another poller.
+#[test]
+fn a_socket_leaves_the_engine_without_its_watch() {
+    use std::io::Write;
+    each(&POLLERS, |engine| {
+        let mut kept: Vec<(OwnedFd, std::os::unix::net::UnixStream)> = Vec::new();
+        for _ in 0..3 {
+            let (ours, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+            ours.set_nonblocking(true).expect("mode");
+            let socket = engine
+                .register_as::<crate::resource::Sequential>(OwnedFd::from(ours))
+                .expect("register");
+            let _receive = receive(engine, socket);
+            engine.flush().expect("flush");
+            assert!(engine.reap().is_none(), "nothing came");
+            // The sockets before it have news of no concern to the engine.
+            for (_, earlier) in &mut kept {
+                earlier.write_all(b"late").expect("write");
+            }
+            engine.flush().expect("flush");
+            assert!(engine.reap().is_none(), "nothing came");
+            peer.write_all(b"abc").expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
+            kept.push((engine.unregister(socket).expect("unregister"), peer));
+        }
+    });
+}
+
 #[test]
 fn a_cancelled_accept_leaves_the_listener_working() {
     each(&POLLERS, |engine| {
@@ -5002,11 +5071,11 @@ fn vectored_validation_returns_rejected_buffers() {
 
         // Empty `bufs` rejected.
         let empty_r = engine
-            .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .submit(SyscallOp::Readv { target, bufs: IoBufs::new(), offset: Some(0) })
             .expect_err("empty readv");
         assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
         let empty_w = engine
-            .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .submit(SyscallOp::Writev { target, bufs: IoBufs::new(), offset: Some(0) })
             .expect_err("empty writev");
         assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
 
@@ -5185,8 +5254,7 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
             &Endpoint::Sequential(sock_reg),
             &Endpoint::Sequential(writer_reg),
             64,
-            false,
-            true,
+            PlanCaps::SPLICE,
         )
         .expect("rx transfer route");
         assert!(
@@ -5199,8 +5267,7 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
             &Endpoint::Sequential(reader_reg),
             &Endpoint::Sequential(sock_reg),
             64,
-            false,
-            true,
+            PlanCaps::SPLICE,
         )
         .expect("tx transfer route");
         assert!(

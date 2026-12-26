@@ -38,7 +38,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 use core::task::Poll;
 use core::time::Duration;
@@ -56,7 +56,7 @@ use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 #[cfg(any(feature = "crypto", target_os = "redox"))]
 use crate::buf::CpuView;
-use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, PinPolicy, Protection};
+use crate::buf::{Heap, IoBuf, IoBufs, KernelSource, OpaqueSource, PinPolicy, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
 #[cfg(feature = "checksum")]
@@ -501,27 +501,27 @@ enum Held<S: KernelSource, P: Phase> {
     ReadDirect(IoBuf<S, InFlight<P>>),
     WriteDirect(IoBuf<S, InFlight<P>>),
     Readv {
-        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
-        vectored: Option<VectoredCarrier>,
+        bufs: IoBufs<S, InFlight<P>>,
+        vectored: Option<Box<VectoredCarrier>>,
     },
     Writev {
-        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
-        vectored: Option<VectoredCarrier>,
+        bufs: IoBufs<S, InFlight<P>>,
+        vectored: Option<Box<VectoredCarrier>>,
     },
     ReadvDirect {
-        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
-        vectored: Option<VectoredCarrier>,
+        bufs: IoBufs<S, InFlight<P>>,
+        vectored: Option<Box<VectoredCarrier>>,
     },
     WritevDirect {
-        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
-        vectored: Option<VectoredCarrier>,
+        bufs: IoBufs<S, InFlight<P>>,
+        vectored: Option<Box<VectoredCarrier>>,
     },
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
-    SendMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
-    RecvMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    SendMsg(IoBufs<S, InFlight<P>>),
+    RecvMsg(IoBufs<S, InFlight<P>>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
-    SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    SendMsgZeroCopy(IoBufs<S, InFlight<P>>),
     RecvZeroCopy(IoBuf<S, InFlight<P>>),
     #[cfg(unix)]
     SendHandles(crate::op::HandleList, crate::op::HandleTransfer),
@@ -738,32 +738,20 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
             SyscallOp::ReadDirect { buf, .. } => Self::ReadDirect(buf.submit()),
             SyscallOp::WriteDirect { buf, .. } => Self::WriteDirect(buf.submit()),
-            SyscallOp::Readv { bufs, .. } => {
-                Self::Readv { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            SyscallOp::Readv { bufs, .. } => Self::Readv { bufs: bufs.submit(), vectored: None },
+            SyscallOp::Writev { bufs, .. } => Self::Writev { bufs: bufs.submit(), vectored: None },
+            SyscallOp::ReadvDirect { bufs, .. } => {
+                Self::ReadvDirect { bufs: bufs.submit(), vectored: None }
             }
-            SyscallOp::Writev { bufs, .. } => {
-                Self::Writev { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            SyscallOp::WritevDirect { bufs, .. } => {
+                Self::WritevDirect { bufs: bufs.submit(), vectored: None }
             }
-            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: None,
-            },
-            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: None,
-            },
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
-            SyscallOp::RecvMsg { bufs, .. } => {
-                Self::RecvMsg(bufs.into_iter().map(IoBuf::submit).collect())
-            }
-            SyscallOp::SendMsg { bufs, .. } => {
-                Self::SendMsg(bufs.into_iter().map(IoBuf::submit).collect())
-            }
+            SyscallOp::RecvMsg { bufs, .. } => Self::RecvMsg(bufs.submit()),
+            SyscallOp::SendMsg { bufs, .. } => Self::SendMsg(bufs.submit()),
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
-            SyscallOp::SendMsgZeroCopy { bufs, .. } => {
-                Self::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::submit).collect())
-            }
+            SyscallOp::SendMsgZeroCopy { bufs, .. } => Self::SendMsgZeroCopy(bufs.submit()),
             SyscallOp::RecvZeroCopy { buf, .. } => Self::RecvZeroCopy(buf.submit()),
             #[cfg(any(unix, windows))]
             SyscallOp::SendHandles { handles, transfer, .. } => {
@@ -925,24 +913,18 @@ impl<S: KernelSource> Held<S, Running> {
         clippy::too_many_lines,
         reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
     )]
-    fn submit_vectored(op: SyscallOp<'_, '_, S>, carrier: Option<VectoredCarrier>) -> Self {
+    fn submit_vectored(op: SyscallOp<'_, '_, S>, carrier: Option<Box<VectoredCarrier>>) -> Self {
         match op {
-            SyscallOp::Readv { bufs, .. } => Self::Readv {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: carrier,
-            },
-            SyscallOp::Writev { bufs, .. } => Self::Writev {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: carrier,
-            },
-            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: carrier,
-            },
-            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
-                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
-                vectored: carrier,
-            },
+            SyscallOp::Readv { bufs, .. } => Self::Readv { bufs: bufs.submit(), vectored: carrier },
+            SyscallOp::Writev { bufs, .. } => {
+                Self::Writev { bufs: bufs.submit(), vectored: carrier }
+            }
+            SyscallOp::ReadvDirect { bufs, .. } => {
+                Self::ReadvDirect { bufs: bufs.submit(), vectored: carrier }
+            }
+            SyscallOp::WritevDirect { bufs, .. } => {
+                Self::WritevDirect { bufs: bufs.submit(), vectored: carrier }
+            }
             #[cfg(all(windows, charon_hazmat))]
             op @ SyscallOp::DeviceIoControl(_) => Self::submit(op),
             #[cfg(any(unix, windows))]
@@ -1045,26 +1027,20 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Write(buf) => Held::Write(buf.cancel()),
             Self::ReadDirect(buf) => Held::ReadDirect(buf.cancel()),
             Self::WriteDirect(buf) => Held::WriteDirect(buf.cancel()),
-            Self::Readv { bufs, vectored } => {
-                Held::Readv { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
-            }
-            Self::Writev { bufs, vectored } => {
-                Held::Writev { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
-            }
+            Self::Readv { bufs, vectored } => Held::Readv { bufs: bufs.cancel(), vectored },
+            Self::Writev { bufs, vectored } => Held::Writev { bufs: bufs.cancel(), vectored },
             Self::ReadvDirect { bufs, vectored } => {
-                Held::ReadvDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+                Held::ReadvDirect { bufs: bufs.cancel(), vectored }
             }
             Self::WritevDirect { bufs, vectored } => {
-                Held::WritevDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+                Held::WritevDirect { bufs: bufs.cancel(), vectored }
             }
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
-            Self::SendMsg(bufs) => Held::SendMsg(bufs.into_iter().map(IoBuf::cancel).collect()),
-            Self::RecvMsg(bufs) => Held::RecvMsg(bufs.into_iter().map(IoBuf::cancel).collect()),
+            Self::SendMsg(bufs) => Held::SendMsg(bufs.cancel()),
+            Self::RecvMsg(bufs) => Held::RecvMsg(bufs.cancel()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
-            Self::SendMsgZeroCopy(bufs) => {
-                Held::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::cancel).collect())
-            }
+            Self::SendMsgZeroCopy(bufs) => Held::SendMsgZeroCopy(bufs.cancel()),
             Self::RecvZeroCopy(buf) => Held::RecvZeroCopy(buf.cancel()),
             #[cfg(any(unix, windows))]
             Self::SendHandles(handles, transfer) => Held::SendHandles(handles, transfer),
@@ -1814,37 +1790,41 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
-            Self::Readv { bufs, .. } => Done::Readv(complete_readv_bufs(bufs, transferred)),
+            Self::Readv { bufs, .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::Readv(unsafe { bufs.complete_with_total(transferred) })
+            }
             Self::Writev { bufs, .. } => {
                 // SAFETY: forwarded from the caller.
-                Done::Writev(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+                Done::Writev(unsafe { bufs.complete() })
             }
             Self::ReadvDirect { bufs, .. } => {
-                Done::ReadvDirect(complete_readv_bufs(bufs, transferred))
+                // SAFETY: forwarded from the caller.
+                Done::ReadvDirect(unsafe { bufs.complete_with_total(transferred) })
             }
             Self::WritevDirect { bufs, .. } => {
                 // SAFETY: forwarded from the caller.
-                Done::WritevDirect(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+                Done::WritevDirect(unsafe { bufs.complete() })
             }
             // SAFETY: forwarded from the caller.
             Self::WriteDirect(buf) => Done::WriteDirect(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
             Self::RecvMsg(bufs) => {
-                Done::RecvMsg { bufs: complete_readv_bufs(bufs, transferred), message: None }
+                // SAFETY: forwarded from the caller.
+                let bufs = unsafe { bufs.complete_with_total(transferred) };
+                Done::RecvMsg { bufs, message: None }
             }
             Self::SendMsg(bufs) => {
                 // SAFETY: forwarded from the caller, for every source segment.
-                Done::SendMsg(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+                Done::SendMsg(unsafe { bufs.complete() })
             }
             // SAFETY: forwarded from the caller; the driver reports a
             // zero-copy send only after the kernel's release notification.
             Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
             Self::SendMsgZeroCopy(bufs) => {
                 // SAFETY: the driver has observed the release for every segment.
-                Done::SendMsgZeroCopy(
-                    bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect(),
-                )
+                Done::SendMsgZeroCopy(unsafe { bufs.complete() })
             }
             Self::RecvZeroCopy(buf) => {
                 let len = usize_from(transferred);
@@ -2112,7 +2092,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
         }
     }
 
-    const fn take_vectored(&mut self) -> Option<VectoredCarrier> {
+    const fn take_vectored(&mut self) -> Option<Box<VectoredCarrier>> {
         if let Self::Readv { vectored, .. }
         | Self::Writev { vectored, .. }
         | Self::ReadvDirect { vectored, .. }
@@ -2193,23 +2173,6 @@ const fn take_fused_partner_done<S: KernelSource>(done: &mut Done<S>) -> Done<S>
     #[cfg(not(feature = "crypto"))]
     let _ = done;
     Done::Handoff
-}
-
-fn complete_readv_bufs<S: KernelSource, P: Phase>(
-    bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
-    transferred: u32,
-) -> heapless::Vec<IoBuf<S, crate::state::Completed>, MAX_IOV> {
-    let mut rem = transferred;
-    bufs.into_iter()
-        .map(|buf| {
-            let (_, cap, _) = buf.raw_parts();
-            let take = usize_from(rem).min(cap);
-            let taken = u32::try_from(take).unwrap_or(u32::MAX);
-            rem = rem.saturating_sub(taken);
-            // SAFETY: caller holds ownership of this completed slot's buffers.
-            unsafe { buf.complete_with_len(take) }
-        })
-        .collect()
 }
 
 /// Classifies a driver's terminal event. `quiet_failure` and
@@ -2539,17 +2502,17 @@ enum Deadline {
 
 #[derive(Debug)]
 #[cfg_attr(
-    not(feature = "crypto"),
+    feature = "crypto",
     expect(
         clippy::large_enum_variant,
-        reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+        reason = "two inline transforms, which hold keys, are larger than an operation"
     )
 )]
 enum PlannedOp<'env, S: KernelSource> {
     Direct(GraphOp<'env, S>),
     Vectored {
         op: SyscallOp<'env, 'static, S>,
-        carrier: Option<VectoredCarrier>,
+        carrier: Option<Box<VectoredCarrier>>,
     },
     FusedCopyFileRange {
         from: Registered<'env, Seekable>,
@@ -2636,7 +2599,7 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
         }
     }
 
-    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+    const fn take_vectored_carrier(&mut self) -> Option<Box<VectoredCarrier>> {
         if let Self::Vectored { carrier, .. } = self { carrier.take() } else { None }
     }
 }
@@ -2659,7 +2622,7 @@ struct StreamState {
     mode: StreamMode,
     target: HeldDescriptor,
     registered: Option<ResourceId<'static>>,
-    setup: Option<AcceptSetup>,
+    setup: Option<Box<AcceptSetup>>,
     /// What a zero-byte receive means on `target` (receive streams only).
     zero_read: ZeroRead,
     canceling: bool,
@@ -2872,7 +2835,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
         }
     }
 
-    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+    const fn take_vectored_carrier(&mut self) -> Option<Box<VectoredCarrier>> {
         match self {
             Self::Pending(op) => op.take_vectored_carrier(),
             Self::Running(held) => held.take_vectored(),
@@ -2971,27 +2934,15 @@ pub(crate) fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Do
         SyscallOp::Recv { buf, .. } => Done::Recv(buf.unread()),
         SyscallOp::Write { buf, .. } => Done::Write(buf.unsent()),
         SyscallOp::WriteDirect { buf, .. } => Done::WriteDirect(buf.unsent()),
-        SyscallOp::Readv { bufs, .. } => Done::Readv(bufs.into_iter().map(IoBuf::unread).collect()),
-        SyscallOp::Writev { bufs, .. } => {
-            Done::Writev(bufs.into_iter().map(IoBuf::unsent).collect())
-        }
-        SyscallOp::ReadvDirect { bufs, .. } => {
-            Done::ReadvDirect(bufs.into_iter().map(IoBuf::unread).collect())
-        }
-        SyscallOp::WritevDirect { bufs, .. } => {
-            Done::WritevDirect(bufs.into_iter().map(IoBuf::unsent).collect())
-        }
+        SyscallOp::Readv { bufs, .. } => Done::Readv(bufs.unread()),
+        SyscallOp::Writev { bufs, .. } => Done::Writev(bufs.unsent()),
+        SyscallOp::ReadvDirect { bufs, .. } => Done::ReadvDirect(bufs.unread()),
+        SyscallOp::WritevDirect { bufs, .. } => Done::WritevDirect(bufs.unsent()),
         SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
-        SyscallOp::RecvMsg { bufs, .. } => {
-            Done::RecvMsg { bufs: bufs.into_iter().map(IoBuf::unsent).collect(), message: None }
-        }
-        SyscallOp::SendMsg { bufs, .. } => {
-            Done::SendMsg(bufs.into_iter().map(IoBuf::unsent).collect())
-        }
+        SyscallOp::RecvMsg { bufs, .. } => Done::RecvMsg { bufs: bufs.unsent(), message: None },
+        SyscallOp::SendMsg { bufs, .. } => Done::SendMsg(bufs.unsent()),
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
-        SyscallOp::SendMsgZeroCopy { bufs, .. } => {
-            Done::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::unsent).collect())
-        }
+        SyscallOp::SendMsgZeroCopy { bufs, .. } => Done::SendMsgZeroCopy(bufs.unsent()),
         SyscallOp::RecvZeroCopy { buf, .. } => Done::RecvZeroCopy(buf.unsent()),
         #[cfg(any(unix, windows))]
         SyscallOp::SendHandles { handles, .. } => Done::SendHandles(handles),
@@ -3310,6 +3261,9 @@ enum LaneState {
 #[derive(Debug)]
 struct RepeatRecord<'e, S: KernelSource> {
     graph: RepeatGraph<'e, S>,
+    /// Memory for the operations of the next instance, so that a running
+    /// repeater allocates none.
+    ops: Vec<GraphOp<'e, S>>,
     /// Which items run, wait and end.
     lanes: Repeat<MAX_REPEAT_IN_FLIGHT>,
     /// What the engine owes the lanes, carried out by
@@ -3412,7 +3366,7 @@ pub struct Engine<'env, S: KernelSource> {
     active_streams: u32,
     /// Admitted repeated stream subgraphs; `None` if
     /// [`Config::repeaters`] is zero.
-    repeaters: Option<Slots<RepeatRecord<'env, S>>>,
+    repeaters: Option<Slots<Box<RepeatRecord<'env, S>>>>,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
@@ -4004,15 +3958,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// during [`submit_graph`](Self::submit_graph)).
     #[must_use]
     pub fn plan_caps(&self) -> PlanCaps {
-        PlanCaps {
-            has_splice: self.plans_splice(),
-            has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
-            cpu_bound: false,
-            vectored_read: self.supports(SyscallOpKind::Readv),
-            vectored_write: self.supports(SyscallOpKind::Writev),
-            vectored_read_direct: self.supports(SyscallOpKind::ReadvDirect),
-            vectored_write_direct: self.supports(SyscallOpKind::WritevDirect),
+        let mut caps = self.transfer_caps();
+        for (kind, cap) in [
+            (SyscallOpKind::Readv, PlanCaps::VECTORED_READ),
+            (SyscallOpKind::Writev, PlanCaps::VECTORED_WRITE),
+            (SyscallOpKind::ReadvDirect, PlanCaps::VECTORED_READ_DIRECT),
+            (SyscallOpKind::WritevDirect, PlanCaps::VECTORED_WRITE_DIRECT),
+        ] {
+            caps.set(cap, self.supports(kind));
         }
+        caps
+    }
+
+    /// How the kernel can move bytes without a buffer.
+    fn transfer_caps(&self) -> PlanCaps {
+        let mut caps = PlanCaps::empty();
+        caps.set(PlanCaps::SPLICE, self.plans_splice());
+        caps.set(PlanCaps::COPY_FILE_RANGE, self.supports(SyscallOpKind::CopyFileRange));
+        caps
     }
 
     /// Hands `descriptor` to the engine, which owns it from now on, and
@@ -4406,14 +4369,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let unix_stream = crate::sys::os::unix_stream(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
+        let (slot, _) = vacant.key();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
+            index: slot,
             inline,
             #[cfg(windows)]
             calls_inline,
             #[cfg(windows)]
             unix_stream,
             medium,
+            #[cfg(any(
+                target_os = "linux",
+                bsd_dstaddr,
+                target_os = "macos",
+                event_ports,
+                windows
+            ))]
+            udp: crate::sys::os::udp_domain(borrowed).ok(),
             direct,
             tls,
             secondary,
@@ -4613,6 +4586,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.primary_mut().forget(id.index, &registered.descriptor);
         self.drivers.unregister_file(&registered.descriptor, &mut registered.secondary);
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
@@ -4731,8 +4705,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             attachment,
             &mut secondary,
         );
+        let (slot, _) = vacant.key();
         let (index, generation) =
-            vacant.insert(contents.into_registration(attachment, mode, secondary));
+            vacant.insert(contents.into_registration(slot, attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -4961,6 +4936,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(mut file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        self.drivers.primary_mut().forget(id.index, &file.descriptor);
         self.drivers.unregister_file(&file.descriptor, &mut file.secondary);
         #[cfg(target_os = "linux")]
         self.uncount(&file.load);
@@ -5022,8 +4998,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 );
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
+                let (slot, _) = vacant.key();
                 let (index, generation) =
-                    vacant.insert(contents.into_registration(attachment, mode, secondary));
+                    vacant.insert(contents.into_registration(slot, attachment, mode, secondary));
                 ResourceId::new(index, generation)
             });
         Ok(parcel::AdoptedPair {
@@ -5437,7 +5414,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// registration ([`ErrorKind::BadDescriptor`]), fewer slots are free
     /// than it has operations, [`Config::graphs`] graphs run already or a
     /// repeater holds a stream it takes an item from
-    /// ([`ErrorKind::Busy`]), or an operation without a predecessor is
+    /// ([`ErrorKind::Busy`]), the memory for merged vectored operations is
+    /// refused ([`ErrorKind::OutOfMemory`]), or an operation without a predecessor is
     /// refused before any backend sees it, for the reasons
     /// [`submit`](Self::submit) gives (a change of granules the
     /// reservation's state refuses, a buffer too large). A change of
@@ -5449,7 +5427,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     )]
     pub fn submit_graph(
         &mut self,
-        graph: OpGraph<'env, S>,
+        mut graph: OpGraph<'env, S>,
     ) -> Result<heapless::Vec<Ticket<'env, Running>, MAX_NODES>, RejectedGraph<'env, S>> {
         if graph.is_empty() {
             return Ok(heapless::Vec::new());
@@ -5483,21 +5461,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
+        let mut rooms = match vectored_rooms(&sources) {
+            Ok(rooms) => rooms,
+            Err(error) => return Err(RejectedGraph { error, graph }),
+        };
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
         let key = record.key();
         let planned_len = planned.len();
-        let (mut planned_ops, orig_kinds) = build_planned_ops(graph, &planned, &sources);
+        let (mut planned_ops, orig_kinds) =
+            build_planned_ops(&mut graph, &planned, &sources, &mut rooms);
         let buffers = lease_graph_buffers(
             &self.files,
             &mut self.handoff_pool,
             &planned_ops,
             planned_len,
-            has_copy,
-            has_splice,
+            caps,
         );
         let (tickets, cookies) = insert_graph_slots(
             &mut self.slots,
@@ -5561,6 +5542,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// 4. [`ErrorKind::Busy`] if fewer slots, graph records,
     ///    completion-queue entries or repeater records
     ///    ([`Config::repeaters`]) are free than it holds.
+    /// 5. [`ErrorKind::OutOfMemory`] if its record cannot be allocated.
     #[expect(
         clippy::result_large_err,
         reason = "the repeater comes back whole, as a rejected graph does, without allocating"
@@ -5637,7 +5619,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn repeater_mut(&mut self, key: RepeaterKey) -> Option<&mut RepeatRecord<'env, S>> {
-        self.repeaters.as_mut()?.get_mut(key.0, key.1)
+        self.repeaters.as_mut()?.get_mut(key.0, key.1).map(Box::as_mut)
     }
 
     /// Slots the instances of live repeaters occupy.
@@ -5795,6 +5777,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(vacant) = repeaters.vacant() else {
             return refuse(Error::new(ErrorKind::Busy), graph);
         };
+        let memory = crate::fallible::uninit_box()
+            .and_then(|room| crate::fallible::vec(graph.len()).map(|ops| (room, ops)));
+        let (room, ops) = match memory {
+            Ok(memory) => memory,
+            Err(error) => return refuse(error, graph),
+        };
         let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
             self.slots.get_mut(stream.slot(), stream.generation())
         else {
@@ -5806,8 +5794,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // `check_repeat` found this much available, and nothing ran since.
         let held = self.slots.reserve(need.slots) && self.graphs.reserve(need.graphs);
         debug_assert!(held, "admission found room it could not reserve");
-        vacant.insert(RepeatRecord {
+        let record = RepeatRecord {
             graph,
+            ops,
             lanes,
             owed,
             started: false,
@@ -5817,14 +5806,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             reports: heapless::Deque::new(),
             end: None,
             stream_error: None,
-        });
+        };
+        vacant.insert(Box::write(room, record));
         Ok(key)
     }
 
     /// Phases 1 to 4 of [`submit_repeat`](Self::submit_repeat), without
     /// changing anything; what the repeater would hold.
     fn check_repeat(&self, graph: &RepeatGraph<'env, S>) -> Result<Need, Error> {
-        let template = graph.instance();
+        let template = graph.instance(Vec::new())?;
         let need = repeat::need(graph.in_flight().get(), template.len(), self.stream_buffers)
             .map_err(Error::new)?;
         self.plan_instance(&template, None)?;
@@ -5849,16 +5839,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// sink was unregistered), the lane's waiter fails, which stops the
     /// repeater.
     fn arm_lane(&mut self, key: RepeaterKey, lane: usize) {
-        let Some(record) = self.repeaters.as_ref().and_then(|table| table.get(key.0, key.1)) else {
+        let Some(record) = self.repeater_mut(key) else {
             return;
         };
-        let graph = record.graph.instance();
-        let len = graph.len();
+        let ops = core::mem::take(&mut record.ops);
+        let graph = record.graph.instance(ops);
+        let len = record.graph.len();
         let held = record.held_slots.checked_sub(len).zip(record.held_graphs.checked_sub(1));
         let free = matches!(record.instances.get(lane), Some(LaneState::Free));
-        let planned = self.plan_instance(&graph, Some(key));
-        let (Ok(at), Some((slots_left, graphs_left)), Ok((planned, preds, sources)), true) =
-            (u8::try_from(lane), held, planned, free)
+        let planned = graph.and_then(|graph| {
+            let (planned, preds, sources) = self.plan_instance(&graph, Some(key))?;
+            Ok((graph, planned, preds, sources))
+        });
+        let (
+            Ok(at),
+            Some((slots_left, graphs_left)),
+            Ok((mut graph, planned, preds, sources)),
+            true,
+        ) = (u8::try_from(lane), held, planned, free)
         else {
             debug_assert!(held.is_some() && free, "a lane armed without its share");
             if let Some(record) = self.repeater_mut(key) {
@@ -5869,22 +5867,22 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         self.slots.release(len);
         self.graphs.release(1);
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let Some(vacant) = self.graphs.vacant() else {
             // Released just now, so a record is free.
             return;
         };
         let graph_key = vacant.key();
         let repeat = Some(RepeatLane { key, lane: at });
-        let (mut planned_ops, orig_kinds) = build_planned_ops(graph, &planned, &sources);
+        // `plan_instance` admits no merged node, so nothing needs room.
+        let (mut planned_ops, orig_kinds) =
+            build_planned_ops(&mut graph, &planned, &sources, &mut Vec::new());
         let buffers = lease_graph_buffers(
             &self.files,
             &mut self.handoff_pool,
             &planned_ops,
             planned.len(),
-            has_copy,
-            has_splice,
+            caps,
         );
         let (tickets, cookies) = insert_graph_slots(
             &mut self.slots,
@@ -5907,6 +5905,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             repeat,
         });
         if let Some(record) = self.repeater_mut(key) {
+            record.ops = graph.into_ops();
             record.held_slots = slots_left;
             record.held_graphs = graphs_left;
             if let Some(state) = record.instances.get_mut(lane) {
@@ -6670,9 +6669,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         to: &Endpoint<'_, S>,
         len: u32,
     ) -> Result<TransferRoute<'_>, Error> {
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
-        transfer_route(&self.files, from, to, len, has_copy, has_splice)
+        let caps = self.transfer_caps();
+        transfer_route(&self.files, from, to, len, caps)
     }
 
     fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
@@ -7015,16 +7013,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             descriptor.release(record.progress.ended());
         }
-        let done = self
-            .graphs
-            .get(key.0, key.1)
-            .is_some_and(|record| record.progress.is_done(record.preds.len()));
+        let done = self.graphs.get(key.0, key.1).is_some_and(|record| {
+            let done = record.progress.is_done(record.preds.len());
+            debug_assert!(!done || record.buffers.iter().all(Option::is_none));
+            done
+        });
         let repeat = self
             .graphs
             .get(key.0, key.1)
             .and_then(|record| record.repeat.map(|at| (at, record.progress.ended())));
-        if done && let Some(record) = self.graphs.remove(key.0, key.1) {
-            debug_assert!(record.buffers.iter().all(Option::is_none));
+        if done {
+            self.graphs.discard(key.0, key.1);
         }
         if let Some((at, ended)) = repeat {
             self.repeat_graph_progressed(at, ended, done);
@@ -7068,8 +7067,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return self.start_member(key, head);
         }
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let has_inline = self.inline.is_some();
         let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
@@ -7090,8 +7088,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.quirks,
                 &self.slots,
                 has_inline,
-                has_copy,
-                has_splice,
+                caps,
                 key,
                 node,
                 &pending_reads,
@@ -7238,8 +7235,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// pending, for its failure to complete it.
     fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let (member, maybe_bounce) = {
             let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
                 self.slots.get(index, generation)
@@ -7248,7 +7244,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 debug_assert!(false, "started a graph node that is not pending: {cookie:?}");
                 return Ok(Expect::Success);
             };
-            let bounce = planned_bounce_plan(&self.files, op, has_copy, has_splice)?;
+            let bounce = planned_bounce_plan(&self.files, op, caps)?;
             (*graph, bounce)
         };
         if let Some(plan) = maybe_bounce {
@@ -7283,8 +7279,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             self.drivers.primary(),
             self.pcb,
             self.quirks,
-            has_copy,
-            has_splice,
+            caps,
             op,
             member,
             None,
@@ -7405,6 +7400,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Takes one finished operation, without blocking.
     pub fn reap(&mut self) -> Option<Completion<S>> {
+        self.reap_with(Self::collect)
+    }
+
+    fn reap_with(&mut self, collect: fn(&mut Self)) -> Option<Completion<S>> {
         loop {
             self.run_repeaters();
             if let Some(event) = self.ready.pop_front() {
@@ -7413,7 +7412,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     None => continue,
                 }
             }
-            self.collect();
+            collect(self);
             self.progress_stream_graphs();
             if self.ready.is_empty() {
                 return None;
@@ -7546,6 +7545,35 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.sort_incoming();
     }
 
+    /// Like [`collect`](Self::collect), but asks the kernel only if a
+    /// backend has something already. Otherwise the caller waits, which asks
+    /// it too, or collects in full before it does anything else.
+    fn collect_known(&mut self) {
+        if let Some(inline) = &mut self.inline {
+            inline.poll(&mut self.incoming, Wait::No).ok();
+        }
+        // The order is that of `collect`, for the same reason.
+        self.drivers.primary_mut().poll_known(&mut self.incoming).ok();
+        #[cfg(windows)]
+        {
+            let wakes = self.drivers.primary_mut().take_secondary_wakes();
+            self.drivers.poll_secondaries(wakes, &mut self.incoming);
+        }
+        #[cfg(not(windows))]
+        self.drivers.poll_secondaries(&mut self.incoming);
+        if let Some(pool) = &mut self.pool {
+            pool.poll(&mut self.incoming, Wait::No).ok();
+        }
+        if let Some(cpu) = &mut self.cpu {
+            cpu.poll(&mut self.incoming, Wait::No).ok();
+        }
+        if !self.incoming.is_empty() {
+            // Work that always has a result at hand must not keep the
+            // kernel's results, or staged entries, waiting.
+            self.collect();
+        }
+    }
+
     /// Takes one finished operation, blocking until there is one.
     ///
     /// Returns `Ok(None)` if nothing is in flight. [`Remote`] wakeups are
@@ -7576,15 +7604,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// If waiting in the kernel fails.
     pub fn wait_or_wake(&mut self) -> Result<Wakeup<S>, Error> {
         loop {
-            if let Some(completion) = self.reap() {
+            if let Some(completion) = self.reap_with(Self::collect_known) {
                 return Ok(Wakeup::Completion(completion));
             }
-            if self.take_remote_wakeup() {
-                return Ok(Wakeup::Remote);
-            }
-            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
-            if self.slots.len() <= background {
-                return Ok(Wakeup::Idle);
+            if (self.has_remote_wakeup() || self.only_background_runs())
+                && let Some(wakeup) = self.wakeup_without_wait()
+            {
+                return Ok(wakeup);
             }
             // No backend that waits is active, so nothing can have been
             // accepted.
@@ -7608,20 +7634,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// If waiting in the kernel fails.
     pub fn wait_event(&mut self) -> Result<Activity<S>, Error> {
         loop {
-            if let Some(completion) = self.reap() {
+            if let Some(completion) = self.reap_with(Self::collect_known) {
                 return Ok(Activity::Completion(completion));
-            }
-            if self.take_remote_wakeup() {
-                return Ok(Activity::Remote);
             }
             // A stream that waited for a buffer must run before the wait.
             self.rearm_fallback_streams();
-            if self.has_deliverable_stream_event() {
-                return Ok(Activity::Stream);
-            }
-            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
-            if self.slots.len() <= background && !self.has_unclaimed_stream() {
-                return Ok(Activity::Idle);
+            if (self.has_remote_wakeup()
+                || self.has_deliverable_stream_event()
+                || self.nothing_to_wait_for())
+                && let Some(activity) = self.activity_without_wait()
+            {
+                return Ok(activity);
             }
             if !self.wait_any()? {
                 return Ok(Activity::Idle);
@@ -7697,6 +7720,50 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         self.sort_incoming();
         Ok(true)
+    }
+
+    /// What [`wait_or_wake`](Self::wait_or_wake) returns if it need not
+    /// wait, after a full collection.
+    fn wakeup_without_wait(&mut self) -> Option<Wakeup<S>> {
+        if let Some(completion) = self.reap() {
+            return Some(Wakeup::Completion(completion));
+        }
+        if self.take_remote_wakeup() {
+            return Some(Wakeup::Remote);
+        }
+        self.only_background_runs().then_some(Wakeup::Idle)
+    }
+
+    /// What [`wait_event`](Self::wait_event) returns if it need not wait,
+    /// after a full collection.
+    fn activity_without_wait(&mut self) -> Option<Activity<S>> {
+        if let Some(completion) = self.reap() {
+            return Some(Activity::Completion(completion));
+        }
+        if self.take_remote_wakeup() {
+            return Some(Activity::Remote);
+        }
+        self.rearm_fallback_streams();
+        if self.has_deliverable_stream_event() {
+            return Some(Activity::Stream);
+        }
+        self.nothing_to_wait_for().then_some(Activity::Idle)
+    }
+
+    /// Whether every operation in flight is a stream or a repeater's.
+    fn only_background_runs(&self) -> bool {
+        let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
+        self.slots.len() <= background
+    }
+
+    fn nothing_to_wait_for(&self) -> bool {
+        self.only_background_runs() && !self.has_unclaimed_stream()
+    }
+
+    fn has_remote_wakeup(&self) -> bool {
+        // Acquire as in `take_remote_wakeup`: what was posted before the
+        // wakeup is then collected before it is reported.
+        self.remote.requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_remote_wakeup(&self) -> bool {
@@ -7842,6 +7909,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Busy));
         };
         let held = resolved.persist()?;
+        let setup = setup.map(crate::fallible::boxed).transpose()?;
         let reg_id = match target {
             TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
             TargetDescriptor::Borrowed(_) => None,
@@ -8048,7 +8116,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         mode: StreamMode,
         held: HeldDescriptor,
         reg_id: Option<ResourceId<'static>>,
-        (setup, zero_read): (Option<AcceptSetup>, ZeroRead),
+        (setup, zero_read): (Option<Box<AcceptSetup>>, ZeroRead),
         key: (u24, u16),
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
         let Some(vacant) = self.slots.vacant() else {
@@ -8420,7 +8488,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let FlightPhase::Stream(ref state) = flight.phase else {
                 return None;
             };
-            (state.canceling, state.items_delivered, state.setup)
+            (state.canceling, state.items_delivered, state.setup.as_deref().copied())
         };
         if !event.more
             && items_delivered == 0
@@ -8655,7 +8723,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let FlightPhase::Stream(ref state) = flight.phase else {
                 return None;
             };
-            (state.canceling, state.setup)
+            (state.canceling, state.setup.as_deref().copied())
         };
         if let Some(setup) = setup
             && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
@@ -9158,7 +9226,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     )]
     fn resolve_vectored_members(
         &mut self,
-        carrier: VectoredCarrier,
+        carrier: Box<VectoredCarrier>,
         outcome: TerminalOutcome,
         done: Done<S>,
     ) -> (TerminalOutcome, Done<S>) {
@@ -10699,7 +10767,13 @@ fn describe<'a, S: KernelSource>(
             }
         }
         SyscallOp::Transfer { ref from, ref to, len } => {
-            match transfer_route(files, from, to, len, true, true)? {
+            match transfer_route(
+                files,
+                from,
+                to,
+                len,
+                PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE),
+            )? {
                 TransferRoute::Direct(request) => request,
                 TransferRoute::Bounce(_) => return Err(Error::new(ErrorKind::Unsupported)),
             }
@@ -10843,8 +10917,7 @@ fn transfer_route<'a, S: KernelSource>(
     from: &Endpoint<'_, S>,
     to: &Endpoint<'_, S>,
     len: u32,
-    has_copy_file_range: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<TransferRoute<'a>, Error> {
     let capped = |buf, flow| raw(buf, flow).map(|raw| raw.capped(len));
     match (from, to) {
@@ -10881,7 +10954,7 @@ fn transfer_route<'a, S: KernelSource>(
             let buf = capped(buf, Flow::In)?;
             Ok(TransferRoute::Direct(sequential_request(target, buf, Flow::In)))
         }
-        _ => transfer_end_to_end(files, from, to, len, has_copy_file_range, has_splice),
+        _ => transfer_end_to_end(files, from, to, len, caps),
     }
 }
 
@@ -10899,8 +10972,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
     from: &Endpoint<'_, S>,
     to: &Endpoint<'_, S>,
     len: u32,
-    has_copy_file_range: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<TransferRoute<'a>, Error> {
     let splice = |from, from_offset, to, to_offset| {
         TransferRoute::Direct(Request::Splice { from, from_offset, to, to_offset, len })
@@ -10914,7 +10986,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             reject_direct(from_t)?;
             reject_direct(to_t)?;
             let (from_off, to_off) = (file_offset(*from_offset)?, file_offset(*to_offset)?);
-            if has_copy_file_range {
+            if caps.contains(PlanCaps::COPY_FILE_RANGE) {
                 TransferRoute::Direct(Request::CopyFileRange {
                     from: from_t,
                     from_offset: Some(from_off),
@@ -10937,7 +11009,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
                 (resolve(files, (*file).into())?, resolve(files, (*stream).into())?);
             reject_direct(from_t)?;
             let from_off = file_offset(*offset)?;
-            if medium(to_t) == Medium::Pipe && has_splice {
+            if medium(to_t) == Medium::Pipe && caps.contains(PlanCaps::SPLICE) {
                 splice(from_t, Some(from_off), to_t, None)
             } else {
                 TransferRoute::Bounce(BouncePlan {
@@ -10954,7 +11026,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
                 (resolve(files, (*stream).into())?, resolve(files, (*file).into())?);
             reject_direct(to_t)?;
             let to_off = file_offset(*offset)?;
-            if medium(from_t) == Medium::Pipe && has_splice {
+            if medium(from_t) == Medium::Pipe && caps.contains(PlanCaps::SPLICE) {
                 splice(from_t, None, to_t, Some(to_off))
             } else {
                 TransferRoute::Bounce(BouncePlan {
@@ -10975,7 +11047,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             // Keep pipe-splice zero-copy TX-only for kTLS sockets: RX kTLS
             // sockets carry TLS record-type control messages that splice cannot
             // surface cleanly.
-            let splice_ok = has_splice
+            let splice_ok = caps.contains(PlanCaps::SPLICE)
                 && match (medium(from_t), medium(to_t)) {
                     (Medium::Pipe, Medium::Pipe | Medium::Socket) => true,
                     (Medium::Socket, Medium::Pipe) => !from_ktls_rx,
@@ -11398,25 +11470,16 @@ fn record_vectored_source(slot: Option<&mut PlanSource>, member_index: u8, orig:
 fn lease_graph_buffers<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     handoff_pool: &mut HandoffPool,
-    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_ops: &[Option<PlannedOp<'_, S>>],
     planned_len: usize,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> [Option<GraphBuf>; MAX_NODES] {
     let mut holders = [0_u64; MAX_NODES];
     let mut needs_buf = [false; MAX_NODES];
     for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
         match slot {
             Some(PlannedOp::Direct(op)) => {
-                record_buffer_holder(
-                    files,
-                    op,
-                    node,
-                    has_copy,
-                    has_splice,
-                    &mut holders,
-                    &mut needs_buf,
-                );
+                record_buffer_holder(files, op, node, caps, &mut holders, &mut needs_buf);
             }
             #[cfg(feature = "crypto")]
             Some(PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(source), .. })
@@ -11466,8 +11529,7 @@ fn record_buffer_holder<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     op: &GraphOp<'_, S>,
     node: usize,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     holders: &mut [u64; MAX_NODES],
     needs_buf: &mut [bool; MAX_NODES],
 ) {
@@ -11507,10 +11569,7 @@ fn record_buffer_holder<S: KernelSource>(
             *mask |= steps::bit(node);
         }
         GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
-            if matches!(
-                transfer_route(files, from, to, *len, has_copy, has_splice),
-                Ok(TransferRoute::Bounce(_))
-            ) {
+            if matches!(transfer_route(files, from, to, *len, caps), Ok(TransferRoute::Bounce(_))) {
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
@@ -11558,7 +11617,7 @@ fn insert_graph_slots<'env, S: KernelSource>(
     (key, repeat): ((u32, u16), Option<RepeatLane>),
     planned: &PlannedGraph,
     orig_kinds: &[SyscallOpKind; MAX_NODES],
-    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+    planned_ops: &mut [Option<PlannedOp<'env, S>>],
 ) -> (heapless::Vec<Ticket<'env, Running>, MAX_NODES>, heapless::Vec<CompletionCookie, MAX_NODES>) {
     let mut partner_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
     let mut vectored_partners: [heapless::Vec<CompletionCookie, MAX_IOV>; MAX_NODES] =
@@ -11610,7 +11669,7 @@ fn insert_graph_slots<'env, S: KernelSource>(
 }
 
 fn vectored_member_count<S: KernelSource>(
-    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_ops: &[Option<PlannedOp<'_, S>>],
     planned_node: usize,
 ) -> usize {
     let Some(Some(PlannedOp::Vectored { carrier: Some(carrier), .. })) =
@@ -11622,7 +11681,7 @@ fn vectored_member_count<S: KernelSource>(
 }
 
 fn attach_vectored_partners<S: KernelSource>(
-    planned_ops: &mut [Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_ops: &mut [Option<PlannedOp<'_, S>>],
     planned_node: usize,
     partners: Option<heapless::Vec<CompletionCookie, MAX_IOV>>,
 ) {
@@ -11692,7 +11751,7 @@ fn insert_planned_slot<'env, S: KernelSource>(
     files: &mut Slots<RegisteredFile>,
     (key, repeat): ((u32, u16), Option<RepeatLane>),
     planned_node: usize,
-    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+    planned_ops: &mut [Option<PlannedOp<'env, S>>],
     partner: Option<CompletionCookie>,
 ) -> CompletionCookie {
     let Some(mut op) = planned_ops.get_mut(planned_node).and_then(Option::take) else {
@@ -11808,25 +11867,48 @@ const fn handoff_out_end<'e, S: KernelSource>(
     }
 }
 
+/// The memory of one merged vectored node.
+struct VectoredRoom<S: KernelSource> {
+    bufs: IoBufs<S, Unsubmitted>,
+    carrier: Box<MaybeUninit<VectoredCarrier>>,
+}
+
+/// Allocates for each merged node, in reverse order, while the graph can still
+/// be given back.
+fn vectored_rooms<S: KernelSource>(sources: &PlanSources) -> Result<Vec<VectoredRoom<S>>, Error> {
+    let mut rooms = Vec::new();
+    for source in sources.iter().rev() {
+        let PlanSource::Vectored(members) = source else { continue };
+        let bufs = IoBufs::try_with_capacity(members.len())?;
+        rooms.try_reserve(1)?;
+        rooms.push(VectoredRoom { bufs, carrier: crate::fallible::uninit_box()? });
+    }
+    Ok(rooms)
+}
+
+/// The operation of each planned node, until its slot takes it.
+type PlannedOps<'env, S> = heapless::Vec<Option<PlannedOp<'env, S>>, MAX_NODES>;
+
+/// Empties `graph`, whose memory a repeater uses again.
 fn build_planned_ops<'env, S: KernelSource>(
-    graph: OpGraph<'env, S>,
+    graph: &mut OpGraph<'env, S>,
     planned: &PlannedGraph,
     sources: &PlanSources,
-) -> ([Option<PlannedOp<'env, S>>; MAX_NODES], [SyscallOpKind; MAX_NODES]) {
+    rooms: &mut Vec<VectoredRoom<S>>,
+) -> (PlannedOps<'env, S>, [SyscallOpKind; MAX_NODES]) {
     let planned_nodes = planned.nodes();
-    let mut orig_slots: [Option<GraphOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
+    let mut orig_slots: heapless::Vec<Option<GraphOp<'env, S>>, MAX_NODES> = heapless::Vec::new();
     let mut orig_kinds = [SyscallOpKind::Timeout; MAX_NODES];
-    for (orig, op) in graph.into_ops().into_iter().enumerate() {
+    for (orig, op) in graph.drain_ops().enumerate() {
         if let Some(kind_slot) = orig_kinds.get_mut(orig) {
             *kind_slot = op.cookie_kind();
         }
-        if let Some(slot) = orig_slots.get_mut(orig) {
-            *slot = Some(op);
-        }
+        // A graph has at most `MAX_NODES` operations, and a plan no more nodes.
+        orig_slots.push(Some(op)).ok();
     }
     let placeholder = CompletionCookie::for_slot(SyscallOpKind::Splice, u24::new(0), 0);
-    let mut planned_ops: [Option<PlannedOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
-    for (p, (p_node, source)) in planned_nodes.iter().zip(sources.iter()).enumerate() {
+    let mut planned_ops = PlannedOps::new();
+    for (p_node, source) in planned_nodes.iter().zip(sources) {
         let built = match source {
             PlanSource::Direct(orig) => {
                 orig_slots.get_mut(usize::from(*orig)).and_then(Option::take).map(|mut op| {
@@ -11839,12 +11921,12 @@ fn build_planned_ops<'env, S: KernelSource>(
                 let cons_op = orig_slots.get_mut(usize::from(*cons)).and_then(Option::take);
                 build_fused_op(planned, p_node.op, prod_op, cons_op, placeholder)
             }
-            PlanSource::Vectored(members) => build_vectored_op(p_node.op, &mut orig_slots, members),
+            PlanSource::Vectored(members) => rooms
+                .pop()
+                .and_then(|room| build_vectored_op(p_node.op, &mut orig_slots, members, room)),
             PlanSource::Unset | PlanSource::Fused(..) => None,
         };
-        if let Some(slot) = planned_ops.get_mut(p) {
-            *slot = built;
-        }
+        planned_ops.push(built).ok();
     }
     (planned_ops, orig_kinds)
 }
@@ -11994,8 +12076,9 @@ fn extract_vectored_member<'e, S: KernelSource>(
 
 fn build_vectored_op<'env, S: KernelSource>(
     node_op: NodeOp,
-    orig_slots: &mut [Option<GraphOp<'env, S>>; MAX_NODES],
+    orig_slots: &mut [Option<GraphOp<'env, S>>],
     members: &[Option<u16>],
+    VectoredRoom { mut bufs, carrier }: VectoredRoom<S>,
 ) -> Option<PlannedOp<'env, S>> {
     let mode = match node_op {
         NodeOp::Readv => VectoredMode::CachedRead,
@@ -12021,7 +12104,6 @@ fn build_vectored_op<'env, S: KernelSource>(
     let mut target = None;
     let mut first_offset = None;
     let mut seg_lens: heapless::Vec<u32, MAX_IOV> = heapless::Vec::new();
-    let mut bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> = heapless::Vec::new();
     for (idx, orig_opt) in members.iter().enumerate() {
         let orig = usize::from((*orig_opt)?);
         let GraphOp::Syscall(sys_op) = orig_slots.get_mut(orig).and_then(Option::take)? else {
@@ -12048,7 +12130,10 @@ fn build_vectored_op<'env, S: KernelSource>(
     };
     Some(PlannedOp::Vectored {
         op,
-        carrier: Some(VectoredCarrier { partners: heapless::Vec::new(), links }),
+        carrier: Some(Box::write(
+            carrier,
+            VectoredCarrier { partners: heapless::Vec::new(), links },
+        )),
     })
 }
 
@@ -12217,8 +12302,7 @@ fn chain_candidate<'a, S: KernelSource>(
     quirks: Quirks,
     slots: &'a Slots<Flight<'_, S>>,
     has_inline: bool,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     key: (u32, u16),
     node: usize,
     pending_reads: &[Option<u32>; MAX_NODES],
@@ -12232,7 +12316,7 @@ fn chain_candidate<'a, S: KernelSource>(
     };
     if matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op))
         || matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
-        || matches!(planned_bounce_plan(files, op, has_copy, has_splice), Ok(Some(_)) | Err(_))
+        || matches!(planned_bounce_plan(files, op, caps), Ok(Some(_)) | Err(_))
     {
         return None;
     }
@@ -12256,8 +12340,7 @@ fn chain_candidate<'a, S: KernelSource>(
         primary,
         pcb,
         quirks,
-        has_copy,
-        has_splice,
+        caps,
         op,
         *graph,
         override_len,
@@ -12302,13 +12385,12 @@ fn planned_granule_change<S: KernelSource>(
 fn planned_bounce_plan<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     op: &PlannedOp<'_, S>,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<Option<BouncePlan>, Error> {
     let PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) = op else {
         return Ok(None);
     };
-    match transfer_route(files, from, to, *len, has_copy, has_splice)? {
+    match transfer_route(files, from, to, *len, caps)? {
         TransferRoute::Bounce(plan) => Ok(Some(plan)),
         TransferRoute::Direct(_) => Ok(None),
     }
@@ -12348,16 +12430,14 @@ fn start_node_request<'a, S: KernelSource>(
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     quirks: Quirks,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     op: &'a PlannedOp<'_, S>,
     member: Option<Member>,
     override_len: Option<u32>,
 ) -> Result<(Request<'a>, Expect), Error> {
     match op {
         PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) => {
-            let TransferRoute::Direct(request) =
-                transfer_route(files, from, to, *len, has_copy, has_splice)?
+            let TransferRoute::Direct(request) = transfer_route(files, from, to, *len, caps)?
             else {
                 return Err(Error::new(ErrorKind::Unsupported));
             };

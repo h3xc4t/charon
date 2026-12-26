@@ -396,7 +396,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::LINUX_EPOLL)
             .union(B::WIN_IOCP)
             .union(B::DARWIN_KQUEUE)
-            .union(B::BSD_KQUEUE),
+            .union(B::BSD_KQUEUE)
+            .union(B::SOLARIS_EVENT_PORTS), // POLLHUP of /proc/PID/psinfo
         K::FutexWait => URING_OR_POOL,
         K::FutexWake => B::INLINE.union(URING_OR_POOL),
 

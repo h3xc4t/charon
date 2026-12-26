@@ -2687,6 +2687,15 @@ pub(crate) fn bind_unix(
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
+/// The domain of an IPv4 or IPv6 UDP socket.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for anything else.
+pub(crate) fn udp_domain(handle: BorrowedHandle<'_>) -> Result<crate::op::SocketDomain, Error> {
+    message::udp_domain(handle).ok_or(Error::new(ErrorKind::Unsupported))
+}
+
 /// A blocking `connect` to a Unix-domain path. `ConnectEx` needs a bound
 /// socket (`WSAEINVAL` otherwise), and `AF_UNIX` has no automatic bind:
 /// binding a client would create a socket file. On a nonblocking socket,
@@ -2728,6 +2737,61 @@ pub(crate) fn connect_unix(
         0 => Ok(()),
         code => Err(Error::from_win32(code.cast_unsigned())),
     }
+}
+
+/// Connects the new `AF_UNIX` stream socket `one` to another, which it
+/// returns, by way of the new one `listener`: Windows has no `socketpair`.
+/// The listener gets a file with a random name in the temporary directory for
+/// that time. The process of both peers is checked, since others can open it.
+///
+/// # Errors
+///
+/// The system's, `InvalidInput` for a path that is too long, and
+/// `PermissionDenied` if another process has the other end of one.
+pub(crate) fn connect_pair(
+    listener: BorrowedHandle<'_>,
+    one: BorrowedHandle<'_>,
+) -> Result<std::os::windows::io::OwnedSocket, Error> {
+    use core::fmt::Write as _;
+    use std::os::windows::io::{AsSocket as _, FromRawSocket as _, OwnedSocket};
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::Networking::WinSock::{INVALID_SOCKET, accept};
+
+    struct Bound(std::path::PathBuf);
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            // Without the listener the file does nothing.
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let mut name = heapless::String::<48>::new();
+    write!(name, "charon-{}-{:016x}", std::process::id(), crate::num::random())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let path = std::env::temp_dir().join(name.as_str());
+    let address = crate::net::UnixAddress::path(&path)?;
+    bind_unix(listener, &address)?;
+    let _bound = Bound(path);
+    listen(listener, 1)?;
+    // The backlog takes the connection, so neither call waits.
+    connect_unix(one, &address)?;
+    // SAFETY: the listener is open for the borrow, and null asks for no address.
+    let raw = unsafe { accept(listener.as_raw_handle().addr(), ptr::null_mut(), ptr::null_mut()) };
+    if raw == INVALID_SOCKET {
+        return Err(wsa_error());
+    }
+    // SAFETY: `accept` returned a new socket that nothing else owns.
+    let other = unsafe { OwnedSocket::from_raw_socket(crate::num::u64_from_usize(raw)) };
+    let accepted = socket_as_handle(other.as_socket());
+    // SAFETY: the handle is open, and the flags are plain values.
+    check(unsafe { SetHandleInformation(accepted.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) })
+        .map_err(Error::from_win32)?;
+    for end in [one, accepted] {
+        if handles::peer_pid(end)? != std::process::id() {
+            return Err(Error::new(ErrorKind::PermissionDenied));
+        }
+    }
+    Ok(other)
 }
 
 /// `listen`. Never blocks. A backlog past the system's limit is lowered
@@ -2985,6 +3049,76 @@ pub(crate) fn create_pipe(
     // SAFETY: as above.
     let write = unsafe { OwnedHandle::from_raw_handle(write) };
     Ok((crate::op::OwnedDescriptor::from(read), crate::op::OwnedDescriptor::from(write)))
+}
+
+/// The room that `std` gives its pipes, too.
+const PIPE_ROOM: u32 = 64 * 1024;
+
+/// Creates a pipe `(read, write)` whose ends are both overlapped and not
+/// inherited. Anonymous pipes cannot be, so this one has a name, which
+/// `std` does for the pipes of a child as well. The system refuses the name if
+/// it is taken, other computers, and a second writer.
+///
+/// # Errors
+///
+/// The system's.
+pub(crate) fn create_overlapped_pipe()
+-> Result<(crate::op::OwnedDescriptor, crate::op::OwnedDescriptor), Error> {
+    use core::fmt::Write as _;
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        PIPE_ACCESS_INBOUND, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+
+    let mut name = heapless::String::<64>::new();
+    let number = crate::num::random();
+    write!(name, r"\\.\pipe\charon-{}-{number:016x}", std::process::id())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // The name is ASCII. The rest stays zero and ends it.
+    let mut wide = [0_u16; 65];
+    for (unit, byte) in wide.iter_mut().zip(name.bytes()) {
+        *unit = byte.into();
+    }
+    // SAFETY: `wide` ends in a NUL, as it is longer than `name` can be, and
+    // outlives the call. Null security attributes give the default ones,
+    // without inheritance.
+    let read = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_ROOM,
+            PIPE_ROOM,
+            0,
+            ptr::null(),
+        )
+    };
+    if read == INVALID_HANDLE_VALUE {
+        return Err(Error::from_win32(last_error()));
+    }
+    // SAFETY: the call returned a new handle that nothing else owns.
+    let read = unsafe { OwnedHandle::from_raw_handle(read) };
+    // SAFETY: as for the first call; there is no template file.
+    let write = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            ptr::null_mut(),
+        )
+    };
+    if write == INVALID_HANDLE_VALUE {
+        return Err(Error::from_win32(last_error()));
+    }
+    // SAFETY: as above.
+    let write = unsafe { OwnedHandle::from_raw_handle(write) };
+    Ok((read.into(), write.into()))
 }
 
 fn transferv_buffered(

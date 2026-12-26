@@ -9,10 +9,14 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrAny};
 
+use crate::buf::{Heap, IoBuf};
 use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
 };
+use crate::net::{SocketName, UnixAddress};
+use crate::op::SocketDomain;
+use crate::state::Unsubmitted;
 use crate::sys::control::{Header, Record, Values};
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
@@ -22,10 +26,13 @@ use crate::{
 };
 
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
-pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
-    let family = udp_family(fd)?;
+pub(crate) fn check(
+    fd: BorrowedFd<'_>,
+    domain: SocketDomain,
+    message: &SendMsg,
+) -> Result<(), Error> {
     if let Some(address) = message.destination {
-        (family == family_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (domain == domain_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
     }
     if let SendSegmentation::Offload(_) = message.segmentation {
         offload_available(fd)?;
@@ -38,7 +45,7 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
         u64::try_from(time.as_nanos()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     }
     if let Some(info) = message.packet_info {
-        (family == family_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (domain == domain_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
         #[cfg(bsd_dstaddr)]
         if info.source.is_ipv4() && info.interface.is_some() {
             return Err(Error::new(ErrorKind::Unsupported));
@@ -54,15 +61,24 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
 }
 
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
-const fn family_of(ip: IpAddr) -> AddressFamily {
+const fn domain_of(ip: IpAddr) -> SocketDomain {
     match ip {
-        IpAddr::V4(_) => AddressFamily::INET,
-        IpAddr::V6(_) => AddressFamily::INET6,
+        IpAddr::V4(_) => SocketDomain::Ipv4,
+        IpAddr::V6(_) => SocketDomain::Ipv6,
     }
 }
 
+/// The domain of an IPv4 or IPv6 UDP socket.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for another socket, or the system's error.
+pub(crate) fn udp_domain(fd: BorrowedFd<'_>) -> Result<SocketDomain, Error> {
+    Ok(if udp_family(fd)? == AddressFamily::INET { SocketDomain::Ipv4 } else { SocketDomain::Ipv6 })
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto, sockopt};
 
     let family = sockopt::socket_domain(fd)?;
@@ -109,7 +125,7 @@ const fn offload_available(_: BorrowedFd<'_>) -> Result<(), Error> {
 /// datagram protocol in the internet families, so a datagram socket there
 /// is UDP.
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", event_ports))]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, sockopt};
 
     let family = rustix::net::getsockname(fd)?.address_family();
@@ -120,7 +136,7 @@ pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto};
 
     let [kind, protocol, family] = super::socket_info(fd)?.kind_protocol_family;
@@ -458,6 +474,48 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
     })?;
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     Ok(received(&header, &name, &control, message.control, message.bufs.total_bytes(), len))
+}
+
+/// Receives one datagram of a Unix-domain socket into `buf` from its start,
+/// without waiting: its sender, if that has a name, and whether the datagram
+/// was longer than `buf`. Without room for control data the system discards
+/// descriptors that were sent along, as for a plain `recv`.
+///
+/// # Errors
+///
+/// The call's, such as [`Errno::AGAIN`] if no datagram has arrived.
+pub(crate) fn receive_unix(
+    fd: BorrowedFd<'_>,
+    buf: &mut IoBuf<Heap, Unsubmitted>,
+) -> Result<(Option<UnixAddress>, bool), Errno> {
+    buf.clear();
+    let room = buf.capacity_mut();
+    let mut vector = libc::iovec { iov_base: room.as_mut_ptr().cast(), iov_len: room.len() };
+    let mut name = super::NameRoom([0; size_of::<libc::sockaddr_storage>()]);
+    // SAFETY: msghdr has only integer and raw pointer fields.
+    let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
+    header.msg_name = (&raw mut name).cast();
+    let name_len = u32::try_from(size_of::<super::NameRoom>()).map_err(|_| Errno::INVAL)?;
+    header.msg_iov = &raw mut vector;
+    header.msg_iovlen = 1;
+    let len = super::retry(|| {
+        header.msg_namelen = name_len;
+        header.msg_flags = 0;
+        // SAFETY: `fd` is open for the borrow. The vector covers the buffer,
+        // which is borrowed mutably, and the name points to aligned storage
+        // of `name_len` bytes. The call does not wait.
+        super::counted(unsafe {
+            libc::recvmsg(fd.as_raw_fd(), &raw mut header, libc::MSG_DONTWAIT)
+        })
+    })?;
+    // SAFETY: the system wrote the first `len` bytes of the buffer.
+    unsafe { buf.advance_mut(len) };
+    let name = name.0.get(..crate::num::usize_from(header.msg_namelen)).unwrap_or_default();
+    let sender = match super::decode_name(name) {
+        Ok(SocketName::Unix(address)) => Some(address),
+        _ => None,
+    };
+    Ok((sender, header.msg_flags & libc::MSG_TRUNC != 0))
 }
 
 fn received(

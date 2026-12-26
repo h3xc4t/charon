@@ -369,13 +369,13 @@ impl Driver for Inline {
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(any(target_os = "linux", kqueue, windows))]
+            #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
             Request::SetOption { target, option } => {
                 let result = options::set_option(target.descriptor, option).map(|()| 0);
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
             Request::SetOption { .. } => return Start::Declined,
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);

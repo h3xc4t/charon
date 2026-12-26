@@ -67,12 +67,7 @@ fn a_connection_carries_bytes_both_ways() {
         let (client, server) = pair(&handle).await;
         assert_eq!(client.peer_addr(), server.local_addr());
         assert_eq!(client.local_addr(), server.peer_addr());
-        let option = client.set_option(SocketOption::TcpNoDelay(true)).await;
-        if cfg!(event_ports) {
-            assert_eq!(option.expect_err("no route").error.kind(), ErrorKind::Unsupported);
-        } else {
-            option.expect("option");
-        }
+        client.set_option(SocketOption::TcpNoDelay(true)).await.expect("option");
 
         client.write_all(filled(b"ferry")).await.expect("sent");
         let (count, buf) = server.read(room(9)).await.expect("received");
@@ -265,11 +260,17 @@ fn a_socket_without_a_peer_comes_back() {
     assert_eq!(error.kind(), ErrorKind::NotConnected);
 }
 
-#[cfg(unix)]
 mod unix {
     use super::super::{UnixListener, UnixStream};
     use super::{ErrorKind, filled, local, room, start};
+    #[cfg(unix)]
+    use crate::backend::BackendMask;
+    use crate::engine::Config;
     use crate::net::{SocketName, UnixAddress};
+    #[cfg(unix)]
+    use crate::task::Handle;
+    #[cfg(unix)]
+    use portable_atomic::{AtomicU32, Ordering};
 
     #[test]
     fn a_pair_carries_bytes() {
@@ -277,15 +278,137 @@ mod unix {
         let handle = engine.handle();
         local(async {
             let (one, other) = UnixStream::pair(&handle).await.expect("pair");
-            assert_eq!(one.peer_addr(), SocketName::Unnamed);
+            if let SocketName::Unix(address) = one.peer_addr() {
+                let path = std::path::Path::new(str::from_utf8(address.name()).expect("UTF-8"));
+                assert!(cfg!(windows) && !path.exists());
+            } else {
+                assert_eq!(one.peer_addr(), SocketName::Unnamed);
+            }
             one.write_all(filled(b"ferry")).await.expect("sent");
             assert_eq!(other.read(room(9)).await.expect("received").1.as_slice(), b"ferry");
+            other.write_all(filled(b"obol")).await.expect("sent");
+            assert_eq!(one.read(room(9)).await.expect("received").1.as_slice(), b"obol");
+            drop(other);
+            assert_eq!(one.read(room(9)).await.expect("the end").0, 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_datagram_tells_its_sender_and_whether_it_was_cut() {
+        use super::super::UnixDatagram;
+
+        let engine = start(8, 8);
+        let handle = engine.handle();
+        let path = |end: &str| {
+            std::env::temp_dir().join(format!("charon-dg-{end}-{}", std::process::id()))
+        };
+        let (from, to) = (path("a"), path("b"));
+        let sender = std::os::unix::net::UnixDatagram::bind(&from).expect("sender");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&to).expect("receiver");
+        sender.connect(&to).expect("connected");
+        local(async {
+            let receiver = UnixDatagram::from_std(&handle, receiver).await.expect("registered");
+            let expect = async |room_for, text: &[u8], is_cut, sender: Option<UnixAddress>| {
+                let datagram = receiver.receive_from(room(room_for)).await.expect("received");
+                assert_eq!(datagram.buf.as_slice(), text);
+                assert_eq!((datagram.is_cut, datagram.sender), (is_cut, sender));
+            };
+            let named = Some(UnixAddress::path(&from).expect("address"));
+            sender.send(b"ferry").expect("sent");
+            expect(3, b"fer", true, named).await;
+            // The engine waits for each of these.
+            for _ in 0..3 {
+                let mut expected = core::pin::pin!(expect(4, b"obol", false, named));
+                let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+                assert!(expected.as_mut().poll(&mut context).is_pending());
+                handle.sleep(core::time::Duration::from_millis(5)).await.expect("slept");
+                sender.send(b"obol").expect("sent");
+                expected.await;
+            }
+            let nameless = std::os::unix::net::UnixDatagram::unbound().expect("socket");
+            nameless.send_to(b"styx", &to).expect("sent");
+            expect(9, b"styx", false, None).await;
+            // Both ways to receive take turns.
+            sender.send(b"one").expect("sent");
+            assert_eq!(receiver.receive(room(9)).await.expect("received").1.as_slice(), b"one");
+            sender.send(b"two").expect("sent");
+            expect(9, b"two", false, named).await;
+            let refused = receiver.receive_from(room(0)).await.expect_err("no room");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        });
+        for file in [from, to] {
+            std::fs::remove_file(file).expect("removed");
+        }
+    }
+
+    #[cfg(unix)]
+    const RACES: u32 = 5_000;
+
+    /// Sends each datagram as soon as the one before it was received.
+    #[cfg(unix)]
+    fn answer(sender: &std::os::unix::net::UnixDatagram, taken: &AtomicU32) {
+        for number in 0..RACES {
+            while taken.load(Ordering::Acquire) != number {
+                core::hint::spin_loop();
+            }
+            sender.send(&number.to_ne_bytes()).expect("sent");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn drain(handle: &Handle, receiver: std::os::unix::net::UnixDatagram, taken: &AtomicU32) {
+        let receiver =
+            super::super::UnixDatagram::from_std(handle, receiver).await.expect("registered");
+        for number in 0..RACES {
+            let datagram = receiver.receive_from(room(4)).await.expect("received");
+            assert_eq!(datagram.buf.as_slice(), number.to_ne_bytes());
+            taken.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Each datagram arrives about when the engine starts to wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_datagram_that_races_the_wait_ends_it() {
+        let backends = [
+            BackendMask::all(),
+            #[cfg(target_os = "linux")]
+            BackendMask::LINUX_EPOLL,
+        ];
+        for mask in backends {
+            let config = Config::default().with_backends(mask);
+            let engine = crate::task::EngineThread::start(&super::PCB, &config).expect("engine");
+            let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+            let taken = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                let sending =
+                    std::thread::Builder::new().spawn_scoped(scope, || answer(&sender, &taken));
+                sending.expect("thread");
+                local(drain(&engine.handle(), receiver, &taken));
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_datagrams_keep_their_bounds() {
+        use super::super::UnixDatagram;
+
+        let engine = start(8, 8);
+        let handle = engine.handle();
+        local(async {
+            let (one, other) = UnixDatagram::pair(&handle).await.expect("pair");
+            for datagram in [&b"ferry"[..], b"obol"] {
+                one.send(filled(datagram)).await.expect("sent");
+            }
+            assert_eq!(other.receive(room(3)).await.expect("received").1.as_slice(), b"fer");
+            assert_eq!(other.receive(room(9)).await.expect("received").1.as_slice(), b"obol");
         });
     }
 
     #[test]
     fn a_path_needs_the_opt_in() {
-        use crate::engine::Config;
         use crate::quirks::Quirks;
 
         let path = std::env::temp_dir().join(format!("charon-task-{}", std::process::id()));

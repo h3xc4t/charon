@@ -119,8 +119,8 @@ pub(crate) fn realtime_number(signal: crate::op::RealtimeSignal) -> Option<libc:
 const EVENTS: usize = 64;
 
 /// The `udata` of the primary's watch on this queue: never a slot, so the
-/// primary's readiness handler ignores it.
-const WATCH: usize = usize::MAX;
+/// primary knows it from its operations.
+pub(super) const WATCH: usize = usize::MAX;
 
 /// What a request asks the kernel to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1018,7 +1018,7 @@ impl Drop for Driver<'_> {
     fn drop(&mut self) {
         // Engine teardown drains every request first. If it could not, the
         // kernel may still write through a control block or buffer.
-        if (0..self.pending.capacity()).any(|index| self.pending.get_slot(index).is_some()) {
+        if !self.pending.is_empty() {
             self.pending.leak();
         }
     }

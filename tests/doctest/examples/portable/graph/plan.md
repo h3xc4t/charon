@@ -8,7 +8,7 @@ let graph = Shape::build(|b| {
 })
 .expect("valid graph");
 
-let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+let planned = graph.plan(&PlanCaps::SPLICE);
 assert_eq!(planned.len(), 1);
 assert_eq!(planned.nodes()[0].op, NodeOp::Splice);
 ```

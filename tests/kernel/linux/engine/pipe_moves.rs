@@ -434,7 +434,7 @@ fn file_and_pipe_transfers_never_splice_off_io_uring() {
         (POOL, Quirks::empty()),
     ] {
         Engine::<Heap>::scope(&PCB, &config(backends).with_quirks(quirks), |engine| {
-            assert!(!engine.plan_caps().has_splice);
+            assert!(!engine.plan_caps().contains(PlanCaps::SPLICE));
             let source = memfd();
             put(&source, b"charon");
             let sink = File::from(memfd());

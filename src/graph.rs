@@ -1454,29 +1454,40 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
 #[derive(Debug)]
 pub struct OpGraph<'e, S: KernelSource> {
     shape: Shape,
-    /// One per node of `shape`, in the same order.
-    ops: heapless::Vec<GraphOp<'e, S>, MAX_NODES>,
+    /// One per node of `shape`, in the same order: at most [`MAX_NODES`].
+    ops: Vec<GraphOp<'e, S>>,
 }
 
 /// Branded builder passed to the closure of [`OpGraph::build`] and
 /// [`OpGraph::build_with`].
+///
+/// The operations are on the heap, so adding a node can also fail with
+/// [`ErrorKind::OutOfMemory`]. The graph is then unchanged.
 #[derive(Debug)]
 pub struct OpBuilder<'g, 'e, S: KernelSource> {
     shape: GraphBuilder<'g>,
-    ops: heapless::Vec<GraphOp<'e, S>, MAX_NODES>,
+    ops: Vec<GraphOp<'e, S>>,
 }
 
 impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     /// Number of nodes added so far.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.ops.len()
     }
 
     /// Whether no node has been added yet.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// Makes room for one more operation, so that the next push neither fails
+    /// nor allocates.
+    fn room(&mut self) -> Result<(), Error> {
+        (self.ops.len() < MAX_NODES).ok_or(Error::new(ErrorKind::Busy))?;
+        self.ops.try_reserve(1)?;
+        Ok(())
     }
 
     fn push_handoff<P: PortKind>(
@@ -1487,7 +1498,8 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, P>, Error> {
         let dst = self.shape.check(fixed_edges, after)?;
-        self.ops.push(op).map_err(|_| Error::new(ErrorKind::Busy))?;
+        self.room()?;
+        self.ops.push(op);
         Ok(self.shape.commit(dst, node_op, P::PORT, fixed_edges, after))
     }
 
@@ -1528,15 +1540,14 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
-        if self.ops.is_full() {
-            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        if let Err(error) = self.room() {
+            return Err(Rejected { error, op });
         }
         let dst = match self.shape.check(&[], after) {
             Ok(dst) => dst,
             Err(error) => return Err(Rejected { error, op }),
         };
-        // `is_full()` was checked above, so the push cannot fail.
-        self.ops.push(GraphOp::Syscall(op)).ok();
+        self.ops.push(GraphOp::Syscall(op));
         Ok(self.shape.commit(dst, NodeOp::Syscall(kind), P::PORT, &[], after))
     }
 
@@ -1783,7 +1794,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
         };
-        self.ops.push(make(buf)).ok();
+        if let Err(error) = self.room() {
+            return Err((error, buf));
+        }
+        self.ops.push(make(buf));
         Ok(self.shape.commit(dst, NodeOp::Syscall(kind), Port::NoData, &edges, after))
     }
 
@@ -1808,7 +1822,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
         };
-        self.ops.push(GraphOp::WriteOpened { offset, buf }).ok();
+        if let Err(error) = self.room() {
+            return Err((error, buf));
+        }
+        self.ops.push(GraphOp::WriteOpened { offset, buf });
         Ok(self.shape.commit(
             dst,
             NodeOp::Syscall(SyscallOpKind::Write),
@@ -1839,7 +1856,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
         };
-        self.ops.push(GraphOp::ReadOpened { offset, buf }).ok();
+        if let Err(error) = self.room() {
+            return Err((error, buf));
+        }
+        self.ops.push(GraphOp::ReadOpened { offset, buf });
         Ok(self.shape.commit(
             dst,
             NodeOp::Syscall(SyscallOpKind::Read),
@@ -2037,12 +2057,14 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             Ok(dst) => dst,
             Err(error) => return Err((error, buf)),
         };
-        if self.ops.is_full() {
-            return Err((Error::new(ErrorKind::Busy), buf));
+        if let Err(error) = self.room() {
+            return Err((error, buf));
         }
-        self.ops
-            .push(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), cipher, content_type })
-            .ok();
+        self.ops.push(GraphOp::TlsEncrypt {
+            input: TlsEncryptInput::Buf(buf),
+            cipher,
+            content_type,
+        });
         Ok(self.shape.commit(
             dst,
             NodeOp::AeadEncrypt { ownership: Ownership::Intermediate },
@@ -2107,10 +2129,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             Ok(dst) => dst,
             Err(error) => return Err((error, out)),
         };
-        if self.ops.is_full() {
-            return Err((Error::new(ErrorKind::Busy), out));
+        if let Err(error) = self.room() {
+            return Err((error, out));
         }
-        self.ops.push(GraphOp::TlsDecrypt { source: wire.index, cipher, out }).ok();
+        self.ops.push(GraphOp::TlsDecrypt { source: wire.index, cipher, out });
         Ok(self.shape.commit(
             dst,
             NodeOp::AeadDecrypt { ownership: Ownership::Observed },
@@ -2398,7 +2420,7 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
     where
         F: for<'g> FnOnce(&mut OpBuilder<'g, 'e, S>) -> Result<R, E>,
     {
-        let mut builder = OpBuilder { shape: GraphBuilder::new(), ops: heapless::Vec::new() };
+        let mut builder = OpBuilder { shape: GraphBuilder::new(), ops: Vec::new() };
         let value = f(&mut builder)?;
         let OpBuilder { shape, ops } = builder;
         debug_assert_eq!(shape.nodes.len(), ops.len(), "one operation per node");
@@ -2416,26 +2438,31 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
 
     /// The operations, in node order.
     #[must_use]
-    pub fn ops(&self) -> &[GraphOp<'e, S>] {
+    pub const fn ops(&self) -> &[GraphOp<'e, S>] {
         self.ops.as_slice()
     }
 
     /// Number of nodes in the graph.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.ops.len()
     }
 
     /// Whether the graph has no node.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
 
     /// The operations, in node order, taking the graph apart.
     #[must_use]
-    pub fn into_ops(self) -> heapless::Vec<GraphOp<'e, S>, MAX_NODES> {
+    pub fn into_ops(self) -> Vec<GraphOp<'e, S>> {
         self.ops
+    }
+
+    /// Takes the operations out and keeps their memory.
+    pub(crate) fn drain_ops(&mut self) -> impl Iterator<Item = GraphOp<'e, S>> {
+        self.ops.drain(..)
     }
 }
 
@@ -2552,7 +2579,7 @@ impl<'e, S: KernelSource> RepeatGraph<'e, S> {
         F: for<'g> FnOnce(NodeId<'g, BufferPort>, &mut RepeatBuilder<'g, 'e, S>) -> Result<(), E>,
     {
         (in_flight.get() <= MAX_REPEAT_IN_FLIGHT).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        let mut inner = OpBuilder { shape: GraphBuilder::new(), ops: heapless::Vec::new() };
+        let mut inner = OpBuilder { shape: GraphBuilder::new(), ops: Vec::new() };
         let item = inner.recv_stream_item(stream, &[])?;
         let mut builder =
             RepeatBuilder { inner, sink_targets: [None; MAX_NODES], targets: heapless::Vec::new() };
@@ -2594,15 +2621,20 @@ impl<'e, S: KernelSource> RepeatGraph<'e, S> {
         false
     }
 
-    /// One item's graph, as the engine checks and runs it.
-    pub(crate) fn instance(&self) -> OpGraph<'e, S> {
-        let mut ops = heapless::Vec::new();
-        // At most `MAX_NODES` nodes: the item and one per sink.
-        ops.push(GraphOp::StreamItem { stream: self.stream }).ok();
-        for &sink in &self.sinks {
-            ops.push(GraphOp::SendSequential { stream: sink, source: 0 }).ok();
-        }
-        OpGraph { shape: self.shape.clone(), ops }
+    /// One item's graph, as the engine checks and runs it, in the memory of
+    /// `ops`. Allocates nothing if that has room for [`len`](Self::len)
+    /// operations.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::OutOfMemory`].
+    pub(crate) fn instance(&self, mut ops: Vec<GraphOp<'e, S>>) -> Result<OpGraph<'e, S>, Error> {
+        ops.clear();
+        ops.try_reserve_exact(self.len())?;
+        ops.push(GraphOp::StreamItem { stream: self.stream });
+        let sinks = self.sinks.iter();
+        ops.extend(sinks.map(|&stream| GraphOp::SendSequential { stream, source: 0 }));
+        Ok(OpGraph { shape: self.shape.clone(), ops })
     }
 
     /// The stream whose items the template runs on.
@@ -2918,16 +2950,20 @@ fn lower_nodes<const N: usize>(
 
 const fn vectored_merged_op(op: NodeOp, caps: PlanCaps) -> Option<(SyscallOpKind, NodeOp)> {
     match op {
-        NodeOp::Syscall(SyscallOpKind::Read) if caps.vectored_read => {
+        NodeOp::Syscall(SyscallOpKind::Read) if caps.contains(PlanCaps::VECTORED_READ) => {
             Some((SyscallOpKind::Read, NodeOp::Readv))
         }
-        NodeOp::Syscall(SyscallOpKind::Write) if caps.vectored_write => {
+        NodeOp::Syscall(SyscallOpKind::Write) if caps.contains(PlanCaps::VECTORED_WRITE) => {
             Some((SyscallOpKind::Write, NodeOp::Writev))
         }
-        NodeOp::Syscall(SyscallOpKind::ReadDirect) if caps.vectored_read_direct => {
+        NodeOp::Syscall(SyscallOpKind::ReadDirect)
+            if caps.contains(PlanCaps::VECTORED_READ_DIRECT) =>
+        {
             Some((SyscallOpKind::ReadDirect, NodeOp::ReadvDirect))
         }
-        NodeOp::Syscall(SyscallOpKind::WriteDirect) if caps.vectored_write_direct => {
+        NodeOp::Syscall(SyscallOpKind::WriteDirect)
+            if caps.contains(PlanCaps::VECTORED_WRITE_DIRECT) =>
+        {
             Some((SyscallOpKind::WriteDirect, NodeOp::WritevDirect))
         }
         NodeOp::SeekableSource
@@ -3100,30 +3136,28 @@ fn try_defer_forward<const N: usize>(
     Some((consumer_u16, fused_op))
 }
 
-/// Capabilities inspected during [`Shape::plan`].
-///
-/// Kernel TLS is not here: it belongs to each descriptor
-/// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent capability flags matching Engine::supports queries"
-)]
-pub struct PlanCaps {
-    /// Whether in-kernel `splice(2)` is active.
-    pub has_splice: bool,
-    /// Whether in-kernel `copy_file_range(2)` is active.
-    pub has_copy_file_range: bool,
-    /// Whether `CpuBound` task fusion is enabled.
-    pub cpu_bound: bool,
-    /// Whether linear contiguous reads may merge into [`NodeOp::Readv`].
-    pub vectored_read: bool,
-    /// Whether linear contiguous writes may merge into [`NodeOp::Writev`].
-    pub vectored_write: bool,
-    /// Whether linear contiguous direct reads may merge into [`NodeOp::ReadvDirect`].
-    pub vectored_read_direct: bool,
-    /// Whether linear contiguous direct writes may merge into [`NodeOp::WritevDirect`].
-    pub vectored_write_direct: bool,
+bitflags::bitflags! {
+    /// Capabilities inspected during [`Shape::plan`].
+    ///
+    /// Kernel TLS is not here: it belongs to each descriptor
+    /// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct PlanCaps: u8 {
+        /// Whether in-kernel `splice(2)` is active.
+        const SPLICE = 1;
+        /// Whether in-kernel `copy_file_range(2)` is active.
+        const COPY_FILE_RANGE = 1 << 1;
+        /// Whether `CpuBound` task fusion is enabled.
+        const CPU_BOUND = 1 << 2;
+        /// Whether linear contiguous reads may merge into [`NodeOp::Readv`].
+        const VECTORED_READ = 1 << 3;
+        /// Whether linear contiguous writes may merge into [`NodeOp::Writev`].
+        const VECTORED_WRITE = 1 << 4;
+        /// Whether linear contiguous direct reads may merge into [`NodeOp::ReadvDirect`].
+        const VECTORED_READ_DIRECT = 1 << 5;
+        /// Whether linear contiguous direct writes may merge into [`NodeOp::WritevDirect`].
+        const VECTORED_WRITE_DIRECT = 1 << 6;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3142,11 +3176,11 @@ impl RequiredCap {
     /// state independently.
     const fn is_available(self, caps: PlanCaps, tls: KernelTls, splice_ok: bool) -> bool {
         match self {
-            Self::Splice => caps.has_splice && splice_ok,
-            Self::CopyFileRange => caps.has_copy_file_range,
+            Self::Splice => caps.contains(PlanCaps::SPLICE) && splice_ok,
+            Self::CopyFileRange => caps.contains(PlanCaps::COPY_FILE_RANGE),
             Self::KtlsTxSink => tls.has_tx(),
             Self::KtlsRxSource => tls.has_rx(),
-            Self::CpuBound => caps.cpu_bound,
+            Self::CpuBound => caps.contains(PlanCaps::CPU_BOUND),
         }
     }
 }

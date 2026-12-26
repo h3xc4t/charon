@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
-use crate::buf::{IoBuf, KernelSource};
+use crate::buf::{IoBuf, IoBufs, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::net::SocketAddress;
@@ -1499,7 +1499,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where to read from.
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go, filled from first to last.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// File offset up to `i64::MAX`, or `None` for the current position (required for
         /// pipes and sockets).
         offset: Option<u64>,
@@ -1513,7 +1513,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where to write to.
         target: TargetDescriptor<'e, 'fd>,
         /// The buffers to write, drained from first to last.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// File offset up to `i64::MAX`, or `None` for the current position.
         offset: Option<u64>,
     },
@@ -1529,7 +1529,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// A seekable descriptor opened in direct mode.
         target: TargetDescriptor<'e, 'fd>,
         /// Destination buffers, filled from first to last.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// File offset in bytes matching `DirectAlign::offset_align`.
         offset: u64,
     },
@@ -1545,7 +1545,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// A seekable descriptor opened in direct mode.
         target: TargetDescriptor<'e, 'fd>,
         /// Source buffers, drained from first to last.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// File offset in bytes matching `DirectAlign::offset_align`.
         offset: u64,
     },
@@ -1572,7 +1572,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The UDP socket.
         target: TargetDescriptor<'e, 'fd>,
         /// The writable payload segments.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// Which control data to receive.
         control: crate::net::ReceiveControl,
     },
@@ -1596,7 +1596,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The UDP socket.
         target: TargetDescriptor<'e, 'fd>,
         /// The payload segments.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// The destination, or `None` to use the socket's connected peer.
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
@@ -1682,7 +1682,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The UDP socket.
         target: TargetDescriptor<'e, 'fd>,
         /// The payload segments.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// The destination, or `None` for the connected peer.
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
@@ -3132,20 +3132,14 @@ impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
 
     /// Build a vectored read with a typed registered position.
     #[must_use]
-    pub const fn readv(
-        position: IoPosition<'e>,
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-    ) -> Self {
+    pub const fn readv(position: IoPosition<'e>, bufs: IoBufs<S, Unsubmitted>) -> Self {
         let (target, offset) = position.parts();
         Self::Readv { target, bufs, offset }
     }
 
     /// Build a vectored write with a typed registered position.
     #[must_use]
-    pub const fn writev(
-        position: IoPosition<'e>,
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-    ) -> Self {
+    pub const fn writev(position: IoPosition<'e>, bufs: IoBufs<S, Unsubmitted>) -> Self {
         let (target, offset) = position.parts();
         Self::Writev { target, bufs, offset }
     }
@@ -3182,7 +3176,7 @@ impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
     pub const fn readv_direct(
         file: Registered<'e, Seekable>,
         offset: FileOffset,
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
     ) -> Self {
         Self::ReadvDirect {
             target: TargetDescriptor::Registered(file.id()),
@@ -3196,7 +3190,7 @@ impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
     pub const fn writev_direct(
         file: Registered<'e, Seekable>,
         offset: FileOffset,
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
     ) -> Self {
         Self::WritevDirect {
             target: TargetDescriptor::Registered(file.id()),
@@ -4233,32 +4227,32 @@ pub enum Done<S: KernelSource> {
     /// The read buffers, filled sequentially up to each segment's
     /// `capacity()` across the bytes transferred (zero on failure or past the
     /// transferred prefix).
-    Readv(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    Readv(IoBufs<S, Completed>),
     /// The write buffers, each `len` unchanged.
-    Writev(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    Writev(IoBufs<S, Completed>),
     /// The direct read buffers, filled sequentially up to each segment's
     /// `capacity()` across the bytes transferred (zero on failure or past the
     /// transferred prefix).
-    ReadvDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    ReadvDirect(IoBufs<S, Completed>),
     /// The direct write buffers, each `len` unchanged.
-    WritevDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    WritevDirect(IoBufs<S, Completed>),
     /// The receive buffer; its `len` is the number of bytes received.
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
     Send(IoBuf<S, Completed>),
     /// The datagram's source buffers, in their original order and state.
-    SendMsg(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    SendMsg(IoBufs<S, Completed>),
     /// The receive buffers with their initialized lengths and optional metadata.
     RecvMsg {
         /// The payload segments, filled from first to last.
-        bufs: heapless::Vec<IoBuf<S, Completed>, MAX_IOV>,
+        bufs: IoBufs<S, Completed>,
         /// Metadata on success. Absent on failure or cancellation before receipt.
         message: Option<crate::net::ReceivedMessage>,
     },
     /// The send buffer, unchanged, once the kernel no longer reads it.
     SendZeroCopy(IoBuf<S, Completed>),
     /// The source segments, returned unchanged after the kernel's release.
-    SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    SendMsgZeroCopy(IoBufs<S, Completed>),
     /// The receive buffer; its `len` is the number of bytes received.
     RecvZeroCopy(IoBuf<S, Completed>),
     #[cfg(unix)]

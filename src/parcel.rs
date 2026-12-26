@@ -171,6 +171,7 @@ pub(crate) struct Contents {
 impl Contents {
     pub(crate) fn into_registration(
         self,
+        index: u32,
         attachment: Attachment,
         mode: ModeChange,
         secondary: crate::sys::secondary::RegistrationNamespace,
@@ -180,12 +181,24 @@ impl Contents {
             windows => { crate::sys::os::probe_descriptor_tls(self.descriptor.as_handle()) }
         };
         RegisteredFile {
+            index,
             inline: self.inline,
             #[cfg(windows)]
             calls_inline: self.calls_inline,
             #[cfg(windows)]
             unix_stream: self.unix_stream,
             medium: self.medium,
+            #[cfg(any(
+                target_os = "linux",
+                bsd_dstaddr,
+                target_os = "macos",
+                event_ports,
+                windows
+            ))]
+            udp: core::cfg_select! {
+                unix => { crate::sys::os::udp_domain(std::os::fd::AsFd::as_fd(&self.descriptor)).ok() }
+                windows => { crate::sys::os::udp_domain(self.descriptor.as_handle()).ok() }
+            },
             direct: self.direct,
             tls,
             secondary,

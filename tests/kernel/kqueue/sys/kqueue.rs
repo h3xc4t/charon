@@ -6,7 +6,7 @@ use std::time::Instant;
 fn canceled_timer_slot_can_deliver_its_successor() -> Result<(), Error> {
     let kq = notifier()?;
     let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
-    let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes).expect("driver");
+    let mut driver = Driver::new(kq.as_fd(), 1, 1, Quirks::empty(), &modes).expect("driver");
     let cookie = |generation| {
         CompletionCookie::for_slot(SyscallOpKind::Timeout, arbitrary_int::u24::new(0), generation)
     };
@@ -43,7 +43,7 @@ fn canceled_timer_slot_can_deliver_its_successor() -> Result<(), Error> {
 fn notifier_handles_saturation_and_wakes_again() -> Result<(), Error> {
     let kq = notifier()?;
     let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
-    let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes).expect("driver");
+    let mut driver = Driver::new(kq.as_fd(), 1, 1, Quirks::empty(), &modes).expect("driver");
     let mut events = VecDeque::new();
 
     // Saturate EVFILT_USER with many triggers before draining.
@@ -75,7 +75,7 @@ fn notifier_delivers_every_wakeup_across_threads() -> Result<(), Error> {
     const ROUNDS: usize = 200;
     let kq = notifier()?;
     let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
-    let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes).expect("driver");
+    let mut driver = Driver::new(kq.as_fd(), 1, 1, Quirks::empty(), &modes).expect("driver");
     let posted = AtomicUsize::new(0);
     let observed = AtomicUsize::new(0);
 

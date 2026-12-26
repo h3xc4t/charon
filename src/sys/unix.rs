@@ -1013,6 +1013,9 @@ fn file_type(fd: BorrowedFd<'_>) -> Result<FileType, Error> {
     }
 }
 
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+pub(crate) use message::udp_domain;
+
 /// What carries `fd`'s bytes, by its file type.
 ///
 /// # Errors
@@ -2724,12 +2727,12 @@ pub(crate) fn ready_check<'m>(
         }
         #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
         Attempt::SendMsg(ref msg) => {
-            message::check(fd, msg)?;
+            message::check(fd, udp_domain(fd)?, msg)?;
             Ok(Readiness::Ready(None))
         }
         #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
         Attempt::RecvMsg(_) => {
-            message::udp_family(fd)?;
+            udp_domain(fd)?;
             Ok(Readiness::Ready(None))
         }
         #[cfg(any(
@@ -3992,7 +3995,7 @@ pub(crate) fn reap_child(
 }
 
 /// `errno` after a failed C library call.
-fn last_errno() -> Errno {
+pub(super) fn last_errno() -> Errno {
     Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)
 }
 

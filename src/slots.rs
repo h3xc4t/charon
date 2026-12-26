@@ -157,6 +157,15 @@ impl<T> Slots<T> {
         value
     }
 
+    /// Drops the value in its place, for one that is large to move.
+    pub(crate) fn discard(&mut self, index: u32, generation: u16) {
+        if let Some(entry) = self.entry_mut(index, generation) {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.value = None;
+            self.free.push(index);
+        }
+    }
+
     /// Replaces the value at `index` with `f(value)`. Returns whether the
     /// slot was live.
     ///
@@ -213,6 +222,8 @@ impl<T> Vacant<'_, T> {
 #[derive(Debug)]
 pub(crate) struct BySlot<T> {
     entries: Box<[Option<(CompletionCookie, T)>]>,
+    /// How many entries are taken, so that an idle driver costs no scan.
+    len: usize,
 }
 
 impl<T> BySlot<T> {
@@ -223,12 +234,23 @@ impl<T> BySlot<T> {
     /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
     /// the table cannot be allocated.
     pub(crate) fn new(capacity: usize) -> Result<Self, crate::error::Error> {
-        Ok(Self { entries: crate::fallible::boxed_slice(capacity, |_| None)? })
+        Ok(Self { entries: crate::fallible::boxed_slice(capacity, |_| None)?, len: 0 })
     }
 
     /// How many slots it has room for.
     pub(crate) const fn capacity(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many slots are taken.
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no slot is taken.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     const fn slot(cookie: CompletionCookie) -> usize {
@@ -241,6 +263,7 @@ impl<T> BySlot<T> {
         match self.entries.get_mut(Self::slot(cookie)) {
             Some(entry @ None) => {
                 *entry = Some((cookie, value));
+                self.len = self.len.wrapping_add(1);
                 Ok(())
             }
             Some(Some(_)) | None => Err(value),
@@ -277,6 +300,7 @@ impl<T> BySlot<T> {
     pub(crate) fn remove(&mut self, cookie: CompletionCookie) -> Option<T> {
         let entry = self.entries.get_mut(Self::slot(cookie))?;
         if entry.as_ref().is_some_and(|(stored, _)| *stored == cookie) {
+            self.len = self.len.wrapping_sub(1);
             return entry.take().map(|(_, value)| value);
         }
         None
@@ -294,6 +318,7 @@ impl<T> BySlot<T> {
     pub(crate) fn leak(&mut self) {
         let entries = core::mem::replace(&mut self.entries, Vec::new().into_boxed_slice());
         let _entries = ManuallyDrop::new(entries);
+        self.len = 0;
     }
 
     /// The state in slot `index`, whatever its cookie. For kernel events
@@ -309,7 +334,9 @@ impl<T> BySlot<T> {
         expect(dead_code, reason = "only kqueue, IOCP and Linux inotify index bare slots")
     )]
     pub(crate) fn remove_slot(&mut self, index: usize) -> Option<(CompletionCookie, T)> {
-        self.entries.get_mut(index)?.take()
+        let taken = self.entries.get_mut(index)?.take()?;
+        self.len = self.len.wrapping_sub(1);
+        Some(taken)
     }
 }
 

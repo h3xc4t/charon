@@ -100,10 +100,6 @@ pub(crate) fn boxed<T>(value: T) -> Result<Box<T>, Error> {
     Ok(Box::write(uninit_box()?, value))
 }
 
-#[cfg_attr(
-    not(any(test, unix, feature = "crypto", feature = "quic")),
-    expect(dead_code, reason = "only paths on Unix, record decryption and QUIC copy slices")
-)]
 /// A copy of `src` in a new `Vec`.
 ///
 /// # Errors

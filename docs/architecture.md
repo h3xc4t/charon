@@ -382,7 +382,13 @@ allocation at startup or per operation is `OutOfMemory`. The public
 `MetadataBuf`, `AddrBuf`, `HandleBuf` and `task::Driver` constructors are
 `try_new`, and Windows `SendHandles` boxes its list with
 `op::boxed_handles`. Teardown snapshots running operations into
-startup-reserved scratch, so draining never allocates. Left infallible,
+startup-reserved scratch, so draining never allocates. `OpGraph` holds its
+operations in a `Vec` of at most `MAX_NODES`. `submit_graph` allocates what
+merged vectored nodes need while it can still give the graph back. A repeater
+is boxed at admission and builds each instance in memory it got then, so a
+running one allocates nothing. Readiness drivers keep a waiting operation in
+place (`Attempt`), since a box would cost an allocation for each datagram that
+waits. Left infallible,
 for want of a stable fallible form: `Rc::new` and `Arc::new`
 (`Box::try_new`, `Rc::try_new` and `Arc::try_new` are unstable at the
 declared rust-version). `task::Driver::submit` makes one result cell per
@@ -489,7 +495,11 @@ ends and the full requested length. Inline copies up to 4 KiB. Larger copies
 use Rayon when active or the blocking pool. Both buffers return to the caller.
 
 Direct I/O validates address, file offset, length and transfer limits using
-`DirectAlign`. Vectored requests support up to `MAX_IOV` segments. Fixed
+`DirectAlign`. Vectored requests and messages take an `IoBufs`, a list of up to
+`MAX_IOV` buffers. It holds one buffer in place and allocates from the second,
+so that an operation without a list does not carry room for sixteen buffers,
+and a datagram in one buffer allocates nothing. The list comes back with the
+completion, and `reset` keeps its memory. Fixed
 vectors require compatible pinned storage. Windows scatter/gather uses the
 system's page-list constraints. Mechanism-specific operations such as
 `SendZeroCopy`, `RecvZeroCopy`, `Splice` and `Tee` can only use their named
@@ -536,6 +546,21 @@ Scalar reads and writes pass raw addresses directly to the kernel and the
 readiness path forces per-call nonblocking mode. Relibc supplies directory-relative
 namespace operations. Direct I/O and locks are unavailable, and vectored
 transfers run on the pool only.
+
+The readiness drivers try an operation on a registered socket before they wait, if
+the call cannot block and no earlier operation waits in the same direction. This
+covers `Recv`, `Send`, `SendMsg` and `RecvMsg`, and `Accept` on a nonblocking
+listener. If the socket is not ready, the operation waits on the engine's own
+descriptor. epoll and kqueue then keep watching the socket and report each change
+(`EPOLLET`, `EV_CLEAR`), so later operations register nothing. The next one tries
+first, so it also finds what arrived while none waited. The watch ends when the
+descriptor leaves the engine. kqueue also ends the watch of a direction whose change
+no operation waits for. On both, every other
+operation waits on a duplicate of its own: a further one in the same direction, one
+on a descriptor that is not registered or is no socket, `Connect` and `PollReady`.
+Event ports, `/dev/poll` and `poll` register each wait, one at a time on the
+engine's descriptor and the others on duplicates.
+io_uring uses none of this.
 
 `WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
 so each watch has its own kqueue key and two watches on one file never replace
@@ -927,16 +952,20 @@ such descriptor and are refused. Windows does not have these functions, since a
 completion port is not something that a reactor can wait on.
 
 This saves two changes of thread per operation. On Linux that halves the time of a lone
-round trip and changes little with many. On macOS a lone round trip takes longer than
+round trip and changes little with many. On macOS a lone round trip takes twice as long as
 with a thread, so `EngineThread` is the better choice there. One byte sent over loopback TCP and
-echoed, all tasks on one thread of Tokio, release build, in µs per round trip:
+echoed, all tasks on one thread, release build, median of five runs on Linux and best of three on
+macOS, in µs per round trip (`round_trips` in `tests/runtimes`):
 
-| System | Connections | Tokio's own sockets | `EngineThread` | `drive_on_tokio` |
-| --- | --- | --- | --- | --- |
-| Linux 7.3 x86_64, io_uring | 1 | 6.1 | 28.8 | 13.3 |
-| Linux 7.3 x86_64, io_uring | 64 | 5.3 | 10.9 | 10.4 |
-| macOS 27.3 ARM64, kqueue | 1 | 12.9 | 83.4 | 130.1 |
-| macOS 27.3 ARM64, kqueue | 64 | 4.1 | 13.0 | 13.1 |
+| System | Connections | Tokio's own sockets | Engine alone | `EngineThread` | `drive_on_tokio` |
+| --- | --- | --- | --- | --- | --- |
+| Linux 7.3 x86_64, io_uring | 1 | 6.7 | 9.4 | 28.6 | 12.9 |
+| Linux 7.3 x86_64, io_uring | 64 | 6.1 | 7.2 | 9.8 | 9.0 |
+| macOS 27.3 ARM64, kqueue | 1 | 14.4 | 14.4 | 28.6 | 60.4 |
+| macOS 27.3 ARM64, kqueue | 64 | 4.4 | 4.5 | 7.6 | 6.6 |
+
+A lone loopback round trip on macOS depends on how soon the next call follows a send: a pause of
+some ten spin hints before each submission lowers 14.4 µs to 11.4. The engine makes no such pause.
 
 `task::fs`, `task::net`, `task::process` and `task::time` have typed objects on a
 `Handle`. Each method is one operation, which starts with the call, except where
@@ -968,6 +997,24 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 The illumos and Solaris builds use the blocking pool for regular-file I/O.
 Solaris declines positioned vectored file transfers at admission to support
 releases without those libc entry points.
+
+### The C library
+
+On Linux rustix issues system calls without the C library. That skips the check for
+thread cancellation and `errno`, and loses no shortcut that the engine needs:
+
+| What the C library does | Here |
+| --- | --- |
+| Reads the clock through the vDSO | `std::time::Instant` calls the C library |
+| Reads random bytes through the vDSO (glibc 2.41, Linux 6.11) | The `getrandom` crate calls the C library |
+| Picks `memcpy` and `memset` for the processor | Rust's copies call the C library |
+| Keeps the page size | rustix keeps it too |
+| Starts a child without copying the address space | `Spawn` does the same ([processes](#processes-pipes-and-locks)) |
+| Reads `/etc/resolv.conf` and the name service modules | The pool calls `getaddrinfo` |
+| Buffers streams (`stdio`) | Not used: the caller owns the buffers |
+
+The other Unix systems and Windows offer no stable system call numbers for this, or none that
+rustix uses, so the calls go through the system's own library there.
 
 ## Open work
 

@@ -13,7 +13,7 @@ fn freebsd_ipv4_message_refuses_an_interface_intact() {
         let rejected = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: Some(destination),
                 packet_info: Some(packet_info),
                 segmentation: crate::net::SendSegmentation::Socket,

@@ -11,6 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
+#[path = "engine/children.rs"]
+mod children;
 #[path = "../unix/engine/datagram_messages.rs"]
 mod datagram_messages;
 #[path = "../../support/unix/files.rs"]
@@ -19,6 +21,8 @@ mod files;
 mod handle_messages;
 #[path = "../unix/engine/metadata.rs"]
 mod metadata;
+#[path = "engine/options.rs"]
+mod options;
 #[path = "../unix/engine/poll_ready.rs"]
 mod poll_ready;
 #[path = "engine/pool.rs"]

@@ -48,8 +48,7 @@ options are tier 2.
   for an operation it runs is not user-settable, because a user value
   could contradict the engine's state: non-blocking mode,
   `SO_UPDATE_ACCEPT_CONTEXT` and `SO_UPDATE_CONNECT_CONTEXT` (Windows,
-  after `AcceptEx`/`ConnectEx`), `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
-  (IOCP), `SO_ZEROCOPY` (`SendZeroCopy`), `TCP_ULP` `"tls"` and FreeBSD's
+  after `AcceptEx`/`ConnectEx`), `SO_ZEROCOPY` (`SendZeroCopy`), `TCP_ULP` `"tls"` and FreeBSD's
   `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec,
   and zero-copy packet/XDP ring setup (`XDP_UMEM_REG`, `XDP_UMEM_FILL_RING`,
   `XDP_UMEM_COMPLETION_RING`, `XDP_RX_RING`, `XDP_TX_RING`,
@@ -431,7 +430,39 @@ The io_uring setup flags have no `Config` field:
 
   The last two also set `TASKRUN_FLAG`. The benchmark is not in the repository.
 
-IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
+  With the `round_trips` benchmark of `tests/runtimes` (Linux 7.3 x86_64, median of
+  five runs, µs per round trip), `IORING_RECVSEND_POLL_FIRST` on receives makes as
+  little difference:
+
+  | Flags | 1 connection | 64 connections |
+  | --- | --- | --- |
+  | none | 10.0 | 7.8 |
+  | `COOP_TASKRUN` | 9.9 | 7.8 |
+  | `SINGLE_ISSUER`, `DEFER_TASKRUN` | 9.4 | 7.7 |
+  | `POLL_FIRST` | 9.7 | 7.7 |
+  | `SINGLE_ISSUER`, `DEFER_TASKRUN`, `POLL_FIRST` | 9.4 | 7.7 |
+
+  `DEFER_TASKRUN` also delivers completions only to a call that asks for them, so
+  `reap` would need a system call to see them.
+- **A registered ring descriptor, `NO_IOWAIT` and `NO_SQARRAY` gain nothing measurable
+  either.** The same benchmark later, on Linux 7.3.9 with smaller operations, median of
+  seven interleaved runs:
+
+  | Flags | 1 connection | 64 connections |
+  | --- | --- | --- |
+  | none | 9.2 | 7.2 |
+  | `IORING_ENTER_REGISTERED_RING` | 9.1 | 7.2 |
+  | `IORING_ENTER_NO_IOWAIT` | 9.3 | 7.2 |
+  | `IORING_SETUP_NO_SQARRAY` | 9.3 | 7.2 |
+  | all three | 9.0 | 7.2 |
+
+Two hints of other runtimes are not used, and were not measured. `IORING_CQE_F_SOCK_NONEMPTY`
+tells that a socket has more to read, and Tokio takes a short read as a sign that it has not.
+An engine starts a receive only when it is given one, and the state of the socket may have
+changed by then.
+
+The engine never sets `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on a handle. No call can clear
+it, and `unregister` and `detach` give the handle back to the caller.
 
 ### Processes
 

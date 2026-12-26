@@ -9,7 +9,12 @@
 //! descriptors always report ready and would block on the disk instead, so
 //! they are declined and go to the blocking pool.
 //!
-//! Every registration carries its operation's engine slot in `udata`, and
+//! An operation on a registered socket is tried first if nothing waits before
+//! it. It then waits for a change that an `EV_CLEAR` registration of the
+//! engine's descriptor reports, which stays for later operations and carries
+//! the descriptor's place in the engine's table.
+//!
+//! Every other registration carries its operation's engine slot in `udata`, and
 //! timers use the slot as their identifier, so an event leads straight to
 //! the slot-indexed state. Signal waits are the exception: one
 //! `EVFILT_SIGNAL` registration per signal serves every wait for it, and
@@ -36,6 +41,7 @@ use rustix::event::kqueue::{UserDefinedFlags, UserFlags};
 use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
+use super::pending::{self, Lines, Place, Sides, Tried};
 use super::signal::{self, Taken};
 use super::unix::Readiness;
 use super::{
@@ -151,6 +157,20 @@ const fn slot_data(cookie: CompletionCookie) -> *mut core::ffi::c_void {
     ptr::without_provenance_mut(usize_from(cookie.slot().value()))
 }
 
+/// Added to the place of a registered descriptor in the `udata` of its watch:
+/// more than any slot, and with the place less than the AIO queue's.
+const FILE: usize = 1 << 25;
+
+const _: () = assert!(FILE > usize_from(CompletionCookie::MAX_SLOT));
+
+/// The change `action` of the watch on one direction of a registered
+/// descriptor. Once added it reports each change, until it is deleted.
+fn watch_event(file: u32, fd: i32, side: Sides, action: EventFlags) -> KEvent {
+    let filter = if side == Sides::READ { EventFilter::Read(fd) } else { EventFilter::Write(fd) };
+    let data = ptr::without_provenance_mut(FILE.saturating_add(usize_from(file)));
+    KEvent::new(filter, action, data)
+}
+
 /// The longest timer, 34 years. rustix casts a much longer one to a negative number of
 /// nanoseconds, which macOS ends at once and FreeBSD refuses. FreeBSD adds the time since boot
 /// and ends a timer at once if the sum reaches 2^31 seconds.
@@ -234,6 +254,7 @@ impl Watch {
 #[derive(Debug)]
 struct Pending<'env> {
     descriptor: HeldDescriptor,
+    place: Place,
     attempt: Attempt,
     max_transfer: usize,
     /// An accept's or connect's share in the socket's non-blocking mode,
@@ -274,11 +295,13 @@ fn filter_events(seen: PollEvents, flags: EventFlags) -> PollEvents {
     if flags.contains(EventFlags::EOF) { seen | PollEvents::HUP } else { seen }
 }
 
-fn max_transfer(
-    fd: BorrowedFd<'_>,
-    file_type: FileType,
-    interest: PollInterest,
-) -> Result<usize, Error> {
+/// The most bytes one transfer on `fd` may move, or `None` for storage,
+/// which always reports ready and belongs to the blocking pool.
+fn transfer_limit(fd: BorrowedFd<'_>, interest: PollInterest) -> Result<Option<usize>, Error> {
+    let file_type = FileType::from_raw_mode(fstat(fd)?.st_mode);
+    if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+        return Ok(None);
+    }
     if cfg!(target_os = "freebsd")
         && file_type == FileType::Fifo
         && interest.contains(PollInterest::OUT)
@@ -286,9 +309,9 @@ fn max_transfer(
     {
         // FreeBSD's sys/kern/sys_pipe.c may wait for a reader during a direct
         // write above PIPE_BUF, even if kevent reports enough buffered space.
-        return Ok(512);
+        return Ok(Some(512));
     }
-    Ok(usize::MAX)
+    Ok(Some(usize::MAX))
 }
 
 /// The kqueue driver.
@@ -296,6 +319,8 @@ pub(crate) struct Driver<'env> {
     kq: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     /// Timers, by engine slot (also their kqueue identifier).
     timers: BySlot<()>,
     /// Signal waits, by engine slot.
@@ -313,6 +338,10 @@ pub(crate) struct Driver<'env> {
     modes: &'env super::modes::Lock,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
+    /// The queue of the POSIX AIO driver has events. The kernel reports that
+    /// again until they are taken.
+    #[cfg(posix_aio)]
+    aio_ready: bool,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -345,12 +374,14 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         kq: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         quirks: Quirks,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
         Ok(Self {
             kq,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             timers: BySlot::new(capacity)?,
             waiters: BySlot::new(capacity)?,
             watches: BySlot::new(capacity)?,
@@ -359,7 +390,16 @@ impl<'env> Driver<'env> {
             quirks,
             modes,
             ready: crate::fallible::deque(capacity)?,
+            #[cfg(posix_aio)]
+            aio_ready: false,
         })
+    }
+
+    /// Whether a poll has reported events of the POSIX AIO driver since the
+    /// last call.
+    #[cfg(posix_aio)]
+    pub(super) const fn take_aio_ready(&mut self) -> bool {
+        core::mem::replace(&mut self.aio_ready, false)
     }
 
     fn register(&self, filter: EventFilter, cookie: CompletionCookie) -> Result<(), Errno> {
@@ -367,8 +407,44 @@ impl<'env> Driver<'env> {
         apply(self.kq, &[change])
     }
 
+    /// Tries the operation that waits for what kqueue reports of a registered
+    /// descriptor. If none does, kqueue need not report more: a socket that
+    /// is written to becomes writable with every answer of the peer.
+    fn on_change(&mut self, side: Sides, event: &KEvent, fd: i32, out: &mut VecDeque<Event>) {
+        let Some(file) = event.udata().addr().checked_sub(FILE).and_then(|it| it.try_into().ok())
+        else {
+            return;
+        };
+        if let Some(cookie) = self.lines.first(file, side) {
+            let seen = if side == Sides::READ { PollEvents::IN } else { PollEvents::OUT };
+            let (flags, data) = (event.flags(), event.data());
+            self.on_ready(usize_from(cookie.slot().value()), seen, flags, data, out);
+        } else if !self.lines.unwatch(file, side).is_empty() {
+            apply(self.kq, &[watch_event(file, fd, side, EventFlags::DELETE)]).ok();
+        }
+    }
+
+    /// Ends the watch of a descriptor that leaves the engine. A caller that
+    /// gets it back could register it with a kqueue of its own.
+    pub(super) fn forget(&mut self, file: u32, descriptor: BorrowedFd<'_>) {
+        for side in self.lines.unwatch(file, Sides::all()).iter() {
+            let event = watch_event(file, descriptor.as_raw_fd(), side, EventFlags::DELETE);
+            apply(self.kq, &[event]).ok();
+        }
+    }
+
+    /// Ends the wait of a transfer.
+    fn take_pending(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
+        let pending = self.pending.remove(cookie)?;
+        self.lines.leave(&pending.place);
+        Some(pending)
+    }
+
     /// Registers every filter of `pending`, or none.
     fn arm(&self, pending: &Pending<'_>, cookie: CompletionCookie) -> Result<(), Errno> {
+        if pending.place.is_watched() {
+            return Ok(());
+        }
         for filter in pending.filters() {
             if let Err(errno) = self.register(filter, cookie) {
                 self.disarm(pending);
@@ -379,6 +455,9 @@ impl<'env> Driver<'env> {
     }
 
     fn disarm(&self, pending: &Pending<'_>) {
+        if pending.place.is_watched() {
+            return;
+        }
         for filter in pending.filters() {
             self.deregister(filter);
         }
@@ -451,7 +530,7 @@ impl<'env> Driver<'env> {
             }
         };
         // The other filter of a poll of both directions is still registered.
-        if let Some((_, pending)) = self.pending.remove_slot(index)
+        if let Some(pending) = self.take_pending(cookie)
             && matches!(pending.attempt, Attempt::PollReady(_))
         {
             self.disarm(&pending);
@@ -470,7 +549,7 @@ impl<'env> Driver<'env> {
             Ok(()) => Ok(0),
             Err(errno) => Err(errno.into()),
         };
-        if let Some(pending) = self.pending.remove(cookie) {
+        if let Some(pending) = self.take_pending(cookie) {
             self.disarm(&pending);
         }
         self.ready.push_back(Event::new(cookie, result));
@@ -785,37 +864,53 @@ impl DriverTrait for Driver<'_> {
         if attempt.interest().contains(PollInterest::PRI) {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
-        // Storage always reports ready; it belongs to the blocking pool.
-        let stat = match fstat(target.descriptor) {
-            Ok(stat) => stat,
-            Err(error) => return Start::Rejected(error.into()),
-        };
-        let file_type = FileType::from_raw_mode(stat.st_mode);
-        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
-            return Start::Declined;
+        let tried = self.lines.try_first(&target, &attempt);
+        if let Tried::Ended(result) = tried {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
         }
-        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.interest()) {
-            Ok(limit) => limit,
+        let limit = if pending::is_socket(&target) {
+            Ok(Some(usize::MAX))
+        } else {
+            transfer_limit(target.descriptor, attempt.interest())
+        };
+        let max_transfer = match limit {
+            Ok(Some(limit)) => limit,
+            Ok(None) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         };
-        let descriptor = match target.duplicate() {
-            Ok(descriptor) => descriptor,
+        let entered = if matches!(tried, Tried::NotReady) {
+            let fd = target.descriptor.as_raw_fd();
+            let watch = |file, _, sides| {
+                apply(self.kq, &[watch_event(file, fd, sides, EventFlags::ADD | EventFlags::CLEAR)])
+            };
+            self.lines.enter_watched(&target, attempt.interest(), cookie, watch)
+        } else {
+            self.lines.enter_apart(&target, attempt.interest())
+        };
+        let (descriptor, place) = match entered {
+            Ok(entered) => entered,
             Err(error) => return Start::Rejected(error),
         };
-        // On the duplicate the pending operation keeps, which its hold
+        // On the descriptor the pending operation keeps, which its hold
         // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, Some(self.modes)) {
+        let hold = match pending::check(&target, descriptor.borrow(), &attempt, self.modes) {
             Ok(Readiness::Ready(hold)) => hold,
             Ok(Readiness::Forbidden) => {
+                self.lines.leave(&place);
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
                 return Start::Accepted;
             }
-            Err(error) => return Start::Rejected(error),
+            Err(error) => {
+                self.lines.leave(&place);
+                return Start::Rejected(error);
+            }
         };
-        let pending = Pending { descriptor, attempt, max_transfer, hold };
+        let pending = Pending { descriptor, place, attempt, max_transfer, hold };
         let writes = attempt.interest().contains(PollInterest::OUT);
         let armed = self.arm(&pending, cookie);
-        if self.pending.insert(cookie, pending).is_err() {
+        if let Err(pending) = self.pending.insert(cookie, pending) {
+            self.lines.leave(&pending.place);
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         match armed {
@@ -825,7 +920,7 @@ impl DriverTrait for Driver<'_> {
             }
             Ok(()) => Start::Accepted,
             Err(errno) => {
-                let pending = self.pending.remove(cookie);
+                let pending = self.take_pending(cookie);
                 // FreeBSD and NetBSD refuse a write filter on a pipe whose
                 // reader is gone; `poll` reports it.
                 if matches!(attempt, Attempt::PollReady(_))
@@ -849,7 +944,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        if let Some(pending) = self.pending.remove(cookie) {
+        if let Some(pending) = self.take_pending(cookie) {
             self.disarm(&pending);
             self.ready.push_back(Event::canceled(cookie));
         } else if self.timers.remove(cookie).is_some() {
@@ -870,6 +965,11 @@ impl DriverTrait for Driver<'_> {
             }
             self.ready.push_back(Event::canceled(cookie));
         }
+    }
+
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        Ok(())
     }
 
     #[expect(
@@ -897,8 +997,19 @@ impl DriverTrait for Driver<'_> {
         let range = signal::Realtime::current();
         for event in events {
             let index = event.udata().addr();
+            #[cfg(posix_aio)]
+            if index == super::posix_aio::WATCH {
+                self.aio_ready = true;
+                continue;
+            }
             match event.filter() {
                 EventFilter::Timer { .. } => self.on_timer(index, out),
+                EventFilter::Read(fd) if index >= FILE => {
+                    self.on_change(Sides::READ, event, fd, out);
+                }
+                EventFilter::Write(fd) if index >= FILE => {
+                    self.on_change(Sides::WRITE, event, fd, out);
+                }
                 EventFilter::Read(_) => {
                     self.on_ready(index, PollEvents::IN, event.flags(), event.data(), out);
                 }

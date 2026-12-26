@@ -29,9 +29,10 @@ use rustix::event::Timespec;
 use rustix::event::port::{self, PollFlags};
 use rustix::io::Errno;
 
+mod children;
 mod files;
 
-use super::pending::{Pending, Refusal};
+use super::pending::{Lines, Pending, Refusal, Tried};
 use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -91,7 +92,11 @@ pub(crate) struct Driver<'env> {
     port: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     watches: BySlot<files::Watch>,
+    /// Waits for children. One between two associations also has a timer.
+    children: BySlot<children::ChildWait>,
     /// `Quirks::WATCH_MISSES_TRUNCATION`.
     watching: bool,
     timers: Timers,
@@ -122,6 +127,7 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         port: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
         quirks: Quirks,
     ) -> Result<Self, Error> {
@@ -129,8 +135,10 @@ impl<'env> Driver<'env> {
         Ok(Self {
             port,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             watches: BySlot::new(if watching { capacity } else { 0 })?,
             watching,
+            children: BySlot::new(capacity)?,
             timers: Timers::new(capacity)?,
             ready: crate::fallible::deque(capacity)?,
             modes,
@@ -155,6 +163,7 @@ impl<'env> Driver<'env> {
     /// port has queued for it, then close the duplicate.
     fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
+        self.lines.leave(&pending.place);
         // `ENOENT` means the port delivered the event and removed the
         // association already.
         // SAFETY: the duplicate is still open; it was associated here.
@@ -213,6 +222,61 @@ impl<'env> Driver<'env> {
         }
     }
 
+    /// Waits for the child `pid`, which may have ended already.
+    fn wait_child(
+        &mut self,
+        cookie: CompletionCookie,
+        pid: u32,
+        mode: crate::process::WaitMode,
+    ) -> Result<(), Error> {
+        let child = children::ChildWait::new(pid, mode)?;
+        child.associate(self.port, cookie)?;
+        // One that does not fit closes its file, which dissociates it.
+        self.children.insert(cookie, child).map_err(|_| Error::new(ErrorKind::Busy))
+    }
+
+    /// Ends a child wait that has no result yet.
+    fn unwait(&mut self, cookie: CompletionCookie) -> bool {
+        let Some(child) = self.children.remove(cookie) else {
+            return false;
+        };
+        child.dissociate(self.port);
+        self.timers.cancel(cookie);
+        true
+    }
+
+    /// Completes a child wait if the hangup was the end of the child.
+    fn on_hangup(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
+        let Some(child) = self.children.get(cookie) else {
+            return;
+        };
+        let result = match child.ended() {
+            Ok(None) if self.timers.add(cookie, children::RETRY) => return,
+            Ok(None) => Err(Error::new(ErrorKind::Busy)),
+            Ok(Some(status)) => Ok(status.encode()),
+            Err(error) => Err(error),
+        };
+        self.children.remove(cookie);
+        out.push_back(Event::new(cookie, result));
+    }
+
+    /// Completes the timers that are due, and associates the child waits
+    /// whose pause is over.
+    fn expire(&mut self, out: &mut VecDeque<Event>) {
+        let now = std::time::Instant::now();
+        while let Some(cookie) = self.timers.due(now) {
+            let result = match self.children.get(cookie) {
+                None => Ok(0),
+                Some(child) => match child.associate(self.port, cookie) {
+                    Ok(()) => continue,
+                    Err(errno) => Err(errno.into()),
+                },
+            };
+            self.children.remove(cookie);
+            out.push_back(Event::new(cookie, result));
+        }
+    }
+
     /// Runs the attempt an event (readiness, hangup or error) unblocked.
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
         let Some(pending) = self.pending.get(cookie) else {
@@ -240,6 +304,7 @@ impl DriverTrait for Driver<'_> {
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
         super::pending::takes(coverage::native(Backend::SolarisEventPorts, Os::Solaris), kind)
+            || kind == SyscallOpKind::WaitChild
             || (kind == SyscallOpKind::WatchVnode && self.watching)
     }
 
@@ -260,7 +325,20 @@ impl DriverTrait for Driver<'_> {
                 Err(error) => Start::Rejected(error),
             };
         }
-        let pending = match Pending::admit(request, self.modes) {
+        if let Request::WaitChild { pid, mode } = *request {
+            return match self.wait_child(cookie, pid, mode) {
+                Ok(()) => Start::Accepted,
+                Err(error) => Start::Rejected(error),
+            };
+        }
+        let Some((target, attempt)) = request.readiness() else {
+            return Start::Declined;
+        };
+        if let Tried::Ended(result) = self.lines.try_first(&target, &attempt) {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
+        }
+        let pending = match Pending::admit(&target, &attempt, &mut self.lines, self.modes) {
             Ok(pending) => pending,
             Err(Refusal::Declined) => return Start::Declined,
             Err(Refusal::Rejected(error)) => return Start::Rejected(error),
@@ -288,16 +366,26 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        // A readiness transfer that has not happened yet, or a timer that
-        // has not fired, can be stopped without side effects.
-        if self.finish(cookie).is_some() || self.unwatch(cookie) || self.timers.cancel(cookie) {
+        // A readiness transfer that has not happened yet, a wait for a child
+        // or a timer that has not fired can be stopped without side effects.
+        if self.finish(cookie).is_some()
+            || self.unwatch(cookie)
+            || self.unwait(cookie)
+            || self.timers.cancel(cookie)
+        {
             self.ready.push_back(Event::canceled(cookie));
         }
     }
 
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        self.expire(out);
+        Ok(())
+    }
+
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.append(&mut self.ready);
-        self.timers.expire(out);
+        self.expire(out);
         let timeout = if wait == Wait::Yes && out.is_empty() {
             self.timers.next_timeout()
         } else {
@@ -325,9 +413,10 @@ impl DriverTrait for Driver<'_> {
             if !cookie.is_internal() {
                 self.on_ready(cookie, out);
                 self.on_change(cookie, event.events(), out);
+                self.on_hangup(cookie, out);
             }
         }
-        self.timers.expire(out);
+        self.expire(out);
         Ok(())
     }
 }

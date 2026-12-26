@@ -28,15 +28,7 @@ fn any_transform() -> TransformKind {
 }
 
 fn any_caps() -> PlanCaps {
-    PlanCaps {
-        has_splice: kani::any(),
-        has_copy_file_range: kani::any(),
-        cpu_bound: kani::any(),
-        vectored_read: kani::any(),
-        vectored_write: kani::any(),
-        vectored_read_direct: kani::any(),
-        vectored_write_direct: kani::any(),
-    }
+    PlanCaps::from_bits_truncate(kani::any())
 }
 
 fn any_vectored_mask() -> u64 {
@@ -524,7 +516,7 @@ fn decryption_is_dropped_only_on_a_ktls_rx_descriptor() {
     }
 }
 
-/// Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least
+/// Every fusion into `NodeOp::Splice` requires `caps.contains(PlanCaps::SPLICE)`, at least
 /// one pipe endpoint, and splice eligibility on both endpoints.
 #[kani::proof]
 #[kani::unwind(8)]
@@ -563,7 +555,7 @@ fn splice_fusion_requires_eligible_endpoints() {
             }
         }
         let consumer = found_consumer.expect("fused consumer");
-        assert!(caps.has_splice);
+        assert!(caps.contains(PlanCaps::SPLICE));
         let p_bit = steps::bit(producer);
         let c_bit = steps::bit(consumer);
         assert_ne!(mask.pipes & (p_bit | c_bit), 0);

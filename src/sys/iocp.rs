@@ -1590,7 +1590,7 @@ impl<'env> Driver<'env> {
         else {
             return Start::Declined;
         };
-        let Some(domain) = message::udp_domain(target.descriptor) else {
+        let Ok(domain) = target.udp_domain() else {
             return Start::Declined;
         };
         if let Err(error) = operation.check(target.descriptor, domain) {
@@ -2603,6 +2603,13 @@ impl DriverTrait for Driver<'_> {
             // can race cancellation. Keep the record and discard on reap.
             lookup.discard.set(true);
         }
+    }
+
+    fn poll_known(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        out.append(&mut self.ready);
+        self.timers.expire(out);
+        self.look_again();
+        Ok(())
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
