@@ -2,7 +2,10 @@ package charon_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -203,4 +206,35 @@ func TestDatagramDetails(t *testing.T) {
 		want(t, err, charon.Unsupported)
 	}
 	want(t, sender.SendMessage(ctx, nil, netip.AddrPort{}, charon.SendDetails{Interface: 1}), charon.InvalidInput)
+}
+
+func TestFailedTransferTellsWhatIsLost(t *testing.T) {
+	engine := start(t, charon.Config{Quirks: charon.QuirkPoolMayWait})
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "file")
+	want(t, os.WriteFile(path, nil, 0o600), nil)
+	file, err := engine.OpenAt(ctx, charon.Path{Name: path}, charon.ForReading)
+	want(t, err, nil)
+	reader, writer, err := engine.Pipe(ctx)
+	want(t, err, nil)
+	defer func() { want(t, errors.Join(file.Close(), reader.Close(), writer.Close()), nil) }()
+	_, err = writer.Write(ctx, []byte("gone"))
+	want(t, err, nil)
+	_, err = file.Transfer(ctx, 0, reader, charon.CurrentPosition, 4)
+	var failure *charon.Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("got %v", err)
+	}
+	same(t, failure.Transferred, 0)
+	// A system that moves the bytes itself refuses before it takes them.
+	if failure.Effect == charon.NoEffect {
+		same(t, failure.Lost, 0)
+		left := make([]byte, 9)
+		n, err := reader.Read(ctx, left)
+		want(t, err, nil)
+		same(t, string(left[:n]), "gone")
+		return
+	}
+	same(t, failure.Effect, charon.PartialLoss)
+	same(t, failure.Lost, 4)
 }

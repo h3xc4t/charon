@@ -268,6 +268,35 @@ test "vectored" {
     try testing.expectError(error.BadDescriptor, file.directAlignment().get());
 }
 
+test "a failed transfer tells what is lost" {
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var buffer: [200]u8 = undefined;
+    var engine: Engine = undefined;
+    try engine.init(io, .{ .quirks = .{ .pool_may_wait = true } });
+    defer engine.deinit(io);
+    try (try openNew(&engine, &buffer, &scratch)).close();
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/file", .{scratch.sub_path});
+    const file = try (try engine.open(io, .of(path), .{ .read = true })).get();
+    const pipe = try (try engine.pipe(io)).get();
+    try testing.expectEqual(4, try (try pipe.writer.write(io, "gone", null)).get());
+    const failure = switch (try file.transfer(io, 0, pipe.reader, null, 4)) {
+        .completed => return error.NoFailure,
+        .failed => |failure| failure,
+    };
+    try testing.expectEqual(0, failure.transferred);
+    // A system that moves the bytes itself refuses before it takes them.
+    if (failure.effect == .none) {
+        try testing.expectEqual(0, failure.lost);
+        var left: [9]u8 = undefined;
+        try testing.expectEqual(4, try (try pipe.reader.read(io, &left, null)).get());
+        try testing.expectEqualStrings("gone", left[0..4]);
+    } else {
+        try testing.expectEqual(.partial_loss, failure.effect);
+        try testing.expectEqual(4, failure.lost);
+    }
+}
+
 test "sockets" {
     const Address = charon.Address;
     const Socket = charon.Socket;

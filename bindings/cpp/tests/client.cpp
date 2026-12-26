@@ -297,6 +297,31 @@ Task vectored(const charon::Loop &loop, const std::string path) {
     CHECK(std::remove(path.c_str()) == 0);
 }
 
+Task lost(const charon::Loop &loop, const std::string path) {
+    using charon::Open;
+    const auto &engine = loop.engine();
+    CHECK(engine.close(engine.open(path, Open::write | Open::create).value()));
+    const auto file = engine.open(path, Open::read).value();
+    const auto ends = (co_await loop.pipe()).value().pipe().value();
+    const std::string_view gone = "gone";
+    CHECK(
+        completed(co_await loop.write(ends.writer, std::nullopt, std::as_bytes(std::span{gone}))));
+    const auto moved = co_await loop.run(
+        [=](auto &e, auto tag) { return e.transfer(ends.reader, std::nullopt, file, 0, 4, tag); });
+    const auto failed = std::get<charon::Failed>(moved.value().outcome());
+    CHECK(failed.transferred == 0);
+    // A system that moves the bytes itself refuses before it takes them.
+    if (failed.effect == charon::Effect::none) {
+        CHECK(failed.lost == 0);
+        const auto left = co_await loop.read(ends.reader, std::nullopt, 9);
+        CHECK(std::get<charon::Completed>(left.value().outcome()).transferred == 4);
+    } else {
+        CHECK(failed.effect == charon::Effect::partial_loss && failed.lost == 4);
+    }
+    CHECK(engine.close(ends.reader) && engine.close(ends.writer) && engine.close(file));
+    CHECK(std::remove(path.c_str()) == 0);
+}
+
 Task open_only(const charon::Loop &loop) {
     static_cast<void>(co_await loop.open(".", charon::Open::read));
 }
@@ -1064,6 +1089,8 @@ int main(const int count, char *const *const arguments) {
         finish(loop, granules);
         const Task parts = vectored(loop, arguments[1]);
         finish(loop, parts);
+        const Task loss = lost(loop, std::string{arguments[1]} + "-lost");
+        finish(loop, loss);
         const Task connections = sockets(loop);
         finish(loop, connections);
         const Task several = streams(loop);

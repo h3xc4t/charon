@@ -69,7 +69,8 @@ struct Completion {
     tag: u64,
     /// "completed", "canceled" or "failed".
     outcome: &'static str,
-    /// What it did although it did not complete: "none", "partial", "committed" or "uncertain".
+    /// What it did although it did not complete: "none", "partial", "partial_loss", "committed" or
+    /// "uncertain".
     effect: &'static str,
     transferred: u32,
     lost: u32,
@@ -110,7 +111,7 @@ impl Completion {
                     CancelEffect::NoEffect => ("none", 0, 0),
                     CancelEffect::Partial(moved) => ("partial", moved.get(), 0),
                     CancelEffect::PartialLoss { transferred, lost } => {
-                        ("partial", transferred, lost.get())
+                        ("partial_loss", transferred, lost.get())
                     }
                     CancelEffect::Committed => ("committed", 0, 0),
                     CancelEffect::Uncertain => ("uncertain", 0, 0),
@@ -122,7 +123,7 @@ impl Completion {
                     FailureEffect::NoEffect => ("none", 0, 0),
                     FailureEffect::Partial(moved) => ("partial", moved.get(), 0),
                     FailureEffect::PartialLoss { transferred, lost } => {
-                        ("partial", transferred, lost.get())
+                        ("partial_loss", transferred, lost.get())
                     }
                     FailureEffect::Uncertain => ("uncertain", 0, 0),
                 };

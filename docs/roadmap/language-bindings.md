@@ -160,9 +160,9 @@ platforms, which follows the native verification.
 - [ ] Run the same key lifecycle cases through C and every binding. Their tests cover
   success, rejection with ownership intact, unsupported capabilities, stale
   handles, capacity exhaustion, cancel/complete races and shutdown with work in flight.
-  Partial outcomes where supported are still to do. Run them through the synchronous and the
-  asynchronous form. Exercise wrong-thread calls at
-  the C boundary and dropping an async result in each managed wrapper.
+  A failed transfer from a pipe tests the partial outcome: its bytes are reported as lost, or are
+  still in the pipe where the system refuses first. Exercise wrong-thread calls at the C boundary
+  and dropping an async result in each managed wrapper.
 - [x] Check every binding against the inventory test, with no unexplained gap. Repeat this for
   each operation and option added to charon.
 - [ ] Build, install and run an external smoke client on every advertised

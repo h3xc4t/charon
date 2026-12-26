@@ -78,6 +78,34 @@ public sealed class FilesTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task AFailedTransferTellsWhatIsLost()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await File.WriteAllBytesAsync(_base, [], token);
+        await using Engine engine = new(new EngineOptions { Quirks = Quirks.PoolMayWait });
+        using CharonFile file = engine.Open(_base, OpenModes.Read);
+        using CharonPipe pipe = await engine.CreatePipeAsync(token);
+        Assert.AreEqual(4, await pipe.Writer.WriteAsync("gone"u8.ToArray(), null, token));
+        CharonException failure = await Assert.ThrowsExactlyAsync<CharonException>(
+            () => file.TransferAsync(0, pipe.Reader, null, 4, token));
+        Assert.AreEqual(0, failure.Transferred);
+        // A system that moves the bytes itself refuses before it takes them.
+        if (failure.Effect == Effect.None)
+        {
+            Assert.AreEqual(0, failure.Lost);
+            byte[] left = new byte[9];
+            Assert.AreEqual(4, await pipe.Reader.ReadAsync(left, null, token));
+            CollectionAssert.AreEqual("gone"u8.ToArray(), left[..4]);
+        }
+        else
+        {
+            Assert.AreEqual(Effect.PartialLoss, failure.Effect);
+            Assert.AreEqual(4, failure.Lost);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
     public async Task Sockets()
     {
         CancellationToken token = TestContext.CancellationToken;

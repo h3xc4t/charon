@@ -83,6 +83,32 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func aFailedTransferTellsWhatIsLost() async throws {
+        let path = NSTemporaryDirectory() + "charon-swift-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        var config = Config()
+        config.quirks = .poolMayWait
+        let engine = try Engine(config)
+        try await engine.open(path, [.write, .create]).close()
+        let file = try await engine.open(path, [.read])
+        let (reader, writer) = try await engine.pipe()
+        #expect(try await writer.write(Array("gone".utf8)) == 4)
+        do throws(CharonError) {
+            _ = try await file.transfer(4, from: reader, to: 0)
+            Issue.record("no error")
+        } catch {
+            #expect(error.transferred == 0)
+            // A system that moves the bytes itself refuses before it takes them.
+            if error.effect == CharonError.Effect.none {
+                #expect(error.lost == 0)
+                #expect(try await reader.read(9) == Array("gone".utf8))
+            } else {
+                #expect(error.effect == .partialLoss && error.lost == 4)
+            }
+        }
+        await engine.close()
+    }
+
     @Test func sockets() async throws {
         let engine = try Engine()
         let listener = try await engine.socket(.ipv4, .stream, .reuseAddress)
