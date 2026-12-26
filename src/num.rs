@@ -94,13 +94,12 @@ pub(crate) const fn u64_from_usize(value: usize) -> u64 {
     value as u64
 }
 
-/// Narrows a `u64` to `usize` on the 64-bit event-port builds, whose
-/// `portev_user` carries a whole completion cookie.
-#[cfg(event_ports)]
+/// Narrows a `u64` that came from a `usize`, or any on the 64-bit event-port
+/// builds, whose `portev_user` carries a whole completion cookie.
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
-    reason = "lossless: build.rs sets `event_ports` only for 64-bit targets"
+    reason = "lossless: the value came from a `usize`, or `usize` has 64 bits"
 )]
 pub(crate) const fn usize_from_u64(value: u64) -> usize {
     value as usize

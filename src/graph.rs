@@ -2918,16 +2918,20 @@ fn lower_nodes<const N: usize>(
 
 const fn vectored_merged_op(op: NodeOp, caps: PlanCaps) -> Option<(SyscallOpKind, NodeOp)> {
     match op {
-        NodeOp::Syscall(SyscallOpKind::Read) if caps.vectored_read => {
+        NodeOp::Syscall(SyscallOpKind::Read) if caps.contains(PlanCaps::VECTORED_READ) => {
             Some((SyscallOpKind::Read, NodeOp::Readv))
         }
-        NodeOp::Syscall(SyscallOpKind::Write) if caps.vectored_write => {
+        NodeOp::Syscall(SyscallOpKind::Write) if caps.contains(PlanCaps::VECTORED_WRITE) => {
             Some((SyscallOpKind::Write, NodeOp::Writev))
         }
-        NodeOp::Syscall(SyscallOpKind::ReadDirect) if caps.vectored_read_direct => {
+        NodeOp::Syscall(SyscallOpKind::ReadDirect)
+            if caps.contains(PlanCaps::VECTORED_READ_DIRECT) =>
+        {
             Some((SyscallOpKind::ReadDirect, NodeOp::ReadvDirect))
         }
-        NodeOp::Syscall(SyscallOpKind::WriteDirect) if caps.vectored_write_direct => {
+        NodeOp::Syscall(SyscallOpKind::WriteDirect)
+            if caps.contains(PlanCaps::VECTORED_WRITE_DIRECT) =>
+        {
             Some((SyscallOpKind::WriteDirect, NodeOp::WritevDirect))
         }
         NodeOp::SeekableSource
@@ -3100,30 +3104,28 @@ fn try_defer_forward<const N: usize>(
     Some((consumer_u16, fused_op))
 }
 
-/// Capabilities inspected during [`Shape::plan`].
-///
-/// Kernel TLS is not here: it belongs to each descriptor
-/// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent capability flags matching Engine::supports queries"
-)]
-pub struct PlanCaps {
-    /// Whether in-kernel `splice(2)` is active.
-    pub has_splice: bool,
-    /// Whether in-kernel `copy_file_range(2)` is active.
-    pub has_copy_file_range: bool,
-    /// Whether `CpuBound` task fusion is enabled.
-    pub cpu_bound: bool,
-    /// Whether linear contiguous reads may merge into [`NodeOp::Readv`].
-    pub vectored_read: bool,
-    /// Whether linear contiguous writes may merge into [`NodeOp::Writev`].
-    pub vectored_write: bool,
-    /// Whether linear contiguous direct reads may merge into [`NodeOp::ReadvDirect`].
-    pub vectored_read_direct: bool,
-    /// Whether linear contiguous direct writes may merge into [`NodeOp::WritevDirect`].
-    pub vectored_write_direct: bool,
+bitflags::bitflags! {
+    /// Capabilities inspected during [`Shape::plan`].
+    ///
+    /// Kernel TLS is not here: it belongs to each descriptor
+    /// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct PlanCaps: u8 {
+        /// Whether in-kernel `splice(2)` is active.
+        const SPLICE = 1;
+        /// Whether in-kernel `copy_file_range(2)` is active.
+        const COPY_FILE_RANGE = 1 << 1;
+        /// Whether `CpuBound` task fusion is enabled.
+        const CPU_BOUND = 1 << 2;
+        /// Whether linear contiguous reads may merge into [`NodeOp::Readv`].
+        const VECTORED_READ = 1 << 3;
+        /// Whether linear contiguous writes may merge into [`NodeOp::Writev`].
+        const VECTORED_WRITE = 1 << 4;
+        /// Whether linear contiguous direct reads may merge into [`NodeOp::ReadvDirect`].
+        const VECTORED_READ_DIRECT = 1 << 5;
+        /// Whether linear contiguous direct writes may merge into [`NodeOp::WritevDirect`].
+        const VECTORED_WRITE_DIRECT = 1 << 6;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3142,11 +3144,11 @@ impl RequiredCap {
     /// state independently.
     const fn is_available(self, caps: PlanCaps, tls: KernelTls, splice_ok: bool) -> bool {
         match self {
-            Self::Splice => caps.has_splice && splice_ok,
-            Self::CopyFileRange => caps.has_copy_file_range,
+            Self::Splice => caps.contains(PlanCaps::SPLICE) && splice_ok,
+            Self::CopyFileRange => caps.contains(PlanCaps::COPY_FILE_RANGE),
             Self::KtlsTxSink => tls.has_tx(),
             Self::KtlsRxSource => tls.has_rx(),
-            Self::CpuBound => caps.cpu_bound,
+            Self::CpuBound => caps.contains(PlanCaps::CPU_BOUND),
         }
     }
 }

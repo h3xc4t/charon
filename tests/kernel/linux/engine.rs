@@ -836,16 +836,11 @@ fn transfer_lowers_by_kind_and_medium() {
 
         let buffer = || Endpoint::<Heap>::Buffer(IoBuf::try_heap(8).expect("heap"));
         let at = |file, offset| Endpoint::<Heap>::Seekable { file, offset };
-        let lower = |from: &Endpoint<'_, Heap>,
-                     to: &Endpoint<'_, Heap>,
-                     has_copy: bool,
-                     has_splice: bool| {
-            transfer_route(&engine.files, from, to, 5, has_copy, has_splice).map(
-                |route| match route {
-                    TransferRoute::Direct(req) => Ok(req.kind()),
-                    TransferRoute::Bounce(plan) => Err(plan.source),
-                },
-            )
+        let lower = |from: &Endpoint<'_, Heap>, to: &Endpoint<'_, Heap>, caps: PlanCaps| {
+            transfer_route(&engine.files, from, to, 5, caps).map(|route| match route {
+                TransferRoute::Direct(req) => Ok(req.kind()),
+                TransferRoute::Bounce(plan) => Err(plan.source),
+            })
         };
         let stream = Endpoint::<Heap>::Sequential;
         let cells = [
@@ -876,14 +871,21 @@ fn transfer_lowers_by_kind_and_medium() {
             (at(file, 1 << 63_u32), buffer(), true, true, Err(ErrorKind::InvalidInput)),
         ];
         for (from, to, has_copy, has_splice, expected) in cells {
-            let lowered = lower(&from, &to, has_copy, has_splice).map_err(|error| error.kind());
+            let mut caps = PlanCaps::empty();
+            caps.set(PlanCaps::COPY_FILE_RANGE, has_copy);
+            caps.set(PlanCaps::SPLICE, has_splice);
+            let lowered = lower(&from, &to, caps).map_err(|error| error.kind());
             assert_eq!(lowered, expected, "{from:?} -> {to:?}");
         }
         // `len` bounds a buffer end.
         let full = Endpoint::Buffer(filled(b"charon!!"));
-        let Ok(TransferRoute::Direct(Request::Write { buf, .. })) =
-            transfer_route(&engine.files, &full, &at(file, 0), 5, true, true)
-        else {
+        let Ok(TransferRoute::Direct(Request::Write { buf, .. })) = transfer_route(
+            &engine.files,
+            &full,
+            &at(file, 0),
+            5,
+            PlanCaps::SPLICE | PlanCaps::COPY_FILE_RANGE,
+        ) else {
             panic!("a write")
         };
         assert_eq!(buf.len, 5);
@@ -4262,8 +4264,8 @@ fn graph_fuses_file_to_file_into_copy_file_range_without_handoff_buffers() {
     for &backends in &ALL {
         let cfg = config(backends).with_handoff_buffers(0).with_handoff_buffer_size(4);
         Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            assert!(engine.plan_caps().has_copy_file_range);
-            assert!(!engine.plan_caps().cpu_bound);
+            assert!(engine.plan_caps().contains(PlanCaps::COPY_FILE_RANGE));
+            assert!(!engine.plan_caps().contains(PlanCaps::CPU_BOUND));
             let src = memfd();
             put(&src, b"xxsixteen-byte-msg");
             let dst = memfd();
@@ -4418,7 +4420,7 @@ fn graph_fuses_pipe_transfers_into_splice_without_handoff_buffers() {
     use crate::resource::{Seekable, Sequential};
     use std::io::Read as _;
     Engine::<Heap>::scope(&PCB, &config(URING).with_handoff_buffers(0), |engine| {
-        assert!(engine.plan_caps().has_splice);
+        assert!(engine.plan_caps().contains(PlanCaps::SPLICE));
         let initial_links = engine.linked_chains().unwrap_or(0);
 
         // Seekable -> pipe -> FsSync.
@@ -4455,7 +4457,7 @@ fn graph_fuses_pipe_transfers_into_splice_without_handoff_buffers() {
 
     for backends in [EPOLL, POOL] {
         Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
-            assert!(!engine.plan_caps().has_splice);
+            assert!(!engine.plan_caps().contains(PlanCaps::SPLICE));
             let src = engine.register_as::<Seekable>(memfd()).expect("src");
             let (_r, write) = std::io::pipe().expect("pipe");
             let write = engine.register_as::<Sequential>(OwnedFd::from(write)).expect("write");

@@ -5254,8 +5254,7 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
             &Endpoint::Sequential(sock_reg),
             &Endpoint::Sequential(writer_reg),
             64,
-            false,
-            true,
+            PlanCaps::SPLICE,
         )
         .expect("rx transfer route");
         assert!(
@@ -5268,8 +5267,7 @@ fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
             &Endpoint::Sequential(reader_reg),
             &Endpoint::Sequential(sock_reg),
             64,
-            false,
-            true,
+            PlanCaps::SPLICE,
         )
         .expect("tx transfer route");
         assert!(

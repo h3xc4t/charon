@@ -4004,15 +4004,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// during [`submit_graph`](Self::submit_graph)).
     #[must_use]
     pub fn plan_caps(&self) -> PlanCaps {
-        PlanCaps {
-            has_splice: self.plans_splice(),
-            has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
-            cpu_bound: false,
-            vectored_read: self.supports(SyscallOpKind::Readv),
-            vectored_write: self.supports(SyscallOpKind::Writev),
-            vectored_read_direct: self.supports(SyscallOpKind::ReadvDirect),
-            vectored_write_direct: self.supports(SyscallOpKind::WritevDirect),
+        let mut caps = self.transfer_caps();
+        for (kind, cap) in [
+            (SyscallOpKind::Readv, PlanCaps::VECTORED_READ),
+            (SyscallOpKind::Writev, PlanCaps::VECTORED_WRITE),
+            (SyscallOpKind::ReadvDirect, PlanCaps::VECTORED_READ_DIRECT),
+            (SyscallOpKind::WritevDirect, PlanCaps::VECTORED_WRITE_DIRECT),
+        ] {
+            caps.set(cap, self.supports(kind));
         }
+        caps
+    }
+
+    /// How the kernel can move bytes without a buffer.
+    fn transfer_caps(&self) -> PlanCaps {
+        let mut caps = PlanCaps::empty();
+        caps.set(PlanCaps::SPLICE, self.plans_splice());
+        caps.set(PlanCaps::COPY_FILE_RANGE, self.supports(SyscallOpKind::CopyFileRange));
+        caps
     }
 
     /// Hands `descriptor` to the engine, which owns it from now on, and
@@ -5497,8 +5506,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
@@ -5510,8 +5518,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &mut self.handoff_pool,
             &planned_ops,
             planned_len,
-            has_copy,
-            has_splice,
+            caps,
         );
         let (tickets, cookies) = insert_graph_slots(
             &mut self.slots,
@@ -5883,8 +5890,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         self.slots.release(len);
         self.graphs.release(1);
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let Some(vacant) = self.graphs.vacant() else {
             // Released just now, so a record is free.
             return;
@@ -5897,8 +5903,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &mut self.handoff_pool,
             &planned_ops,
             planned.len(),
-            has_copy,
-            has_splice,
+            caps,
         );
         let (tickets, cookies) = insert_graph_slots(
             &mut self.slots,
@@ -6684,9 +6689,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         to: &Endpoint<'_, S>,
         len: u32,
     ) -> Result<TransferRoute<'_>, Error> {
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
-        transfer_route(&self.files, from, to, len, has_copy, has_splice)
+        let caps = self.transfer_caps();
+        transfer_route(&self.files, from, to, len, caps)
     }
 
     fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
@@ -7082,8 +7086,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             return self.start_member(key, head);
         }
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let has_inline = self.inline.is_some();
         let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
@@ -7104,8 +7107,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.quirks,
                 &self.slots,
                 has_inline,
-                has_copy,
-                has_splice,
+                caps,
                 key,
                 node,
                 &pending_reads,
@@ -7252,8 +7254,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// pending, for its failure to complete it.
     fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.plans_splice();
+        let caps = self.transfer_caps();
         let (member, maybe_bounce) = {
             let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
                 self.slots.get(index, generation)
@@ -7262,7 +7263,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 debug_assert!(false, "started a graph node that is not pending: {cookie:?}");
                 return Ok(Expect::Success);
             };
-            let bounce = planned_bounce_plan(&self.files, op, has_copy, has_splice)?;
+            let bounce = planned_bounce_plan(&self.files, op, caps)?;
             (*graph, bounce)
         };
         if let Some(plan) = maybe_bounce {
@@ -7297,8 +7298,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             self.drivers.primary(),
             self.pcb,
             self.quirks,
-            has_copy,
-            has_splice,
+            caps,
             op,
             member,
             None,
@@ -10785,7 +10785,13 @@ fn describe<'a, S: KernelSource>(
             }
         }
         SyscallOp::Transfer { ref from, ref to, len } => {
-            match transfer_route(files, from, to, len, true, true)? {
+            match transfer_route(
+                files,
+                from,
+                to,
+                len,
+                PlanCaps::SPLICE.union(PlanCaps::COPY_FILE_RANGE),
+            )? {
                 TransferRoute::Direct(request) => request,
                 TransferRoute::Bounce(_) => return Err(Error::new(ErrorKind::Unsupported)),
             }
@@ -10929,8 +10935,7 @@ fn transfer_route<'a, S: KernelSource>(
     from: &Endpoint<'_, S>,
     to: &Endpoint<'_, S>,
     len: u32,
-    has_copy_file_range: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<TransferRoute<'a>, Error> {
     let capped = |buf, flow| raw(buf, flow).map(|raw| raw.capped(len));
     match (from, to) {
@@ -10967,7 +10972,7 @@ fn transfer_route<'a, S: KernelSource>(
             let buf = capped(buf, Flow::In)?;
             Ok(TransferRoute::Direct(sequential_request(target, buf, Flow::In)))
         }
-        _ => transfer_end_to_end(files, from, to, len, has_copy_file_range, has_splice),
+        _ => transfer_end_to_end(files, from, to, len, caps),
     }
 }
 
@@ -10985,8 +10990,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
     from: &Endpoint<'_, S>,
     to: &Endpoint<'_, S>,
     len: u32,
-    has_copy_file_range: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<TransferRoute<'a>, Error> {
     let splice = |from, from_offset, to, to_offset| {
         TransferRoute::Direct(Request::Splice { from, from_offset, to, to_offset, len })
@@ -11000,7 +11004,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             reject_direct(from_t)?;
             reject_direct(to_t)?;
             let (from_off, to_off) = (file_offset(*from_offset)?, file_offset(*to_offset)?);
-            if has_copy_file_range {
+            if caps.contains(PlanCaps::COPY_FILE_RANGE) {
                 TransferRoute::Direct(Request::CopyFileRange {
                     from: from_t,
                     from_offset: Some(from_off),
@@ -11023,7 +11027,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
                 (resolve(files, (*file).into())?, resolve(files, (*stream).into())?);
             reject_direct(from_t)?;
             let from_off = file_offset(*offset)?;
-            if medium(to_t) == Medium::Pipe && has_splice {
+            if medium(to_t) == Medium::Pipe && caps.contains(PlanCaps::SPLICE) {
                 splice(from_t, Some(from_off), to_t, None)
             } else {
                 TransferRoute::Bounce(BouncePlan {
@@ -11040,7 +11044,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
                 (resolve(files, (*stream).into())?, resolve(files, (*file).into())?);
             reject_direct(to_t)?;
             let to_off = file_offset(*offset)?;
-            if medium(from_t) == Medium::Pipe && has_splice {
+            if medium(from_t) == Medium::Pipe && caps.contains(PlanCaps::SPLICE) {
                 splice(from_t, None, to_t, Some(to_off))
             } else {
                 TransferRoute::Bounce(BouncePlan {
@@ -11061,7 +11065,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             // Keep pipe-splice zero-copy TX-only for kTLS sockets: RX kTLS
             // sockets carry TLS record-type control messages that splice cannot
             // surface cleanly.
-            let splice_ok = has_splice
+            let splice_ok = caps.contains(PlanCaps::SPLICE)
                 && match (medium(from_t), medium(to_t)) {
                     (Medium::Pipe, Medium::Pipe | Medium::Socket) => true,
                     (Medium::Socket, Medium::Pipe) => !from_ktls_rx,
@@ -11486,23 +11490,14 @@ fn lease_graph_buffers<S: KernelSource>(
     handoff_pool: &mut HandoffPool,
     planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
     planned_len: usize,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> [Option<GraphBuf>; MAX_NODES] {
     let mut holders = [0_u64; MAX_NODES];
     let mut needs_buf = [false; MAX_NODES];
     for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
         match slot {
             Some(PlannedOp::Direct(op)) => {
-                record_buffer_holder(
-                    files,
-                    op,
-                    node,
-                    has_copy,
-                    has_splice,
-                    &mut holders,
-                    &mut needs_buf,
-                );
+                record_buffer_holder(files, op, node, caps, &mut holders, &mut needs_buf);
             }
             #[cfg(feature = "crypto")]
             Some(PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(source), .. })
@@ -11552,8 +11547,7 @@ fn record_buffer_holder<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     op: &GraphOp<'_, S>,
     node: usize,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     holders: &mut [u64; MAX_NODES],
     needs_buf: &mut [bool; MAX_NODES],
 ) {
@@ -11593,10 +11587,7 @@ fn record_buffer_holder<S: KernelSource>(
             *mask |= steps::bit(node);
         }
         GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
-            if matches!(
-                transfer_route(files, from, to, *len, has_copy, has_splice),
-                Ok(TransferRoute::Bounce(_))
-            ) {
+            if matches!(transfer_route(files, from, to, *len, caps), Ok(TransferRoute::Bounce(_))) {
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
@@ -12303,8 +12294,7 @@ fn chain_candidate<'a, S: KernelSource>(
     quirks: Quirks,
     slots: &'a Slots<Flight<'_, S>>,
     has_inline: bool,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     key: (u32, u16),
     node: usize,
     pending_reads: &[Option<u32>; MAX_NODES],
@@ -12318,7 +12308,7 @@ fn chain_candidate<'a, S: KernelSource>(
     };
     if matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op))
         || matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
-        || matches!(planned_bounce_plan(files, op, has_copy, has_splice), Ok(Some(_)) | Err(_))
+        || matches!(planned_bounce_plan(files, op, caps), Ok(Some(_)) | Err(_))
     {
         return None;
     }
@@ -12342,8 +12332,7 @@ fn chain_candidate<'a, S: KernelSource>(
         primary,
         pcb,
         quirks,
-        has_copy,
-        has_splice,
+        caps,
         op,
         *graph,
         override_len,
@@ -12388,13 +12377,12 @@ fn planned_granule_change<S: KernelSource>(
 fn planned_bounce_plan<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     op: &PlannedOp<'_, S>,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
 ) -> Result<Option<BouncePlan>, Error> {
     let PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) = op else {
         return Ok(None);
     };
-    match transfer_route(files, from, to, *len, has_copy, has_splice)? {
+    match transfer_route(files, from, to, *len, caps)? {
         TransferRoute::Bounce(plan) => Ok(Some(plan)),
         TransferRoute::Direct(_) => Ok(None),
     }
@@ -12434,16 +12422,14 @@ fn start_node_request<'a, S: KernelSource>(
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     quirks: Quirks,
-    has_copy: bool,
-    has_splice: bool,
+    caps: PlanCaps,
     op: &'a PlannedOp<'_, S>,
     member: Option<Member>,
     override_len: Option<u32>,
 ) -> Result<(Request<'a>, Expect), Error> {
     match op {
         PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) => {
-            let TransferRoute::Direct(request) =
-                transfer_route(files, from, to, *len, has_copy, has_splice)?
+            let TransferRoute::Direct(request) = transfer_route(files, from, to, *len, caps)?
             else {
                 return Err(Error::new(ErrorKind::Unsupported));
             };
