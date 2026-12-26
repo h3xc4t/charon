@@ -8,14 +8,14 @@ use std::fs::OpenOptions;
 use std::thread;
 use std::time::Instant;
 
-use super::shared_tests::{ALL, each as each_backend};
+use super::shared_tests::{ALL, PCB, config, each as each_backend};
 use super::{BackendMask, Engine, ErrorKind};
 use crate::buf::{Heap, IoBuf};
 use crate::error::Error;
 #[cfg(any(target_os = "linux", kqueue))]
 use crate::process::{ChildHandle, ExitStatus};
 use crate::task::fs::File;
-use crate::task::net::{TcpListener, TcpStream};
+use crate::task::net::{TcpListener, TcpStream, UnixStream};
 #[cfg(any(target_os = "linux", kqueue))]
 use crate::task::process::Child;
 use crate::task::test_support::local;
@@ -145,6 +145,44 @@ fn the_end_of_a_child_wakes_the_task() {
         Child::from_handle(&handle, child).wait().await.expect("ended")
     };
     each(wait, |status| assert_eq!(status, ExitStatus::Exited(7)));
+}
+
+/// The backends take 64 events at a time from the kernel, and Tokio reports
+/// only changes. The rest must not wait for the next change.
+#[test]
+fn more_events_than_a_batch_wake_the_task() {
+    use std::io::Write as _;
+    let burst = async |handle: Handle| {
+        let mut waiting = Vec::new();
+        for _ in 0..100 {
+            let (ours, peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+            let ours = UnixStream::from_std(&handle, ours).await.expect("registered");
+            waiting.push((ours.read(IoBuf::try_heap(1).expect("buffer")), peer));
+        }
+        // The engine has the receives before the bytes come.
+        handle.sleep(Duration::from_millis(5)).await.expect("slept");
+        for (_, peer) in &mut waiting {
+            peer.write_all(b"x").expect("sent");
+        }
+        for (read, _peer) in waiting {
+            assert_eq!(read.await.expect("received").0, 1);
+        }
+    };
+    for backends in ALL {
+        let config = config(backends).with_capacity(128);
+        Engine::scope(&PCB, &config, |engine| {
+            let driven = async {
+                let driven = drive_on_tokio(engine, &burst);
+                ::tokio::time::timeout(Duration::from_secs(20), driven).await
+            };
+            let ended = runtime().block_on(driven).expect("no event left in the kernel");
+            // Not every backend has a descriptor.
+            ended.err().filter(|error| error.kind() != ErrorKind::Unsupported)
+        })
+        .expect("engine")
+        .map_or(Ok(()), Err)
+        .expect("driven");
+    }
 }
 
 #[test]
