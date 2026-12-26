@@ -13,6 +13,7 @@ use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
 };
+use crate::op::SocketDomain;
 use crate::sys::control::{Header, Record, Values};
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
@@ -22,10 +23,13 @@ use crate::{
 };
 
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
-pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
-    let family = udp_family(fd)?;
+pub(crate) fn check(
+    fd: BorrowedFd<'_>,
+    domain: SocketDomain,
+    message: &SendMsg,
+) -> Result<(), Error> {
     if let Some(address) = message.destination {
-        (family == family_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (domain == domain_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
     }
     if let SendSegmentation::Offload(_) = message.segmentation {
         offload_available(fd)?;
@@ -38,7 +42,7 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
         u64::try_from(time.as_nanos()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     }
     if let Some(info) = message.packet_info {
-        (family == family_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (domain == domain_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
         #[cfg(bsd_dstaddr)]
         if info.source.is_ipv4() && info.interface.is_some() {
             return Err(Error::new(ErrorKind::Unsupported));
@@ -54,15 +58,24 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
 }
 
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
-const fn family_of(ip: IpAddr) -> AddressFamily {
+const fn domain_of(ip: IpAddr) -> SocketDomain {
     match ip {
-        IpAddr::V4(_) => AddressFamily::INET,
-        IpAddr::V6(_) => AddressFamily::INET6,
+        IpAddr::V4(_) => SocketDomain::Ipv4,
+        IpAddr::V6(_) => SocketDomain::Ipv6,
     }
 }
 
+/// The domain of an IPv4 or IPv6 UDP socket.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for another socket, or the system's error.
+pub(crate) fn udp_domain(fd: BorrowedFd<'_>) -> Result<SocketDomain, Error> {
+    Ok(if udp_family(fd)? == AddressFamily::INET { SocketDomain::Ipv4 } else { SocketDomain::Ipv6 })
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto, sockopt};
 
     let family = sockopt::socket_domain(fd)?;
@@ -109,7 +122,7 @@ const fn offload_available(_: BorrowedFd<'_>) -> Result<(), Error> {
 /// datagram protocol in the internet families, so a datagram socket there
 /// is UDP.
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", event_ports))]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, sockopt};
 
     let family = rustix::net::getsockname(fd)?.address_family();
@@ -120,7 +133,7 @@ pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto};
 
     let [kind, protocol, family] = super::socket_info(fd)?.kind_protocol_family;

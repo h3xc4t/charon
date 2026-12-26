@@ -1433,7 +1433,7 @@ impl<'env> Driver<'env> {
                 sqe.opcode = IoringOp::PollAdd;
                 set_target(&mut sqe, target);
                 sqe.op_flags.poll32_events = PollInterest::IN.bits();
-                dirs = [Some(target.duplicate().map_err(Start::Rejected)?), None];
+                dirs = [Some(target.persist().map_err(Start::Rejected)?), None];
             }
             Request::FutexWait { word, expected } => {
                 sqe.opcode = IoringOp::FutexWait;
@@ -1498,7 +1498,7 @@ impl<'env> Driver<'env> {
         buf: RawBuf,
         content_type: crate::net::TlsContentType,
     ) -> Result<HeldDescriptor, Start> {
-        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let descriptor = target.persist().map_err(Start::Rejected)?;
         let index = usize_from(cookie.slot().value());
         let slot = self.tls_slots.get(index).ok_or(Start::Rejected(Errno::BUSY.into()))?;
         // SAFETY: slot is reserved and `buf` outlives the terminal CQE.
@@ -1519,7 +1519,7 @@ impl<'env> Driver<'env> {
         target: Target<'_>,
         buf: RawBuf,
     ) -> Result<HeldDescriptor, Start> {
-        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let descriptor = target.persist().map_err(Start::Rejected)?;
         let index = usize_from(cookie.slot().value());
         let slot = self.tls_slots.get(index).ok_or(Start::Rejected(Errno::BUSY.into()))?;
         // SAFETY: slot is reserved and `buf` outlives the terminal CQE.
@@ -1539,11 +1539,14 @@ impl<'env> Driver<'env> {
         target: Target<'_>,
         input: udp::Message<'_>,
     ) -> Result<HeldDescriptor, Start> {
-        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let descriptor = target.persist().map_err(Start::Rejected)?;
         let fd = descriptor.borrow();
         let buffers = match input {
             udp::Message::Send(send) | udp::Message::SendZeroCopy(send) => {
-                message::check(fd, send).map_err(Start::Rejected)?;
+                target
+                    .udp_domain()
+                    .and_then(|domain| message::check(fd, domain, send))
+                    .map_err(Start::Rejected)?;
                 sqe.opcode = if matches!(input, udp::Message::SendZeroCopy(_)) {
                     IoringOp::SendmsgZc
                 } else {
@@ -1553,7 +1556,7 @@ impl<'env> Driver<'env> {
                 send.bufs.as_ref()
             }
             udp::Message::Receive(recv) => {
-                message::udp_family(fd).map_err(Start::Rejected)?;
+                target.udp_domain().map_err(Start::Rejected)?;
                 sqe.opcode = IoringOp::Recvmsg;
                 if recv.control == crate::net::ReceiveControl::TransmitTimestamps {
                     // The kernel then waits for `POLLERR`, not `POLLIN`.

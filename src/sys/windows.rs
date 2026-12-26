@@ -2687,6 +2687,15 @@ pub(crate) fn bind_unix(
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
+/// The domain of an IPv4 or IPv6 UDP socket.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for anything else.
+pub(crate) fn udp_domain(handle: BorrowedHandle<'_>) -> Result<crate::op::SocketDomain, Error> {
+    message::udp_domain(handle).ok_or(Error::new(ErrorKind::Unsupported))
+}
+
 /// A blocking `connect` to a Unix-domain path. `ConnectEx` needs a bound
 /// socket (`WSAEINVAL` otherwise), and `AF_UNIX` has no automatic bind:
 /// binding a client would create a socket file. On a nonblocking socket,

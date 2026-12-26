@@ -484,6 +484,9 @@ pub(crate) struct RegisteredFile {
     /// What carries its bytes, found at registration: what a
     /// [`Transfer`](crate::op::SyscallOp::Transfer) lowers to.
     pub(crate) medium: Medium,
+    /// The domain of a UDP socket, which stays the same.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports, windows))]
+    pub(crate) udp: Option<SocketDomain>,
     /// Direct I/O alignment constraints if the descriptor is in direct mode,
     /// probed at registration.
     pub(crate) direct: Option<crate::direct::DirectAlign>,
@@ -673,6 +676,20 @@ pub(crate) struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// The domain of an IPv4 or IPv6 UDP socket, known since the registration
+    /// or asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] for another socket, or the system's error.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports, windows))]
+    pub(crate) fn udp_domain(&self) -> Result<SocketDomain, Error> {
+        match self.registered {
+            Some(registered) => registered.udp.ok_or(Error::new(ErrorKind::Unsupported)),
+            None => os::udp_domain(self.descriptor),
+        }
+    }
+
     /// A reference to the descriptor that stays valid however long the
     /// operation runs: the engine's own for registered targets, a duplicate
     /// otherwise.

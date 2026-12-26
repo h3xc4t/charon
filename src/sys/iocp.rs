@@ -1590,7 +1590,7 @@ impl<'env> Driver<'env> {
         else {
             return Start::Declined;
         };
-        let Some(domain) = message::udp_domain(target.descriptor) else {
+        let Ok(domain) = target.udp_domain() else {
             return Start::Declined;
         };
         if let Err(error) = operation.check(target.descriptor, domain) {

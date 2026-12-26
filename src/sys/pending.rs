@@ -143,7 +143,7 @@ impl Lines {
         let sides = Sides::of(attempt.interest());
         let is_first = is_socket(target)
             && self.line(target).is_some_and(|(_, line)| !line.is_busy(sides))
-            && never_waits(target.descriptor, attempt);
+            && never_waits(target, attempt);
         if !is_first {
             return Tried::No;
         }
@@ -270,17 +270,15 @@ const WATCHED_FILES: u32 = CompletionCookie::MAX_SLOT;
 
 /// Whether `attempt` on a registered socket returns at once, ready or not,
 /// and what `ready_check` would refuse is left to it.
-fn never_waits(fd: BorrowedFd<'_>, attempt: &Attempt) -> bool {
-    match *attempt {
-        Attempt::Transfer(Transfer::Recv | Transfer::Send, _) => true,
-        // The registration keeps the socket in the mode found here.
-        Attempt::Accept => super::unix::is_nonblocking(fd).unwrap_or(false),
-        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
-        Attempt::SendMsg(_) => super::unix::ready_check(fd, attempt, None).is_ok(),
-        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
-        Attempt::RecvMsg(_) => super::unix::ready_check(fd, attempt, None).is_ok(),
-        _ => false,
+fn never_waits(target: &Target<'_>, attempt: &Attempt) -> bool {
+    if let Some(checked) = message_check(target, attempt) {
+        return checked.is_ok();
     }
+    // The registration keeps the socket in the mode found here.
+    if matches!(attempt, Attempt::Accept) {
+        return super::unix::is_nonblocking(target.descriptor).unwrap_or(false);
+    }
+    matches!(attempt, Attempt::Transfer(Transfer::Recv | Transfer::Send, _))
 }
 
 /// `ready_check` on the descriptor `held` for `target`. A socket is open in
@@ -296,7 +294,26 @@ pub(super) fn check<'m>(
     {
         return Ok(Readiness::Ready(None));
     }
-    super::unix::ready_check(held, attempt, Some(modes))
+    match message_check(target, attempt) {
+        Some(checked) => checked.map(|()| Readiness::Ready(None)),
+        None => super::unix::ready_check(held, attempt, Some(modes)),
+    }
+}
+
+/// Whether the socket takes a datagram message, or `None` for any other
+/// attempt.
+fn message_check(target: &Target<'_>, attempt: &Attempt) -> Option<Result<(), Error>> {
+    match attempt {
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
+        Attempt::SendMsg(message) => Some(
+            target
+                .udp_domain()
+                .and_then(|domain| super::unix::message::check(target.descriptor, domain, message)),
+        ),
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+        Attempt::RecvMsg(_) => Some(target.udp_domain().map(drop)),
+        _ => None,
+    }
 }
 
 /// Whether `target` was a socket when it was registered.

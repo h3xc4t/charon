@@ -188,6 +188,17 @@ impl Contents {
             #[cfg(windows)]
             unix_stream: self.unix_stream,
             medium: self.medium,
+            #[cfg(any(
+                target_os = "linux",
+                bsd_dstaddr,
+                target_os = "macos",
+                event_ports,
+                windows
+            ))]
+            udp: core::cfg_select! {
+                unix => { crate::sys::os::udp_domain(std::os::fd::AsFd::as_fd(&self.descriptor)).ok() }
+                windows => { crate::sys::os::udp_domain(self.descriptor.as_handle()).ok() }
+            },
             direct: self.direct,
             tls,
             secondary,

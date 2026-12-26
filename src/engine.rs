@@ -4416,6 +4416,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             #[cfg(windows)]
             unix_stream,
             medium,
+            #[cfg(any(
+                target_os = "linux",
+                bsd_dstaddr,
+                target_os = "macos",
+                event_ports,
+                windows
+            ))]
+            udp: crate::sys::os::udp_domain(borrowed).ok(),
             direct,
             tls,
             secondary,
