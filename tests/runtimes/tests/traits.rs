@@ -32,8 +32,8 @@ fn buffered(stream: TcpStream) -> Buffered<TcpStream> {
     Buffered::new(stream, 4096).expect("buffered")
 }
 
-#[test]
-fn tokio_copies_both_ways() {
+/// Clients and a server, a task each.
+async fn copy_on_tokio(handle: Handle) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, split};
 
     async fn serve(listener: TcpListener) {
@@ -61,21 +61,62 @@ fn tokio_copies_both_ways() {
         assert!(found == bytes());
     }
 
+    let listener = listen(&handle).await;
+    let address = listener.local_addr();
+    let server = tokio::spawn(serve(listener));
+    let clients: Vec<_> =
+        (0..CLIENTS).map(|_| tokio::spawn(call(handle.clone(), address))).collect();
+    for client in clients {
+        client.await.expect("client");
+    }
+    server.await.expect("server");
+}
+
+#[test]
+fn tokio_copies_both_ways() {
     let engine = start();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().expect("runtime");
-    let handle = engine.handle();
-    runtime.block_on(async {
-        let listener = listen(&handle).await;
-        let address = listener.local_addr();
-        let server = tokio::spawn(serve(listener));
-        let clients: Vec<_> =
-            (0..CLIENTS).map(|_| tokio::spawn(call(handle.clone(), address))).collect();
-        for client in clients {
-            client.await.expect("client");
-        }
-        server.await.expect("server");
-    });
+    runtime.block_on(copy_on_tokio(engine.handle()));
+}
+
+#[cfg(unix)]
+#[test]
+fn tokio_runs_the_engine_in_a_task() {
+    use charon::engine::Engine;
+    use charon::task::drive_on_tokio;
+
+    let one = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let several =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+    for runtime in [one, several] {
+        let runtime = runtime.expect("runtime");
+        Engine::scope(&PCB, &Config::default(), |engine| {
+            runtime.block_on(drive_on_tokio(engine, copy_on_tokio)).expect("driven");
+        })
+        .expect("engine");
+    }
+}
+
+/// Tasks of a local executor, on the thread that also runs the engine.
+#[cfg(unix)]
+#[test]
+fn smol_runs_the_engine_in_a_task() {
+    use charon::engine::Engine;
+    use charon::task::drive_on_async_io;
+
+    let executor = smol::LocalExecutor::new();
+    Engine::scope(&PCB, &Config::default(), |engine| {
+        let driven = drive_on_async_io(engine, async |handle| {
+            let tasks: Vec<_> =
+                (0..CLIENTS).map(|_| executor.spawn(echo(handle.clone()))).collect();
+            for task in tasks {
+                task.await;
+            }
+        });
+        smol::block_on(executor.run(driven)).expect("driven");
+    })
+    .expect("engine");
 }
 
 #[test]

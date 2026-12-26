@@ -2,9 +2,10 @@
 
 `task::EngineThread` and its `Handle` serve the tasks of any executor. `task::fs`, `net`, `process`
 and `time` have typed objects on the handle, and `task::io::Buffered` has the traits of `futures-io`
-and Tokio ([layers](../architecture.md#layers-and-verification)). `task::Driver` has futures that
-stay on the thread of the engine, and `Readiness::run` drives one local future inside another
-executor. The steps below are planned.
+and Tokio. `task::drive_on_tokio` and `task::drive_on_async_io` run the engine in a task instead of a
+thread, with the same handle ([layers](../architecture.md#layers-and-verification)). `task::Driver`
+has futures that stay on the thread of the engine, and `Readiness::run` drives one local future
+inside another executor.
 
 ## The constraint
 
@@ -16,13 +17,11 @@ takes it. Types on `Driver` alone would therefore work only within the one futur
 
 ## Open
 
-1. **Drivers without a thread between engine and executor**, as an optimization to be measured.
-   They wait on the descriptor of the engine with `AsyncFd` of Tokio, `Async` of async-io or their
-   like, and race it against the next timer. IOCP, `poll` and the pool have no such descriptor.
-   Test the wakeup that is lost when readiness is cleared after the drain.
-2. **Multishot accept and receive** behind `Incoming` and `Chunks`, which repeat single operations.
+The API works in the four runtimes below. These are extensions:
+
+1. **Multishot accept and receive** behind `Incoming` and `Chunks`, which repeat single operations.
    Measure first.
-3. **What the types leave out.** On Windows: opening files and other operations on paths, which the
+2. **What the types leave out.** On Windows: opening files and other operations on paths, which the
    engine takes only below an open directory, anonymous pipes, which are not overlapped, and
    Unix-domain sockets, which no backend binds or connects. Everywhere: Unix-domain datagrams,
    whose `RecvMsg` and `SendMsg` take only UDP.
@@ -37,10 +36,10 @@ does. Tasks of both runtimes use the methods that take an `IoBuf`.
 only a wakeup from another thread can end its wait, and uses the traits from Tokio and smol. It is a
 package of its own, so that the published crate gets no dependency on a runtime it has no code for.
 
-| Runtime | Systems | `EngineThread` | `Readiness::run` |
-| --- | --- | --- | --- |
-| Tokio | All | Tested with several workers and on one thread | Tested on one thread |
-| smol, async-io | All | Tested in a spawned task | Tested with `async_io::block_on`, not in a smol executor |
-| compio | Linux, Windows, macOS | Tested in a spawned task | Not tested |
-| monoio | Linux, macOS | Tested in a spawned task. Needs its feature `sync`, without which no other thread can wake it | Not tested |
-| glommio | Linux | Not tested. Version 0.9.0 of March 2024 does not compile with current kernel headers | Not tested |
+| Runtime | Systems | `EngineThread` | Engine in a task | `Readiness::run` |
+| --- | --- | --- | --- | --- |
+| Tokio | All | Tested with several workers and on one thread | `drive_on_tokio`, tested with both | Tested on one thread |
+| smol, async-io | All | Tested in a spawned task | `drive_on_async_io`, tested with a `LocalExecutor` | Tested with `async_io::block_on`, not in a smol executor |
+| compio | Linux, Windows, macOS | Tested in a spawned task | No | Not tested |
+| monoio | Linux, macOS | Tested in a spawned task. Needs its feature `sync`, without which no other thread can wake it | No | Not tested |
+| glommio | Linux | Not tested. Version 0.9.0 of March 2024 does not compile with current kernel headers | No | Not tested |

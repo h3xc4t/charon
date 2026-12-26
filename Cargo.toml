@@ -162,8 +162,9 @@ sha3 = { version = "0.12.0", default-features = false, features = ["zeroize"], o
 shake = { version = "0.1.0", default-features = false, optional = true }
 # Constant-time comparisons (`subtle`) shared by `crypto` and `quic`.
 subtle = { version = "2.6.1", default-features = false, optional = true }
-# Tokio Runtime::block_on for driving local futures.
-tokio = { version = "1.54.1", default-features = false, features = ["rt"], optional = true }
+# Tokio Runtime::block_on for driving local futures, and its reactor and
+# timers to wait for the engine in a task.
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "time"], optional = true }
 twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64", "xxhash3_64"], optional = true }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 # Volatile zeroisation of key material and unauthenticated buffers on drop
