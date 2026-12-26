@@ -942,16 +942,17 @@ such descriptor and are refused. Windows does not have these functions, since a
 completion port is not something that a reactor can wait on.
 
 This saves two changes of thread per operation. On Linux that halves the time of a lone
-round trip and changes little with many. On macOS a lone round trip takes longer than
+round trip and changes little with many. On macOS a lone round trip takes twice as long as
 with a thread, so `EngineThread` is the better choice there. One byte sent over loopback TCP and
-echoed, all tasks on one thread of Tokio, release build, in µs per round trip:
+echoed, all tasks on one thread, release build, median of five runs on Linux and best of three on
+macOS, in µs per round trip (`round_trips` in `tests/runtimes`):
 
-| System | Connections | Tokio's own sockets | `EngineThread` | `drive_on_tokio` |
-| --- | --- | --- | --- | --- |
-| Linux 7.3 x86_64, io_uring | 1 | 6.1 | 28.8 | 13.3 |
-| Linux 7.3 x86_64, io_uring | 64 | 5.3 | 10.9 | 10.4 |
-| macOS 27.3 ARM64, kqueue | 1 | 12.9 | 83.4 | 130.1 |
-| macOS 27.3 ARM64, kqueue | 64 | 4.1 | 13.0 | 13.1 |
+| System | Connections | Tokio's own sockets | Engine alone | `EngineThread` | `drive_on_tokio` |
+| --- | --- | --- | --- | --- | --- |
+| Linux 7.3 x86_64, io_uring | 1 | 6.8 | 9.8 | 28.6 | 13.8 |
+| Linux 7.3 x86_64, io_uring | 64 | 6.1 | 7.8 | 10.2 | 9.7 |
+| macOS 27.3 ARM64, kqueue | 1 | 14.4 | 12.6 | 28.3 | 60.8 |
+| macOS 27.3 ARM64, kqueue | 64 | 4.4 | 5.0 | 8.1 | 7.3 |
 
 `task::fs`, `task::net`, `task::process` and `task::time` have typed objects on a
 `Handle`. Each method is one operation, which starts with the call, except where
