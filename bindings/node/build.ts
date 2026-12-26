@@ -1,7 +1,7 @@
-// Builds the native module and puts it next to package.json.
+// Builds the native module and puts it into `native`.
 
 import { execFileSync } from "node:child_process";
-import { copyFileSync } from "node:fs";
+import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 const names: Partial<Record<NodeJS.Platform, string>> = {
@@ -11,7 +11,8 @@ const names: Partial<Record<NodeJS.Platform, string>> = {
 const root = import.meta.dirname;
 execFileSync("cargo", ["build", "--release"], { cwd: root, stdio: "inherit" });
 const target = process.env["CARGO_TARGET_DIR"] ?? join(root, "target");
+mkdirSync(join(root, "native"), { recursive: true });
 copyFileSync(
   join(target, "release", names[process.platform] ?? "libcharon_node.so"),
-  join(root, "charon.node"),
+  join(root, "native", `${process.platform}-${process.arch}.node`),
 );

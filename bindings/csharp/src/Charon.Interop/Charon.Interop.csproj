@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- The only project with unsafe code, which [LibraryImport] generates. -->
   <PropertyGroup>
+    <PackageId>Charon.IO.Interop</PackageId>
+    <Description>The native library of Charon.IO and the calls into it. Not for users.</Description>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- The library lies next to the assembly, where only its installer can write.
          The path sections of .editorconfig fail in a checkout behind a symbolic link. -->
@@ -9,6 +11,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Charon" />
     <None Include="../../../c/target/release/*charon_c.dylib;../../../c/target/release/*charon_c.so;../../../c/target/release/charon_c.dl?"
-          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+          CopyToOutputDirectory="PreserveNewest" Pack="false" Visible="false" />
+    <!-- ../../../package.py sets CharonNatives to a directory with one of these per system. -->
+    <None Include="$(CharonNatives)/runtimes/**" Condition="'$(CharonNatives)' != ''"
+          Pack="true" PackagePath="runtimes/" Visible="false" />
   </ItemGroup>
 </Project>

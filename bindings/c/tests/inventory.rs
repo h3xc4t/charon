@@ -5,6 +5,19 @@ use charon::backend::BackendMask;
 use charon::op::SyscallOpKind;
 use charon::quirks::Quirks;
 
+/// A package holds only files below its own directory, so these bindings have a copy.
+#[test]
+fn every_copy_of_the_header_is_current() {
+    let header = include_str!("../include/charon.h");
+    for copy in [
+        include_str!("../../go/internal/ffi/charon.h"),
+        include_str!("../../swift/Sources/CCharon/charon.h"),
+        include_str!("../../zig/src/charon.h"),
+    ] {
+        assert!(copy == header, "copy include/charon.h to the binding");
+    }
+}
+
 #[test]
 fn every_operation_is_listed_and_every_function_exists() {
     let list = include_str!("../inventory.txt");

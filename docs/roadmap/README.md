@@ -36,7 +36,7 @@ native verification branch synchronized with main during the feature work.
 | Work | Pull requests |
 |---|---|
 | Native kernel verification and integration sign-off | [#42](https://github.com/h3xc4t/charon/pull/42) |
-| Final [language APIs and bindings](language-bindings.md) | Not started |
+| Final [language APIs and bindings](language-bindings.md) | Merged, provisional and not uploaded |
 
 ## Dependencies
 

@@ -9,7 +9,18 @@ description = "Completion-based system calls"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
-classifiers = ["Private :: Do Not Upload", "Typing :: Typed"]
+license-files = ["LICENSE-*"]
+keywords = ["io-uring", "iocp", "kqueue", "proactor", "asyncio"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Free Threading",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/h3xc4t/charon"
 
 [dependency-groups]
 dev = ["basedpyright", "maturin==1.17.0", "mypy", "pytest", "ruff"]

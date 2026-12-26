@@ -160,6 +160,8 @@ interface Module {
 
 // `lib` in the repository and `dist` in the package are both next to the module.
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- no type can come with it
-const native: Module = createRequire(import.meta.url)("../charon.node");
+const native: Module = createRequire(import.meta.url)(
+  `../native/${process.platform}-${process.arch}.node`,
+);
 
 export const { NativeEngine, NativeWord } = native;

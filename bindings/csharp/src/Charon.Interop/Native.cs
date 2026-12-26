@@ -1,11 +1,9 @@
 using System.Buffers;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 // The library lies next to this assembly, where only its installer can write.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
-[assembly: AssemblyDescription("The calls into the C API of charon. Not for users.")]
 
 namespace Charon.Interop;
 

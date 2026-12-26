@@ -1,9 +1,23 @@
 {
-  "name": "charon",
+  "name": "charon-io",
   "version": "0.1.0",
-  "private": true,
   "description": "Completion-based system calls. Provisional.",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/h3xc4t/charon.git",
+    "directory": "bindings/node"
+  },
+  "keywords": [
+    "io-uring",
+    "iocp",
+    "kqueue",
+    "proactor",
+    "system-calls"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -16,7 +30,7 @@
   },
   "files": [
     "dist",
-    "charon.node"
+    "native"
   ],
   "scripts": {
     "native": "node build.ts",

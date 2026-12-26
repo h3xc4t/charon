@@ -5,7 +5,7 @@ is not published, and it may change. It covers files, paths, sockets, pipes, str
 timers and cancellation, like the [C API](../c/README.md).
 
 ```ts
-import { Engine } from "charon";
+import { Engine } from "charon-io";
 
 await using engine = new Engine();
 await using file = await engine.open("notes.txt");

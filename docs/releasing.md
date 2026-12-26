@@ -76,6 +76,45 @@ None of this is in the repository; set it in the web interfaces.
    Actions → Publish → Run workflow, tag `vX.Y.Z`, and approve the
    `crates-io` deployment.
 
+## Packages of the bindings
+
+[`bindings/package.py`](../bindings/package.py) builds each package and tries it in an empty
+directory. The workflow `packages.yml` does so on Linux (x86-64 and ARM64) and macOS (ARM64), and
+uploads to the registry it is told, by default to none. Nothing is uploaded so far, and the jobs
+that upload have never run.
+
+| Binding | Package | Registry | Sign-in |
+|---|---|---|---|
+| Rust | `charon-io` | crates.io | GitHub |
+| Python | `charon-io` | PyPI | Name and password, two factors |
+| Node | `charon-io` | npm | Name and password, two factors |
+| Ruby | `charon-io`, compiled on installation | RubyGems | Name and password, two factors |
+| C# | `Charon.IO` and `Charon.IO.Interop` | NuGet | Microsoft account, two factors |
+| Java, Kotlin | `io.github.h3xc4t:charon` and `charon-kotlin` | Maven Central | GitHub or Google |
+| Go | `github.com/h3xc4t/charon/bindings/go` | None: the tag `bindings/go/vX.Y.Z` | None |
+| Zig | `charon-zig-X.Y.Z.tar.gz` | None: `zig fetch` takes the URL of a release file | None |
+| C, C++ | `charon-c-X.Y.Z-SYSTEM.tar.gz` | None: a release file | None |
+
+`charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet. A name is free until its
+first upload, and nothing reserves it before.
+
+- A Microsoft account can use GitHub as a way to sign in, once the two are linked.
+- PyPI and RubyGems take a pending trusted publisher, so their first upload can come from the
+  workflow. Name the repository, `packages.yml`, and the environment `pypi` or `rubygems`.
+- npm takes a trusted publisher only for a package that exists. Upload the first version by hand:
+  `npm login`, then `npm publish charon-io-X.Y.Z.tgz` with the file of the workflow. The publisher
+  must upload within two days of its creation, or it expires.
+- NuGet needs a trusted publishing policy, and the variable `NUGET_USER` in the repository.
+- Maven Central gives `io.github.NAME` to who signs in with the GitHub account NAME. Each file needs
+  a GPG signature, whose public key is on a key server. `SIGN=1 package.py pack java` signs the
+  bundle, which the portal takes as an upload.
+- Go and Zig programs get the C library from the release file of C.
+- Swift has no package yet. SwiftPM reads `Package.swift` only at the top of a repository, and
+  refuses the `unsafeFlags` that find the library in a checkout. That takes a repository of its own
+  or a manifest at the top of this one, with a binary target.
+- There are no packages for Windows, FreeBSD or systems with musl. The Ruby gem and the sources of
+  the Python package build on systems that have no library in the package.
+
 ## Before the first release
 
 - Fill in the changelog's notes for the version.
