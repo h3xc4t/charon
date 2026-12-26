@@ -90,6 +90,23 @@ public sealed partial class EngineTests
 
     [TestMethod]
     [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task A_token_races_with_the_end()
+    {
+        await using Engine engine = new(capacity: 1);
+        for (int turn = 0; turn < 200; turn++)
+        {
+            using CancellationTokenSource source = new();
+            Task sleeping = engine.SleepAsync(TimeSpan.FromMicroseconds(turn), source.Token);
+            await source.CancelAsync();
+            await sleeping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Assert.IsFalse(sleeping.IsFaulted);
+            // Its place is free again.
+            await engine.SleepAsync(TimeSpan.Zero, TestContext.CancellationToken);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000, CooperativeCancellation = true)]
     public async Task A_token_cancels_the_operation()
     {
         await using Engine engine = new(capacity: 1);

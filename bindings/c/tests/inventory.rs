@@ -98,17 +98,25 @@ const RUNTIME: &str = "its runtime starts threads before the program, and takes 
 const LEFT_OUT: &[(&str, &str, &str)] = &[
     ("csharp", "charon_wait_signal", RUNTIME),
     ("csharp", "charon_offload", "`Task.Run` does the same"),
+    ("csharp", "charon_scoped_offload", "`Task.Run` does the same"),
     ("go", "charon_wait_signal", RUNTIME),
     ("go", "charon_offload", "a `go` statement does the same"),
+    ("go", "charon_scoped_offload", "a `go` statement does the same"),
     ("java", "charon_wait_signal", RUNTIME),
     ("java", "charon_offload", "an executor does the same"),
+    ("java", "charon_scoped_offload", "an executor does the same"),
     ("node", "charon_wait_signal", RUNTIME),
     ("node", "charon_offload", "JavaScript runs only on the threads of Node"),
+    ("node", "charon_scoped_offload", "JavaScript runs only on the threads of Node"),
     ("python", "charon_offload", "`asyncio.to_thread` and `ThreadPoolExecutor` do the same"),
+    ("python", "charon_scoped_offload", "`asyncio.to_thread` and `ThreadPoolExecutor` do the same"),
     ("ruby", "charon_wait_signal", RUNTIME),
     ("ruby", "charon_offload", "Ruby runs only on threads that its VM made"),
+    ("ruby", "charon_scoped_offload", "Ruby runs only on threads that its VM made"),
     ("swift", "charon_offload", "tasks and threads do the same"),
+    ("swift", "charon_scoped_offload", "tasks and threads do the same"),
     ("zig", "charon_offload", "`io.concurrent` does the same"),
+    ("zig", "charon_scoped_offload", "`io.concurrent` does the same"),
 ];
 
 /// Whether a source has the word, and not only as a part of a longer name.
@@ -124,8 +132,8 @@ fn has_word(source: &str, word: &str) -> bool {
 fn every_binding_has_every_function_or_a_reason() {
     let list = include_str!("../inventory.txt");
     let functions = list.lines().filter_map(|line| line.split_once(" charon_"));
-    // A second function for the same operation.
-    let more = ["send_message", "receive_transmit_report"].map(|name| ("", name));
+    // Second functions for an operation.
+    let more = ["send_message", "receive_transmit_report", "scoped_offload"].map(|name| ("", name));
     for (_, name) in functions.chain(more) {
         let function = format!("charon_{name}");
         for (binding, sources) in BINDINGS {
@@ -445,5 +453,98 @@ fn every_setup_of_a_socket_has_its_option_or_a_reason() {
         let listed = SETUPS.iter().any(|&(of, ..)| of == structure);
         let whole = system.is_empty() || members(source, &structure).is_empty();
         assert!(listed || whole, "{structure} is new: add it to SETUPS");
+    }
+}
+
+/// The settings that an accepted or a connecting socket takes in Rust, where the C API sets the
+/// options of a new or an open socket instead. So each needs its row in `SETUPS`.
+#[test]
+fn every_setup_of_a_connection_is_one_of_a_socket() {
+    let source = include_str!("../../../src/options.rs");
+    let structures = source.split("pub struct ").filter_map(|rest| rest.split_once(" {"));
+    let ends = ["AcceptSetup", "ConnectSetup", "AcceptFlags: u32", "ConnectFlags: u32"];
+    let mut found = 0;
+    for (structure, _) in structures.filter(|(name, _)| ends.iter().any(|end| name.ends_with(end)))
+    {
+        if ["AcceptSetup", "ConnectSetup"].contains(&structure) {
+            continue; // They only hold the others.
+        }
+        for name in members(source, structure) {
+            // Each datagram has its own size of the segments: `charon_send_details`.
+            let known = name == "udp_gso_size" || SETUPS.iter().any(|&(_, of, _)| of == name);
+            assert!(known, "{structure}::{name}");
+            found += 1;
+        }
+    }
+    assert!(found > 40, "only {found}");
+}
+
+/// The setting of an engine in Rust, and that of `charon_config` or why there is none.
+const CONFIG: &[(&str, &str)] = &[
+    ("capacity", "capacity"),
+    ("ring_entries", "ring_entries"),
+    ("workers", "workers"),
+    ("local_workers", "no effect without a shared pool, which the library does not have"),
+    ("elastic_workers", "elastic_workers"),
+    ("elastic_idle", "elastic_idle_ms"),
+    ("backends", "backends"),
+    ("registered_files", "the library sets it from the capacity"),
+    ("registered_buffers", "the C API has no registered buffers"),
+    ("registered_reservations", "charon_reserve() has its own limit"),
+    ("graphs", "charon_chain_submit() is the only graph, and has its own limit"),
+    ("handoff_buffers", "the default serves transfers, and there are no graphs"),
+    ("handoff_buffer_size", "as above"),
+    ("quirks", "quirks"),
+    ("release_grace", "release_grace_ms"),
+    ("stream_buffers", "stream_buffers"),
+    ("stream_buffer_size", "stream_buffer_size"),
+    ("stream_cq_reserve", "the default suits the credit of the streams"),
+    ("repeaters", "the C API has no repeated graphs"),
+    ("rio_queue_depth", "the C API does not register sockets for Registered I/O"),
+];
+
+#[test]
+fn every_setting_of_an_engine_is_in_the_c_api_or_has_a_reason() {
+    let listed: Vec<_> = CONFIG.iter().map(|&(name, _)| name.to_owned()).collect();
+    assert_eq!(listed, members(include_str!("../../../src/engine.rs"), "Config "));
+    let source = include_str!("../src/ffi.rs");
+    let fields = members(source, "charon_config ");
+    for (name, field) in CONFIG {
+        let reason = field.contains(' ');
+        assert!(reason || fields.iter().any(|of| of == field), "{name}: {field}");
+    }
+}
+
+/// How to open a file in Rust, and its flag. The first of each kind is the default.
+const OPEN: &[(&str, &str, &str)] = &[
+    ("CacheMode", "Cached", ""),
+    ("CacheMode", "Direct", "CHARON_OPEN_DIRECT"),
+    ("AccessPattern", "Unspecified", ""),
+    ("AccessPattern", "Sequential", "CHARON_OPEN_SEQUENTIAL"),
+    ("AccessPattern", "Random", "CHARON_OPEN_RANDOM"),
+    ("OpenResolve", "NO_XDEV", "CHARON_OPEN_SAME_FILE_SYSTEM"),
+    ("OpenResolve", "NO_MAGICLINKS", "CHARON_OPEN_NO_MAGIC_LINKS"),
+    ("OpenResolve", "NO_SYMLINKS", "CHARON_OPEN_NO_SYMLINKS"),
+    ("OpenResolve", "BENEATH", "CHARON_OPEN_BENEATH"),
+    ("OpenResolve", "IN_ROOT", "CHARON_OPEN_IN_ROOT"),
+];
+
+#[test]
+fn every_way_to_open_a_file_has_its_flag() {
+    let source = include_str!("../../../src/options.rs");
+    let header = include_str!("../include/charon.h");
+    let of = |kind| OPEN.iter().filter(move |&&(of, ..)| of == kind).map(|&(_, name, _)| name);
+    assert_eq!(members(source, "OpenSetup"), ["cache", "resolve", "pattern"]);
+    assert!(of("OpenResolve").eq(members(source, "OpenResolve")));
+    for kind in ["CacheMode", "AccessPattern"] {
+        let (_, rest) = source.split_once(&format!("pub enum {kind} {{")).expect("an enum");
+        let (inside, _) = rest.split_once("\n}").expect("its end");
+        let lines = inside.lines().filter_map(|line| line.trim().strip_suffix(','));
+        let names = lines.filter(|line| line.chars().all(char::is_alphanumeric));
+        assert!(of(kind).eq(names), "{kind}");
+    }
+    for (kind, name, flag) in OPEN {
+        let defined = flag.is_empty() || header.contains(&format!("#define {flag} "));
+        assert!(defined, "{kind}::{name}: {flag}");
     }
 }

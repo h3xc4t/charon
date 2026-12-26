@@ -44,6 +44,22 @@ class EngineTest < Minitest::Test
     end
   end
 
+  def test_a_cancel_races_with_the_end
+    Charon::Engine.open(capacity: 1) do |engine|
+      200.times do |turn|
+        sleeping = engine.sleep(turn / 1_000_000.0)
+        sleeping.cancel
+        begin
+          sleeping.value
+        rescue Charon::Error => e
+          assert_equal :canceled, e.kind
+        end
+        # Its place is free again.
+        engine.sleep(0).value
+      end
+    end
+  end
+
   def test_cancel_and_limits
     Charon::Engine.open(capacity: 1) do |engine|
       long = engine.sleep(HOUR)

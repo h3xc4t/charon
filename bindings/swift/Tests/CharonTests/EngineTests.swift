@@ -292,6 +292,23 @@ private func expect<T>(
         await engine.close()
     }
 
+    @Test func cancellingRacesWithTheEnd() async throws {
+        let engine = try Engine(capacity: 1)
+        for turn in 0..<200 {
+            let task = Task { try await engine.sleep(for: .microseconds(turn)) }
+            if turn % 2 == 0 { await Task.yield() }
+            task.cancel()
+            do {
+                try await task.value
+            } catch let error as CharonError {
+                #expect(error.kind == .canceled)
+            }
+            // Its place is free again.
+            try await engine.sleep(for: .zero)
+        }
+        await engine.close()
+    }
+
     @Test func closingEndsWhatRuns() async throws {
         let engine = try Engine(capacity: 1)
         let task = Task { () async -> CharonError.Kind? in

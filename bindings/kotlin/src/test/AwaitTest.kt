@@ -107,6 +107,23 @@ class AwaitTest {
     }
 
     @Test
+    fun cancellationRacesWithTheEnd() {
+        Engine(Engine.Config(1, 1)).use { engine ->
+            runBlocking(Dispatchers.Default) {
+                repeat(200) { turn ->
+                    val job =
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            engine.sleep(Duration.ofNanos(turn * 1000L)).await()
+                        }
+                    job.cancelAndJoin()
+                    // Its place is free again.
+                    engine.sleep(Duration.ZERO).await()
+                }
+            }
+        }
+    }
+
+    @Test
     fun aCancelledPipeGivesItsPlacesBack() {
         Engine(Engine.Config(2, 1)).use { engine ->
             runBlocking(Dispatchers.Default) {

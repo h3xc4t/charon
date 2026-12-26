@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -479,12 +480,21 @@ struct SerialSettings {
     FlowControl flow = FlowControl::none;
 };
 
+/// Where an offloaded function may run. A place that the engine does not have is refused.
+enum class OffloadPlace : std::uint32_t {
+    /// The workers of the engine, which needs Quirk::offload_may_block.
+    local = CHARON_OFFLOAD_LOCAL,
+    /// The threads of rayon's global pool, for functions that compute. Only in a library that was
+    /// built with the feature `rayon`.
+    rayon = CHARON_OFFLOAD_RAYON,
+};
+
 template <class T>
 concept Flags =
     std::same_as<T, Open> || std::same_as<T, SyncStep> || std::same_as<T, Lock> ||
     std::same_as<T, Quirk> || std::same_as<T, Backend> || std::same_as<T, SocketOption> ||
     std::same_as<T, Ready> || std::same_as<T, Change> || std::same_as<T, SerialQueue> ||
-    std::same_as<T, LineEvent>;
+    std::same_as<T, LineEvent> || std::same_as<T, OffloadPlace>;
 template <Flags T> [[nodiscard]] constexpr T operator|(const T a, const T b) noexcept {
     return static_cast<T>(std::to_underlying(a) | std::to_underlying(b));
 }
@@ -1156,6 +1166,8 @@ struct Config {
 };
 
 namespace detail {
+template <class F> struct Call;
+
 [[nodiscard]] inline Result<void> check(const charon_error error) noexcept {
     if (error.kind == CHARON_ERROR_NONE) {
         return {};
@@ -2843,14 +2855,53 @@ class [[nodiscard]] Engine {
                 raw_.get(), detail::nanoseconds(time), std::to_underlying(tag), operation);
         });
     }
-    /// Call `function(context)` on a worker. `context` must live until the completion, and no
+    /// Call `function(context)` on another thread. `context` must live until the completion, and no
     /// exception may leave `function`. Loop::offload has neither duty.
-    [[nodiscard]] Result<Operation>
-    offload(const charon_function function, void *const context, const Tag tag) const noexcept {
+    [[nodiscard]] Result<Operation> offload(
+        const charon_function function,
+        void *const context,
+        const Tag tag,
+        const OffloadPlace places = OffloadPlace::local) const noexcept {
         return submit([&](std::uint64_t *const operation) {
             return charon_offload(
-                raw_.get(), function, context, std::to_underlying(tag), operation);
+                raw_.get(),
+                std::to_underlying(places),
+                function,
+                context,
+                std::to_underlying(tag),
+                operation);
         });
+    }
+    /// Call every function on another thread and wait until all have returned, so they can use what
+    /// is on this stack. The error is that of the first one that was not called. The first
+    /// exception of a function leaves this call, once all have ended.
+    ///
+    /// Do not call it on the thread of a Loop, which it blocks, or from an offloaded function,
+    /// whose worker it can need.
+    template <std::invocable... F>
+        requires(sizeof...(F) > 0 && (std::is_void_v<std::invoke_result_t<F &>> && ...))
+    [[nodiscard]] Result<void> scoped_offload(const OffloadPlace places, F &&...functions) const {
+        std::tuple<detail::Call<std::reference_wrapper<std::remove_reference_t<F>>>...> calls{
+            detail::Call<std::reference_wrapper<std::remove_reference_t<F>>>{
+                std::ref(functions), std::nullopt}...};
+        return std::apply(
+            [&](auto &...call) -> Result<void> {
+                std::array records{charon_call{
+                    .function = &std::remove_reference_t<decltype(call)>::run,
+                    .context = &call,
+                    .result = 0,
+                    .error = {}}...};
+                const auto ended = detail::check(charon_scoped_offload(
+                    raw_.get(), std::to_underlying(places), records.data(), records.size()));
+                const auto rethrow = [](const auto &result) {
+                    if (result && !*result) {
+                        std::rethrow_exception(result->error());
+                    }
+                };
+                (rethrow(call.result), ...);
+                return ended;
+            },
+            calls);
     }
     /// Ask to stop an operation. Its completion still comes.
     [[nodiscard]] Result<void> cancel(const Operation operation) const noexcept {
@@ -3433,12 +3484,13 @@ class [[nodiscard]] Loop {
     /// Call `function` on a worker and give its result, or an error if it never ran. An exception
     /// that it throws leaves the `co_await`. It may use only what is safe on another thread and
     /// what lives until it returns, also after its coroutine is destroyed.
-    template <class F> [[nodiscard]] auto offload(F function) const {
+    template <class F>
+    [[nodiscard]] auto offload(F function, const OffloadPlace places = OffloadPlace::local) const {
         using Call = detail::Call<F>;
         auto call = std::make_shared<Call>(std::move(function), std::nullopt);
-        auto start = [call](const Engine &engine, detail::State &state, const Tag tag) {
+        auto start = [call, places](const Engine &engine, detail::State &state, const Tag tag) {
             state.context = call;
-            return engine.offload(&Call::run, call.get(), tag);
+            return engine.offload(&Call::run, call.get(), tag, places);
         };
         return Offload<F, decltype(start)>{*engine_, std::move(start), std::move(call)};
     }

@@ -110,6 +110,22 @@ final class EngineTest {
     }
 
     @Test
+    void cancelRacesWithTheEnd() {
+        try (Engine engine = new Engine(new Engine.Config(1, 1))) {
+            for (int turn = 0; turn < 200; turn++) {
+                Operation<@Nullable Void> sleeping = engine.sleep(Duration.ofNanos(turn * 1000L));
+                assertFalse(sleeping.cancel(true));
+                sleeping.exceptionally(error -> null).join();
+                if (sleeping.isCompletedExceptionally()) {
+                    assertEquals(ErrorKind.CANCELED, failure(sleeping).kind());
+                }
+                // Its place is free again.
+                engine.sleep(Duration.ZERO).join();
+            }
+        }
+    }
+
+    @Test
     void closeEndsWhatRuns() {
         Engine engine = new Engine();
         Operation<@Nullable Void> operation = engine.sleep(HOUR);

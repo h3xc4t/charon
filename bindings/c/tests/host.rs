@@ -8,6 +8,7 @@ use std::sync::mpsc::{TryRecvError, sync_channel};
 
 use charon::engine::Config;
 use charon::error::ErrorKind;
+use charon::offload::OffloadPlaces;
 use charon::op::{CancelEffect, TerminalOutcome};
 use charon::quirks::Quirks;
 use charon_c::host::{Host, HostError, Operation, OperationId};
@@ -83,18 +84,24 @@ fn cancel_stops_a_queued_closure_and_not_a_running_one() {
     let host = Host::start(&config).expect("an engine");
     let (started, start) = sync_channel(1);
     let (release, released) = sync_channel::<()>(1);
-    let running = Operation::Offload(Box::new(move || {
-        started.send(()).expect("the test waits");
-        released.recv().expect("the test releases it");
-        7
-    }));
+    let running = Operation::Offload(
+        OffloadPlaces::LOCAL,
+        Box::new(move || {
+            started.send(()).expect("the test waits");
+            released.recv().expect("the test releases it");
+            7
+        }),
+    );
     let running = host.submit(running, 1).expect("accepted");
     start.recv().expect("it runs");
     let (ran, runs) = sync_channel(1);
-    let queued = Operation::Offload(Box::new(move || {
-        ran.send(()).ok();
-        0
-    }));
+    let queued = Operation::Offload(
+        OffloadPlaces::LOCAL,
+        Box::new(move || {
+            ran.send(()).ok();
+            0
+        }),
+    );
     let queued = host.submit(queued, 2).expect("accepted");
     host.cancel(queued).expect("not ended");
     host.cancel(running).expect("not ended");
@@ -164,4 +171,55 @@ fn a_refused_open_leaves_the_file_alone() {
     assert_eq!(std::fs::read_to_string(&kept).expect("the file"), "kept");
     assert!(!new.exists());
     std::fs::remove_dir_all(&directory).expect("a directory of this test");
+}
+
+/// A closure without a completion takes a place of the engine only while it runs, and one that a
+/// shutdown withdraws is dropped.
+#[test]
+fn a_closure_without_a_completion_ends_with_its_drop() {
+    let config = Config::default().with_workers(1).with_quirks(Quirks::OFFLOAD_MAY_BLOCK);
+    let host = Host::start(&config).expect("an engine");
+    let (started, start) = sync_channel(1);
+    let (release, released) = sync_channel::<()>(1);
+    let (done, ended) = sync_channel::<()>(1);
+    let end = done.clone();
+    host.run(OffloadPlaces::LOCAL, move || {
+        started.send(()).expect("the test waits");
+        released.recv().expect("the test releases it");
+        drop(end);
+        0
+    })
+    .expect("accepted");
+    start.recv().expect("it runs");
+    host.run(OffloadPlaces::LOCAL, move || {
+        done.send(()).expect("the test waits");
+        0
+    })
+    .expect("accepted");
+    host.shutdown();
+    let refused = host.run(OffloadPlaces::LOCAL, || 0);
+    assert!(
+        matches!(&refused, Err(HostError::Engine(error)) if error.kind() == ErrorKind::Canceled),
+        "{refused:?}"
+    );
+    release.send(()).expect("it still runs");
+    assert!(ended.recv().is_err(), "the second one ran");
+    assert!(matches!(host.wait(None), Err(HostError::Closed)), "there is a completion");
+}
+
+/// Rayon's threads take a closure only from a caller that names them.
+#[test]
+#[cfg(feature = "rayon")]
+fn rayon_runs_a_closure() {
+    let host = Host::start(&Config::default()).expect("an engine");
+    let refused = host.run(OffloadPlaces::LOCAL, || 0);
+    assert!(matches!(refused, Err(HostError::Engine(_))), "{refused:?}");
+    let (done, ended) = sync_channel(1);
+    host.run(OffloadPlaces::RAYON, move || {
+        done.send(std::thread::current().name().map(str::to_owned)).ok();
+        0
+    })
+    .expect("rayon has more than one thread");
+    let name = ended.recv().expect("it ran");
+    assert_ne!(name.as_deref(), std::thread::current().name());
 }

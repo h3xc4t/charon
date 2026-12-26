@@ -68,6 +68,24 @@ void suite("engine", { timeout: 60_000 }, () => {
     }
   });
 
+  void test("a signal races with the end", async () => {
+    await using engine = new Engine({ capacity: 1 });
+    for (let turn = 0; turn < 200; turn++) {
+      const controller = new AbortController();
+      const sleeping = engine.sleep(turn / 1000, controller);
+      const ended = sleeping.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      if (turn % 2 === 0) await new Promise(setImmediate);
+      controller.abort();
+      const error = await ended;
+      if (error !== undefined) assert.ok(code("Canceled")(error));
+      // Its place is free again.
+      await engine.sleep(0);
+    }
+  });
+
   void test("limits", async () => {
     await using engine = new Engine({ capacity: 1 });
     const controller = new AbortController();

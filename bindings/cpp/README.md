@@ -52,6 +52,9 @@ Task copy(const charon::Loop &loop, charon::File from, charon::File to) {
 - `block_signals` at the start of `main` keeps signals for `Engine::wait_signal`.
 - `Loop::offload` passes on an exception of the function. `Engine::offload` takes a C function,
   which must not throw.
+- `Engine::scoped_offload` runs several functions, waits for all of them, and passes on the first
+  exception. They can use what is on the stack of the caller. It blocks, so do not call it on the
+  thread of a `Loop`.
 
 In CMake, build `../c` with `cargo build --release`, add this directory, and link
 `charon::charon`. `cargo test` in `../c` compiles and runs the test. Check the format with
