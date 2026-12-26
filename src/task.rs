@@ -22,6 +22,8 @@
 //! even while operations are in flight.
 //! For external executors, [`Driver::readiness`] attaches a single native
 //! wait source and [`Readiness::run`] drives a local future on it.
+//! Their tasks can also use an engine on a thread of its own ([`EngineThread`]),
+//! whose futures are `Send` and `'static`.
 
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -41,7 +43,11 @@ use crate::op::{Completion, SyscallOp, Ticket};
 use crate::slots::BySlot;
 use crate::state::Running;
 
+pub(crate) mod handle;
 pub(crate) mod readiness;
+pub use handle::{
+    Attaching, Descriptor, EngineThread, Finished, Handle, Refused, Started, Submission, Submitter,
+};
 pub use readiness::Readiness;
 
 /// What an operation future knows about its submission.

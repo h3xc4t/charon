@@ -13,6 +13,8 @@ pushed (docs/releasing.md).
 
 ### Added
 
+- `task::EngineThread` runs an engine on a thread of its own. The futures of its `Handle` are `Send`
+  and `'static`, so Tokio, smol, compio and monoio can spawn tasks that use them.
 - Windows: `SetOption` takes options of Hyper-V sockets (`WindowsOption::HyperV`) and of RFCOMM
   sockets (`WindowsOption::Bluetooth`).
 - FreeBSD: `SetOption` takes options of L2CAP sockets (`FreeBsdOption::L2cap`).

@@ -4732,7 +4732,15 @@ impl<S: KernelSource> Completion<S> {
     /// Drops a completion no caller will see, and ends the child of a
     /// [`SyscallOp::Spawn`] with it.
     pub(crate) fn discard(self) {
-        if let Done::Spawn { child: Some(child), .. } = self.done {
+        self.done.discard();
+    }
+}
+
+impl<S: KernelSource> Done<S> {
+    /// Drops resources no caller will see, and ends the child of a
+    /// [`SyscallOp::Spawn`] with them.
+    pub(crate) fn discard(self) {
+        if let Self::Spawn { child: Some(child), .. } = self {
             child.end();
         }
     }

@@ -2964,7 +2964,7 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
     clippy::too_many_lines,
     reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
 )]
-fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
+pub(crate) fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
     match op {
         SyscallOp::Read { buf, .. } => Done::Read(buf.unread()),
         SyscallOp::ReadDirect { buf, .. } => Done::ReadDirect(buf.unread()),
