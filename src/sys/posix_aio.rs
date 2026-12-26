@@ -119,8 +119,8 @@ pub(crate) fn realtime_number(signal: crate::op::RealtimeSignal) -> Option<libc:
 const EVENTS: usize = 64;
 
 /// The `udata` of the primary's watch on this queue: never a slot, so the
-/// primary's readiness handler ignores it.
-const WATCH: usize = usize::MAX;
+/// primary knows it from its operations.
+pub(super) const WATCH: usize = usize::MAX;
 
 /// What a request asks the kernel to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

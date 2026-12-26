@@ -2074,6 +2074,13 @@ impl Primary<'_> {
             crate::backend::BackendMask::empty()
         }
     }
+
+    /// Whether the POSIX AIO driver may have events. A kqueue primary
+    /// watches its queue and knows; others do not.
+    #[cfg(posix_aio)]
+    pub(crate) const fn take_aio_ready(&mut self) -> bool {
+        if let Self::Kqueue(driver) = self { driver.take_aio_ready() } else { true }
+    }
 }
 
 /// Takes what made the platform's notifier readable, so that it polls idle

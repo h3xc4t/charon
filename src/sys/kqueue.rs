@@ -313,6 +313,10 @@ pub(crate) struct Driver<'env> {
     modes: &'env super::modes::Lock,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
+    /// The queue of the POSIX AIO driver has events. The kernel reports that
+    /// again until they are taken.
+    #[cfg(posix_aio)]
+    aio_ready: bool,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -359,7 +363,16 @@ impl<'env> Driver<'env> {
             quirks,
             modes,
             ready: crate::fallible::deque(capacity)?,
+            #[cfg(posix_aio)]
+            aio_ready: false,
         })
+    }
+
+    /// Whether a poll has reported events of the POSIX AIO driver since the
+    /// last call.
+    #[cfg(posix_aio)]
+    pub(super) const fn take_aio_ready(&mut self) -> bool {
+        core::mem::replace(&mut self.aio_ready, false)
     }
 
     fn register(&self, filter: EventFilter, cookie: CompletionCookie) -> Result<(), Errno> {
@@ -902,6 +915,11 @@ impl DriverTrait for Driver<'_> {
         let range = signal::Realtime::current();
         for event in events {
             let index = event.udata().addr();
+            #[cfg(posix_aio)]
+            if index == super::posix_aio::WATCH {
+                self.aio_ready = true;
+                continue;
+            }
             match event.filter() {
                 EventFilter::Timer { .. } => self.on_timer(index, out),
                 EventFilter::Read(_) => {

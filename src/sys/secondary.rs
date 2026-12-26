@@ -957,16 +957,22 @@ impl<'env> Drivers<'env> {
     #[cfg(not(windows))]
     pub(crate) fn poll_secondaries(&mut self, out: &mut VecDeque<Event>) {
         let mut failure = None;
+        #[cfg(posix_aio)]
+        let aio_ready = self.primary_mut().take_aio_ready();
         for driver in self.secondaries_mut() {
             // Most engines never use them, and a poll is a system call.
-            #[cfg(target_os = "linux")]
-            if match driver {
+            let idle = match driver {
+                #[cfg(target_os = "linux")]
                 DriverEntry::Epoll(driver) => driver.is_idle(),
+                #[cfg(target_os = "linux")]
                 DriverEntry::Libaio(driver) => driver.is_idle(),
+                #[cfg(posix_aio)]
+                DriverEntry::PosixAio(_) => !aio_ready,
                 DriverEntry::Primary(_) => false,
-                #[cfg(all(test, not(miri)))]
+                #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
                 DriverEntry::Prototype(_) => false,
-            } {
+            };
+            if idle {
                 continue;
             }
             if let Err(error) = driver.poll(out) {
