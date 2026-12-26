@@ -57,8 +57,8 @@ jobs:
       - run: cargo clippy --locked --all-targets --features compression -- -D warnings
       - run: cargo clippy --locked --all-targets --features checksum -- -D warnings
       - run: cargo clippy --locked --all-targets --features crypto -- -D warnings
-      - run: cargo clippy --locked --all-targets --features compression,checksum,crypto,rayon,tokio,async-io -- -D warnings
-      - run: cargo clippy --locked --all-targets --features crypto,rayon,tokio,async-io -- -D warnings
+      - run: cargo clippy --locked --all-targets --features compression,checksum,crypto,rayon,futures,tokio,async-io -- -D warnings
+      - run: cargo clippy --locked --all-targets --features crypto,rayon,futures,tokio,async-io -- -D warnings
       - run: cargo clippy --locked --all-targets --features quic -- -D warnings
       - run: cargo clippy --locked --all-targets --features rdma -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
@@ -80,8 +80,8 @@ jobs:
       - run: cargo check-targets --locked --features rayon -- -D warnings
       - run: cargo check-targets --locked --features compression -- -D warnings
       - run: cargo check-targets --locked --features checksum -- -D warnings
-      - run: cargo check-targets --locked --features compression,checksum,crypto,rayon,tokio,async-io -- -D warnings
-      - run: cargo check-targets --locked --features crypto,rayon,tokio,async-io -- -D warnings
+      - run: cargo check-targets --locked --features compression,checksum,crypto,rayon,futures,tokio,async-io -- -D warnings
+      - run: cargo check-targets --locked --features crypto,rayon,futures,tokio,async-io -- -D warnings
       - run: >-
           cargo check-targets --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
           --locked -- -D warnings
@@ -114,8 +114,8 @@ jobs:
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features checksum
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression,checksum,crypto,rayon,tokio,async-io
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,tokio,async-io
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression,checksum,crypto,rayon,futures,tokio,async-io
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,futures,tokio,async-io
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features quic
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
@@ -172,7 +172,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --release
-      - run: cargo test --locked --lib --features tokio,async-io -- task_readiness_tests
+      - run: cargo test --locked --lib --features futures,tokio,async-io -- task
       # The CryptoKit shim must compile against the oldest macOS it supports.
       - if: matrix.os == 'macos-15-intel'
         env:
@@ -195,10 +195,10 @@ jobs:
       - run: cargo doc --locked --no-deps --features rayon
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --locked --no-deps --features compression,checksum,crypto,rayon,tokio,async-io
+      - run: cargo doc --locked --no-deps --features compression,checksum,crypto,rayon,futures,tokio,async-io
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --locked --no-deps --features crypto,rayon,tokio,async-io
+      - run: cargo doc --locked --no-deps --features crypto,rayon,futures,tokio,async-io
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo doc --locked --no-deps --features quic
@@ -248,10 +248,10 @@ jobs:
       - run: cargo +nightly miri test --locked --lib --features rayon
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features compression,checksum,crypto,rayon,tokio,async-io --config "$SOFT_CRYPTO"
+      - run: cargo +nightly miri test --locked --lib --features compression,checksum,crypto,rayon,futures,tokio,async-io --config "$SOFT_CRYPTO"
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io --config "$SOFT_CRYPTO"
+      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,futures,tokio,async-io --config "$SOFT_CRYPTO"
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
@@ -289,8 +289,8 @@ jobs:
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features compression
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features checksum
-      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features compression,checksum,crypto,rayon,tokio,async-io
-      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon,tokio,async-io
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features compression,checksum,crypto,rayon,futures,tokio,async-io
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon,futures,tokio,async-io
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features quic
       - if: runner.os == 'Linux'
         run: >-

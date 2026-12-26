@@ -264,11 +264,14 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "crossbeam-channel",
+ "futures-core",
+ "futures-io",
  "heapless",
  "libc",
  "portable-atomic",
  "redox_syscall",
  "rustix",
+ "tokio",
  "windows-sys 0.101.0",
  "zerocopy",
 ]
@@ -1147,6 +1150,7 @@ version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
  "pin-project-lite",
 ]
 

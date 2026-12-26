@@ -15,6 +15,12 @@ pushed (docs/releasing.md).
 
 - `task::EngineThread` runs an engine on a thread of its own. The futures of its `Handle` are `Send`
   and `'static`, so Tokio, smol, compio and monoio can spawn tasks that use them.
+- `task::fs`, `task::net`, `task::process` and `task::time` have files, TCP, UDP and Unix-domain
+  sockets, pipes, children and timers for those tasks. Reads and writes take owned buffers.
+- `task::io::Buffered` implements `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `futures-io`
+  (feature `futures`) and of Tokio (feature `tokio`). With `futures` the streams of connections,
+  chunks, datagrams and ticks implement `futures_core::Stream`.
+- `Error` and `task::io::Failure` convert into `std::io::Error`.
 - Windows: `SetOption` takes options of Hyper-V sockets (`WindowsOption::HyperV`) and of RFCOMM
   sockets (`WindowsOption::Bluetooth`).
 - FreeBSD: `SetOption` takes options of L2CAP sockets (`FreeBsdOption::L2cap`).

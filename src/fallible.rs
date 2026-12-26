@@ -101,8 +101,8 @@ pub(crate) fn boxed<T>(value: T) -> Result<Box<T>, Error> {
 }
 
 #[cfg_attr(
-    not(any(test, feature = "crypto", feature = "quic")),
-    expect(dead_code, reason = "only record decryption and QUIC copy slices")
+    not(any(test, unix, feature = "crypto", feature = "quic")),
+    expect(dead_code, reason = "only paths on Unix, record decryption and QUIC copy slices")
 )]
 /// A copy of `src` in a new `Vec`.
 ///

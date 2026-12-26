@@ -15,7 +15,7 @@ The next identifies its platform. Use `portable` for shared cases, `unix` or
 | `unit/` | In-process checks of Rust data and logic | `cargo test --lib` |
 | `kernel/` | Tests that exercise real backend and OS behavior | `cargo test --lib` on the target OS |
 | `integration/` | Public API checks compiled as separate Cargo test targets | `cargo test --test <target>` |
-| `runtimes/` | Tasks of other executors that use an `EngineThread`, in a package of its own | `cargo test` in `tests/runtimes` |
+| `runtimes/` | Tasks of other executors that use an `EngineThread` and the types and traits on it, in a package of its own | `cargo test` in `tests/runtimes` |
 | `process/` | Executables that change process-wide state such as resource limits or signal dispositions | `cargo test --test <target>` |
 | `doctest/` | Rustdoc examples and compile-fail fixtures, grouped by outcome before platform | `cargo +nightly test --doc` |
 | `kani/` | Proof harnesses | `cargo kani --lib` |
@@ -30,7 +30,7 @@ with the documented platform and error-code requirements.
 
 ## Executor readiness
 
-Run `cargo test --lib --features tokio,async-io -- task_readiness_tests`
+Run `cargo test --lib --features futures,tokio,async-io -- task`
 on Linux, macOS, FreeBSD and Windows. The portable fixture exercises each
 applicable primary, slot reuse, remote wakes around registration, earlier
 deadlines, dropped futures, pool completions and coexistence with a foreign
