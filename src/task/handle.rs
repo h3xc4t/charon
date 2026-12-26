@@ -54,7 +54,7 @@ use crate::op::{
     TerminalOutcome, Ticket,
 };
 use crate::process::ProcessControlBlock;
-use crate::resource::{ResourceId, ResourceKind};
+use crate::resource::{Resource, ResourceId, ResourceKind};
 use crate::slots::BySlot;
 use crate::state::Running;
 
@@ -994,7 +994,7 @@ impl<'a, 'env> Owner<'a, 'env> {
         let Some(descriptor) = descriptor else {
             return self.shared.release_file();
         };
-        match self.engine.register_expecting(descriptor, expected) {
+        match register(self.engine, descriptor, expected) {
             Ok(resource) => {
                 let id = resource.id();
                 let key = (id.index, id.generation);
@@ -1015,6 +1015,39 @@ impl<'a, 'env> Owner<'a, 'env> {
         };
         pending.job.end(Ok(Finished { outcome: completion.outcome, done: completion.done }));
     }
+}
+
+/// Registers a descriptor. NetBSD and OpenBSD do not tell internet sockets
+/// apart, so the engine cannot count who made one non-blocking and refuses a
+/// blocking one. The typed API, which names the kind it expects, is the only
+/// owner of its sockets and changes the mode for good.
+fn register<'env>(
+    engine: &mut Engine<'env, Heap>,
+    descriptor: OwnedDescriptor,
+    expected: Option<ResourceKind>,
+) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    {
+        use crate::sys::os::set_nonblocking;
+        use std::os::fd::AsFd as _;
+
+        let refused = match engine.register_expecting(descriptor, expected) {
+            Err((error, socket))
+                if error.kind() == ErrorKind::Unsupported && expected.is_some() =>
+            {
+                socket
+            }
+            result => return result,
+        };
+        if let Err(error) = set_nonblocking(refused.as_fd(), true) {
+            return Err((error, refused));
+        }
+        engine.register_expecting(refused, expected).inspect_err(|(_, socket)| {
+            set_nonblocking(socket.as_fd(), false).ok();
+        })
+    }
+    #[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+    engine.register_expecting(descriptor, expected)
 }
 
 impl Drop for Owner<'_, '_> {
