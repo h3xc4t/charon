@@ -1,10 +1,9 @@
 # Language APIs and bindings
 
 The bindings are provisional: their interface may change, and nothing is published. They
-become final once the work tracked by
-[the backend and engine roadmap](https://github.com/h3xc4t/charon/pull/41) has landed,
-[native kernel verification](https://github.com/h3xc4t/charon/pull/42), which needs
-hardware, is green, and any other preceding roadmap work is complete. Then confirm the API
+become final once
+[native kernel verification](https://github.com/h3xc4t/charon/pull/42) is signed off and
+any other preceding roadmap work is complete. Then confirm the API
 and target matrix against the shipped code.
 
 | Language | State |
@@ -18,7 +17,7 @@ and target matrix against the shipped code.
 | Java | [`bindings/java`](../../bindings/java/README.md): the same operations without offload, as `CompletableFuture`. Needs Java 25 |
 | Kotlin | [`bindings/kotlin`](../../bindings/kotlin/README.md): a suspending `await` over the Java binding |
 | Node | [`bindings/node`](../../bindings/node/README.md): the same operations without offload, as promises with `AbortSignal` |
-| Ruby | [`bindings/ruby`](../../bindings/ruby/README.md): the same operations without offload, blocking and with `Fiber::Scheduler`. No gem yet |
+| Ruby | [`bindings/ruby`](../../bindings/ruby/README.md): the same operations without offload, blocking and with `Fiber::Scheduler` |
 | C# | [`bindings/csharp`](../../bindings/csharp/README.md): the same operations without offload, as tasks with `CancellationToken` |
 
 ## 1. Establish the C API and ABI

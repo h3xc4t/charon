@@ -1,7 +1,7 @@
 # Darwin asynchronous file I/O
 
-The Darwin file I/O interfaces, which one charon uses, and the routes still
-planned. The shipped route's contract is in
+The Darwin file I/O interfaces, the one that charon uses, and why it leaves
+the others. The shipped route's contract is in
 [quirks](quirks.md#kernel-aio) and [coverage](coverage.md).
 
 ## POSIX AIO completion paths

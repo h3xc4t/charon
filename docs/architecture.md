@@ -121,8 +121,8 @@ with Q12, since the lookup runs on the engine thread (Windows IOCP runs a blocki
 `ConnectEx` needs a bound socket). Bluetooth connects use the primary;
 Windows RFCOMM uses IOCP extension probes (see [sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, event ports on illumos and
-Solaris, the event scheme on Redox, IOCP on Windows, or `poll` on any Unix but
-Redox where none of these is allowed or works). The engine
+Solaris, or `/dev/poll` there without them, the event scheme on Redox, IOCP on
+Windows, or `poll` on any Unix but Redox where none of these is allowed or works). The engine
 eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
 largest platform's kernel backend set. Index zero of the registered group is
 the primary wait target. A compatible backend binds its wakeup to that target
@@ -457,7 +457,7 @@ the entire span and any buffer until `complete`, `cancel` or drop.
 execution restores the previous state. Partial or uncertain native
 results poison the span; an uncertain mapping also preserves the address
 space from release. Hardware sparse bindings, DMA visibility and
-asynchronous device completions require a native device fixture (#42).
+asynchronous device completions require a native device fixture (#161).
 
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
@@ -532,8 +532,8 @@ that registration made non-blocking (Q8). A blocking pipe or terminal goes to
 the pool. Each association carries the whole completion cookie, so an event for
 an ended operation finds no slot with its generation; cancellation dissociates,
 which also drops an event the port already queued. Wakeups are `port_send` user
-events, and timers bound `port_getn`. `/dev/poll` has no driver; see
-[coverage](coverage.md#event-ports).
+events, and timers bound `port_getn`. `/dev/poll` is a primary of its
+own; see [coverage](coverage.md#devpoll).
 
 Redox uses `/scheme/event` as a readiness primary for nonblocking pipes,
 connected stream sockets and IPv4 UDP messages, with the blocking pool for regular files and
@@ -1025,8 +1025,7 @@ See the [implementation order](roadmap/README.md) for active plans and dependenc
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
 Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Move-on-success ownership, and kqueue identity keys for non-IP socket families beyond
-  Unix-domain sockets.
+- Kqueue identity keys for non-IP socket families beyond Unix-domain sockets.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
 - Implement hardware sparse memory driver bindings and operation

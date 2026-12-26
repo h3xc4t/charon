@@ -48,7 +48,7 @@ hardware, leaves that stack for the hardware stack and is deferred. Rebase
 its commits onto `main` or the hardware pull request below it, so neither
 stack depends on the other; recreate both stacks without the gap. Label it
 `status:needs-hardware` (or `status:blocked`) and add its checklist line to
-#42. It merges from the hardware stack, or rejoins the main stack, once the
+#161. It merges from the hardware stack, or rejoins the main stack, once the
 blocker clears. GitHub stacks need two pull requests; a lone hardware pull
 request stays an unstacked draft based on `main`.
 
@@ -91,7 +91,7 @@ request stays an unstacked draft based on `main`.
 |---|---|
 | Draft pull requests | Open every pull request as a draft. Mark it ready only when every command in AGENTS.md passes and native evidence is in the body. |
 | Assignees | An agent or person assigns itself to the pull request or issue it works on, and unassigns when it stops. Do not push to a branch someone else is assigned to; comment instead. |
-| Deferred work | Work no local machine or guest can verify becomes a checklist line in the native sign-off pull request (#42), naming the pull request it came from and what hardware it needs. |
+| Deferred work | A check that a guest, a local machine or a hosted runner can do becomes a box with an ID in #42. One that needs other hardware becomes a line in #161. Name the pull request it came from and the fixture it needs. |
 | Review threads | Conversation resolution is required: answer and resolve each thread, or leave it open for the owner. |
 | Labels | Label every issue and pull request when it is opened, by the [label taxonomy](#labels). |
 | Milestones | One milestone per planned release (`0.x.0`). Assign each pull request in the stack to the release it ships in; `docs/releasing.md` checks that the milestone is empty before tagging. |

@@ -29,7 +29,8 @@ refused cell always has one, an absent cell never. For example, `R T1` on
 mark a refused route whose T1 opt-in is planned.
 
 Each column is the backend as built for the system named. Native tests exercise
-Linux, macOS, FreeBSD and Windows. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
+Linux, macOS, Windows, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos and Redox
+([native runs](native-runs.md)). CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
@@ -46,7 +47,7 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `MemMap` maps
 read-only into a reservation made with `with_read_only_files`, on every route
 that maps files ([views](quirks.md#files-mapped-into-a-reservation)). `WatchVnode` runs on
-macOS and FreeBSD. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
+every kqueue system. In the BSD pool, `CopyFileRange` and `FileAdvise` run on
 FreeBSD, extended attributes on FreeBSD and NetBSD, and `SyncFileRange` on
 NetBSD; the other BSDs return `Unsupported`. The illumos/Solaris column is verified on illumos only. `PollReady` on
 IOCP takes registered sockets and needs Windows 11 or Windows Server 2022
@@ -365,8 +366,8 @@ cancelling on one beside the other, teardown with both in flight, a
 parked task waking for both, and engines without IOCP. Native runs cover
 Windows Server 2025 (build 26100).
 
-The [Darwin file I/O reference](darwin-file-io.md) records the planned
-vectored, grouped and signal-based routes for older macOS.
+The [Darwin file I/O reference](darwin-file-io.md) lists the system's
+file I/O interfaces, the ones that charon uses and why it leaves the others.
 
 `SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
@@ -399,7 +400,7 @@ support Solaris releases without the corresponding libc entry points.
 | Route | Implementation | Scope |
 |---|---|---|
 | `vm::sparse::CpuMemory` | Linux memfd, shared mapping, `msync`, `MADV_DONTNEED`, hole punching | Native CPU-backed spans; synchronous completion and cancellation before execution |
-| Hardware sparse binding | Planned | Device-specific granularity, visibility, DMA ownership and cancellation require a native fixture (#42) |
+| Hardware sparse binding | Planned | Device-specific granularity, visibility, DMA ownership and cancellation require a native fixture ([#161](https://github.com/h3xc4t/charon/issues/161)) |
 
 Other targets have no `CpuMemory` route. These operations have their own
 staged interface and do not enter the syscall operation matrix.
@@ -614,9 +615,8 @@ NetBSD and OpenBSD share the BSD cells with these limits:
   user filter there. On a kernel without the filter, engine startup fails
   with the `kevent` error unless the configuration excludes kqueue.
 - `SendMsg` and `RecvMsg` use kqueue readiness as on FreeBSD, verified
-  natively. `SendHandles`, `RecvHandles` and `WatchVnode` decline to the
-  pool, as on DragonFly. `CopyFileRange` is refused (no
-  system call). `RawFcntl` uses each system's closed command table
+  natively. `SendHandles`, `RecvHandles` and `WatchVnode` run on kqueue, as
+  on DragonFly. `CopyFileRange` is refused (no system call). `RawFcntl` uses each system's closed command table
   (`src/sys/fcntl.rs`), verified natively.
 - Registering a blocking internet socket fails with `Unsupported`: `fstat`
   numbers only Unix-domain sockets, so charon cannot tell whether two
@@ -663,7 +663,7 @@ sockets (`MSG_DONTWAIT`), `Accept` and `Connect` on non-blocking
 sockets, and `Timeout`. Accept, receive and read streams run on the engine's
 loop over `Accept`, `Recv` and `Read`. It declines storage, and blocking pipes and
 terminals, which the pool takes only behind `POOL_MAY_WAIT`. Native runs
-cover OmniOS r151060 amd64 under QEMU emulation
+cover OmniOS r151060 amd64 in QEMU, emulated and with KVM
 ([native runs](native-runs.md#recorded-runs)). Oracle Solaris is
 cross-checked with Clippy only.
 
@@ -710,9 +710,8 @@ path with `O_PATH` and calls `fstat`, as relibc's `fstatat` does. The pool-only 
 
 ### Socket families and message I/O
 
-Full socket-family coverage (`docs/sockets.md`) wires the
-existing "no kind yet" message and control entries in the inventories
-above:
+The [socket catalogue](sockets.md) owns the contract of each family. These
+are the routes built for them:
 
 - **VM sockets (`AF_VSOCK` / `VsockAddress`):** shipped for streams on Linux
   (io_uring, epoll, pool) and Apple (`cfg(target_vendor = "apple")`, kqueue, pool;
@@ -746,9 +745,8 @@ above:
   [`RdmaConnection`](sockets.md#rdma-connections-linux), outside the engine, with the
   `rdma` feature. [`RdmaDatagramSocket`](sockets.md#rdma-datagrams-linux) sends unreliable
   datagrams.
-- **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
-  (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
-  `RIOReceiveEx`.
+- **Windows datagrams:** `WSASendMsg` and `WSARecvMsg` on IOCP, `RIOSendEx` and
+  `RIOReceiveEx` on registered I/O.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
   shipped on Linux (io_uring/epoll), BSDs (FreeBSD, NetBSD, OpenBSD and DragonFly
   kqueue), macOS (kqueue; receive requires Q13), illumos and Solaris (event ports and

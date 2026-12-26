@@ -873,7 +873,7 @@ pub(crate) const fn reaches(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error>
     Err(Error::new(ErrorKind::Unsupported))
 }
 
-/// See the Linux version: nothing is mapped here (planned).
+/// See the Linux version: nothing is mapped here.
 #[cfg(not(target_os = "linux"))]
 pub(crate) const fn sealed_for_reading(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))

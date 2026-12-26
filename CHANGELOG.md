@@ -149,7 +149,7 @@ pushed (docs/releasing.md).
   `KernelOnly` reservation, or a `ReadWrite` one on the caller's word
   (`vm::Vouch`). Every failure leaves the granules reserved; an unmap
   whose range cuts a view is `InvalidInput` with no effect.
-- Vouched CPU-visible views on macOS, FreeBSD and DragonFly BSD (with
+- Vouched CPU-visible views on kqueue systems and illumos (with
   `Quirks::MAP_MAY_LOSE_GRANULES`): `MemMap` into a `ReadWrite`
   reservation wires every page with `mlock(2)` until unmap, and a refused
   wiring reserves the granules again and fails with `LimitReached`.
@@ -183,8 +183,8 @@ pushed (docs/releasing.md).
 - Drivers: io_uring and epoll on Linux, kqueue on macOS, FreeBSD, NetBSD,
   OpenBSD and DragonFly, I/O completion ports on Windows, a blocking pool of
   scoped threads, and `Inline` for proven never-blocking devices. Each runs
-  its suite natively (docs/native-runs.md). illumos and Solaris build the
-  pool-only engine.
+  its suite natively (docs/native-runs.md). illumos and
+  Solaris use event ports or `/dev/poll`, and Redox its event scheme.
 - Kernel AIO secondaries for registered files: `LinuxLibaio` for `O_DIRECT`
   files, `BsdKernelAio` on FreeBSD (`SIGEV_KEVENT`) and on NetBSD through a
   signal claimed with `ProcessControlBlock::claim_aio_signal`, and
@@ -263,7 +263,7 @@ pushed (docs/releasing.md).
   all on the blocking pool.
 - `FileAdvise(WillNeed)` on the blocking pool of Apple systems, through
   `F_RDADVISE`.
-- Kani proofs of the bookkeeping (99 harnesses), Miri for code without
+- Kani proofs of the bookkeeping, Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
   across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.

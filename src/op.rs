@@ -2835,7 +2835,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// move refused at the limit cannot be told from one that unmapped
     /// them.
     ///
-    /// On macOS, FreeBSD and DragonFly BSD, Q7 enables a shared fixed
+    /// On kqueue systems and illumos, Q7 enables a shared fixed
     /// mapping of a regular file into a `KernelOnly` reservation, or, on
     /// the caller's word, into a `ReadWrite` one, whose pages are then
     /// wired (`mlock(2)`) until unmap. The pool checks that the file is
@@ -2882,7 +2882,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
     /// is `Uncertain` and poisons the granules, as for `MemMap`; a
     /// cancelled unmap, which never started, leaves the file mapped. On
-    /// the Linux blocking pool. On macOS, FreeBSD and DragonFly BSD, Q7
+    /// the Linux blocking pool. On kqueue systems and illumos, Q7
     /// enables unmap by replacing the file mapping with inaccessible
     /// anonymous pages. A failed replacement is `Uncertain` and poisons
     /// the granules. On Windows each view in the range is taken out
@@ -2953,7 +2953,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     ///
     /// Not in [`Engine::submit_chain`](crate::engine::Engine::submit_chain)
     /// ([`ErrorKind::Unsupported`]). On io_uring and epoll (Linux), kqueue
-    /// (FreeBSD and DragonFly; Apple systems only with
+    /// (FreeBSD, NetBSD and DragonFly; Apple systems and OpenBSD only with
     /// [`Quirks::SIGNAL_WAIT_MAY_BLOCK`](crate::quirks::Quirks::SIGNAL_WAIT_MAY_BLOCK))
     /// and Windows, where console control events stand for signals (see
     /// [`ProcessControlBlock::block_signals`](crate::process::ProcessControlBlock::block_signals); a set with [`Signal::Hangup`]
