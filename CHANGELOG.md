@@ -268,8 +268,9 @@ pushed (docs/releasing.md).
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
   across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.
 
-- `task::net::UnixDatagram` for connected Unix-domain datagram sockets. Windows: the functions of
-  `task::fs` that take a path, `UnixListener` and `UnixStream`. illumos and Solaris: `WaitChild` and
+- `task::net::UnixDatagram` for connected Unix-domain datagram sockets. Its `receive_from` tells the
+  sender and whether the datagram was cut. Windows: the functions of `task::fs` that take a path,
+  `UnixListener`, `UnixStream` and `task::process::pipe`. illumos and Solaris: `WaitChild` and
   `SetOption`.
 
 ### Changed

@@ -265,17 +265,74 @@ mod unix {
     use super::{ErrorKind, filled, local, room, start};
     use crate::net::{SocketName, UnixAddress};
 
-    #[cfg(unix)]
     #[test]
     fn a_pair_carries_bytes() {
         let engine = start(8, 8);
         let handle = engine.handle();
         local(async {
             let (one, other) = UnixStream::pair(&handle).await.expect("pair");
-            assert_eq!(one.peer_addr(), SocketName::Unnamed);
+            if let SocketName::Unix(address) = one.peer_addr() {
+                let path = std::path::Path::new(str::from_utf8(address.name()).expect("UTF-8"));
+                assert!(cfg!(windows) && !path.exists());
+            } else {
+                assert_eq!(one.peer_addr(), SocketName::Unnamed);
+            }
             one.write_all(filled(b"ferry")).await.expect("sent");
             assert_eq!(other.read(room(9)).await.expect("received").1.as_slice(), b"ferry");
+            other.write_all(filled(b"obol")).await.expect("sent");
+            assert_eq!(one.read(room(9)).await.expect("received").1.as_slice(), b"obol");
+            drop(other);
+            assert_eq!(one.read(room(9)).await.expect("the end").0, 0);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_datagram_tells_its_sender_and_whether_it_was_cut() {
+        use super::super::UnixDatagram;
+
+        let engine = start(8, 8);
+        let handle = engine.handle();
+        let path = |end: &str| {
+            std::env::temp_dir().join(format!("charon-dg-{end}-{}", std::process::id()))
+        };
+        let (from, to) = (path("a"), path("b"));
+        let sender = std::os::unix::net::UnixDatagram::bind(&from).expect("sender");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&to).expect("receiver");
+        sender.connect(&to).expect("connected");
+        local(async {
+            let receiver = UnixDatagram::from_std(&handle, receiver).await.expect("registered");
+            let expect = async |room_for, text: &[u8], is_cut, sender: Option<UnixAddress>| {
+                let datagram = receiver.receive_from(room(room_for)).await.expect("received");
+                assert_eq!(datagram.buf.as_slice(), text);
+                assert_eq!((datagram.is_cut, datagram.sender), (is_cut, sender));
+            };
+            let named = Some(UnixAddress::path(&from).expect("address"));
+            sender.send(b"ferry").expect("sent");
+            expect(3, b"fer", true, named).await;
+            // The engine waits for each of these.
+            for _ in 0..3 {
+                let mut expected = core::pin::pin!(expect(4, b"obol", false, named));
+                let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+                assert!(expected.as_mut().poll(&mut context).is_pending());
+                handle.sleep(core::time::Duration::from_millis(5)).await.expect("slept");
+                sender.send(b"obol").expect("sent");
+                expected.await;
+            }
+            let nameless = std::os::unix::net::UnixDatagram::unbound().expect("socket");
+            nameless.send_to(b"styx", &to).expect("sent");
+            expect(9, b"styx", false, None).await;
+            // Both ways to receive take turns.
+            sender.send(b"one").expect("sent");
+            assert_eq!(receiver.receive(room(9)).await.expect("received").1.as_slice(), b"one");
+            sender.send(b"two").expect("sent");
+            expect(9, b"two", false, named).await;
+            let refused = receiver.receive_from(room(0)).await.expect_err("no room");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        });
+        for file in [from, to] {
+            std::fs::remove_file(file).expect("removed");
+        }
     }
 
     #[cfg(unix)]

@@ -9,11 +9,14 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrAny};
 
+use crate::buf::{Heap, IoBuf};
 use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
 };
+use crate::net::{SocketName, UnixAddress};
 use crate::op::SocketDomain;
+use crate::state::Unsubmitted;
 use crate::sys::control::{Header, Record, Values};
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, event_ports))]
@@ -471,6 +474,48 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
     })?;
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     Ok(received(&header, &name, &control, message.control, message.bufs.total_bytes(), len))
+}
+
+/// Receives one datagram of a Unix-domain socket into `buf` from its start,
+/// without waiting: its sender, if that has a name, and whether the datagram
+/// was longer than `buf`. Without room for control data the system discards
+/// descriptors that were sent along, as for a plain `recv`.
+///
+/// # Errors
+///
+/// The call's, such as [`Errno::AGAIN`] if no datagram has arrived.
+pub(crate) fn receive_unix(
+    fd: BorrowedFd<'_>,
+    buf: &mut IoBuf<Heap, Unsubmitted>,
+) -> Result<(Option<UnixAddress>, bool), Errno> {
+    buf.clear();
+    let room = buf.capacity_mut();
+    let mut vector = libc::iovec { iov_base: room.as_mut_ptr().cast(), iov_len: room.len() };
+    let mut name = super::NameRoom([0; size_of::<libc::sockaddr_storage>()]);
+    // SAFETY: msghdr has only integer and raw pointer fields.
+    let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
+    header.msg_name = (&raw mut name).cast();
+    let name_len = u32::try_from(size_of::<super::NameRoom>()).map_err(|_| Errno::INVAL)?;
+    header.msg_iov = &raw mut vector;
+    header.msg_iovlen = 1;
+    let len = super::retry(|| {
+        header.msg_namelen = name_len;
+        header.msg_flags = 0;
+        // SAFETY: `fd` is open for the borrow. The vector covers the buffer,
+        // which is borrowed mutably, and the name points to aligned storage
+        // of `name_len` bytes. The call does not wait.
+        super::counted(unsafe {
+            libc::recvmsg(fd.as_raw_fd(), &raw mut header, libc::MSG_DONTWAIT)
+        })
+    })?;
+    // SAFETY: the system wrote the first `len` bytes of the buffer.
+    unsafe { buf.advance_mut(len) };
+    let name = name.0.get(..crate::num::usize_from(header.msg_namelen)).unwrap_or_default();
+    let sender = match super::decode_name(name) {
+        Ok(SocketName::Unix(address)) => Some(address),
+        _ => None,
+    };
+    Ok((sender, header.msg_flags & libc::MSG_TRUNC != 0))
 }
 
 fn received(

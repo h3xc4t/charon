@@ -105,6 +105,14 @@ pub(crate) const fn usize_from_u64(value: u64) -> usize {
     value as usize
 }
 
+/// A number that other programs cannot foresee, for names that must not be
+/// taken. It is no key.
+#[cfg(windows)]
+pub(crate) fn random() -> u64 {
+    use core::hash::{BuildHasher as _, Hasher as _};
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/portable/num/u64.rs"]
 mod u64_tests;

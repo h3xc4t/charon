@@ -107,13 +107,36 @@ fn timers_tick() {
     });
 }
 
+#[test]
+fn a_pipe_ends_with_its_last_writer() {
+    use super::{PipeReader, PipeWriter, pipe};
+    use crate::buf::IoBuf;
+    use crate::task::io::ByteSource as _;
+
+    let engine = start();
+    let handle = engine.handle();
+    local(async {
+        let (reader, writer): (PipeReader, PipeWriter) = pipe(&handle).await.expect("pipe");
+        // It does not look like the end to the reader.
+        let empty = IoBuf::try_heap(1).expect("buffer");
+        assert_eq!(writer.write(empty).await.expect("nothing written").0, 0);
+        let mut buf = IoBuf::try_heap(5).expect("buffer");
+        buf.put_slice(b"ferry");
+        writer.write_all(buf).await.expect("written");
+        let mut chunks = reader.chunks(9);
+        let chunk = chunks.next().await.expect("a chunk").expect("read");
+        assert_eq!(chunk.as_slice(), b"ferry");
+        drop(writer);
+        assert!(chunks.next().await.is_none());
+    });
+}
+
 #[cfg(unix)]
 mod unix {
     use alloc::ffi::CString;
 
-    use super::super::{PipeReader, PipeWriter, pipe};
+    use super::super::PipeReader;
     use super::{Child, ErrorKind, ExitStatus, local, start};
-    use crate::buf::IoBuf;
     use crate::path::KernelPath;
     use crate::process::ChildCommand;
     use crate::task::io::ByteSource as _;
@@ -124,23 +147,6 @@ mod unix {
         command.arg("-c").expect("argument");
         command.arg(script).expect("argument");
         command
-    }
-
-    #[test]
-    fn a_pipe_ends_with_its_last_writer() {
-        let engine = start();
-        let handle = engine.handle();
-        local(async {
-            let (reader, writer): (PipeReader, PipeWriter) = pipe(&handle).await.expect("pipe");
-            let mut buf = IoBuf::try_heap(5).expect("buffer");
-            buf.put_slice(b"ferry");
-            writer.write_all(buf).await.expect("written");
-            let mut chunks = reader.chunks(9);
-            let chunk = chunks.next().await.expect("a chunk").expect("read");
-            assert_eq!(chunk.as_slice(), b"ferry");
-            drop(writer);
-            assert!(chunks.next().await.is_none());
-        });
     }
 
     #[test]

@@ -9,12 +9,16 @@
 //! the constructors here leave alone. `from_std` gives a socket back if it
 //! refuses it.
 
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use alloc::sync::Arc;
 use core::fmt;
 use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::net::Shutdown;
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use std::os::fd::AsFd as _;
 use std::path::Path;
 use std::sync::mpsc::sync_channel;
 
@@ -27,6 +31,8 @@ use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedMessage, SendSegmentation, SocketAddress, SocketName, UnixAddress,
 };
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+use crate::op::PollInterest;
 use crate::op::{Done, OwnedDescriptor, SocketDomain, SocketType, SyscallOp, TargetDescriptor};
 use crate::options::SocketOption;
 use crate::resource::ResourceKind;
@@ -803,14 +809,31 @@ impl UnixStream {
 
     /// Two connected sockets.
     ///
+    /// Windows has no call for it. There the calling thread binds a listener
+    /// to a file with a random name in [`std::env::temp_dir`], and removes the
+    /// file once the two are connected. Their names tell that path.
+    ///
     /// # Errors
     ///
-    /// The system's error, or those of [`Handle::attach`].
-    #[cfg(unix)]
+    /// The system's error, or those of [`Handle::attach`]. On Windows
+    /// [`ErrorKind::PermissionDenied`] if another process took one of the ends,
+    /// and [`ErrorKind::InvalidInput`] if the path is too long for an address.
     pub async fn pair(handle: &Handle) -> Result<(Self, Self), Error> {
-        let (one, other) = std::os::unix::net::UnixStream::pair()?;
-        let one = Self::from_std(handle, one).await.map_err(|(error, _socket)| error)?;
-        let other = Self::from_std(handle, other).await.map_err(|(error, _socket)| error)?;
+        #[cfg(unix)]
+        let (one, other) = {
+            let (one, other) = std::os::unix::net::UnixStream::pair()?;
+            (one.into(), other)
+        };
+        #[cfg(windows)]
+        let (one, other) = {
+            let create = || Socket::create(handle, SocketDomain::Unix);
+            let (listener, one) = (create().await?, create().await?);
+            let other = crate::sys::os::connect_pair(listener.as_handle(), one.as_handle())?;
+            (one, other)
+        };
+        let one = Self::from_owned(handle, one).await.map_err(|(error, _socket)| error)?;
+        let other =
+            Self::from_owned(handle, other.into()).await.map_err(|(error, _socket)| error)?;
         Ok((one, other))
     }
 
@@ -825,7 +848,13 @@ impl UnixStream {
         handle: &Handle,
         stream: std::os::unix::net::UnixStream,
     ) -> Result<Self, (Error, OwnedDescriptor)> {
-        let stream = OwnedDescriptor::from(stream);
+        Self::from_owned(handle, stream.into()).await
+    }
+
+    async fn from_owned(
+        handle: &Handle,
+        stream: OwnedDescriptor,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
         let names = name(&stream, NameSide::Local)
             .and_then(|local| Ok((local, name(&stream, NameSide::Peer)?)));
         let (local, peer) = match names {
@@ -863,11 +892,28 @@ impl UnixStream {
 /// A connected Unix-domain datagram socket.
 ///
 /// A datagram without a byte cannot be sent. One of a longer length than the
-/// buffer it is received into loses the rest, and the result does not tell.
+/// buffer it is received into loses the rest, which only `receive_from` tells.
+/// Redox does not have that method.
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct UnixDatagram {
     socket: Socket,
+    /// A duplicate for `receive_from`.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+    own: Arc<std::os::unix::net::UnixDatagram>,
+}
+
+/// A datagram that a [`UnixDatagram`] received.
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+#[derive(Debug)]
+pub struct UnixReceived {
+    /// Its payload is the filled part.
+    pub buf: IoBuf<Heap, Completed>,
+    /// The name of the socket that sent it. `None` if that was never bound,
+    /// as the sockets of a [`pair`](UnixDatagram::pair).
+    pub sender: Option<UnixAddress>,
+    /// Whether the datagram was longer than the buffer, and lost the rest.
+    pub is_cut: bool,
 }
 
 #[cfg(unix)]
@@ -890,13 +936,23 @@ impl UnixDatagram {
     ///
     /// # Errors
     ///
-    /// Gives the socket back with the errors of [`Handle::attach`].
+    /// Gives the socket back with the errors of [`Handle::attach`], or with
+    /// the system's if it cannot be duplicated.
     pub async fn from_std(
         handle: &Handle,
         socket: std::os::unix::net::UnixDatagram,
     ) -> Result<Self, (Error, OwnedDescriptor)> {
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+        let own = match socket.try_clone() {
+            Ok(own) => Arc::new(own),
+            Err(error) => return Err((error.into(), socket.into())),
+        };
         let socket = Socket::attach(handle, socket.into(), ResourceKind::Datagram).await?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+            own,
+        })
     }
 
     /// Sends the filled part of `buf` as one datagram.
@@ -907,6 +963,46 @@ impl UnixDatagram {
     /// Receives one datagram into `buf`, without descriptors that were sent along.
     pub fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
         self.socket.receive(buf)
+    }
+
+    /// Receives as [`receive`](Self::receive) does, and tells the sender and
+    /// whether the datagram was cut.
+    ///
+    /// The calling thread receives, and the engine waits if there is nothing
+    /// yet. Dropping the future loses no datagram.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, with the buffer. [`ErrorKind::InvalidInput`] if it
+    /// has no room, and [`ErrorKind::Busy`] if the engine cannot wait now.
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos", event_ports))]
+    pub async fn receive_from(
+        &self,
+        mut buf: IoBuf<Heap, Unsubmitted>,
+    ) -> Result<UnixReceived, Failure> {
+        let failed = |mut failure: Failure, buf: IoBuf<Heap, Unsubmitted>| {
+            failure.buf = Some(buf.unread());
+            failure
+        };
+        if buf.capacity() == 0 {
+            return Err(failed(Failure::refused(Error::new(ErrorKind::InvalidInput)), buf));
+        }
+        loop {
+            match crate::sys::os::message::receive_unix(self.own.as_fd(), &mut buf) {
+                Ok((sender, is_cut)) => {
+                    return Ok(UnixReceived { buf: buf.unsent(), sender, is_cut });
+                }
+                Err(rustix::io::Errno::AGAIN) => {}
+                Err(error) => return Err(failed(Failure::refused(error.into()), buf)),
+            }
+            let target = [self.socket.descriptor.clone()];
+            let ready = self.socket.handle.submit_with(target, (), |(), engine, [target]| {
+                engine.queue(SyscallOp::PollReady { target, interest: PollInterest::IN })
+            });
+            if let Err(failure) = finish(ready).await {
+                return Err(failed(failure, buf));
+            }
+        }
     }
 }
 

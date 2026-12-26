@@ -17,14 +17,15 @@ takes it. Types on `Driver` alone would therefore work only within the one futur
 
 ## Open
 
-The API works in the four runtimes below. The types leave out:
+The API works in the four runtimes below. What the types leave out:
 
-- **Windows:** `process::pipe`, whose anonymous pipes are not overlapped. An overlapped pipe needs a
-  name, and most programs cannot use one as a standard stream. A `PipeReader` or `PipeWriter` takes
-  the overlapped ends of a child that `std` started. `UnixStream::pair` and `from_std` need Unix.
-- **Unix-domain datagrams:** `UnixDatagram` takes connected sockets and uses `Send` and `Recv`. It names
-  no sender and does not tell whether a datagram was cut. `RecvMsg` could tell both, but
-  [refuses these sockets](../sockets.md), since a peer could send descriptors along.
+- **Windows:** `UnixStream` and `UnixListener` have no `from_std`, since `std` has no such types there.
+  The ends of `process::pipe` are overlapped, which most programs cannot use as a standard stream.
+- **Unix-domain datagrams:** `UnixDatagram` sends only to the socket it is connected to. An
+  unconnected send could not wait for room: `poll` tells only about a connected peer.
+
+`UnixDatagram::receive_from` does not use `RecvMsg`, which [refuses these sockets](../sockets.md). It
+receives on the calling thread without waiting, and uses the engine to wait.
 
 Multishot accept and receive behind `Incoming` and `Chunks` are not planned. On Linux 7.3 x86_64 with
 io_uring, sending 64 bytes over loopback TCP and receiving them in the engine took 5.9 to 7.0 µs with

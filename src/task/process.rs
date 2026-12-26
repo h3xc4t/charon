@@ -120,24 +120,28 @@ impl ByteSink for PipeWriter {
 
 /// Creates a pipe that children do not inherit.
 ///
-/// It does not exist on Windows, whose anonymous pipes are not overlapped.
+/// On Windows the calling thread creates it, as a named pipe with a random
+/// name, since anonymous pipes are not overlapped.
 ///
 /// # Errors
 ///
 /// The system's error. [`ErrorKind::Busy`] and [`ErrorKind::LimitReached`] if
 /// the engine has no place for the operation or the two ends.
-#[cfg(unix)]
 pub async fn pipe(handle: &Handle) -> Result<(PipeReader, PipeWriter), Failure> {
-    use crate::process::PipeSetup;
-
     let place = || handle.place().map_err(Failure::refused);
     let (reading, writing) = (place()?, place()?);
-    let created = handle.submit_with([], (), |(), engine, []| {
-        engine.queue(SyscallOp::Pipe { setup: PipeSetup::new() })
-    });
-    let Done::Pipe(Some((reader, writer))) = finish(created).await? else {
-        return Err(mismatched());
+    #[cfg(unix)]
+    let (reader, writer) = {
+        let created = handle.submit_with([], (), |(), engine, []| {
+            engine.queue(SyscallOp::Pipe { setup: crate::process::PipeSetup::new() })
+        });
+        let Done::Pipe(Some(ends)) = finish(created).await? else {
+            return Err(mismatched());
+        };
+        ends
     };
+    #[cfg(windows)]
+    let (reader, writer) = crate::sys::os::create_overlapped_pipe().map_err(Failure::refused)?;
     let refused = |(error, _end)| Failure::refused(error);
     #[cfg(event_ports)]
     for end in [&reader, &writer] {
