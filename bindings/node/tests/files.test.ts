@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { suite, test } from "node:test";
@@ -256,6 +256,31 @@ void suite("files", { timeout: 60_000 }, () => {
     assert.deepEqual((await socket.receiveFrom(9)).data, bytes);
     assert.equal(await socket.sendZeroCopy(bytes), 5);
     assert.deepEqual((await socket.receiveFrom(9)).data, bytes);
+  });
+
+  void test("a failed transfer tells what is lost", async () => {
+    await scratch(async (directory) => {
+      const path = join(directory, "file");
+      writeFileSync(path, "");
+      await using engine = new Engine({ quirks: ["poolMayWait"] });
+      await using file = await engine.open(path, { read: true });
+      await using pipe = await engine.pipe();
+      const gone = new TextEncoder().encode("gone");
+      assert.equal(await pipe.writer.write(gone), 4);
+      const error: unknown = await file.transfer(pipe.reader, 4, { offset: 0 }).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      assert.ok(error instanceof CharonError, String(error));
+      assert.equal(error.transferred, 0);
+      // A system that moves the bytes itself refuses before it takes them.
+      if (error.effect === "none") {
+        assert.equal(error.lost, 0);
+        assert.deepEqual(await pipe.reader.read(9), gone);
+      } else {
+        assert.deepEqual([error.effect, error.lost], ["partialLoss", 4]);
+      }
+    });
   });
 
   void test("pipes", async () => {

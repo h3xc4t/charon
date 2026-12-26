@@ -63,7 +63,7 @@ repository:
 
 ```sh
 (cd bindings/c && cargo build --release)
-swift-format lint -s -r bindings/swift Package.swift
+swift-format lint -s -r --configuration bindings/swift/.swift-format bindings/swift Package.swift
 swift test
 swift run SignalCheck
 swift test --sanitize address --scratch-path .build/address

@@ -444,6 +444,29 @@ final class FilesTest {
     }
 
     @Test
+    void aFailedTransferTellsWhatIsLost(@TempDir Path base) throws IOException {
+        Path path = Files.createFile(base.resolve("file"));
+        try (Engine engine = new Engine(new Engine.Config().with(Quirk.POOL_MAY_WAIT));
+                OpenFile file = engine.open(path, OpenMode.READ);
+                Pipe pipe = engine.pipe().join()) {
+            assertEquals(4, pipe.writer().write("gone".getBytes(UTF_8)).join());
+            Operation<Integer> moving =
+                    file.transfer(0, pipe.reader(), OpenFile.CURRENT_POSITION, 4);
+            CompletionException failed = assertThrows(CompletionException.class, moving::join);
+            CharonException failure = assertInstanceOf(CharonException.class, failed.getCause());
+            assertEquals(0, failure.transferred());
+            // A system that moves the bytes itself refuses before it takes them.
+            if (failure.effect() == Effect.NONE) {
+                assertEquals(0, failure.lost());
+                assertArrayEquals("gone".getBytes(UTF_8), pipe.reader().read(9).join());
+            } else {
+                assertEquals(Effect.PARTIAL_LOSS, failure.effect());
+                assertEquals(4, failure.lost());
+            }
+        }
+    }
+
+    @Test
     void anOpenThatNobodyTakesGivesItsPlaceBack(@TempDir Path base) {
         Location place = Location.of(base);
         try (Engine engine = new Engine(new Engine.Config(1, 1))) {

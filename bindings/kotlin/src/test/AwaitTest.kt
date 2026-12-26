@@ -3,10 +3,13 @@ package io.github.h3xc4t.charon.kotlin
 import io.github.h3xc4t.charon.Address
 import io.github.h3xc4t.charon.CharonException
 import io.github.h3xc4t.charon.Direction
+import io.github.h3xc4t.charon.Effect
 import io.github.h3xc4t.charon.Engine
 import io.github.h3xc4t.charon.ErrorKind
 import io.github.h3xc4t.charon.Location
+import io.github.h3xc4t.charon.OpenFile
 import io.github.h3xc4t.charon.OpenMode
+import io.github.h3xc4t.charon.Quirk
 import io.github.h3xc4t.charon.SocketKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -27,6 +30,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetAddress
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 
@@ -49,6 +53,38 @@ class AwaitTest {
                 engine.open(path, OpenMode.READ).use { file ->
                     val refused = failureOf { file.write(ByteArray(1), 0).await() }
                     assertTrue(refused.osCode() != 0)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aFailedTransferTellsWhatIsLost(
+        @TempDir directory: Path,
+    ) {
+        val path = Files.createFile(directory.resolve("file"))
+        Engine(Engine.Config().with(Quirk.POOL_MAY_WAIT)).use { engine ->
+            runBlocking {
+                engine.open(path, OpenMode.READ).use { file ->
+                    engine.pipe().await().use { pipe ->
+                        val gone = "gone".encodeToByteArray()
+                        assertEquals(4, pipe.writer().write(gone).await())
+                        val failure =
+                            failureOf {
+                                file
+                                    .transfer(0, pipe.reader(), OpenFile.CURRENT_POSITION, 4)
+                                    .await()
+                            }
+                        assertEquals(0, failure.transferred())
+                        // A system that moves the bytes itself refuses before it takes them.
+                        if (failure.effect() == Effect.NONE) {
+                            assertEquals(0, failure.lost())
+                            assertArrayEquals(gone, pipe.reader().read(9).await())
+                        } else {
+                            assertEquals(Effect.PARTIAL_LOSS, failure.effect())
+                            assertEquals(4, failure.lost())
+                        }
+                    }
                 }
             }
         }

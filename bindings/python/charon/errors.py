@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-type Effect = Literal["none", "partial", "committed", "uncertain"]
+type Effect = Literal["none", "partial", "partial_loss", "committed", "uncertain"]
 
 
 class CharonError(Exception):

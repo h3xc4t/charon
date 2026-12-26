@@ -296,6 +296,34 @@ def test_pipes() -> None:
             one.writer.close()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_failed_transfer_tells_what_is_lost(tmp_path: Path, *, asynchronous: bool) -> None:
+    (tmp_path / "file").touch()
+    with (
+        charon.Engine(quirks=["pool_may_wait"]) as engine,
+        engine.open_at(tmp_path / "file", "read").result(LIMIT) as file,
+        engine.pipe().result(LIMIT) as pipe,
+    ):
+
+        async def wait() -> int:
+            return await file.transfer(pipe.reader, 4, offset=0)
+
+        def block() -> int:
+            return file.transfer(pipe.reader, 4, offset=0).result(LIMIT)
+
+        assert pipe.writer.write(b"gone").result(LIMIT) == 4
+        with pytest.raises(errors.CharonError) as failed:
+            _ = asyncio.run(wait()) if asynchronous else block()
+        error = failed.value
+        assert error.transferred == 0
+        # A system that moves the bytes itself refuses before it takes them.
+        if error.effect == "none":
+            assert error.lost == 0
+            assert pipe.reader.read(9).result(LIMIT) == b"gone"
+        else:
+            assert (error.effect, error.lost) == ("partial_loss", 4)
+
+
 def test_a_canceled_operation_closes_what_it_opened() -> None:
     closed: list[int] = []
     engine = cast("native.Engine", cast("object", SimpleNamespace(close=closed.append)))

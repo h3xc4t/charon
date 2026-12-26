@@ -1130,6 +1130,43 @@ static void expect(const charon_engine *const engine, const uint64_t pipe, const
     charon_completion_free(&done);
 }
 
+static void lost(const charon_engine *const engine, const char *const path) {
+    uint64_t operation = 0;
+    uint64_t file = 0;
+    const uint32_t create = CHARON_OPEN_WRITE | CHARON_OPEN_CREATE;
+    ok(charon_file_open(engine, path, strlen(path), create, &file));
+    ok(charon_file_close(engine, file));
+    ok(charon_file_open(engine, path, strlen(path), CHARON_OPEN_READ, &file));
+    const charon_error made = charon_pipe(engine, TAG, &operation);
+    if (made.kind == CHARON_ERROR_UNSUPPORTED) {
+        ok(charon_file_close(engine, file));
+        return;
+    }
+    ok(made);
+    charon_completion done = take(engine, operation);
+    CHECK(done.outcome == CHARON_COMPLETED);
+    const uint64_t reader = done.value;
+    const uint64_t writer = done.second;
+    charon_completion_free(&done);
+    ok(charon_write(
+        engine, writer, CHARON_CURRENT_POSITION, (const uint8_t *)"gone", 4, TAG, &operation));
+    (void)value(engine, operation);
+    ok(charon_transfer(engine, reader, CHARON_CURRENT_POSITION, file, 0, 4, TAG, &operation));
+    done = take(engine, operation);
+    CHECK(done.outcome == CHARON_FAILED && done.transferred == 0);
+    // A system that moves the bytes itself refuses before it takes them.
+    if (done.effect == CHARON_EFFECT_NONE) {
+        CHECK(done.lost == 0);
+        expect(engine, reader, "gone");
+    } else {
+        CHECK(done.effect == CHARON_EFFECT_PARTIAL_LOSS && done.lost == 4);
+    }
+    charon_completion_free(&done);
+    ok(charon_file_close(engine, writer));
+    ok(charon_file_close(engine, reader));
+    ok(charon_file_close(engine, file));
+}
+
 static void pipes(const charon_engine *const engine) {
     uint64_t operation = 0;
     uint64_t readers[2];
@@ -1797,6 +1834,7 @@ int main(const int count, char *const *const arguments) {
         .size = (uint32_t)sizeof waiting, .quirks = CHARON_QUIRK_POOL_MAY_WAIT};
     ok(charon_engine_new(&waiting, &engine));
     pipes(engine);
+    lost(engine, arguments[1]);
     named_pipes(engine);
     words(engine);
     directory_changes(engine, arguments[1]);

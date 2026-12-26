@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'fileutils'
 require 'minitest/autorun'
 require 'pathname'
 require 'tmpdir'
@@ -39,6 +40,27 @@ class FilesTest < Minitest::Test
         assert_kind(:invalid_input) { file.transfer(file, 3).value }
         file.close
         assert_kind(:bad_descriptor) { file.direct_alignment }
+      end
+    end
+  end
+
+  def test_a_failed_transfer_tells_what_is_lost
+    Dir.mktmpdir do |directory|
+      path = File.join(directory, 'file')
+      FileUtils.touch(path)
+      Charon::Engine.open(quirks: [:pool_may_wait]) do |engine|
+        file = engine.open(path, :read)
+        pipe = engine.pipe.value
+        assert_equal 4, pipe.writer.write('gone').value
+        error = assert_raises(Charon::Error) { file.transfer(pipe.reader, 4, offset: 0).value }
+        assert_equal 0, error.transferred
+        # A system that moves the bytes itself refuses before it takes them.
+        if error.effect == :none
+          assert_equal 0, error.lost
+          assert_equal 'gone', pipe.reader.read(9).value
+        else
+          assert_equal [:partial_loss, 4], [error.effect, error.lost]
+        end
       end
     end
   end
