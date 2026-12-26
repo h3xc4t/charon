@@ -45,6 +45,7 @@ use crate::cookie::CompletionCookie;
 use crate::engine::{Config, Engine, Remote, Wakeup, unstarted_syscall};
 use crate::error::{Error, ErrorKind};
 use crate::fallible;
+use crate::net::SocketName;
 use crate::num::usize_from;
 use crate::op::{
     CancelEffect, Done, FailureEffect, OwnedDescriptor, SyscallOp, TargetDescriptor,
@@ -98,6 +99,21 @@ enum Start<'env> {
 }
 
 impl<'env> Submitter<'_, 'env> {
+    /// The address of a registered socket.
+    pub(super) fn local_address(
+        &self,
+        target: TargetDescriptor<'env, 'static>,
+    ) -> Result<SocketName, Error> {
+        self.engine.local_address(target)
+    }
+
+    /// Ends the operation without starting one.
+    #[expect(clippy::unused_self, reason = "takes the place of the operation")]
+    pub(super) const fn nothing(self) -> Started<'env> {
+        let outcome = TerminalOutcome::Completed(0);
+        Started(Start::Ended(Finished { outcome, done: Done::Offload }))
+    }
+
     /// Hands `op` to the engine. If the engine refuses it, or it was canceled
     /// before its turn, the future gives back its buffers with that outcome.
     pub fn submit(self, op: SyscallOp<'env, '_, Heap>) -> Started<'env> {
@@ -167,10 +183,12 @@ enum Request {
 type ResourceKey = (u32, u16);
 
 struct Queue {
-    /// Has room for two requests of each operation and each descriptor, which
-    /// is the most that `operations` and `files` allow.
+    /// Has room for three requests of each operation and two of each
+    /// descriptor. An operation has a start and a cancel. The cancel of the one
+    /// before it in the same place can still wait, but no older one: that one
+    /// ended after its own start, which came after them.
     requests: VecDeque<Request>,
-    /// Operations whose [`Cell`] exists.
+    /// Operations that have not ended, or whose result nobody took.
     operations: usize,
     /// Descriptors registered, being registered or being released.
     files: usize,
@@ -269,13 +287,6 @@ struct Cell<B, const N: usize> {
     shared: Arc<Shared>,
 }
 
-impl<B, const N: usize> Drop for Cell<B, N> {
-    fn drop(&mut self) {
-        // No request names it any more, so its room in the queue is free.
-        self.shared.release_operation();
-    }
-}
-
 struct State<B> {
     build: Option<B>,
     cookie: Option<CompletionCookie>,
@@ -299,16 +310,24 @@ trait Job: Send + Sync {
     fn abandon(&self) -> bool;
 }
 
-impl<B, const N: usize> Job for Cell<B, N>
+/// The closure of an operation and what it owns.
+struct Bound<P, B> {
+    payload: P,
+    build: B,
+}
+
+impl<P, B, const N: usize> Job for Cell<Bound<P, B>, N>
 where
+    P: Send,
     B: for<'a, 'env> FnOnce(
+            P,
             Submitter<'a, 'env>,
             [TargetDescriptor<'env, 'static>; N],
         ) -> Started<'env>
         + Send,
 {
     fn start<'env>(&self, engine: &mut Engine<'env, Heap>) -> Option<Ticket<'env, Running>> {
-        let (build, canceled) = {
+        let (Bound { payload, build }, canceled) = {
             let mut state = lock(&self.state);
             (state.build.take()?, state.canceled)
         };
@@ -318,7 +337,7 @@ where
             let (index, generation) = descriptor.0.key;
             TargetDescriptor::Registered(ResourceId::new(index, generation))
         });
-        match build(Submitter { engine, canceled }, targets).0 {
+        match build(payload, Submitter { engine, canceled }, targets).0 {
             Start::Running(ticket) => {
                 lock(&self.state).cookie = Some(ticket.cookie());
                 Some(ticket)
@@ -339,8 +358,13 @@ where
         };
         match ended {
             Ok(Some(waker)) => waker.wake(),
-            Ok(None) | Err(Err(_)) => {}
-            Err(Ok(finished)) => finished.done.discard(),
+            Ok(None) => {}
+            Err(unwanted) => {
+                self.shared.release_operation();
+                if let Ok(finished) = unwanted {
+                    finished.done.discard();
+                }
+            }
         }
     }
 
@@ -355,15 +379,61 @@ where
 
     fn poll(&self, waker: Waker) -> Poll<Result<Finished, Error>> {
         let (polled, _unneeded) = lock(&self.state).slot.poll(waker);
+        if polled.is_ready() {
+            // Now, and not when the engine thread lets go of this, so that the
+            // task can start its next operation.
+            self.shared.release_operation();
+        }
         polled
     }
 
     fn abandon(&self) -> bool {
         let (result, _waker) = lock(&self.state).slot.abandon();
-        if let Some(Ok(finished)) = result {
-            finished.done.discard();
+        if let Some(result) = result {
+            self.shared.release_operation();
+            if let Ok(finished) = result {
+                finished.done.discard();
+            }
         }
         self.cancel()
+    }
+}
+
+/// Room for one descriptor, given back if nothing is attached.
+pub(super) struct Place(Option<Arc<Shared>>);
+
+impl core::fmt::Debug for Place {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Place").finish_non_exhaustive()
+    }
+}
+
+impl Place {
+    /// [`Handle::attach`] that cannot run out of room, and that refuses a
+    /// descriptor which is not of the `expected` kind.
+    pub(super) fn attach(
+        mut self,
+        descriptor: OwnedDescriptor,
+        expected: Option<ResourceKind>,
+    ) -> Attaching {
+        let state = AttachState { descriptor: Some(descriptor), expected, slot: Slot::EMPTY };
+        let attachment = Arc::new(Attachment { state: Mutex::new(state) });
+        let request = Request::Attach(Arc::clone(&attachment));
+        if self.0.as_ref().is_some_and(|shared| shared.push(request).is_ok()) {
+            // The engine thread gives the room back.
+            self.0 = None;
+        } else {
+            attachment.refuse(Error::new(ErrorKind::Canceled));
+        }
+        Attaching(attachment)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.0 {
+            shared.release_file();
+        }
     }
 }
 
@@ -374,6 +444,7 @@ struct Attachment {
 
 struct AttachState {
     descriptor: Option<OwnedDescriptor>,
+    expected: Option<ResourceKind>,
     slot: Slot<Attached>,
 }
 
@@ -469,16 +540,17 @@ impl Handle {
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Attaching, (Error, OwnedDescriptor)> {
         let descriptor = descriptor.into();
-        if let Err(error) = self.shared.admit_file() {
-            return Err((error, descriptor));
+        match self.place() {
+            Ok(place) => Ok(place.attach(descriptor, None)),
+            Err(error) => Err((error, descriptor)),
         }
-        let state = AttachState { descriptor: Some(descriptor), slot: Slot::EMPTY };
-        let attachment = Arc::new(Attachment { state: Mutex::new(state) });
-        if self.shared.push(Request::Attach(Arc::clone(&attachment))).is_err() {
-            self.shared.release_file();
-            attachment.refuse(Error::new(ErrorKind::Canceled));
-        }
-        Ok(Attaching(attachment))
+    }
+
+    /// Reserves the room of one descriptor, before the operation that makes
+    /// the descriptor.
+    pub(super) fn place(&self) -> Result<Place, Error> {
+        self.shared.admit_file()?;
+        Ok(Place(Some(Arc::clone(&self.shared))))
     }
 
     /// Starts an operation. The engine thread calls `build` with `targets` as
@@ -506,12 +578,35 @@ impl Handle {
             + Send
             + 'static,
     {
+        self.submit_with(targets, build, |build, engine, targets| build(engine, targets))
+            .map_err(|(error, build)| Refused { error, build })
+    }
+
+    /// [`submit`](Self::submit) that gives back what the operation owns if it
+    /// is refused.
+    pub(super) fn submit_with<P, B, const N: usize>(
+        &self,
+        targets: [Descriptor; N],
+        payload: P,
+        build: B,
+    ) -> Result<Submission, (Error, P)>
+    where
+        P: Send + 'static,
+        B: for<'a, 'env> FnOnce(
+                P,
+                Submitter<'a, 'env>,
+                [TargetDescriptor<'env, 'static>; N],
+            ) -> Started<'env>
+            + Send
+            + 'static,
+    {
         if !targets.iter().all(|target| Arc::ptr_eq(&target.0.shared, &self.shared)) {
-            return Err(Refused { error: Error::new(ErrorKind::InvalidInput), build });
+            return Err((Error::new(ErrorKind::InvalidInput), payload));
         }
         if let Err(error) = self.shared.admit_operation() {
-            return Err(Refused { error, build });
+            return Err((error, payload));
         }
+        let build = Bound { payload, build };
         let state = State {
             build: Some(build),
             cookie: None,
@@ -586,7 +681,7 @@ impl Drop for Submission {
 
 #[cold]
 #[expect(clippy::panic, reason = "a broken contract of `Future`, as in the standard library")]
-fn polled_again() -> ! {
+pub(super) fn polled_again() -> ! {
     panic!("a future of an engine thread was polled after it was ready")
 }
 
@@ -706,7 +801,8 @@ struct Owner<'a, 'env> {
 impl<'a, 'env> Owner<'a, 'env> {
     fn new(engine: &'a mut Engine<'env, Heap>, files: usize) -> Result<Self, Error> {
         let operations = engine.capacity();
-        let room = operations.checked_add(files).and_then(|sum| sum.checked_mul(2));
+        let room =
+            operations.checked_mul(3).and_then(|room| room.checked_add(files.checked_mul(2)?));
         let requests = fallible::deque(room.ok_or(Error::new(ErrorKind::InvalidInput))?)?;
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
@@ -834,15 +930,16 @@ impl<'a, 'env> Owner<'a, 'env> {
     }
 
     fn attach(&mut self, attachment: &Attachment) {
-        let descriptor = {
+        let (descriptor, expected) = {
             let mut state = lock(&attachment.state);
             // Nobody waits for it, so it is not worth registering.
-            if state.slot.abandoned { None } else { state.descriptor.take() }
+            let wanted = if state.slot.abandoned { None } else { state.descriptor.take() };
+            (wanted, state.expected)
         };
         let Some(descriptor) = descriptor else {
             return self.shared.release_file();
         };
-        match self.engine.register(descriptor) {
+        match self.engine.register_expecting(descriptor, expected) {
             Ok(resource) => {
                 let id = resource.id();
                 let key = (id.index, id.generation);

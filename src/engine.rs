@@ -4064,7 +4064,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None, primary_attach)
+        self.register_expecting(descriptor.into(), None)
+    }
+
+    /// [`register`](Self::register) that refuses another kind than `expected`,
+    /// as [`register_as`](Self::register_as) does for a kind known to the
+    /// compiler.
+    pub(crate) fn register_expecting(
+        &mut self,
+        descriptor: OwnedDescriptor,
+        expected: Option<ResourceKind>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        self.register_owned(descriptor, expected, primary_attach)
             .map(|(id, kind)| Resource::new(id, kind))
     }
 

@@ -23,7 +23,8 @@
 //! For external executors, [`Driver::readiness`] attaches a single native
 //! wait source and [`Readiness::run`] drives a local future on it.
 //! Their tasks can also use an engine on a thread of its own ([`EngineThread`]),
-//! whose futures are `Send` and `'static`.
+//! whose futures are `Send` and `'static`. [`fs`], [`net`], [`process`] and
+//! [`time`] have files, sockets, pipes, children and timers for them.
 
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -43,8 +44,15 @@ use crate::op::{Completion, SyscallOp, Ticket};
 use crate::slots::BySlot;
 use crate::state::Running;
 
+#[cfg(any(feature = "futures", feature = "tokio"))]
+mod buffered;
+pub mod fs;
 pub(crate) mod handle;
+pub mod io;
+pub mod net;
+pub mod process;
 pub(crate) mod readiness;
+pub mod time;
 pub use handle::{
     Attaching, Descriptor, EngineThread, Finished, Handle, Refused, Started, Submission, Submitter,
 };

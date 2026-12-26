@@ -916,6 +916,28 @@ the `EngineThread` cancels everything, blocks until it has ended and leaves the
 results to their futures. If a wait fails or a closure panics, every future ends
 with an error and no buffer.
 
+`task::fs`, `task::net`, `task::process` and `task::time` have typed objects on a
+`Handle`. Each method is one operation, which starts with the call, except where
+several system calls belong together: a connect creates, registers and connects a
+socket, and an accept registers the connection. The place for a new descriptor is
+reserved before the operation that creates it, so a full table refuses an accept
+and does not close an accepted connection. A `Failure` has the outcome of the
+operation, with its effect, and the buffer. Only the end of the engine loses a
+buffer.
+
+A dropped one-shot future can lose what its operation has already taken from a
+socket or pipe. The streams (`Chunks`, `Incoming`, `Datagrams`, `Interval`) and
+`Child::wait` own their operation between two polls, so an abandoned `next` or
+`wait` loses nothing. They repeat single operations. Multishot streams of the
+engine are not used.
+
+`task::io::Buffered` has `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of
+`futures-io` (feature `futures`) and of Tokio (feature `tokio`). Those traits
+borrow the buffer of the caller for one poll only, so it copies through a buffer
+of its own in each direction. It reads ahead and reports the error of a write with
+the next write, flush or shutdown. With `futures` the streams also implement
+`futures_core::Stream`.
+
 Prove pure state transitions and arithmetic with Kani. Exercise kernel claims
 with native tests and distinguish execution from cross-target type checking.
 Use loom for concurrent state and Miri for Rust-side memory safety. See

@@ -81,6 +81,20 @@ fn sleep_often(handle: &Handle) {
 }
 
 #[test]
+fn a_result_frees_the_place_of_its_operation() {
+    let engine = start(1);
+    let handle = engine.handle();
+    // `sleep` panics if the engine is full.
+    sleep_often(&handle);
+    for _ in 0..100 {
+        let canceled = sleep(&handle, HOUR);
+        canceled.cancel();
+        let ended = local(canceled).expect("engine runs");
+        assert_eq!(ended.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+    }
+}
+
+#[test]
 fn threads_share_an_engine() {
     let engine = start(64);
     thread::scope(|scope| {

@@ -338,6 +338,54 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<Error> for std::io::Error {
+    /// The system's error if it has a code. Otherwise an error of the closest
+    /// kind, whose source is the [`Error`]. A cancellation is
+    /// [`Other`](std::io::ErrorKind::Other), since callers repeat what was
+    /// [`Interrupted`](std::io::ErrorKind::Interrupted).
+    fn from(error: Error) -> Self {
+        if error.os_code != 0 {
+            return Self::from_raw_os_error(error.os_code);
+        }
+        let kind = match error.kind {
+            ErrorKind::TimedOut => std::io::ErrorKind::TimedOut,
+            ErrorKind::WouldBlock => std::io::ErrorKind::WouldBlock,
+            ErrorKind::Interrupted => std::io::ErrorKind::Interrupted,
+            ErrorKind::NotFound => std::io::ErrorKind::NotFound,
+            ErrorKind::PermissionDenied => std::io::ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput => std::io::ErrorKind::InvalidInput,
+            ErrorKind::Busy => std::io::ErrorKind::ResourceBusy,
+            ErrorKind::Unsupported => std::io::ErrorKind::Unsupported,
+            ErrorKind::BrokenPipe => std::io::ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionRefused => std::io::ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset => std::io::ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted => std::io::ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected => std::io::ErrorKind::NotConnected,
+            ErrorKind::AddressInUse => std::io::ErrorKind::AddrInUse,
+            ErrorKind::AddressNotAvailable => std::io::ErrorKind::AddrNotAvailable,
+            ErrorKind::AlreadyExists => std::io::ErrorKind::AlreadyExists,
+            ErrorKind::NotADirectory => std::io::ErrorKind::NotADirectory,
+            ErrorKind::IsADirectory => std::io::ErrorKind::IsADirectory,
+            ErrorKind::DirectoryNotEmpty => std::io::ErrorKind::DirectoryNotEmpty,
+            ErrorKind::CrossesDevices => std::io::ErrorKind::CrossesDevices,
+            ErrorKind::OutOfMemory => std::io::ErrorKind::OutOfMemory,
+            ErrorKind::InvalidData => std::io::ErrorKind::InvalidData,
+            ErrorKind::Canceled
+            | ErrorKind::BadDescriptor
+            | ErrorKind::TryAgain
+            | ErrorKind::LimitReached
+            | ErrorKind::BadAddress
+            | ErrorKind::FenceFailed
+            | ErrorKind::Other => std::io::ErrorKind::Other,
+        };
+        Self::new(kind, error)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/portable/error.rs"]
+mod io_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/linux/error.rs"]
 mod tests;

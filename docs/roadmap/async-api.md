@@ -1,8 +1,10 @@
 # Asynchronous Rust API
 
-`task::EngineThread` and its `Handle` serve the tasks of any executor. `task::Driver` has futures that
-stay on the thread of the engine, and `Readiness::run` drives one local future inside another executor
-([layers](../architecture.md#layers-and-verification)). The steps below are planned.
+`task::EngineThread` and its `Handle` serve the tasks of any executor. `task::fs`, `net`, `process`
+and `time` have typed objects on the handle, and `task::io::Buffered` has the traits of `futures-io`
+and Tokio ([layers](../architecture.md#layers-and-verification)). `task::Driver` has futures that
+stay on the thread of the engine, and `Readiness::run` drives one local future inside another
+executor. The steps below are planned.
 
 ## The constraint
 
@@ -12,25 +14,28 @@ refuses such a future in `tokio::task::spawn_local` (Tokio 1), `compio_runtime::
 takes it. Types on `Driver` alone would therefore work only within the one future given to
 `Readiness::run`.
 
-## Order
+## Open
 
-1. **Types on the handle**: files, TCP, UDP and Unix-domain sockets, pipes, timers and processes.
-   Each method takes and returns an owned buffer. Accept and receive streams implement
-   `futures_core::Stream`.
-2. **Traits of the ecosystem**, each behind its feature: `AsyncRead` and `AsyncWrite` of
-   `futures-io` and of Tokio. These borrow the caller's buffer, so the object owns a buffer and the
-   operation in flight, and copies. A dropped read must lose no bytes. Check the owned-buffer
-   traits of compio and monoio before promising them.
-3. **Drivers without a thread between engine and executor**, as an optimization to be measured.
+1. **Drivers without a thread between engine and executor**, as an optimization to be measured.
    They wait on the descriptor of the engine with `AsyncFd` of Tokio, `Async` of async-io or their
    like, and race it against the next timer. IOCP, `poll` and the pool have no such descriptor.
    Test the wakeup that is lost when readiness is cleared after the drain.
+2. **Multishot accept and receive** behind `Incoming` and `Chunks`, which repeat single operations.
+   Measure first.
+3. **What the types leave out.** On Windows: opening files and other operations on paths, which the
+   engine takes only below an open directory, anonymous pipes, which are not overlapped, and
+   Unix-domain sockets, which no backend binds or connects. Everywhere: Unix-domain datagrams,
+   whose `RecvMsg` and `SendMsg` take only UDP.
+
+The buffer traits of compio and monoio are not planned. They let the caller choose the type of the
+buffer, and an engine takes only its own (`IoBuf`), so an implementation would copy as `Buffered`
+does. Tasks of both runtimes use the methods that take an `IoBuf`.
 
 ## Runtimes
 
 `tests/runtimes` spawns a task on each runtime that waits for operations of an `EngineThread`, so that
-only a wakeup from another thread can end its wait. It is a package of its own, so that the published
-crate gets no dependency on a runtime it has no code for.
+only a wakeup from another thread can end its wait, and uses the traits from Tokio and smol. It is a
+package of its own, so that the published crate gets no dependency on a runtime it has no code for.
 
 | Runtime | Systems | `EngineThread` | `Readiness::run` |
 | --- | --- | --- | --- |
