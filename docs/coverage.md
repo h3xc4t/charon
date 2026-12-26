@@ -263,7 +263,7 @@ operation's admission and routing as shown in the matrix.
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | – | – | – | – | – | N T1 | – |
 | `Pipe` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
-| `WaitChild` | – | – | N | N | – | – | N | N | – | – | – | – | – | – | – | N | – |
+| `WaitChild` | – | – | N | N | – | – | N | N | – | – | N | – | – | – | – | N | – |
 | `Spawn` | – | – | – | – | – | N | – | – | N | N | – | N | – | – | – | – | N |
 | `FutexWait` | – | – | N | – | – | R T1 | – | – | R T1 | R T1 | – | R T1 | – | – | R T1 | – | R T1 |
 | `FutexWake` | N | N | N | – | – | N | – | – | N | N | – | N | N | – | N | – | N |
@@ -675,7 +675,8 @@ cross-checked with Clippy only.
 | `PORT_SOURCE_AIO` | Not exposed: needs a POSIX AIO ownership contract |
 | `/dev/poll` | A primary of its own, `SolarisDevPoll` ([below](#devpoll)) |
 
-`SignalWait` and `WaitChild` have no event-port route.
+`WaitChild` associates the `psinfo` file of the child
+([quirks](quirks.md#child-waits-on-event-ports)). `SignalWait` has no event-port route.
 
 Event ports stay the default over [`/dev/poll`](#devpoll), which costs a removal
 write after each operation where event ports drop the association on delivery.

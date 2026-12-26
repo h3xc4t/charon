@@ -982,7 +982,7 @@ pub(crate) enum Request<'a> {
     SetOption {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue, windows)),
+            not(any(target_os = "linux", kqueue, event_ports, windows)),
             expect(dead_code, reason = "SetOption is refused on this target")
         )]
         option: crate::options::SocketOption,
@@ -1402,14 +1402,17 @@ pub(crate) enum Request<'a> {
         command: crate::spawn::RawCommand,
     },
     WaitChild {
-        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue waits by PID"))]
+        #[cfg_attr(
+            not(any(kqueue, event_ports)),
+            expect(dead_code, reason = "only kqueue and event ports wait by PID")
+        )]
         pid: u32,
         #[cfg(target_os = "linux")]
         pidfd: std::os::fd::BorrowedFd<'a>,
         #[cfg(windows)]
         handle: std::os::windows::io::BorrowedHandle<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, event_ports)),
             expect(
                 dead_code,
                 reason = "Windows handles WaitMode in the engine; other targets lack a wait route"

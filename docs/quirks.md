@@ -1912,6 +1912,21 @@ open file while an operation waits can block the engine thread; the caller
 must not do that. Tested on OmniOS r151060
 (`event_ports_take_only_transfers_that_cannot_block`).
 
+### Child waits on event ports
+
+Event ports have no source for processes. `WaitChild` opens `/proc/PID/psinfo`
+and associates it: the port reports `POLLHUP` once the process ends. illumos
+and Solaris report the same hangup when the process executes a set-user-ID
+program, and at the start of an exit, before the child can be reaped. The
+driver therefore asks `waitid(2)` with `WNOHANG` after each hangup. If the
+child still runs, it associates the file again after 1 ms, because a file that
+has hung up reports at once.
+
+The wait keeps P1 to P10 and needs no opt-in. It costs one descriptor for each
+waiting child. A child that something else reaped fails with `ECHILD`. The
+`/dev/poll` primary has no route. Tested on OmniOS r151060
+(`tests/kernel/illumos/engine/children.rs`); on Solaris only compiled.
+
 ### File events on event ports
 
 `WatchVnode` on illumos uses `PORT_SOURCE_FILE`, which takes a name. The port

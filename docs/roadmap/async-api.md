@@ -22,7 +22,6 @@ The API works in the four runtimes below. The types leave out:
 - **Windows:** opening files and other operations on paths, which the engine takes only below an open
   directory, anonymous pipes, which are not overlapped, and Unix-domain sockets, which no backend
   binds or connects.
-- **illumos and Solaris:** socket options and waiting for children, which have no route there.
 - **Everywhere:** Unix-domain datagrams, whose `RecvMsg` and `SendMsg` take only UDP.
 
 Multishot accept and receive behind `Incoming` and `Chunks` are not planned. On Linux 7.3 x86_64 with

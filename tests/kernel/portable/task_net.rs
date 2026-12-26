@@ -67,12 +67,7 @@ fn a_connection_carries_bytes_both_ways() {
         let (client, server) = pair(&handle).await;
         assert_eq!(client.peer_addr(), server.local_addr());
         assert_eq!(client.local_addr(), server.peer_addr());
-        let option = client.set_option(SocketOption::TcpNoDelay(true)).await;
-        if cfg!(event_ports) {
-            assert_eq!(option.expect_err("no route").error.kind(), ErrorKind::Unsupported);
-        } else {
-            option.expect("option");
-        }
+        client.set_option(SocketOption::TcpNoDelay(true)).await.expect("option");
 
         client.write_all(filled(b"ferry")).await.expect("sent");
         let (count, buf) = server.read(room(9)).await.expect("received");

@@ -3992,7 +3992,7 @@ pub(crate) fn reap_child(
 }
 
 /// `errno` after a failed C library call.
-fn last_errno() -> Errno {
+pub(super) fn last_errno() -> Errno {
     Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)
 }
 

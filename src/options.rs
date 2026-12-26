@@ -2337,7 +2337,7 @@ fn map_sockopt_errno(errno: rustix::io::Errno) -> Error {
     }
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, event_ports))]
 fn map_last_os_error() -> Error {
     let err = std::io::Error::last_os_error();
     if let Some(code) = err.raw_os_error() {
@@ -2433,14 +2433,16 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 
 /// Checks which connect options the backend can apply after connection.
 pub(crate) fn validate_connect(
-    #[cfg(any(target_os = "linux", kqueue, windows))] target: crate::sys::Target<'_>,
-    #[cfg(not(any(target_os = "linux", kqueue, windows)))] _target: crate::sys::Target<'_>,
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))] target: crate::sys::Target<'_>,
+    #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))] _target: crate::sys::Target<
+        '_,
+    >,
     setup: &ConnectSetup,
 ) -> Result<(), Error> {
     if *setup == ConnectSetup::new() {
         return Ok(());
     }
-    #[cfg(any(target_os = "linux", kqueue, windows))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
     {
         let supported = ConnectSetup {
             common: CommonConnectSetup {
@@ -2455,17 +2457,18 @@ pub(crate) fn validate_connect(
         }
         validate_registered_tcp(target)
     }
-    #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+    #[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
     {
         Err(Error::new(ErrorKind::Unsupported))
     }
 }
 
 /// Targets with a verified, read-only TCP admission probe.
-pub(crate) const TYPED_TCP_SETUP: bool = cfg!(any(target_os = "linux", kqueue, windows));
+pub(crate) const TYPED_TCP_SETUP: bool =
+    cfg!(any(target_os = "linux", kqueue, event_ports, windows));
 
 /// Verify socket identity before mutating it.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<(), Error> {
     let invalid = Error::new(ErrorKind::InvalidInput);
     target.registered.is_some().ok_or(invalid)?;
@@ -2485,6 +2488,7 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
                 target_os = "netbsd",
                 target_os = "openbsd",
                 target_vendor = "apple",
+                event_ports,
             ) => {
                 rustix::net::getsockname(fd)?.address_family()
             }
@@ -2494,12 +2498,14 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
         core::cfg_select! {
             // Without SO_PROTOCOL, XNU and the DragonFly, NetBSD and OpenBSD
             // kernels answer a read-only TCP option query on unconnected TCP
-            // streams and refuse it otherwise.
+            // streams and refuse it otherwise. So does illumos, whose
+            // `SO_PROTOTYPE` rustix lacks.
             any(
                 target_os = "dragonfly",
                 target_os = "netbsd",
                 target_os = "openbsd",
                 target_vendor = "apple",
+                event_ports,
             ) => {
                 sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from)
             }
@@ -2510,7 +2516,7 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
 
 /// Verify that the registered socket belongs to the option's family.
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows)),
+    not(any(target_os = "linux", kqueue, event_ports, windows)),
     expect(clippy::missing_const_for_fn, reason = "reads the socket on the other systems")
 )]
 pub(crate) fn validate_option(
@@ -2559,12 +2565,12 @@ pub(crate) fn validate_option(
 /// # Errors
 ///
 /// The normalized `setsockopt` error.
-#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg(any(target_os = "linux", kqueue, event_ports, windows))]
 pub(crate) fn set_option(fd: BorrowedDescriptor<'_>, option: SocketOption) -> Result<(), Error> {
     os::set_option(fd, option)
 }
 
-#[cfg(not(any(target_os = "linux", kqueue, windows)))]
+#[cfg(not(any(target_os = "linux", kqueue, event_ports, windows)))]
 pub(crate) const fn validate_registered_tcp(_target: crate::sys::Target<'_>) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -2595,13 +2601,13 @@ pub(crate) fn apply_connect(fd: BorrowedDescriptor<'_>, setup: &ConnectSetup) ->
 mod os {
     use core::num::NonZeroU32;
     use core::time::Duration;
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     use std::os::fd::AsRawFd as _;
     use std::os::fd::BorrowedFd;
 
     use rustix::net::sockopt;
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     use super::map_last_os_error;
     use super::{
         AcceptFlags, CommonAcceptSetup, CommonConnectSetup, CommonSocketSetup, ConnectFlags,
@@ -2610,7 +2616,7 @@ mod os {
     use crate::error::{Error, ErrorKind};
     use crate::num::usize_from;
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     fn setsockopt_val<T>(
         fd: BorrowedFd<'_>,
         level: libc::c_int,
@@ -2656,7 +2662,7 @@ mod os {
         Err(map_last_os_error())
     }
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     fn setsockopt_cint(
         fd: BorrowedFd<'_>,
         level: libc::c_int,
@@ -2786,7 +2792,7 @@ mod os {
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
     fn apply_keepalive(fd: BorrowedFd<'_>, ka: KeepAlive) -> Result<(), Error> {
@@ -2795,7 +2801,8 @@ mod os {
             target_vendor = "apple",
             target_os = "freebsd",
             target_os = "dragonfly",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            event_ports
         ))]
         {
             if let Some(idle) = ka.idle {
@@ -2814,7 +2821,8 @@ mod os {
             target_vendor = "apple",
             target_os = "freebsd",
             target_os = "dragonfly",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            event_ports
         )))]
         {
             let _ = (fd, ka);
@@ -2823,7 +2831,7 @@ mod os {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
     fn apply_ip_tos(fd: BorrowedFd<'_>, tos: u8) -> Result<(), Error> {
@@ -2838,13 +2846,19 @@ mod os {
         {
             sockopt::set_ip_tos(fd, tos).map_err(map_sockopt_errno)
         }
+        // rustix has no such function there.
+        #[cfg(event_ports)]
+        {
+            setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_TOS, tos.into())
+        }
         #[cfg(not(any(
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
             target_os = "dragonfly",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            event_ports
         )))]
         {
             let _ = (fd, tos);
@@ -2853,7 +2867,7 @@ mod os {
     }
 
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, event_ports)),
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
     fn apply_ipv6_tclass(fd: BorrowedFd<'_>, tc: u8) -> Result<(), Error> {
@@ -2868,13 +2882,19 @@ mod os {
         {
             sockopt::set_ipv6_tclass(fd, u32::from(tc)).map_err(map_sockopt_errno)
         }
+        // rustix has no such function there.
+        #[cfg(event_ports)]
+        {
+            setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, tc.into())
+        }
         #[cfg(not(any(
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
             target_os = "dragonfly",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            event_ports
         )))]
         {
             let _ = (fd, tc);
@@ -3098,7 +3118,7 @@ mod os {
         )
     }
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     pub(super) fn set_option(fd: BorrowedFd<'_>, option: super::SocketOption) -> Result<(), Error> {
         let mut opts = SharedCommon::default();
         match option {
@@ -3126,7 +3146,7 @@ mod os {
         apply_shared_common(fd, opts)
     }
 
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, event_ports))]
     fn set_unix_option(fd: BorrowedFd<'_>, option: unix::UnixOption) -> Result<(), Error> {
         use unix::UnixOption as O;
         match option {

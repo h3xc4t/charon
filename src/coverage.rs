@@ -345,6 +345,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
                 K::PollReady,
             ]);
             match os {
+                Os::Solaris if matches!(backend, Backend::SolarisEventPorts) => {
+                    set.union(KindSet::of(&[K::WaitChild]))
+                }
                 Os::Linux => set.union(KindSet::of(&[K::RecvHandles, K::FenceWait])),
                 Os::Bsd => set.union(KindSet::of(&[K::RecvHandles])),
                 Os::Apple | Os::Solaris | Os::Windows | Os::Redox | Os::Other => set,

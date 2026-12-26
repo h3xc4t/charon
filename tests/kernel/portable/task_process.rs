@@ -34,16 +34,6 @@ fn adopt(engine: &EngineThread, mut command: Command) -> Child {
     Child::from_handle(&engine.handle(), child)
 }
 
-#[cfg(event_ports)]
-#[test]
-fn a_child_cannot_be_waited_for() {
-    let engine = start();
-    let mut child = adopt(&engine, command("exit 7", "exit 7"));
-    let refused = local(child.wait()).expect_err("no route");
-    assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-}
-
-#[cfg(not(event_ports))]
 #[test]
 fn a_child_tells_its_status_again() {
     let engine = start();
@@ -53,7 +43,6 @@ fn a_child_tells_its_status_again() {
     local(child.kill()).expect("nothing to do");
 }
 
-#[cfg(not(event_ports))]
 #[test]
 fn a_child_can_be_killed_after_an_abandoned_wait() {
     let engine = start();
@@ -147,12 +136,7 @@ mod unix {
                 found.extend_from_slice(chunk.expect("chunk").as_slice());
             }
             assert_eq!(found, b"ferry");
-            let ended = child.wait().await;
-            if cfg!(event_ports) {
-                assert_eq!(ended.expect_err("no route").error.kind(), ErrorKind::Unsupported);
-            } else {
-                assert_eq!(ended.expect("ended"), ExitStatus::Exited(3));
-            }
+            assert_eq!(child.wait().await.expect("ended"), ExitStatus::Exited(3));
         });
     }
 
