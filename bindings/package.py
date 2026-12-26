@@ -5,7 +5,7 @@
     package.py pack NAME...      build packages into target/packages
     package.py try NAME...       install each in an empty directory, and run a program with it
 
-The names are c, csharp, go, java, node, python, ruby and zig, by default all but csharp. `java`
+The names are c, csharp, go, java, node, python, ruby, swift and zig, by default all but csharp. `java`
 has Kotlin too. A package holds the libraries of each system in target/natives, so a release needs
 those of the other systems there first. Nothing here uploads anything.
 """
@@ -207,6 +207,37 @@ func main() {
     run("go", "run", ".", cwd=program, CGO_LDFLAGS=f"-L{at} -Wl,-rpath,{at}")
 
 
+def pack_swift() -> None:
+    """SwiftPM takes the package from the repository, by its tag X.Y.Z or vX.Y.Z."""
+
+
+def try_swift(scratch: pathlib.Path) -> None:
+    """A dependency by version, for which SwiftPM refuses the flags that a checkout may have."""
+    source = scratch / "charon"
+    copy_tracked(source, "Package.swift", "bindings/swift")
+    git = ("git", "-c", "user.name=try", "-c", "user.email=try@example.invalid",
+           "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false")  # fmt: skip
+    run("git", "init", "-q", cwd=source)
+    run("git", "add", "-f", ".", cwd=source)
+    run(*git, "commit", "-q", "-m", "try", cwd=source)
+    run(*git, "tag", f"v{VERSION}", cwd=source)
+    program = scratch / "try"
+    (program / "Sources/try").mkdir(parents=True)
+    _ = (program / "Package.swift").write_text(
+        "// swift-tools-version: 6.2\nimport PackageDescription\n"
+        'let package = Package(name: "try", platforms: [.macOS(.v15)], dependencies: [\n'
+        f'    .package(url: "file://{source}", from: "{VERSION}")\n], targets: [\n'
+        '    .executableTarget(name: "try", dependencies: [\n'
+        '        .product(name: "Charon", package: "charon")])\n])\n'
+    )
+    _ = (program / "Sources/try/main.swift").write_text(
+        "import Charon\nlet engine = try Engine()\n"
+        "try await engine.sleep(for: .zero)\nawait engine.close()\n"
+    )
+    at = NATIVES / HOST
+    run("swift", "run", "-Xlinker", f"-L{at}", "-Xlinker", "-rpath", "-Xlinker", at, cwd=program)
+
+
 def pack_node() -> None:
     into = fresh(HERE / "node/native")
     for system in systems():
@@ -393,6 +424,22 @@ def try_java(scratch: pathlib.Path) -> None:
         "        engine.sleep(java.time.Duration.ZERO).join();\n    }\n}\n"
     )
     run("java", "--enable-native-access=ALL-UNNAMED", "-cp", found, scratch / "Try.java")
+    if shutil.which("kotlinc") is None:
+        print("kotlin was not tried: no kotlinc")
+        return
+    kotlin = next(scratch.rglob(f"charon-kotlin-{VERSION}.jar"))
+    coroutines = next((HERE / "java/target/jars").glob("kotlinx-coroutines-*.jar"))
+    path = os.pathsep.join(map(str, (found, kotlin, coroutines)))
+    _ = (scratch / "Try.kt").write_text(
+        "import io.github.h3xc4t.charon.Engine\nimport io.github.h3xc4t.charon.kotlin.await\n"
+        "import kotlinx.coroutines.runBlocking\n"
+        "fun main() = Engine().use { engine ->\n"
+        "    runBlocking { engine.sleep(java.time.Duration.ZERO).await() }\n}\n"
+    )
+    program = scratch / "try.jar"
+    run("kotlinc", scratch / "Try.kt", "-classpath", path, "-include-runtime", "-d", program)
+    path = os.pathsep.join((path, str(program)))
+    run("java", "--enable-native-access=ALL-UNNAMED", "-cp", path, "TryKt")
 
 
 def main() -> None:
@@ -403,7 +450,7 @@ def main() -> None:
     if what not in ("pack", "try"):
         sys.exit(__doc__)
     PACKAGES.mkdir(parents=True, exist_ok=True)
-    for name in names or ["c", "go", "java", "node", "python", "ruby", "zig"]:
+    for name in names or ["c", "go", "java", "node", "python", "ruby", "swift", "zig"]:
         print("##", what, name, flush=True)
         if what == "pack":
             globals()[f"pack_{name}"]()
