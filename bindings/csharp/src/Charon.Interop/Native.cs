@@ -37,6 +37,10 @@ internal struct Config
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct Part(nint Data, nuint Length);
 
+/// <summary>The structure <c>charon_socket_option</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct RawSocketOption(uint Option, ulong Value, nint Bytes, nuint Length);
+
 /// <summary>The structure <c>charon_command</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct RawCommand
@@ -641,6 +645,47 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "charon_socket")]
     internal static partial Status Socket(
         EngineHandle engine, uint family, uint kind, uint options, ulong tag, out ulong operation);
+
+    [LibraryImport(Library, EntryPoint = "charon_socket_with_options")]
+    private static partial Status SocketWithOptions(
+        EngineHandle engine, uint family, uint kind, uint flags, ReadOnlySpan<RawSocketOption> options,
+        nuint count, ulong tag, out ulong operation);
+
+    /// <summary>The library copies the options before this returns.</summary>
+    internal static unsafe Status SocketWithOptions(
+        EngineHandle engine, uint family, uint kind, uint flags,
+        ReadOnlySpan<(uint Option, ulong Value, byte[]? Bytes)> options, ulong tag, out ulong operation)
+    {
+        // One block has the bytes of all options. It is not empty, so its address is not null.
+        int size = 1;
+        foreach ((uint _, ulong _, byte[]? bytes) in options)
+        {
+            size += bytes?.Length ?? 0;
+        }
+
+        byte[] block = new byte[size];
+        RawSocketOption[] raw = new RawSocketOption[options.Length];
+        fixed (byte* start = block)
+        {
+            int offset = 0;
+            for (int index = 0; index < raw.Length; index++)
+            {
+                (uint option, ulong value, byte[]? bytes) = options[index];
+                if (bytes is null)
+                {
+                    raw[index] = new RawSocketOption(option, value, 0, 0);
+                    continue;
+                }
+
+                bytes.CopyTo(block, offset);
+                raw[index] = new RawSocketOption(option, value, (nint)(start + offset), (nuint)bytes.Length);
+                offset += bytes.Length;
+            }
+
+            return SocketWithOptions(
+                engine, family, kind, flags, raw, (nuint)raw.Length, tag, out operation);
+        }
+    }
 
     [LibraryImport(Library, EntryPoint = "charon_bind")]
     internal static partial Status Bind(

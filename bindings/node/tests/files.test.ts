@@ -168,6 +168,20 @@ void suite("files", { timeout: 60_000 }, () => {
     await stream.setOption("linger", "off");
     await fails("InvalidInput", stream.setOption("ttl", 256));
 
+    await using set = await engine.socket("ipv4", { settings: { noDelay: 1, keepAliveCount: 4n } });
+    assert.ok(set.localAddress() !== undefined);
+    const device = engine.socket("ipv4", { settings: { device: "lo" } });
+    if (process.platform === "linux") await (await device).close();
+    else await fails("Unsupported", device);
+    await fails("InvalidInput", engine.socket("ipv4", { settings: { multicastTtl: 256 } }));
+    await fails("InvalidInput", engine.socket("ipv4", { settings: { device: "" } }));
+    for (const address of ["10.1.2.3", "a", ""]) {
+      await fails("InvalidInput", engine.socket("ipv4", { multicastGroup: { address } }));
+    }
+    const multicastGroup = { address: "239.1.2.3", interface: 0x7f000001 };
+    await using member = await engine.socket("ipv4", { kind: "datagram", multicastGroup });
+    assert.ok(member.localAddress() !== undefined);
+
     await using socket = await engine.socket("ipv4", { kind: "datagram" });
     await socket.bind(found);
     const own = socket.localAddress();

@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "charon.h"
 
@@ -261,6 +262,60 @@ enum class StreamOption : std::uint32_t {
     vsock_buffer_max = CHARON_OPTION_VSOCK_BUFFER_MAX,
     /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
     vsock_connect_timeout = CHARON_OPTION_VSOCK_CONNECT_TIMEOUT,
+    // The rest is only for a new socket, as a SocketSetting.
+    /// The nanoseconds before the first probe of an idle connection, rounded up to a second. It
+    /// turns probes on, as do the next two.
+    keep_alive_idle = CHARON_OPTION_KEEP_ALIVE_IDLE,
+    /// The nanoseconds between probes, rounded up to a second.
+    keep_alive_interval = CHARON_OPTION_KEEP_ALIVE_INTERVAL,
+    /// The probes without an answer that end a connection, at least 1.
+    keep_alive_count = CHARON_OPTION_KEEP_ALIVE_COUNT,
+    /// Send data with the first packet of a connection: 0 or 1.
+    fast_open = CHARON_OPTION_FAST_OPEN,
+    /// The bytes of each datagram that the system cuts a larger send into, from 1 to 65535. Linux.
+    segment_size = CHARON_OPTION_SEGMENT_SIZE,
+    /// Give this machine its own IPv4 multicast datagrams: 0 or 1.
+    multicast_loop = CHARON_OPTION_MULTICAST_LOOP,
+    /// Give this machine its own IPv6 multicast datagrams: 0 or 1.
+    multicast_loop_ipv6 = CHARON_OPTION_MULTICAST_LOOP_IPV6,
+    /// The TTL of IPv4 multicast datagrams, up to 255.
+    multicast_ttl = CHARON_OPTION_MULTICAST_TTL,
+    /// The hop limit of IPv6 multicast datagrams, up to 255.
+    multicast_hops = CHARON_OPTION_MULTICAST_HOPS,
+    /// The interface that sends IPv4 multicast datagrams, as one of its addresses: 0x7f000001 is
+    /// 127.0.0.1.
+    multicast_interface = CHARON_OPTION_MULTICAST_INTERFACE,
+    /// The interface that sends IPv6 multicast datagrams, as its index.
+    multicast_interface_ipv6 = CHARON_OPTION_MULTICAST_INTERFACE_IPV6,
+    /// The nanoseconds for which a connection waits for data before it is accepted, rounded up to a
+    /// second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+    defer_accept = CHARON_OPTION_DEFER_ACCEPT,
+    /// Allow binding to an address that this machine does not have: 0 or 1. Some Unix systems.
+    free_bind = CHARON_OPTION_FREE_BIND,
+    /// Take connections for addresses of others: 0 or 1. Some Unix systems, with a privilege.
+    transparent = CHARON_OPTION_TRANSPARENT,
+    /// Use the timestamps of TCP: 0 or 1. Windows.
+    tcp_timestamps = CHARON_OPTION_TCP_TIMESTAMPS,
+    /// The processor that handles the connection: its number, plus its group shifted left by 32
+    /// bits, plus the NUMA node shifted left by 16 bits. Windows.
+    processor = CHARON_OPTION_PROCESSOR,
+    /// End a connection attempt at the first ICMP error: 0 or 1. Windows.
+    fail_on_icmp_error = CHARON_OPTION_FAIL_ON_ICMP_ERROR,
+    /// Take a random free port: 0 or 1. Windows and Apple systems.
+    random_port = CHARON_OPTION_RANDOM_PORT,
+    /// Take the local port as late as possible, so that connections can share it: 0 or 1. Windows.
+    reuse_unicast_port = CHARON_OPTION_REUSE_UNICAST_PORT,
+    /// Take free ports for each local address and not for all of them: 0 or 1. Windows.
+    port_scalability = CHARON_OPTION_PORT_SCALABILITY,
+    /// Prefer this socket, among those that share its port, for packets that this processor
+    /// received. Linux.
+    incoming_cpu = CHARON_OPTION_INCOMING_CPU,
+    /// The routing table. FreeBSD.
+    routing_table = CHARON_OPTION_ROUTING_TABLE,
+    /// Use only the interface with this index. Apple systems.
+    bound_interface = CHARON_OPTION_BOUND_INTERFACE,
+    /// Let other processes of the same user share the port: 0 or 1. Apple systems.
+    share_with_user = CHARON_OPTION_SHARE_WITH_USER,
 };
 /// The values of StreamOption::service_type.
 enum class ServiceType : std::uint64_t {
@@ -289,6 +344,34 @@ enum class NameOption : std::uint32_t {
     congestion = CHARON_NAME_CONGESTION,
     /// The TCP stack. FreeBSD.
     tcp_stack = CHARON_NAME_TCP_STACK,
+    /// The name of the only network interface to use, up to 15 bytes. Linux, for a new socket only.
+    device = CHARON_NAME_DEVICE,
+};
+/// An option of a new socket. It refers to its name, which must stay valid until Engine::socket has
+/// returned.
+class SocketSetting {
+  public:
+    SocketSetting(const StreamOption option, const std::uint64_t value) noexcept
+        : raw_{std::to_underlying(option), value, nullptr, 0} {}
+    SocketSetting(const NameOption option, const std::string_view name) noexcept
+        : raw_{
+              std::to_underlying(option),
+              0,
+              reinterpret_cast<const std::uint8_t *>(name.empty() ? "" : name.data()),
+              name.size()} {}
+    /// Join the multicast group with this address, IPv4 or IPv6. `interface` is 0 for one that the
+    /// system takes, else for IPv4 an address of it as a number, 0x7f000001 for 127.0.0.1, and for
+    /// IPv6 its index.
+    [[nodiscard]] static SocketSetting multicast_group(
+        const std::span<const std::uint8_t> address, const std::uint32_t interface) noexcept {
+        return SocketSetting{
+            {CHARON_NAME_MULTICAST_GROUP, interface, address.data(), address.size()}};
+    }
+
+  private:
+    friend class Engine;
+    explicit SocketSetting(const charon_socket_option raw) noexcept : raw_{raw} {}
+    charon_socket_option raw_;
 };
 enum class Shutdown : std::uint32_t {
     receive = CHARON_SHUTDOWN_RECEIVE,
@@ -1479,6 +1562,31 @@ class [[nodiscard]] Engine {
                 std::to_underlying(family),
                 std::to_underlying(kind),
                 std::to_underlying(options),
+                std::to_underlying(tag),
+                operation);
+        });
+    }
+    /// Start to create a socket with settings, of which each may occur once. They are set before
+    /// anything else can use the socket, and if one fails there is none.
+    [[nodiscard]] Result<Operation> socket(
+        const Family family,
+        const SocketKind kind,
+        const SocketOption options,
+        const std::span<const SocketSetting> settings,
+        const Tag tag) const {
+        std::vector<charon_socket_option> raw;
+        raw.reserve(settings.size());
+        for (const SocketSetting &setting : settings) {
+            raw.push_back(setting.raw_);
+        }
+        return submit([&](std::uint64_t *const operation) {
+            return charon_socket_with_options(
+                raw_.get(),
+                std::to_underlying(family),
+                std::to_underlying(kind),
+                std::to_underlying(options),
+                raw.data(),
+                raw.size(),
                 std::to_underlying(tag),
                 operation);
         });
@@ -3166,6 +3274,17 @@ class [[nodiscard]] Loop {
         return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
             state.opens = true;
             return engine.socket(family, kind, options, tag);
+        });
+    }
+    /// As for open(). The settings must stay valid until the co_await starts the operation.
+    [[nodiscard]] auto socket(
+        const Family family,
+        const SocketKind kind,
+        const SocketOption options,
+        const std::span<const SocketSetting> settings) const {
+        return awaitable([=](const Engine &engine, detail::State &state, const Tag tag) {
+            state.opens = true;
+            return engine.socket(family, kind, options, settings, tag);
         });
     }
     /// As for open().

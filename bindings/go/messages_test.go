@@ -32,6 +32,32 @@ func TestDatagramsAndNames(t *testing.T) {
 	want(t, stream.SetOption(ctx, charon.OptionLinger, charon.LingerOff), nil)
 	want(t, stream.SetOption(ctx, charon.OptionTTL, 256), charon.InvalidInput)
 
+	probes := charon.WithOption(charon.OptionKeepAliveCount, 4)
+	set, err := engine.Socket(ctx, charon.IPv4, charon.Stream, 0, charon.WithOption(charon.OptionNoDelay, 1), probes)
+	want(t, err, nil)
+	want(t, set.Close(), nil)
+	set, err = engine.Socket(ctx, charon.IPv4, charon.Stream, 0, charon.WithName(charon.NameDevice, "lo"))
+	if runtime.GOOS == "linux" {
+		want(t, err, nil)
+		want(t, set.Close(), nil)
+	} else {
+		want(t, err, charon.Unsupported)
+	}
+	for _, wrong := range [][]charon.Setting{
+		{probes, probes},
+		{charon.WithOption(charon.OptionMulticastTTL, 256)},
+		{charon.WithName(charon.NameDevice, "")},
+		{charon.WithMulticastGroup(netip.MustParseAddr("10.1.2.3"), 0)},
+		{charon.WithMulticastGroup(netip.Addr{}, 0)},
+	} {
+		_, err = engine.Socket(ctx, charon.IPv4, charon.Stream, 0, wrong...)
+		want(t, err, charon.InvalidInput)
+	}
+	set, err = engine.Socket(ctx, charon.IPv4, charon.Datagram, 0,
+		charon.WithMulticastGroup(netip.MustParseAddr("239.1.2.3"), 0x7f000001))
+	want(t, err, nil)
+	want(t, set.Close(), nil)
+
 	var ends [2]*charon.Socket
 	var own [2]netip.AddrPort
 	for i := range ends {

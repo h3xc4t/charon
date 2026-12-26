@@ -68,6 +68,17 @@ class SocketsTest < Minitest::Test
       else
         assert_kind(:unsupported) { stream.set_option_name(:tcp_stack, 'freebsd').value }
       end
+      engine.socket(:ipv4, settings: { no_delay: 1, keep_alive_count: 4 }).value.close
+      if RUBY_PLATFORM.include?('linux')
+        engine.socket(:ipv4, settings: { device: 'lo' }).value.close
+      else
+        assert_kind(:unsupported) { engine.socket(:ipv4, settings: { device: 'lo' }).value }
+      end
+      [{ multicast_ttl: 256 }, { device: '' }, { no_delay: -1 }].each do |wrong|
+        assert_kind(:invalid_input) { engine.socket(:ipv4, settings: wrong).value }
+      end
+      assert_kind(:invalid_input) { engine.socket(:ipv4, group: [IPAddr.new('10.1.2.3'), 0]).value }
+      engine.socket(:ipv4, :datagram, group: [IPAddr.new('239.1.2.3'), 0x7f000001]).value.close
       stream.set_option(:linger, nil).value
       assert_kind(:invalid_input) { stream.set_option(:ttl, 256).value }
 

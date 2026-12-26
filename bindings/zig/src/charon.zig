@@ -2264,6 +2264,62 @@ pub const Socket = struct {
         vsock_buffer_max = 31,
         /// The nanoseconds for which connecting a VM socket waits. 0 restores the default. Linux.
         vsock_connect_timeout = 32,
+        // The rest is only for a new socket, as a `Setting`.
+        /// The nanoseconds before the first probe of an idle connection, rounded up to a second. It
+        /// turns probes on, as do the next two.
+        keep_alive_idle = 33,
+        /// The nanoseconds between probes, rounded up to a second.
+        keep_alive_interval = 34,
+        /// The probes without an answer that end a connection, at least 1.
+        keep_alive_count = 35,
+        /// Send data with the first packet of a connection: 0 or 1.
+        fast_open = 36,
+        /// The bytes of each datagram that the system cuts a larger send into, from 1 to 65535.
+        /// Linux.
+        segment_size = 37,
+        /// Give this machine its own IPv4 multicast datagrams: 0 or 1.
+        multicast_loop = 38,
+        /// Give this machine its own IPv6 multicast datagrams: 0 or 1.
+        multicast_loop_ipv6 = 39,
+        /// The TTL of IPv4 multicast datagrams, up to 255.
+        multicast_ttl = 40,
+        /// The hop limit of IPv6 multicast datagrams, up to 255.
+        multicast_hops = 41,
+        /// The interface that sends IPv4 multicast datagrams, as one of its addresses: 0x7f000001
+        /// is 127.0.0.1.
+        multicast_interface = 42,
+        /// The interface that sends IPv6 multicast datagrams, as its index.
+        multicast_interface_ipv6 = 43,
+        /// The nanoseconds for which a connection waits for data before it is accepted, rounded up
+        /// to a second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+        defer_accept = 44,
+        /// Allow binding to an address that this machine does not have: 0 or 1. Some Unix systems.
+        free_bind = 45,
+        /// Take connections for addresses of others: 0 or 1. Some Unix systems, with a privilege.
+        transparent = 46,
+        /// Use the timestamps of TCP: 0 or 1. Windows.
+        tcp_timestamps = 47,
+        /// The processor that handles the connection: its number, plus its group shifted left by 32
+        /// bits, plus the NUMA node shifted left by 16 bits. Windows.
+        processor = 48,
+        /// End a connection attempt at the first ICMP error: 0 or 1. Windows.
+        fail_on_icmp_error = 49,
+        /// Take a random free port: 0 or 1. Windows and Apple systems.
+        random_port = 50,
+        /// Take the local port as late as possible, so that connections can share it: 0 or 1.
+        /// Windows.
+        reuse_unicast_port = 51,
+        /// Take free ports for each local address and not for all of them: 0 or 1. Windows.
+        port_scalability = 52,
+        /// Prefer this socket, among those that share its port, for packets that this processor
+        /// received. Linux.
+        incoming_cpu = 53,
+        /// The routing table. FreeBSD.
+        routing_table = 54,
+        /// Use only the interface with this index. Apple systems.
+        bound_interface = 55,
+        /// Let other processes of the same user share the port: 0 or 1. Apple systems.
+        share_with_user = 56,
     };
 
     /// The values of `Option.service_type`.
@@ -2294,7 +2350,52 @@ pub const Socket = struct {
         congestion = 1,
         /// The TCP stack. FreeBSD.
         tcp_stack = 2,
+        /// The name of the only network interface to use, up to 15 bytes. Linux, for a new socket
+        /// only.
+        device = 3,
     };
+
+    /// An option of a new socket.
+    pub const Setting = union(enum) {
+        number: struct { Option, u64 },
+        name: struct { NameOption, []const u8 },
+        /// Join a multicast group. `address` has 4 or 16 bytes. `interface` is 0 for one that the
+        /// system takes, else for IPv4 an address of it as a number, 0x7f000001 for 127.0.0.1, and
+        /// for IPv6 its index.
+        multicast_group: struct { address: []const u8, interface: u32 = 0 },
+
+        fn toNative(setting: Setting) native_api.SocketOption {
+            return switch (setting) {
+                .number => |it| .{ .option = @backingInt(it[0]), .value = it[1] },
+                .name => |it| .{ .option = @backingInt(it[0]), .bytes = it[1].ptr, .len = it[1].len },
+                .multicast_group => |group| .{
+                    .option = 4,
+                    .value = group.interface,
+                    .bytes = group.address.ptr,
+                    .len = group.address.len,
+                },
+            };
+        }
+    };
+
+    /// Creates a socket with settings, each of which may occur once. They are set before anything
+    /// else can use the socket, and if one fails there is none.
+    pub fn openWithSettings(
+        engine: *Engine,
+        io: Io,
+        family: Address.Family,
+        mode: Mode,
+        options: Options,
+        settings: []const Setting,
+    ) Io.Cancelable!Outcome(Socket) {
+        // More than there are options would repeat one.
+        var list: [@typeInfo(Option).@"enum".field_names.len + 3]native_api.SocketOption = undefined;
+        if (settings.len > list.len) return .{ .failed = .{ .kind = .invalid_input } };
+        for (settings, list[0..settings.len]) |setting, *entry| entry.* = setting.toNative();
+        const flags = @as(u7, @bitCast(options));
+        const args = .{ @backingInt(family), @backingInt(mode), flags, &list, settings.len };
+        return opened(try engine.openWith(io, "socket_with_options", args));
+    }
 
     /// The system sends what is left after closing.
     pub const linger_off: u64 = std.math.maxInt(u64);

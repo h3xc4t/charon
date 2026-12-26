@@ -309,10 +309,58 @@ module Charon
     # Creates a socket, which is the value. The families are :ipv4, :ipv6, :unix, :unix_abstract and
     # :vsock, the kinds :stream, :datagram and :sequenced, and the options :no_delay, :keep_alive,
     # :broadcast, :reuse_address or :share_port, and :ipv6_only or :dual_stack.
-    def socket(family, kind = :stream, *options)
+    #
+    # `settings` has the options that `set_option` and `set_option_name` describe, and more that only a
+    # new socket takes. They are set before anything else can use the socket, and if one fails there is
+    # none. Times are in nanoseconds.
+    #
+    # - :keep_alive_idle: The nanoseconds before the first probe of an idle connection, rounded up
+    #   to a second. It turns probes on, as do the next two.
+    # - :keep_alive_interval: The nanoseconds between probes, rounded up to a second.
+    # - :keep_alive_count: The probes without an answer that end a connection, at least 1.
+    # - :fast_open: Send data with the first packet of a connection: 0 or 1.
+    # - :segment_size: The bytes of each datagram that the system cuts a larger send into, from 1 to
+    #   65535. Linux.
+    # - :multicast_loop: Give this machine its own IPv4 multicast datagrams: 0 or 1.
+    # - :multicast_loop_ipv6: Give this machine its own IPv6 multicast datagrams: 0 or 1.
+    # - :multicast_ttl: The TTL of IPv4 multicast datagrams, up to 255.
+    # - :multicast_hops: The hop limit of IPv6 multicast datagrams, up to 255.
+    # - :multicast_interface: The interface that sends IPv4 multicast datagrams, as one of its
+    #   addresses: 0x7f000001 is 127.0.0.1.
+    # - :multicast_interface_ipv6: The interface that sends IPv6 multicast datagrams, as its index.
+    # - :defer_accept: The nanoseconds for which a connection waits for data before it is accepted,
+    #   rounded up to a second. Linux, FreeBSD and DragonFly, of which only Linux uses the time.
+    # - :free_bind: Allow binding to an address that this machine does not have: 0 or 1. Some Unix
+    #   systems.
+    # - :transparent: Take connections for addresses of others: 0 or 1. Some Unix systems, with a
+    #   privilege.
+    # - :tcp_timestamps: Use the timestamps of TCP: 0 or 1. Windows.
+    # - :processor: The processor that handles the connection: its number, plus its group shifted
+    #   left by 32 bits, plus the NUMA node shifted left by 16 bits. Windows.
+    # - :fail_on_icmp_error: End a connection attempt at the first ICMP error: 0 or 1. Windows.
+    # - :random_port: Take a random free port: 0 or 1. Windows and Apple systems.
+    # - :reuse_unicast_port: Take the local port as late as possible, so that connections can share
+    #   it: 0 or 1. Windows.
+    # - :port_scalability: Take free ports for each local address and not for all of them: 0 or 1.
+    #   Windows.
+    # - :incoming_cpu: Prefer this socket, among those that share its port, for packets that this
+    #   processor received. Linux.
+    # - :routing_table: The routing table. FreeBSD.
+    # - :bound_interface: Use only the interface with this index. Apple systems.
+    # - :share_with_user: Let other processes of the same user share the port: 0 or 1. Apple
+    #   systems.
+    # - :device: The name of the only network interface to use, up to 15 bytes. Linux.
+    #
+    # `group` is a multicast group to join, an IPAddr, and an interface: 0 for one that the system takes,
+    # else for IPv4 an address of it as a number, and for IPv6 its index.
+    def socket(family, kind = :stream, *options, settings: {}, group: nil)
       numbers = [Numbers.of(Numbers::FAMILY, family), Numbers.of(Numbers::SOCKET, kind),
                  Numbers.flags(Numbers::SOCKET_OPTION, options)] #: numbers
-      run('socket', [0, ''], numbers: numbers) { |number, *| Socket.new(self, Integer(number)) }
+      data = settings.map { |option, value| Numbers.setting(option, value) }
+      data << Numbers.packed(4, group.last, group.first.to_s) if group
+      run('socket', [0, ''], numbers: numbers, data: data.join.b) do |number, *|
+        Socket.new(self, Integer(number))
+      end
     end
   end
 end

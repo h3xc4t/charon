@@ -643,9 +643,30 @@ struct Completion: Sendable {
     }
 
     func socket(
-        _ family: UInt32, _ kind: UInt32, _ options: UInt32, tag: UInt64
+        _ family: UInt32, _ kind: UInt32, _ flags: UInt32,
+        _ options: [(option: UInt32, value: UInt64, bytes: [UInt8]?)], tag: UInt64
     ) throws(CharonError) -> UInt64 {
-        try unsafe start { unsafe charon_socket($0, family, kind, options, tag, $1) }
+        if options.isEmpty {
+            return try unsafe start { unsafe charon_socket($0, family, kind, flags, tag, $1) }
+        }
+        // One allocation has the bytes of all options, and one more so that it has an address.
+        let bytes = Array(options.compactMap(\.bytes).joined()) + [0]
+        return try unsafe start { engine, operation in
+            bytes.withUnsafeBufferPointer { bytes in
+                var start = 0
+                let list = unsafe options.map { option in
+                    let count = option.bytes?.count ?? 0
+                    defer { start += count }
+                    let name =
+                        unsafe option.bytes == nil
+                        ? nil : bytes.baseAddress.map { unsafe $0 + start }
+                    return unsafe charon_socket_option(
+                        option: option.option, value: option.value, bytes: name, len: count)
+                }
+                return unsafe charon_socket_with_options(
+                    engine, family, kind, flags, list, list.count, tag, operation)
+            }
+        }
     }
 
     func bind(_ socket: UInt64, _ address: SocketAddress, tag: UInt64) throws(CharonError) -> UInt64
@@ -852,6 +873,8 @@ struct Completion: Sendable {
 
 /// The file's own position, instead of an offset.
 let currentPosition = UInt64.max
+
+let multicastGroupOption = UInt32(CHARON_NAME_MULTICAST_GROUP)
 
 func errorName(_ kind: UInt32) -> String {
     unsafe String(cString: charon_error_name(kind))

@@ -321,6 +321,24 @@ test "datagrams, names and options" {
     try testing.expectError(error.InvalidInput, (try stream.setOption(io, .ttl, 256)).get());
     try stream.close();
 
+    const probes: Socket.Setting = .{ .number = .{ .keep_alive_count, 4 } };
+    const set = try (try Socket.openWithSettings(&engine, io, .ipv4, .stream, .{}, &.{ probes, .{ .number = .{ .no_delay, 1 } } })).get();
+    try set.close();
+    const device = try Socket.openWithSettings(&engine, io, .ipv4, .stream, .{}, &.{.{ .name = .{ .device, "lo" } }});
+    if (@import("builtin").os.tag == .linux)
+        try (try device.get()).close()
+    else
+        try testing.expectError(error.Unsupported, device.get());
+    for ([_][]const Socket.Setting{
+        &.{ probes, probes },
+        &.{.{ .number = .{ .multicast_ttl, 256 } }},
+        &.{.{ .name = .{ .device, "" } }},
+        &.{.{ .multicast_group = .{ .address = &.{ 10, 1, 2, 3 } } }},
+    }) |wrong|
+        try testing.expectError(error.InvalidInput, (try Socket.openWithSettings(&engine, io, .ipv4, .stream, .{}, wrong)).get());
+    const group: Socket.Setting = .{ .multicast_group = .{ .address = &.{ 239, 1, 2, 3 }, .interface = 0x7f000001 } };
+    try (try (try Socket.openWithSettings(&engine, io, .ipv4, .datagram, .{}, &.{group})).get()).close();
+
     const socket = try (try Socket.open(&engine, io, .ipv4, .datagram, .{})).get();
     found[0].ipv4.port = 0;
     try (try socket.bind(io, found[0])).get();

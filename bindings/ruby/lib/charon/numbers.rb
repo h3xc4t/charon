@@ -48,9 +48,15 @@ module Charon
       busy_poll: 15, prefer_busy_poll: 16, busy_poll_budget: 17, max_pacing_rate: 18, mark: 19,
       priority: 20, quick_ack: 21, user_timeout: 22, thin_linear_timeouts: 23, cork: 24,
       no_push: 25, connect_timeout: 26, service_type: 27, user_cookie: 28, vsock_buffer: 29,
-      vsock_buffer_min: 30, vsock_buffer_max: 31, vsock_connect_timeout: 32
+      vsock_buffer_min: 30, vsock_buffer_max: 31, vsock_connect_timeout: 32,
+      keep_alive_idle: 33, keep_alive_interval: 34, keep_alive_count: 35, fast_open: 36,
+      segment_size: 37, multicast_loop: 38, multicast_loop_ipv6: 39, multicast_ttl: 40,
+      multicast_hops: 41, multicast_interface: 42, multicast_interface_ipv6: 43, defer_accept: 44,
+      free_bind: 45, transparent: 46, tcp_timestamps: 47, processor: 48, fail_on_icmp_error: 49,
+      random_port: 50, reuse_unicast_port: 51, port_scalability: 52, incoming_cpu: 53,
+      routing_table: 54, bound_interface: 55, share_with_user: 56
     }.freeze #: Hash[Symbol, Integer]
-    NAME_OPTION = { congestion: 1, tcp_stack: 2 }.freeze #: Hash[Symbol, Integer]
+    NAME_OPTION = { congestion: 1, tcp_stack: 2, device: 3 }.freeze #: Hash[Symbol, Integer]
     LINGER_OFF = 0xffff_ffff_ffff_ffff
     SHUTDOWN = { receive: 1, send: 2, both: 3 }.freeze #: Hash[Symbol, Integer]
 
@@ -65,6 +71,21 @@ module Charon
 
     def self.flags(numbers, names)
       names.uniq.sum { |name| of(numbers, name) }
+    end
+
+    # An option of a new socket as the library reads it.
+    def self.setting(option, value)
+      return packed(of(STREAM_OPTION, option), value || LINGER_OFF) unless value.is_a?(String)
+      raise Error, :invalid_input if value.empty?
+
+      packed(of(NAME_OPTION, option), 0, value)
+    end
+
+    # The number, the length of the name, the value and the name.
+    def self.packed(number, value, name = '')
+      raise Error, :invalid_input unless (0..LINGER_OFF).cover?(value)
+
+      [number, name.bytesize, value].pack('L<L<Q<') + name.b
     end
   end
   private_constant :Numbers

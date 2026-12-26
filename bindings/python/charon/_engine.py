@@ -18,10 +18,10 @@ from charon._operation import Operation, Pending, chain, deliver, stop
 from charon._processes import spawn
 from charon._settings import milliseconds, positive
 from charon._signals import wait_signal
-from charon._sockets import create, look_up
+from charon._sockets import create, look_up, pack
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Iterable
+    from collections.abc import Buffer, Iterable, Mapping
     from contextlib import AbstractContextManager
     from datetime import timedelta
     from types import TracebackType
@@ -31,7 +31,16 @@ if TYPE_CHECKING:
     from charon._processes import Child, Signal, Spawning
     from charon._settings import Settings
     from charon._signals import ReceivedSignal
-    from charon._sockets import Address, Family, Socket, SocketKind, SocketOption
+    from charon._sockets import (
+        Address,
+        Family,
+        MulticastGroup,
+        NameOption,
+        Socket,
+        SocketKind,
+        SocketOption,
+        StreamOption,
+    )
 
 
 @final
@@ -94,14 +103,66 @@ class Engine(Computing):
         )
 
     def socket(
-        self, family: Family, kind: SocketKind = "stream", *options: SocketOption
+        self,
+        family: Family,
+        kind: SocketKind = "stream",
+        *options: SocketOption,
+        settings: Mapping[StreamOption | NameOption, int | str] | None = None,
+        group: MulticastGroup | None = None,
     ) -> Operation[Socket]:
         """Create a socket. If the operation is canceled, no socket stays open.
 
         `"reuse address"` and `"share port"` exclude each other, and so do `"ipv6 only"` and
         `"dual stack"`.
+
+        `settings` has the options that `Socket.set_option` and `Socket.set_option_name` describe,
+        and more that only a new socket takes. They are set before anything else can use the socket,
+        and if one fails there is none. Times are in nanoseconds.
+
+        - `"keep alive idle"`: The nanoseconds before the first probe of an idle connection, rounded
+          up to a second. It turns probes on, as do the next two.
+        - `"keep alive interval"`: The nanoseconds between probes, rounded up to a second.
+        - `"keep alive count"`: The probes without an answer that end a connection, at least 1.
+        - `"fast open"`: Send data with the first packet of a connection: 0 or 1.
+        - `"segment size"`: The bytes of each datagram that the system cuts a larger send into, from
+          1 to 65535. Linux.
+        - `"multicast loop"`: Give this machine its own IPv4 multicast datagrams: 0 or 1.
+        - `"multicast loop ipv6"`: Give this machine its own IPv6 multicast datagrams: 0 or 1.
+        - `"multicast ttl"`: The TTL of IPv4 multicast datagrams, up to 255.
+        - `"multicast hops"`: The hop limit of IPv6 multicast datagrams, up to 255.
+        - `"multicast interface"`: The interface that sends IPv4 multicast datagrams, as one of its
+          addresses: 0x7f000001 is 127.0.0.1.
+        - `"multicast interface ipv6"`: The interface that sends IPv6 multicast datagrams, as its
+          index.
+        - `"defer accept"`: The nanoseconds for which a connection waits for data before it is
+          accepted, rounded up to a second. Linux, FreeBSD and DragonFly, of which only Linux uses
+          the time.
+        - `"free bind"`: Allow binding to an address that this machine does not have: 0 or 1. Some
+          Unix systems.
+        - `"transparent"`: Take connections for addresses of others: 0 or 1. Some Unix systems, with
+          a privilege.
+        - `"tcp timestamps"`: Use the timestamps of TCP: 0 or 1. Windows.
+        - `"processor"`: The processor that handles the connection: its number, plus its group
+          shifted left by 32 bits, plus the NUMA node shifted left by 16 bits. Windows.
+        - `"fail on icmp error"`: End a connection attempt at the first ICMP error: 0 or 1. Windows.
+        - `"random port"`: Take a random free port: 0 or 1. Windows and Apple systems.
+        - `"reuse unicast port"`: Take the local port as late as possible, so that connections can
+          share it: 0 or 1. Windows.
+        - `"port scalability"`: Take free ports for each local address and not for all of them: 0 or
+          1. Windows.
+        - `"incoming cpu"`: Prefer this socket, among those that share its port, for packets that
+          this processor received. Linux.
+        - `"routing table"`: The routing table. FreeBSD.
+        - `"bound interface"`: Use only the interface with this index. Apple systems.
+        - `"share with user"`: Let other processes of the same user share the port: 0 or 1. Apple
+          systems.
+        - `"device"`: The name of the only network interface to use, up to 15 bytes. Linux.
+
+        `group` is a multicast group to join and an interface: 0 for one that the system takes, else
+        for IPv4 an address of it as a number, and for IPv6 its index.
         """
-        return create(self._inner, self._pending, family, kind, options)
+        data = pack(settings or {}, group)
+        return create(self._inner, self._pending, (family, kind), options, data)
 
     def pipe(self) -> Operation[Pipe]:
         """Create a pipe. If the operation is canceled, no end stays open."""

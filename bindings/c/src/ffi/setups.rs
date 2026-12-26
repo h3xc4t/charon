@@ -1,6 +1,6 @@
 //! Options of a socket from its start, which some of them need.
 
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZeroU16;
 use core::time::Duration;
 
@@ -300,13 +300,17 @@ fn add_linux(setup: &mut SocketSetup<'static>, option: LinuxOption) -> Result<()
 /// `CHARON_NAME_*` with its bytes, and the value that some have.
 fn add_name(
     setup: &mut SocketSetup<'static>,
-    name: u32,
-    bytes: &[u8],
+    number: u32,
+    name: SetupName<'_>,
     value: u64,
 ) -> Result<(), HostError> {
-    match name {
+    let bytes = match name {
+        SetupName::Bytes(bytes) => bytes,
+        SetupName::Group(group) => return add_group(setup, group, value),
+    };
+    match number {
         CHARON_NAME_CONGESTION | CHARON_NAME_TCP_STACK => {
-            add_known(setup, name_option(name, bytes)?)
+            add_known(setup, name_option(number, bytes)?)
         }
         CHARON_NAME_DEVICE => {
             let valid = (1..=15).contains(&bytes.len()) && !bytes.contains(&0);
@@ -316,24 +320,42 @@ fn add_name(
             })
         }
         CHARON_NAME_MULTICAST_GROUP => {
-            let interface = number(value)?;
-            let group = if let Ok(group) = <[u8; 4]>::try_from(bytes) {
-                let (group, interface) = (Ipv4Addr::from(group), Ipv4Addr::from(interface));
-                group.is_multicast().then_some(MulticastMembership::V4 { group, interface })
-            } else {
-                let group = Ipv6Addr::from(<[u8; 16]>::try_from(bytes).map_err(|_| invalid())?);
-                let interface_index = interface;
-                group.is_multicast().then_some(MulticastMembership::V6 { group, interface_index })
-            };
-            setup.common.multicast_join = Some(group.ok_or_else(invalid)?);
-            Ok(())
+            let four = <[u8; 4]>::try_from(bytes).map(IpAddr::from);
+            let sixteen = || <[u8; 16]>::try_from(bytes).map(IpAddr::from);
+            add_group(setup, four.or_else(|_| sixteen()).map_err(|_| invalid())?, value)
         }
         _ => Err(invalid()),
     }
 }
 
-/// An option of a new socket: its number, its value, and its bytes if it is one of `CHARON_NAME_*`.
-pub type SetupOption<'a> = (u32, u64, Option<&'a [u8]>);
+/// Join a multicast group on an interface, as `CHARON_NAME_MULTICAST_GROUP` says.
+fn add_group(
+    setup: &mut SocketSetup<'static>,
+    group: IpAddr,
+    interface: u64,
+) -> Result<(), HostError> {
+    let interface = number(interface)?;
+    if !group.is_multicast() {
+        return Err(invalid());
+    }
+    setup.common.multicast_join = Some(match group {
+        IpAddr::V4(group) => MulticastMembership::V4 { group, interface: interface.into() },
+        IpAddr::V6(group) => MulticastMembership::V6 { group, interface_index: interface },
+    });
+    Ok(())
+}
+
+/// The bytes of an option that is one of `CHARON_NAME_*`.
+#[derive(Debug, Clone, Copy)]
+pub enum SetupName<'a> {
+    /// As they are.
+    Bytes(&'a [u8]),
+    /// The address of a multicast group.
+    Group(IpAddr),
+}
+
+/// An option of a new socket: its number, its value, and its name if it has one.
+pub type SetupOption<'a> = (u32, u64, Option<SetupName<'a>>);
 
 /// Add each option, of which none may occur twice.
 pub(super) fn add_all<'a>(
@@ -393,7 +415,7 @@ pub unsafe extern "C" fn charon_socket_with_options(
                 None
             } else {
                 // SAFETY: as the caller promises.
-                Some(unsafe { bytes(entry.bytes, entry.len) }?)
+                Some(SetupName::Bytes(unsafe { bytes(entry.bytes, entry.len) }?))
             };
             Ok((entry.option, entry.value, name))
         });

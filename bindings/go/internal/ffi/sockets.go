@@ -3,7 +3,10 @@ package ffi
 // #include "charon.h"
 import "C"
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 // Address is the record charon_address. Bytes are those that its family uses.
 type Address struct {
@@ -31,6 +34,35 @@ func (a Address) native() C.charon_address {
 func (e Engine) Socket(family, kind, options uint32, tag uint64) (uint64, Status) {
 	var operation C.uint64_t
 	started := C.charon_socket(e.raw, C.uint32_t(family), C.uint32_t(kind), C.uint32_t(options), C.uint64_t(tag), &operation)
+	return uint64(operation), status(started)
+}
+
+// SocketOption is an option of a new socket. Name is nil for one that has only a number.
+type SocketOption struct {
+	Option uint32
+	Value  uint64
+	Name   []byte
+}
+
+// SocketWithOptions starts to create a socket. The library copies the options before this returns.
+func (e Engine) SocketWithOptions(family, kind, flags uint32, options []SocketOption, tag uint64) (uint64, Status) {
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	list := make([]C.charon_socket_option, len(options))
+	for i, option := range options {
+		list[i].option = C.uint32_t(option.Option)
+		list[i].value = C.uint64_t(option.Value)
+		if option.Name != nil {
+			// An empty name still needs an address, by which the library tells it from none.
+			name := append(option.Name[:len(option.Name):len(option.Name)], 0)
+			pinner.Pin(unsafe.SliceData(name))
+			list[i].bytes = (*C.uint8_t)(unsafe.SliceData(name))
+			list[i].len = C.size_t(len(option.Name))
+		}
+	}
+	var operation C.uint64_t
+	started := C.charon_socket_with_options(e.raw, C.uint32_t(family), C.uint32_t(kind), C.uint32_t(flags),
+		unsafe.SliceData(list), C.size_t(len(list)), C.uint64_t(tag), &operation)
 	return uint64(operation), status(started)
 }
 

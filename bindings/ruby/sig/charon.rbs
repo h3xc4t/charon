@@ -29,7 +29,14 @@ module Charon
                      | :thin_linear_timeouts | :cork | :no_push | :connect_timeout | :service_type
                      | :user_cookie | :vsock_buffer | :vsock_buffer_min | :vsock_buffer_max
                      | :vsock_connect_timeout
-  type name_option = :congestion | :tcp_stack
+                     | :keep_alive_idle | :keep_alive_interval | :keep_alive_count | :fast_open
+                     | :segment_size | :multicast_loop | :multicast_loop_ipv6 | :multicast_ttl
+                     | :multicast_hops | :multicast_interface | :multicast_interface_ipv6
+                     | :defer_accept | :free_bind | :transparent | :tcp_timestamps | :processor
+                     | :fail_on_icmp_error | :random_port | :reuse_unicast_port
+                     | :port_scalability | :incoming_cpu | :routing_table | :bound_interface
+                     | :share_with_user
+  type name_option = :congestion | :tcp_stack | :device
   type direction = :receive | :send | :both
   type address = IPAddress | UnixAddress | UnixAbstractAddress | VsockAddress
   type signal = :kill | :hangup | :interrupt | :quit | :terminate | :user1 | :user2 | :pipe | :alarm
@@ -313,7 +320,9 @@ module Charon
   # Sockets, in lib/charon/socket.rb.
   class Engine
     def resolve: (String host, ?Integer port, ?family: (:ipv4 | :ipv6)?) -> Operation[Array[address]]
-    def socket: (family family, ?socket_kind kind, *socket_option options) -> Operation[Socket]
+    def socket: (family family, ?socket_kind kind, *socket_option options,
+                 ?settings: Hash[stream_option | name_option, Integer | String | nil],
+                 ?group: [IPAddr, Integer]?) -> Operation[Socket]
   end
 
   class Exit < Data
@@ -511,6 +520,8 @@ module Charon
 
     def self.of: (Hash[Symbol, Integer] numbers, Symbol name) -> Integer
     def self.flags: (Hash[Symbol, Integer] numbers, Array[Symbol] names) -> Integer
+    def self.setting: (Symbol option, Integer | String | nil value) -> String
+    def self.packed: (Integer number, Integer value, ?String name) -> String
   end
 
   class Engine

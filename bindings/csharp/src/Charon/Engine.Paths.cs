@@ -46,6 +46,33 @@ public sealed partial class Engine
         return new CharonSocket(this, ended.Value);
     }
 
+    /// <summary>
+    /// Creates a socket with settings, each of which may occur once. They are set before anything else
+    /// can use the socket, and if one fails there is none.
+    /// </summary>
+    /// <param name="address">The kind of its addresses.</param>
+    /// <param name="kind">How it carries data.</param>
+    /// <param name="options">Its options.</param>
+    /// <param name="settings">Its settings.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the operation. The task ends once that has ended.
+    /// </param>
+    public async Task<CharonSocket> CreateSocketAsync(
+        AddressKind address,
+        SocketKind kind,
+        SocketOptions options,
+        IEnumerable<SocketSetting> settings,
+        CancellationToken cancellationToken = default)
+    {
+        (uint Option, ulong Value, byte[]? Bytes)[] raw =
+            [.. settings.Select(setting => (setting.Option, setting.Value, setting.Bytes))];
+        Ended ended = await RunAsync(
+            (EngineHandle engine, ulong tag, out ulong operation) => Native.SocketWithOptions(
+                engine, (uint)address, (uint)kind, (uint)options, raw, tag, out operation),
+            cancellationToken).ConfigureAwait(false);
+        return new CharonSocket(this, ended.Value);
+    }
+
     /// <summary>Creates a pipe. If this is canceled, no end stays open.</summary>
     /// <param name="cancellationToken">
     /// Cancels the operation. The task ends once that has ended.

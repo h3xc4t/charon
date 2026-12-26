@@ -7,6 +7,7 @@ const Failure = failure.Failure;
 const Outcome = failure.Outcome;
 
 pub const Address = c.charon_address;
+pub const SocketOption = c.charon_socket_option;
 pub const Completion = c.charon_completion;
 pub const Command = c.charon_command;
 pub const Serial = c.charon_serial;

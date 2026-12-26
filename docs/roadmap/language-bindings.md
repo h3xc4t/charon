@@ -52,6 +52,11 @@ A new Rust operation then fails the test until the bindings follow. An operation
 target lacks reports `Unsupported`, as in Rust. Opt-ins keep their tier. One that needs
 `unsafe` in Rust gets a name that says so in languages without that keyword.
 
+A new socket takes every setup of the Rust API except steering by BPF programs and those that
+give details with each datagram: receive coalescing, timestamps, transmit times, hop limits,
+traffic classes and destination addresses. The latter are planned, once the C API passes such
+details.
+
 Use native-owned buffers for the first asynchronous operations. Copy input
 from foreign memory during the call and expose output only after terminal
 completion. A cancel request or dropped wrapper leaves in-flight storage

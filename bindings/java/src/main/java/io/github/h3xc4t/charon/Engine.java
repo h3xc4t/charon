@@ -629,13 +629,29 @@ public final class Engine implements AutoCloseable {
     /** Creates a socket. If the operation is canceled, no socket stays open. */
     public Operation<Socket> socket(
             Address.Family family, SocketKind kind, SocketOption... options) {
+        return socket(family, kind, List.of(), options);
+    }
+
+    /**
+     * Creates a socket with settings, each of which may occur once. They are set before anything
+     * else can use the socket, and if one fails there is none.
+     */
+    public Operation<Socket> socket(
+            Address.Family family,
+            SocketKind kind,
+            List<SocketSetting> settings,
+            SocketOption... options) {
         int flags = 0;
         for (SocketOption option : options) {
             flags |= option.flag;
         }
         int all = flags;
+        List<Native.SocketOption> raw = settings.stream().map(setting -> setting.raw).toList();
         return run(
-                (api, tag) -> api.socket(family.number, kind.number, all, tag),
+                (api, tag) ->
+                        raw.isEmpty()
+                                ? api.socket(family.number, kind.number, all, tag)
+                                : api.socket(family.number, kind.number, all, raw, tag),
                 completion -> new Socket(this, completion.value()));
     }
 

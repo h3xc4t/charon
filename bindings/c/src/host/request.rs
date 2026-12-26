@@ -25,13 +25,14 @@ use crate::ffi::{
     CHARON_ADVICE_RANDOM, CHARON_ADVICE_SEQUENTIAL, CHARON_ADVICE_WILL_NEED,
     CHARON_ALLOCATE_KEEP_SIZE, CHARON_ALLOCATE_PUNCH_HOLE, CHARON_ALLOCATE_RESERVE,
     CHARON_ALLOCATE_ZERO, CHARON_ATTRIBUTE_CREATE, CHARON_ATTRIBUTE_REPLACE, CHARON_ATTRIBUTE_SET,
-    CHARON_LOCK_NO_WAIT, CHARON_LOCK_SHARED, CHARON_NO_FOLLOW, CHARON_OPEN_BENEATH,
-    CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE, CHARON_OPEN_IN_ROOT,
-    CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM, CHARON_OPEN_READ,
-    CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE, CHARON_OPEN_WRITE,
-    SetupOption, advice as memory_advice, changes, charon_serial, direction, granules, i2c_address,
-    inherits, interest, ip, line_events, name_option, new_socket, option, position, resolve,
-    send_files, serial_access, serial_queue, signal_set, smbus, standard_files, wait_mode,
+    CHARON_LOCK_NO_WAIT, CHARON_LOCK_SHARED, CHARON_NAME_MULTICAST_GROUP, CHARON_NO_FOLLOW,
+    CHARON_OPEN_BENEATH, CHARON_OPEN_CREATE, CHARON_OPEN_DIRECT, CHARON_OPEN_EXCLUSIVE,
+    CHARON_OPEN_IN_ROOT, CHARON_OPEN_NO_MAGIC_LINKS, CHARON_OPEN_NO_SYMLINKS, CHARON_OPEN_RANDOM,
+    CHARON_OPEN_READ, CHARON_OPEN_SAME_FILE_SYSTEM, CHARON_OPEN_SEQUENTIAL, CHARON_OPEN_TRUNCATE,
+    CHARON_OPEN_WRITE, SetupName, SetupOption, advice as memory_advice, changes, charon_serial,
+    direction, granules, i2c_address, inherits, interest, ip, line_events, name_option, new_socket,
+    option, position, resolve, send_files, serial_access, serial_queue, signal_set, smbus,
+    standard_files, wait_mode,
 };
 
 pub(super) fn invalid() -> HostError {
@@ -438,7 +439,7 @@ impl FileRequest<'_> {
 
 /// The options in the data of a request. Each has its number and the length of its name in four
 /// bytes each, its value in eight, all with the low byte first, and then its name. Without a name
-/// the length is 0.
+/// the length is 0. The name of a multicast group is its address as text.
 fn socket_options(mut data: &[u8]) -> impl Iterator<Item = Result<SetupOption<'_>, HostError>> {
     core::iter::from_fn(move || {
         if data.is_empty() {
@@ -451,8 +452,15 @@ fn socket_options(mut data: &[u8]) -> impl Iterator<Item = Result<SetupOption<'_
             let len = usize::try_from(u32::from_le_bytes(len)).ok()?;
             let (name, rest) = rest.split_at_checked(len)?;
             data = rest;
-            let name = (len != 0).then_some(name);
-            Some((u32::from_le_bytes(number), u64::from_le_bytes(value), name))
+            let number = u32::from_le_bytes(number);
+            let name = match (len, number) {
+                (0, _) => None,
+                (_, CHARON_NAME_MULTICAST_GROUP) => {
+                    Some(SetupName::Group(core::str::from_utf8(name).ok()?.parse().ok()?))
+                }
+                _ => Some(SetupName::Bytes(name)),
+            };
+            Some((number, u64::from_le_bytes(value), name))
         };
         // What is left of a malformed entry would be read again, but its error ends the reading.
         Some(entry().ok_or_else(invalid))
