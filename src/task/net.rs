@@ -376,7 +376,7 @@ macro_rules! connection {
             ///
             /// # Errors
             ///
-            /// The system's error, or [`ErrorKind::Busy`](crate::error::ErrorKind::Busy)
+            /// The system's error, or [`ErrorKind::Busy`]
             /// if the engine is full.
             pub async fn shutdown(&self, how: Shutdown) -> Result<(), Failure> {
                 finish(self.socket.shutdown(how)).await.map(drop)
@@ -386,9 +386,9 @@ macro_rules! connection {
             ///
             /// # Errors
             ///
-            /// The system's error, [`ErrorKind::Busy`](crate::error::ErrorKind::Busy)
+            /// The system's error, [`ErrorKind::Busy`]
             /// if the engine is full, and
-            /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported) on
+            /// [`ErrorKind::Unsupported`] on
             /// illumos and Solaris.
             pub async fn set_option(&self, option: SocketOption) -> Result<(), Failure> {
                 self.socket.set_option(option).await

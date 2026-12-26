@@ -40,7 +40,7 @@ impl File {
     /// # Errors
     ///
     /// Gives the file back with the errors of [`Handle::attach`], or with
-    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput) if it
+    /// [`ErrorKind::InvalidInput`] if it
     /// has no positions, as a pipe or terminal.
     pub async fn from_std(
         handle: &Handle,
