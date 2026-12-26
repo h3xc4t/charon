@@ -3074,11 +3074,16 @@ pub(crate) fn create_overlapped_pipe()
 
     let mut name = heapless::String::<64>::new();
     let number = crate::num::random();
-    write!(name, r"\\.\pipe\charon-{}-{number:016x}\0", std::process::id())
+    write!(name, r"\\.\pipe\charon-{}-{number:016x}", std::process::id())
         .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    let wide: heapless::Vec<u16, 64> = name.encode_utf16().collect();
-    // SAFETY: `wide` ends in a NUL and outlives the call. Null security
-    // attributes give the default ones, without inheritance.
+    // The name is ASCII. The rest stays zero and ends it.
+    let mut wide = [0_u16; 65];
+    for (unit, byte) in wide.iter_mut().zip(name.bytes()) {
+        *unit = byte.into();
+    }
+    // SAFETY: `wide` ends in a NUL, as it is longer than `name` can be, and
+    // outlives the call. Null security attributes give the default ones,
+    // without inheritance.
     let read = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),

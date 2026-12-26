@@ -444,6 +444,22 @@ The io_uring setup flags have no `Config` field:
 
   `DEFER_TASKRUN` also delivers completions only to a call that asks for them, so
   `reap` would need a system call to see them.
+- **A registered ring descriptor, `NO_IOWAIT` and `NO_SQARRAY` gain nothing measurable
+  either.** The same benchmark later, on Linux 7.3.9 with smaller operations, median of
+  seven interleaved runs:
+
+  | Flags | 1 connection | 64 connections |
+  | --- | --- | --- |
+  | none | 9.2 | 7.2 |
+  | `IORING_ENTER_REGISTERED_RING` | 9.1 | 7.2 |
+  | `IORING_ENTER_NO_IOWAIT` | 9.3 | 7.2 |
+  | `IORING_SETUP_NO_SQARRAY` | 9.3 | 7.2 |
+  | all three | 9.0 | 7.2 |
+
+Two hints of other runtimes are not used, and were not measured. `IORING_CQE_F_SOCK_NONEMPTY`
+tells that a socket has more to read, and Tokio takes a short read as a sign that it has not.
+An engine starts a receive only when it is given one, and the state of the socket may have
+changed by then.
 
 The engine never sets `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on a handle. No call can clear
 it, and `unregister` and `detach` give the handle back to the caller.

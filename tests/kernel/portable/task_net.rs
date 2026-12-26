@@ -263,7 +263,14 @@ fn a_socket_without_a_peer_comes_back() {
 mod unix {
     use super::super::{UnixListener, UnixStream};
     use super::{ErrorKind, filled, local, room, start};
+    #[cfg(unix)]
+    use crate::backend::BackendMask;
+    use crate::engine::Config;
     use crate::net::{SocketName, UnixAddress};
+    #[cfg(unix)]
+    use crate::task::Handle;
+    #[cfg(unix)]
+    use portable_atomic::{AtomicU32, Ordering};
 
     #[test]
     fn a_pair_carries_bytes() {
@@ -336,6 +343,54 @@ mod unix {
     }
 
     #[cfg(unix)]
+    const RACES: u32 = 5_000;
+
+    /// Sends each datagram as soon as the one before it was received.
+    #[cfg(unix)]
+    fn answer(sender: &std::os::unix::net::UnixDatagram, taken: &AtomicU32) {
+        for number in 0..RACES {
+            while taken.load(Ordering::Acquire) != number {
+                core::hint::spin_loop();
+            }
+            sender.send(&number.to_ne_bytes()).expect("sent");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn drain(handle: &Handle, receiver: std::os::unix::net::UnixDatagram, taken: &AtomicU32) {
+        let receiver =
+            super::super::UnixDatagram::from_std(handle, receiver).await.expect("registered");
+        for number in 0..RACES {
+            let datagram = receiver.receive_from(room(4)).await.expect("received");
+            assert_eq!(datagram.buf.as_slice(), number.to_ne_bytes());
+            taken.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Each datagram arrives about when the engine starts to wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_datagram_that_races_the_wait_ends_it() {
+        let backends = [
+            BackendMask::all(),
+            #[cfg(target_os = "linux")]
+            BackendMask::LINUX_EPOLL,
+        ];
+        for mask in backends {
+            let config = Config::default().with_backends(mask);
+            let engine = crate::task::EngineThread::start(&super::PCB, &config).expect("engine");
+            let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+            let taken = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                let sending =
+                    std::thread::Builder::new().spawn_scoped(scope, || answer(&sender, &taken));
+                sending.expect("thread");
+                local(drain(&engine.handle(), receiver, &taken));
+            });
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_datagrams_keep_their_bounds() {
         use super::super::UnixDatagram;
@@ -354,7 +409,6 @@ mod unix {
 
     #[test]
     fn a_path_needs_the_opt_in() {
-        use crate::engine::Config;
         use crate::quirks::Quirks;
 
         let path = std::env::temp_dir().join(format!("charon-task-{}", std::process::id()));
