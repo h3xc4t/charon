@@ -155,7 +155,12 @@ mod unix {
         let engine = start();
         let handle = engine.handle();
         local(async {
-            let mut child = Child::spawn(&handle, shell("exec sleep 60")).await.expect("spawned");
+            // Not through a shell: that of OpenBSD exits with 143 instead if
+            // the signal finds it before its `exec`.
+            let program = CString::new("/bin/sleep").expect("path");
+            let mut command = ChildCommand::try_new(KernelPath::from(program)).expect("command");
+            command.arg("60").expect("argument");
+            let mut child = Child::spawn(&handle, command).await.expect("spawned");
             child.signal(crate::op::Signal::Terminate).await.expect("sent");
             let ended = child.wait().await.expect("ended");
             assert_eq!(ended, ExitStatus::Signaled(libc::SIGTERM));
