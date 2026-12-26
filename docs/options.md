@@ -431,6 +431,21 @@ The io_uring setup flags have no `Config` field:
 
   The last two also set `TASKRUN_FLAG`. The benchmark is not in the repository.
 
+  With the `round_trips` benchmark of `tests/runtimes` (Linux 7.3 x86_64, median of
+  five runs, µs per round trip), `IORING_RECVSEND_POLL_FIRST` on receives makes as
+  little difference:
+
+  | Flags | 1 connection | 64 connections |
+  | --- | --- | --- |
+  | none | 10.0 | 7.8 |
+  | `COOP_TASKRUN` | 9.9 | 7.8 |
+  | `SINGLE_ISSUER`, `DEFER_TASKRUN` | 9.4 | 7.7 |
+  | `POLL_FIRST` | 9.7 | 7.7 |
+  | `SINGLE_ISSUER`, `DEFER_TASKRUN`, `POLL_FIRST` | 9.4 | 7.7 |
+
+  `DEFER_TASKRUN` also delivers completions only to a call that asks for them, so
+  `reap` would need a system call to see them.
+
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
 
 ### Processes
