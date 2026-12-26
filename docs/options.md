@@ -48,8 +48,7 @@ options are tier 2.
   for an operation it runs is not user-settable, because a user value
   could contradict the engine's state: non-blocking mode,
   `SO_UPDATE_ACCEPT_CONTEXT` and `SO_UPDATE_CONNECT_CONTEXT` (Windows,
-  after `AcceptEx`/`ConnectEx`), `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
-  (IOCP), `SO_ZEROCOPY` (`SendZeroCopy`), `TCP_ULP` `"tls"` and FreeBSD's
+  after `AcceptEx`/`ConnectEx`), `SO_ZEROCOPY` (`SendZeroCopy`), `TCP_ULP` `"tls"` and FreeBSD's
   `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec,
   and zero-copy packet/XDP ring setup (`XDP_UMEM_REG`, `XDP_UMEM_FILL_RING`,
   `XDP_UMEM_COMPLETION_RING`, `XDP_RX_RING`, `XDP_TX_RING`,
@@ -446,7 +445,8 @@ The io_uring setup flags have no `Config` field:
   `DEFER_TASKRUN` also delivers completions only to a call that asks for them, so
   `reap` would need a system call to see them.
 
-IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
+The engine never sets `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on a handle. No call can clear
+it, and `unregister` and `detach` give the handle back to the caller.
 
 ### Processes
 

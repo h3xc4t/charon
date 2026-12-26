@@ -43,6 +43,30 @@ fn a_child_tells_its_status_again() {
     local(child.kill()).expect("nothing to do");
 }
 
+/// The end that `std` keeps is overlapped on Windows.
+#[test]
+fn the_output_of_a_child_of_std_is_read() {
+    use crate::buf::IoBuf;
+    use crate::task::io::ByteSource as _;
+    use crate::task::process::PipeReader;
+
+    let engine = start();
+    let mut command = command("echo obol", "echo obol");
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn().expect("child");
+    let output = child.stdout.take().expect("piped");
+    #[cfg(unix)]
+    let output = std::os::fd::OwnedFd::from(output);
+    #[cfg(windows)]
+    let output = std::os::windows::io::OwnedHandle::from(output);
+    local(async {
+        let reader = PipeReader::from_descriptor(&engine.handle(), output).await.expect("pipe");
+        let room = IoBuf::try_heap(9).expect("buffer");
+        let (_, read) = reader.read_from(0, room).await.expect("read");
+        assert!(read.as_slice().starts_with(b"obol"), "{read:?}");
+    });
+    assert!(child.wait().expect("ended").success());
+}
+
 #[test]
 fn a_child_can_be_killed_after_an_abandoned_wait() {
     let engine = start();

@@ -984,6 +984,24 @@ The illumos and Solaris builds use the blocking pool for regular-file I/O.
 Solaris declines positioned vectored file transfers at admission to support
 releases without those libc entry points.
 
+### The C library
+
+On Linux rustix issues system calls without the C library. That skips the check for
+thread cancellation and `errno`, and loses no shortcut that the engine needs:
+
+| What the C library does | Here |
+| --- | --- |
+| Reads the clock through the vDSO | `std::time::Instant` calls the C library |
+| Reads random bytes through the vDSO (glibc 2.41, Linux 6.11) | The `getrandom` crate calls the C library |
+| Picks `memcpy` and `memset` for the processor | Rust's copies call the C library |
+| Keeps the page size | rustix keeps it too |
+| Starts a child without copying the address space | `Spawn` does the same ([processes](#processes-pipes-and-locks)) |
+| Reads `/etc/resolv.conf` and the name service modules | The pool calls `getaddrinfo` |
+| Buffers streams (`stdio`) | Not used: the caller owns the buffers |
+
+The other Unix systems and Windows offer no stable system call numbers for this, or none that
+rustix uses, so the calls go through the system's own library there.
+
 ## Open work
 
 See the [implementation order](roadmap/README.md) for active plans and dependencies.

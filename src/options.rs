@@ -21,8 +21,8 @@
 #![doc = include_str!("../tests/doctest/compile-fail/portable/options/overview.md")]
 //!
 //! Engine-owned options (`O_NONBLOCK`, `FD_CLOEXEC`, `SO_ZEROCOPY`, `TCP_ULP`,
-//! `SO_NOSIGPIPE`, `SO_UPDATE_ACCEPT_CONTEXT`, `SO_UPDATE_CONNECT_CONTEXT`,
-//! `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) belong to no tier.
+//! `SO_NOSIGPIPE`, `SO_UPDATE_ACCEPT_CONTEXT`, `SO_UPDATE_CONNECT_CONTEXT`)
+//! belong to no tier.
 #![allow(
     unsafe_code,
     reason = "setsockopt, WSAIoctl, bpf(BPF_MAP_UPDATE_ELEM) and mmap of the reuseport load counter (AGENTS §9)"

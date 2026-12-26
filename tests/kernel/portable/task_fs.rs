@@ -81,7 +81,6 @@ fn a_file_is_written_and_read_by_position() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn paths_are_made_and_removed() {
     use super::{create_dir, metadata, remove_dir, remove_file, rename};

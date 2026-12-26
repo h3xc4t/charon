@@ -260,12 +260,12 @@ fn a_socket_without_a_peer_comes_back() {
     assert_eq!(error.kind(), ErrorKind::NotConnected);
 }
 
-#[cfg(unix)]
 mod unix {
     use super::super::{UnixListener, UnixStream};
     use super::{ErrorKind, filled, local, room, start};
     use crate::net::{SocketName, UnixAddress};
 
+    #[cfg(unix)]
     #[test]
     fn a_pair_carries_bytes() {
         let engine = start(8, 8);
