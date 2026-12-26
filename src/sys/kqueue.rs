@@ -36,6 +36,7 @@ use rustix::event::kqueue::{UserDefinedFlags, UserFlags};
 use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
+use super::pending::{self, Keys, Lines, Place};
 use super::signal::{self, Taken};
 use super::unix::Readiness;
 use super::{
@@ -234,6 +235,7 @@ impl Watch {
 #[derive(Debug)]
 struct Pending<'env> {
     descriptor: HeldDescriptor,
+    place: Place,
     attempt: Attempt,
     max_transfer: usize,
     /// An accept's or connect's share in the socket's non-blocking mode,
@@ -274,11 +276,13 @@ fn filter_events(seen: PollEvents, flags: EventFlags) -> PollEvents {
     if flags.contains(EventFlags::EOF) { seen | PollEvents::HUP } else { seen }
 }
 
-fn max_transfer(
-    fd: BorrowedFd<'_>,
-    file_type: FileType,
-    interest: PollInterest,
-) -> Result<usize, Error> {
+/// The most bytes one transfer on `fd` may move, or `None` for storage,
+/// which always reports ready and belongs to the blocking pool.
+fn transfer_limit(fd: BorrowedFd<'_>, interest: PollInterest) -> Result<Option<usize>, Error> {
+    let file_type = FileType::from_raw_mode(fstat(fd)?.st_mode);
+    if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+        return Ok(None);
+    }
     if cfg!(target_os = "freebsd")
         && file_type == FileType::Fifo
         && interest.contains(PollInterest::OUT)
@@ -286,9 +290,9 @@ fn max_transfer(
     {
         // FreeBSD's sys/kern/sys_pipe.c may wait for a reader during a direct
         // write above PIPE_BUF, even if kevent reports enough buffered space.
-        return Ok(512);
+        return Ok(Some(512));
     }
-    Ok(usize::MAX)
+    Ok(Some(usize::MAX))
 }
 
 /// The kqueue driver.
@@ -296,6 +300,8 @@ pub(crate) struct Driver<'env> {
     kq: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     /// Timers, by engine slot (also their kqueue identifier).
     timers: BySlot<()>,
     /// Signal waits, by engine slot.
@@ -349,12 +355,14 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         kq: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         quirks: Quirks,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
         Ok(Self {
             kq,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             timers: BySlot::new(capacity)?,
             waiters: BySlot::new(capacity)?,
             watches: BySlot::new(capacity)?,
@@ -378,6 +386,13 @@ impl<'env> Driver<'env> {
     fn register(&self, filter: EventFilter, cookie: CompletionCookie) -> Result<(), Errno> {
         let change = KEvent::new(filter, EventFlags::ADD | EventFlags::ONESHOT, slot_data(cookie));
         apply(self.kq, &[change])
+    }
+
+    /// Ends the wait of a transfer.
+    fn take_pending(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
+        let pending = self.pending.remove(cookie)?;
+        self.lines.leave(&pending.place);
+        Some(pending)
     }
 
     /// Registers every filter of `pending`, or none.
@@ -464,7 +479,7 @@ impl<'env> Driver<'env> {
             }
         };
         // The other filter of a poll of both directions is still registered.
-        if let Some((_, pending)) = self.pending.remove_slot(index)
+        if let Some(pending) = self.take_pending(cookie)
             && matches!(pending.attempt, Attempt::PollReady(_))
         {
             self.disarm(&pending);
@@ -483,7 +498,7 @@ impl<'env> Driver<'env> {
             Ok(()) => Ok(0),
             Err(errno) => Err(errno.into()),
         };
-        if let Some(pending) = self.pending.remove(cookie) {
+        if let Some(pending) = self.take_pending(cookie) {
             self.disarm(&pending);
         }
         self.ready.push_back(Event::new(cookie, result));
@@ -798,37 +813,44 @@ impl DriverTrait for Driver<'_> {
         if attempt.interest().contains(PollInterest::PRI) {
             return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
-        // Storage always reports ready; it belongs to the blocking pool.
-        let stat = match fstat(target.descriptor) {
-            Ok(stat) => stat,
-            Err(error) => return Start::Rejected(error.into()),
-        };
-        let file_type = FileType::from_raw_mode(stat.st_mode);
-        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
-            return Start::Declined;
+        if let Some(result) = self.lines.try_first(&target, &attempt) {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
         }
-        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.interest()) {
-            Ok(limit) => limit,
+        let limit = if pending::is_socket(&target) {
+            Ok(Some(usize::MAX))
+        } else {
+            transfer_limit(target.descriptor, attempt.interest())
+        };
+        let max_transfer = match limit {
+            Ok(Some(limit)) => limit,
+            Ok(None) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         };
-        let descriptor = match target.duplicate() {
-            Ok(descriptor) => descriptor,
+        let entered = self.lines.enter(&target, attempt.interest(), Keys::Direction);
+        let (descriptor, place) = match entered {
+            Ok(entered) => entered,
             Err(error) => return Start::Rejected(error),
         };
-        // On the duplicate the pending operation keeps, which its hold
+        // On the descriptor the pending operation keeps, which its hold
         // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, Some(self.modes)) {
+        let hold = match pending::check(&target, descriptor.borrow(), &attempt, self.modes) {
             Ok(Readiness::Ready(hold)) => hold,
             Ok(Readiness::Forbidden) => {
+                self.lines.leave(&place);
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
                 return Start::Accepted;
             }
-            Err(error) => return Start::Rejected(error),
+            Err(error) => {
+                self.lines.leave(&place);
+                return Start::Rejected(error);
+            }
         };
-        let pending = Pending { descriptor, attempt, max_transfer, hold };
+        let pending = Pending { descriptor, place, attempt, max_transfer, hold };
         let writes = attempt.interest().contains(PollInterest::OUT);
         let armed = self.arm(&pending, cookie);
-        if self.pending.insert(cookie, pending).is_err() {
+        if let Err(pending) = self.pending.insert(cookie, pending) {
+            self.lines.leave(&pending.place);
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         match armed {
@@ -838,7 +860,7 @@ impl DriverTrait for Driver<'_> {
             }
             Ok(()) => Start::Accepted,
             Err(errno) => {
-                let pending = self.pending.remove(cookie);
+                let pending = self.take_pending(cookie);
                 // FreeBSD and NetBSD refuse a write filter on a pipe whose
                 // reader is gone; `poll` reports it.
                 if matches!(attempt, Attempt::PollReady(_))
@@ -862,7 +884,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        if let Some(pending) = self.pending.remove(cookie) {
+        if let Some(pending) = self.take_pending(cookie) {
             self.disarm(&pending);
             self.ready.push_back(Event::canceled(cookie));
         } else if self.timers.remove(cookie).is_some() {

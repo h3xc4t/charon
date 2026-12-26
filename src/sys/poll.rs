@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use rustix::io::Errno;
 
-use super::pending::{Pending, Refusal};
+use super::pending::{Lines, Pending, Refusal};
 use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -38,6 +38,8 @@ const OS: Os = core::cfg_select! {
 pub(crate) struct Driver<'env> {
     notifier: BorrowedFd<'env>,
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     /// The array of one wait: the notifier, then the waiting descriptors.
     /// Sized at startup.
     polled: Vec<libc::pollfd>,
@@ -117,12 +119,14 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         notifier: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
         let entries = capacity.checked_add(1).ok_or(Error::new(ErrorKind::InvalidInput))?;
         Ok(Self {
             notifier,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             polled: crate::fallible::vec(entries)?,
             cookies: crate::fallible::vec(capacity)?,
             #[cfg(event_ports)]
@@ -138,16 +142,18 @@ impl<'env> Driver<'env> {
     pub(crate) fn with_devpoll(
         notifier: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
         let devpoll = Some(super::devpoll::Set::new(notifier, capacity)?);
-        Ok(Self { devpoll, ..Self::new(notifier, capacity, modes)? })
+        Ok(Self { devpoll, ..Self::new(notifier, capacity, files, modes)? })
     }
 
     /// Takes a waiting operation out, and its descriptor out of the set that
     /// waits for it.
     fn take(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
+        self.lines.leave(&pending.place);
         #[cfg(event_ports)]
         if let Some(set) = &mut self.devpoll {
             set.remove(pending.descriptor.borrow());
@@ -234,7 +240,14 @@ impl DriverTrait for Driver<'_> {
         if !self.supports(request.kind()) {
             return Start::Declined;
         }
-        let pending = match Pending::admit(request, self.modes) {
+        let Some((target, attempt)) = request.readiness() else {
+            return Start::Declined;
+        };
+        if let Some(result) = self.lines.try_first(&target, &attempt) {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
+        }
+        let pending = match Pending::admit(&target, &attempt, &mut self.lines, self.modes) {
             Ok(pending) => pending,
             Err(Refusal::Declined) => return Start::Declined,
             Err(Refusal::Rejected(error)) => return Start::Rejected(error),

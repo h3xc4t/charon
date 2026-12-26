@@ -4406,8 +4406,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let unix_stream = crate::sys::os::unix_stream(borrowed);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
+        let (slot, _) = vacant.key();
         self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
+            index: slot,
             inline,
             #[cfg(windows)]
             calls_inline,
@@ -4731,8 +4733,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             attachment,
             &mut secondary,
         );
+        let (slot, _) = vacant.key();
         let (index, generation) =
-            vacant.insert(contents.into_registration(attachment, mode, secondary));
+            vacant.insert(contents.into_registration(slot, attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -5022,8 +5025,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 );
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
+                let (slot, _) = vacant.key();
                 let (index, generation) =
-                    vacant.insert(contents.into_registration(attachment, mode, secondary));
+                    vacant.insert(contents.into_registration(slot, attachment, mode, secondary));
                 ResourceId::new(index, generation)
             });
         Ok(parcel::AdoptedPair {

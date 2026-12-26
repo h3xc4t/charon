@@ -456,6 +456,12 @@ pub(crate) struct RecvMsg {
 /// A descriptor registered with the engine.
 #[derive(Debug)]
 pub(crate) struct RegisteredFile {
+    /// Its place in the engine's table.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, event_ports)),
+        expect(dead_code, reason = "no readiness driver on this target")
+    )]
+    pub(crate) index: u32,
     pub(crate) descriptor: Arc<OwnedDescriptor>,
     /// How the primary driver holds it.
     pub(crate) attachment: Attachment,
@@ -2215,7 +2221,13 @@ impl<'env> Primary<'env> {
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes())?)
+                Self::Kqueue(kqueue::Driver::new(
+                    kq.as_fd(),
+                    capacity,
+                    config.registered_files,
+                    config.quirks,
+                    pcb.modes(),
+                )?)
             }
             #[cfg(event_ports)]
             Notifier::EventPort(port)
@@ -2230,6 +2242,7 @@ impl<'env> Primary<'env> {
                 Self::EventPorts(event_ports::Driver::new(
                     port.as_fd(),
                     capacity,
+                    config.registered_files,
                     pcb.modes(),
                     config.quirks,
                 )?)
@@ -2291,12 +2304,13 @@ impl<'env> Primary<'env> {
             return Self::Uring(driver);
         }
         if config.backends.contains(BackendMask::LINUX_EPOLL)
-            && let Ok(driver) = epoll::Driver::new(eventfd, capacity, modes)
+            && let Ok(driver) =
+                epoll::Driver::new(eventfd, capacity, config.registered_files, modes)
         {
             return Self::Epoll(driver);
         }
         if config.backends.contains(BackendMask::POSIX_POLL)
-            && let Ok(driver) = poll::Driver::new(eventfd, capacity, modes)
+            && let Ok(driver) = poll::Driver::new(eventfd, capacity, config.registered_files, modes)
         {
             return Self::Poll(driver);
         }
@@ -2314,14 +2328,15 @@ impl<'env> Primary<'env> {
     ) -> Result<Self, Error> {
         #[cfg(event_ports)]
         if config.backends.contains(crate::backend::BackendMask::SOLARIS_DEVPOLL)
-            && let Ok(driver) = poll::Driver::with_devpoll(notifier, capacity, pcb.modes())
+            && let Ok(driver) =
+                poll::Driver::with_devpoll(notifier, capacity, config.registered_files, pcb.modes())
         {
             return Ok(Self::Poll(driver));
         }
         if !config.backends.contains(crate::backend::BackendMask::POSIX_POLL) {
             return Ok(Self::None);
         }
-        poll::Driver::new(notifier, capacity, pcb.modes()).map(Self::Poll)
+        poll::Driver::new(notifier, capacity, config.registered_files, pcb.modes()).map(Self::Poll)
     }
 
     /// Registers epoll's readiness fd with io_uring before the first ring
@@ -2341,8 +2356,13 @@ impl<'env> Primary<'env> {
                 return None;
             }
             let capacity = capacity.min(crate::num::usize_from(ring.capacity()));
-            let driver =
-                epoll::Driver::new_secondary(ring.eventfd(), capacity, pcb.modes()).ok()?;
+            let driver = epoll::Driver::new_secondary(
+                ring.eventfd(),
+                capacity,
+                config.registered_files,
+                pcb.modes(),
+            )
+            .ok()?;
             ring.watch_epoll(driver.readiness_fd().ok()?);
             Some(driver)
         })();

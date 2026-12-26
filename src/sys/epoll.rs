@@ -28,6 +28,7 @@ use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
 };
 
+use super::pending::{self, Keys, Lines, Place};
 use super::unix::{PipeMove, Readiness};
 use super::{
     Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Medium, Request, Start,
@@ -54,6 +55,7 @@ const EVENTS: usize = 64;
 #[derive(Debug)]
 struct Pending<'env> {
     descriptor: HeldDescriptor,
+    place: Place,
     attempt: Attempt,
     /// An accept's or connect's share in the socket's non-blocking mode,
     /// released when the operation ends, however it ends.
@@ -146,6 +148,8 @@ pub(crate) struct Driver<'env> {
     timer_armed: bool,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     /// Child-process pidfd waits, by engine slot.
     child_waits: BySlot<(OwnedFd, crate::process::WaitMode)>,
     /// Splices and tees, by engine slot.
@@ -182,6 +186,7 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         eventfd: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
         let epoll = epoll::create(CreateFlags::CLOEXEC)?;
@@ -197,6 +202,7 @@ impl<'env> Driver<'env> {
             timerfd: None,
             timer_armed: false,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             child_waits: BySlot::new(capacity)?,
             moves: BySlot::new(capacity)?,
             timers: Timers::new(capacity)?,
@@ -212,9 +218,10 @@ impl<'env> Driver<'env> {
     pub(crate) fn new_secondary(
         eventfd: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
     ) -> Result<Self, Error> {
-        let mut driver = Self::new(eventfd, capacity, modes)?;
+        let mut driver = Self::new(eventfd, capacity, files, modes)?;
         let timerfd = timerfd_create(
             TimerfdClockId::Monotonic,
             TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
@@ -295,6 +302,7 @@ impl<'env> Driver<'env> {
         // Failure means the registration is already gone; either way the
         // duplicate is closed next, with no entry left behind.
         epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
+        self.lines.leave(&pending.place);
         Some(pending)
     }
 
@@ -341,6 +349,34 @@ impl<'env> Driver<'env> {
             return Err(Error::new(ErrorKind::Busy));
         }
         Ok(Start::Accepted)
+    }
+
+    fn start_wait_child(
+        &mut self,
+        cookie: CompletionCookie,
+        pidfd: BorrowedFd<'_>,
+        mode: crate::process::WaitMode,
+    ) -> Start {
+        let dup = match pidfd.try_clone_to_owned() {
+            Ok(fd) => fd,
+            Err(err) => return Start::Rejected(err.into()),
+        };
+        let registered = epoll::add(
+            &self.epoll,
+            &dup,
+            EventData::new_u64(cookie.raw_value()),
+            EventFlags::IN | EventFlags::ONESHOT,
+        );
+        match registered {
+            Ok(()) => match self.child_waits.insert(cookie, (dup, mode)) {
+                Ok(()) => Start::Accepted,
+                Err((dup, _)) => {
+                    epoll::delete(&self.epoll, &dup).ok();
+                    Start::Rejected(Error::new(ErrorKind::Busy))
+                }
+            },
+            Err(errno) => Start::Rejected(errno.into()),
+        }
     }
 
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
@@ -420,26 +456,7 @@ impl DriverTrait for Driver<'_> {
             };
         }
         if let Request::WaitChild { pidfd, mode, .. } = *request {
-            let dup = match pidfd.try_clone_to_owned() {
-                Ok(fd) => fd,
-                Err(err) => return Start::Rejected(err.into()),
-            };
-            let registered = epoll::add(
-                &self.epoll,
-                &dup,
-                EventData::new_u64(cookie.raw_value()),
-                EventFlags::IN | EventFlags::ONESHOT,
-            );
-            return match registered {
-                Ok(()) => match self.child_waits.insert(cookie, (dup, mode)) {
-                    Ok(()) => Start::Accepted,
-                    Err((dup, _)) => {
-                        epoll::delete(&self.epoll, &dup).ok();
-                        Start::Rejected(Error::new(ErrorKind::Busy))
-                    }
-                },
-                Err(errno) => Start::Rejected(errno.into()),
-            };
+            return self.start_wait_child(cookie, pidfd, mode);
         }
         match PipeMove::of(request, Target::duplicate) {
             Ok(Some(pipes)) => {
@@ -451,21 +468,30 @@ impl DriverTrait for Driver<'_> {
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        let descriptor = match target.duplicate() {
-            Ok(descriptor) => descriptor,
+        if let Some(result) = self.lines.try_first(&target, &attempt) {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
+        }
+        let entered = self.lines.enter(&target, attempt.interest(), Keys::Descriptor);
+        let (descriptor, place) = match entered {
+            Ok(entered) => entered,
             Err(error) => return Start::Rejected(error),
         };
-        // On the duplicate the pending operation keeps, which its hold
+        // On the descriptor the pending operation keeps, which its hold
         // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, Some(self.modes)) {
+        let hold = match pending::check(&target, descriptor.borrow(), &attempt, self.modes) {
             Ok(Readiness::Ready(hold)) => hold,
             Ok(Readiness::Forbidden) => {
+                self.lines.leave(&place);
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
                 return Start::Accepted;
             }
-            Err(error) => return Start::Rejected(error),
+            Err(error) => {
+                self.lines.leave(&place);
+                return Start::Rejected(error);
+            }
         };
-        let pending = Pending { descriptor, attempt, hold };
+        let pending = Pending { descriptor, place, attempt, hold };
         let registered = epoll::add(
             &self.epoll,
             pending.descriptor.borrow(),
@@ -482,12 +508,14 @@ impl DriverTrait for Driver<'_> {
                 Err(pending) => {
                     // The engine never reuses a live slot; undo and refuse.
                     epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
+                    self.lines.leave(&pending.place);
                     Start::Rejected(Error::new(ErrorKind::Busy))
                 }
             },
             // A character device without poll support is always ready, as
             // `poll` and io_uring report it, but never for priority data.
             Err(Errno::PERM) if matches!(pending.attempt, Attempt::PollReady(_)) => {
+                self.lines.leave(&pending.place);
                 match pending.attempt() {
                     Err(Errno::AGAIN) => Start::Rejected(Errno::INVAL.into()),
                     result => {
@@ -497,9 +525,14 @@ impl DriverTrait for Driver<'_> {
                     }
                 }
             }
-            // Not pollable (a regular file): someone else's job.
-            Err(Errno::PERM) => Start::Declined,
-            Err(errno) => Start::Rejected(errno.into()),
+            Err(errno) => {
+                self.lines.leave(&pending.place);
+                if errno == Errno::PERM {
+                    // Not pollable (a regular file): someone else's job.
+                    return Start::Declined;
+                }
+                Start::Rejected(errno.into())
+            }
         }
     }
 

@@ -32,7 +32,7 @@ use rustix::io::Errno;
 mod children;
 mod files;
 
-use super::pending::{Pending, Refusal};
+use super::pending::{Lines, Pending, Refusal};
 use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -92,6 +92,8 @@ pub(crate) struct Driver<'env> {
     port: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// What of it waits on each registered descriptor.
+    lines: Lines,
     watches: BySlot<files::Watch>,
     /// Waits for children. One between two associations also has a timer.
     children: BySlot<children::ChildWait>,
@@ -125,6 +127,7 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(
         port: BorrowedFd<'env>,
         capacity: usize,
+        files: u32,
         modes: &'env super::modes::Lock,
         quirks: Quirks,
     ) -> Result<Self, Error> {
@@ -132,6 +135,7 @@ impl<'env> Driver<'env> {
         Ok(Self {
             port,
             pending: BySlot::new(capacity)?,
+            lines: Lines::new(files)?,
             watches: BySlot::new(if watching { capacity } else { 0 })?,
             watching,
             children: BySlot::new(capacity)?,
@@ -159,6 +163,7 @@ impl<'env> Driver<'env> {
     /// port has queued for it, then close the duplicate.
     fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
+        self.lines.leave(&pending.place);
         // `ENOENT` means the port delivered the event and removed the
         // association already.
         // SAFETY: the duplicate is still open; it was associated here.
@@ -326,7 +331,14 @@ impl DriverTrait for Driver<'_> {
                 Err(error) => Start::Rejected(error),
             };
         }
-        let pending = match Pending::admit(request, self.modes) {
+        let Some((target, attempt)) = request.readiness() else {
+            return Start::Declined;
+        };
+        if let Some(result) = self.lines.try_first(&target, &attempt) {
+            self.ready.push_back(Event::readiness(cookie, result.map_err(Error::from)));
+            return Start::Accepted;
+        }
+        let pending = match Pending::admit(&target, &attempt, &mut self.lines, self.modes) {
             Ok(pending) => pending,
             Err(Refusal::Declined) => return Start::Declined,
             Err(Refusal::Rejected(error)) => return Start::Rejected(error),

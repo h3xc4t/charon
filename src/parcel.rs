@@ -171,6 +171,7 @@ pub(crate) struct Contents {
 impl Contents {
     pub(crate) fn into_registration(
         self,
+        index: u32,
         attachment: Attachment,
         mode: ModeChange,
         secondary: crate::sys::secondary::RegistrationNamespace,
@@ -180,6 +181,7 @@ impl Contents {
             windows => { crate::sys::os::probe_descriptor_tls(self.descriptor.as_handle()) }
         };
         RegisteredFile {
+            index,
             inline: self.inline,
             #[cfg(windows)]
             calls_inline: self.calls_inline,
