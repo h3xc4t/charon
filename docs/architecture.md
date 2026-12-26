@@ -382,7 +382,13 @@ allocation at startup or per operation is `OutOfMemory`. The public
 `MetadataBuf`, `AddrBuf`, `HandleBuf` and `task::Driver` constructors are
 `try_new`, and Windows `SendHandles` boxes its list with
 `op::boxed_handles`. Teardown snapshots running operations into
-startup-reserved scratch, so draining never allocates. Left infallible,
+startup-reserved scratch, so draining never allocates. `OpGraph` holds its
+operations in a `Vec` of at most `MAX_NODES`. `submit_graph` allocates what
+merged vectored nodes need while it can still give the graph back. A repeater
+is boxed at admission and builds each instance in memory it got then, so a
+running one allocates nothing. Readiness drivers keep a waiting operation in
+place (`Attempt`), since a box would cost an allocation for each datagram that
+waits. Left infallible,
 for want of a stable fallible form: `Rc::new` and `Arc::new`
 (`Box::try_new`, `Rc::try_new` and `Arc::try_new` are unstable at the
 declared rust-version). `task::Driver::submit` makes one result cell per
@@ -489,7 +495,11 @@ ends and the full requested length. Inline copies up to 4 KiB. Larger copies
 use Rayon when active or the blocking pool. Both buffers return to the caller.
 
 Direct I/O validates address, file offset, length and transfer limits using
-`DirectAlign`. Vectored requests support up to `MAX_IOV` segments. Fixed
+`DirectAlign`. Vectored requests and messages take an `IoBufs`, a list of up to
+`MAX_IOV` buffers. It holds one buffer in place and allocates from the second,
+so that an operation without a list does not carry room for sixteen buffers,
+and a datagram in one buffer allocates nothing. The list comes back with the
+completion, and `reset` keeps its memory. Fixed
 vectors require compatible pinned storage. Windows scatter/gather uses the
 system's page-list constraints. Mechanism-specific operations such as
 `SendZeroCopy`, `RecvZeroCopy`, `Splice` and `Tee` can only use their named
@@ -949,10 +959,13 @@ macOS, in µs per round trip (`round_trips` in `tests/runtimes`):
 
 | System | Connections | Tokio's own sockets | Engine alone | `EngineThread` | `drive_on_tokio` |
 | --- | --- | --- | --- | --- | --- |
-| Linux 7.3 x86_64, io_uring | 1 | 6.8 | 9.8 | 28.6 | 13.8 |
-| Linux 7.3 x86_64, io_uring | 64 | 6.1 | 7.8 | 10.2 | 9.7 |
-| macOS 27.3 ARM64, kqueue | 1 | 14.4 | 12.6 | 28.3 | 60.8 |
-| macOS 27.3 ARM64, kqueue | 64 | 4.4 | 5.0 | 8.1 | 7.3 |
+| Linux 7.3 x86_64, io_uring | 1 | 6.7 | 9.4 | 28.6 | 12.9 |
+| Linux 7.3 x86_64, io_uring | 64 | 6.1 | 7.2 | 9.8 | 9.0 |
+| macOS 27.3 ARM64, kqueue | 1 | 14.4 | 14.4 | 28.6 | 60.4 |
+| macOS 27.3 ARM64, kqueue | 64 | 4.4 | 4.5 | 7.6 | 6.6 |
+
+A lone loopback round trip on macOS depends on how soon the next call follows a send: a pause of
+some ten spin hints before each submission lowers 14.4 µs to 11.4. The engine makes no such pause.
 
 `task::fs`, `task::net`, `task::process` and `task::time` have typed objects on a
 `Handle`. Each method is one operation, which starts with the call, except where

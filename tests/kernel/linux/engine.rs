@@ -3371,7 +3371,7 @@ fn secret_buffer_refuses_pinning_operations_before_submission() {
             .expect_err("borrowed direct file pinning refused");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         let SyscallOp::Read { buf, .. } = rejected.op else { panic!("lost operation") };
-        let mut bufs = heapless::Vec::new();
+        let mut bufs = IoBufs::new();
         bufs.push(buf).expect("segment");
         let rejected = engine
             .submit(SyscallOp::ReadvDirect { target: fd.as_fd().into(), bufs, offset: 0 })

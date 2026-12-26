@@ -540,7 +540,7 @@ impl<'e> Endpoint<'e> {
         let _bytes = buf.fill_from(bytes);
         let op = NetOp::SendDatagram {
             socket: self.socket.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
-            bufs: [buf].into_iter().collect(),
+            bufs: crate::buf::IoBufs::from(buf),
             peer: Some(pending.transmit.destination),
             packet_info: pending
                 .transmit
@@ -579,7 +579,7 @@ impl<'e> Endpoint<'e> {
         buf.set_len(0);
         let op = NetOp::ReceiveDatagram {
             socket: self.socket.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?,
-            bufs: [buf].into_iter().collect(),
+            bufs: crate::buf::IoBufs::from(buf),
             control: ReceiveControl::PacketInfo,
         };
         match engine.submit(op.lower()) {

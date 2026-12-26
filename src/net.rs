@@ -59,9 +59,9 @@ pub use xdp::{
     XdpSocket, XdpStatistics, XdpTransmit,
 };
 
-use crate::buf::{IoBuf, KernelSource};
+use crate::buf::{IoBuf, IoBufs, KernelSource};
 use crate::error::Error;
-use crate::op::{MAX_IOV, SyscallOp};
+use crate::op::SyscallOp;
 use crate::resource::{Datagram, Listener, Registered, Sequential};
 use crate::state::Unsubmitted;
 
@@ -105,7 +105,7 @@ pub enum NetOp<'e, S: KernelSource> {
         /// The registered UDP socket.
         socket: Registered<'e, Datagram>,
         /// The payload segments. An empty list sends an empty datagram.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// The destination, or the connected peer when absent.
         peer: Option<core::net::SocketAddr>,
         /// Optional local source address and outgoing interface.
@@ -121,7 +121,7 @@ pub enum NetOp<'e, S: KernelSource> {
         /// The registered UDP socket.
         socket: Registered<'e, Datagram>,
         /// The writable payload segments.
-        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        bufs: IoBufs<S, Unsubmitted>,
         /// The requested receive control information.
         control: ReceiveControl,
     },

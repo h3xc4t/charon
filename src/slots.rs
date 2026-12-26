@@ -157,6 +157,15 @@ impl<T> Slots<T> {
         value
     }
 
+    /// Drops the value in its place, for one that is large to move.
+    pub(crate) fn discard(&mut self, index: u32, generation: u16) {
+        if let Some(entry) = self.entry_mut(index, generation) {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.value = None;
+            self.free.push(index);
+        }
+    }
+
     /// Replaces the value at `index` with `f(value)`. Returns whether the
     /// slot was live.
     ///

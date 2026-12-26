@@ -667,7 +667,7 @@ fn rio_udp_send_msg_and_recv_msg_with_control() {
         let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
         let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
 
-        let mut rbufs = heapless::Vec::new();
+        let mut rbufs = IoBufs::new();
         rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
         let r_ticket = engine
             .submit(SyscallOp::RecvMsg {
@@ -678,7 +678,7 @@ fn rio_udp_send_msg_and_recv_msg_with_control() {
             .expect("recv_msg");
         assert!(on_rio(engine, &r_ticket));
 
-        let mut sbufs = heapless::Vec::new();
+        let mut sbufs = IoBufs::new();
         sbufs.push(slice(&slab_tx, b"drachma")).expect("push");
         let s_ticket = engine
             .submit(SyscallOp::SendMsg {
@@ -740,7 +740,7 @@ fn rio_udp_empty_and_truncated_datagrams() {
         let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
         let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
 
-        let mut rbufs = heapless::Vec::new();
+        let mut rbufs = IoBufs::new();
         rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
         let _r = engine
             .submit(SyscallOp::RecvMsg {
@@ -752,7 +752,7 @@ fn rio_udp_empty_and_truncated_datagrams() {
         let _s = engine
             .submit(SyscallOp::SendMsg {
                 target: tx_id.into(),
-                bufs: heapless::Vec::new(),
+                bufs: IoBufs::new(),
                 destination: Some(rx_addr),
                 packet_info: None,
                 segmentation: SendSegmentation::Socket,
@@ -763,7 +763,7 @@ fn rio_udp_empty_and_truncated_datagrams() {
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         }
 
-        let mut rbufs = heapless::Vec::new();
+        let mut rbufs = IoBufs::new();
         rbufs.push(IoBuf::new(slab_rx.take().expect("rx"))).expect("push");
         let _r = engine
             .submit(SyscallOp::RecvMsg {
@@ -773,7 +773,7 @@ fn rio_udp_empty_and_truncated_datagrams() {
             })
             .expect("recv trunc");
         let payload = [b'Z'; 80];
-        let mut sbufs = heapless::Vec::new();
+        let mut sbufs = IoBufs::new();
         sbufs.push(slice(&slab_tx, &payload)).expect("push");
         let _s = engine
             .submit(SyscallOp::SendMsg {
@@ -815,7 +815,7 @@ fn rio_udp_refuses_invalid_and_unsupported_requests() {
         let tx_id = engine.register_for_rio(tx_sock).expect("register tx udp").id();
         let rx_id = engine.register_for_rio(rx_sock).expect("register rx udp").id();
 
-        let mut bad_dest = heapless::Vec::new();
+        let mut bad_dest = IoBufs::new();
         bad_dest.push(slice(&slab_tx, b"x")).expect("push");
         let err = engine
             .submit(SyscallOp::SendMsg {
@@ -829,7 +829,7 @@ fn rio_udp_refuses_invalid_and_unsupported_requests() {
             .expect_err("v6 dest on v4 socket");
         assert_eq!(err.error.kind(), ErrorKind::InvalidInput);
 
-        let mut bad_pkt = heapless::Vec::new();
+        let mut bad_pkt = IoBufs::new();
         bad_pkt.push(slice(&slab_tx, b"x")).expect("push");
         let err = engine
             .submit(SyscallOp::SendMsg {
@@ -846,7 +846,7 @@ fn rio_udp_refuses_invalid_and_unsupported_requests() {
             .expect_err("v6 pktinfo on v4 socket");
         assert_eq!(err.error.kind(), ErrorKind::InvalidInput);
 
-        let mut multi = heapless::Vec::new();
+        let mut multi = IoBufs::new();
         multi.push(slice(&slab_tx, b"a")).expect("push");
         multi.push(slice(&slab_tx, b"b")).expect("push");
         let err = engine
@@ -861,7 +861,7 @@ fn rio_udp_refuses_invalid_and_unsupported_requests() {
             .expect_err("multi-slice RIO send");
         assert_eq!(err.error.kind(), ErrorKind::Unsupported);
 
-        let mut unreg = heapless::Vec::new();
+        let mut unreg = IoBufs::new();
         unreg.push(slice(&unregistered, b"u")).expect("push");
         let err = engine
             .submit(SyscallOp::SendMsg {
@@ -900,7 +900,7 @@ fn rio_udp_queue_saturation_cancel_and_teardown() {
 
         let mut tickets = Vec::new();
         for _ in 0..2 {
-            let mut bufs = heapless::Vec::new();
+            let mut bufs = IoBufs::new();
             bufs.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
             let ticket = engine
                 .submit(SyscallOp::RecvMsg {
@@ -913,7 +913,7 @@ fn rio_udp_queue_saturation_cancel_and_teardown() {
             tickets.push(ticket);
         }
         // 3rd exceeds queue depth 2 -> Busy.
-        let mut extra = heapless::Vec::new();
+        let mut extra = IoBufs::new();
         extra.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
@@ -951,7 +951,7 @@ fn rio_udp_queue_saturation_cancel_and_teardown() {
         // Pending UDP receive at teardown drains cleanly.
         let (rx2, _addr2) = flagged_udp();
         let rx2_id = engine.register_for_rio(rx2).expect("register udp 2").id();
-        let mut bufs = heapless::Vec::new();
+        let mut bufs = IoBufs::new();
         bufs.push(IoBuf::new(slab.take().expect("granule"))).expect("push");
         let _pending = engine
             .submit(SyscallOp::RecvMsg {

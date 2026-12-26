@@ -22,14 +22,12 @@ use super::handle::{Attaching, Descriptor, Handle, Place, Submission};
 use super::io::{
     ByteSink, ByteSource, Chunks, Failure, Sealed, Transfer, check, finish, mismatched, refusal,
 };
-use crate::buf::{Heap, IoBuf};
+use crate::buf::{Heap, IoBuf, IoBufs};
 use crate::error::{Error, ErrorKind};
 use crate::net::{
     ReceiveControl, ReceivedMessage, SendSegmentation, SocketAddress, SocketName, UnixAddress,
 };
-use crate::op::{
-    Done, MAX_IOV, OwnedDescriptor, SocketDomain, SocketType, SyscallOp, TargetDescriptor,
-};
+use crate::op::{Done, OwnedDescriptor, SocketDomain, SocketType, SyscallOp, TargetDescriptor};
 use crate::options::SocketOption;
 use crate::resource::ResourceKind;
 use crate::state::{Completed, Unsubmitted};
@@ -522,7 +520,7 @@ impl Future for Receiving {
 
 const fn message<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
-    bufs: heapless::Vec<IoBuf<Heap, Unsubmitted>, MAX_IOV>,
+    bufs: IoBufs<Heap, Unsubmitted>,
     destination: Option<SocketAddr>,
 ) -> SyscallOp<'e, 'fd, Heap> {
     SyscallOp::SendMsg {
@@ -597,7 +595,7 @@ impl UdpSocket {
         if buf.is_empty() {
             // The operation takes no empty buffer.
             let sent = self.socket.handle.submit_with(target, (), move |(), engine, [target]| {
-                engine.queue(message(target, heapless::Vec::new(), destination))
+                engine.queue(message(target, IoBufs::new(), destination))
             });
             return Transfer::empty(sent, buf);
         }
@@ -605,7 +603,7 @@ impl UdpSocket {
             target,
             buf,
             move |buf, engine, [target]| {
-                engine.queue(message(target, core::iter::once(buf).collect(), destination))
+                engine.queue(message(target, IoBufs::from(buf), destination))
             },
         ))
     }
@@ -617,7 +615,7 @@ impl UdpSocket {
         let received = self.socket.handle.submit_with(target, buf, |buf, engine, [target]| {
             engine.queue(SyscallOp::RecvMsg {
                 target,
-                bufs: core::iter::once(buf).collect(),
+                bufs: IoBufs::from(buf),
                 control: ReceiveControl::Ignore,
             })
         });

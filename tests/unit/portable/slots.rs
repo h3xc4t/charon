@@ -30,6 +30,19 @@ fn stale_keys_miss() {
 }
 
 #[test]
+fn a_discarded_value_is_dropped_and_its_key_goes_stale() {
+    let value = alloc::rc::Rc::new(());
+    let mut slots = Slots::new(1).expect("allocate");
+    let (index, generation) = slots.insert(alloc::rc::Rc::clone(&value)).unwrap();
+    slots.discard(index, generation.wrapping_add(1));
+    assert_eq!(alloc::rc::Rc::strong_count(&value), 2);
+    slots.discard(index, generation);
+    slots.discard(index, generation);
+    assert_eq!((alloc::rc::Rc::strong_count(&value), slots.available()), (1, 1));
+    assert!(slots.get(index, generation).is_none());
+}
+
+#[test]
 fn next_keys_predict_inserts_after_out_of_order_frees() {
     let mut slots = Slots::new(6).expect("allocate");
     let keys: Vec<_> = (0..6).map(|value| slots.insert(value).unwrap()).collect();

@@ -22,7 +22,10 @@ fn typed_explicit_offsets_preserve_the_file_cursor() {
         core::assert_matches!(completion.done, Done::Read(buf) if buf.as_slice() == b"a");
 
         let _ticket = engine
-            .queue(SyscallOp::writev(at(0), [filled(b"x"), filled(b"y")].into_iter().collect()))
+            .queue(SyscallOp::writev(
+                at(0),
+                IoBufs::try_from_iter([filled(b"x"), filled(b"y")]).expect("list"),
+            ))
             .expect("stage explicit writes");
         let completion = only(engine);
         assert_eq!(completion.outcome, TerminalOutcome::Completed(2));
@@ -66,7 +69,7 @@ fn oversized_explicit_offsets_are_refused_before_submission() {
         let rejected = engine
             .queue(SyscallOp::Readv {
                 target: file.into(),
-                bufs: [IoBuf::try_heap(1).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(1).expect("heap")),
                 offset: Some(u64::MAX),
             })
             .expect_err("large staged offset");

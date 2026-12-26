@@ -86,7 +86,9 @@ use crate::state::{
 use crate::vm::VmSlice;
 
 mod external;
+mod list;
 pub use external::{DeviceMemory, ExternalHostMemory, ExternalReadMemory, ExternalWriteMemory};
+pub use list::{IntoIter, IoBufs};
 
 #[cfg(target_os = "linux")]
 mod dma;
@@ -1158,6 +1160,7 @@ macro_rules! buffer_set {
 /// buffer, and what a read/recv wrote into it. `initialized` is the
 /// high-water mark of bytes known to be initialised, always preserving the
 /// invariant `0 <= len <= initialized <= capacity`.
+#[repr(C)]
 pub struct IoBuf<S: OpaqueSource, St: BufState> {
     source: S,
     len: usize,
@@ -1203,6 +1206,12 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
 }
 
 impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
+    /// Notes `len` bytes written, no more than fit.
+    fn record(&mut self, len: usize) {
+        self.len = len.min(self.source.capacity());
+        self.initialized = self.initialized.max(self.len);
+    }
+
     fn retag<To: BufState>(self) -> IoBuf<S, To> {
         IoBuf {
             source: self.source,
@@ -1637,11 +1646,7 @@ impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
     /// been initialised by the completed operation (or already initialised
     /// prior to submission).
     pub(crate) unsafe fn complete_with_len(mut self, len: usize) -> IoBuf<S, Completed> {
-        let clamped = len.min(self.source.capacity());
-        self.len = clamped;
-        if clamped > self.initialized {
-            self.initialized = clamped;
-        }
+        self.record(len);
         self.retag()
     }
 }

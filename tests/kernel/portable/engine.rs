@@ -128,8 +128,8 @@ pub(super) fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
 #[cfg(not(target_os = "redox"))]
 pub(super) fn vectored_vec<S: KernelSource>(
     items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
-) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
-    items.into_iter().collect()
+) -> IoBufs<S, Unsubmitted> {
+    IoBufs::try_from_iter(items).expect("list")
 }
 
 #[cfg(not(target_os = "redox"))]

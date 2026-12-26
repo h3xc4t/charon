@@ -549,7 +549,7 @@ fn locked_message() {
         let old = set_limit(libc::RLIMIT_MEMLOCK, 0);
         let ticket = engine.submit(SyscallOp::SendMsgZeroCopy {
             target: sender.as_fd().into(),
-            bufs: [buf].into_iter().collect(),
+            bufs: charon::buf::IoBufs::from(buf),
             destination,
             packet_info: None,
             segmentation: charon::net::SendSegmentation::Socket,

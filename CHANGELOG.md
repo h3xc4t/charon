@@ -275,11 +275,16 @@ pushed (docs/releasing.md).
 ### Changed
 
 - `graph::PlanCaps` is a set of bit flags instead of seven `bool` fields.
+- Vectored operations and messages take and return `buf::IoBufs` instead of a `heapless::Vec`. Make
+  one from a buffer with `IoBufs::from`, or from several with `IoBufs::try_from_iter`. Without
+  crypto features a `SyscallOp` takes 136 bytes instead of 736 on 64-bit Unix systems.
+- `OpGraph::into_ops` returns a `Vec`, and adding a node to a graph can fail with `OutOfMemory`. With
+  io_uring on Linux a graph of two writes to `/dev/null` takes 3.9 µs instead of 13.1.
 - epoll, kqueue, event ports, `/dev/poll` and `poll` try an operation on a registered socket before
   they wait. epoll and kqueue keep watching the socket, so later operations register nothing. A lone
-  loopback round trip takes 9.0 µs instead of 14.5 with epoll, and 12.6 instead of 21.8 on macOS.
+  loopback round trip takes 8.5 µs instead of 14.5 with epoll, and 14.4 instead of 21.8 on macOS.
 - `SendMsg` and `RecvMsg` on a registered socket no longer ask the system what the socket is. With
-  io_uring on Linux a loopback datagram takes 5.3 µs instead of 7.4.
+  io_uring on Linux a loopback datagram takes 4.7 µs instead of 7.4.
 
 ### Fixed
 

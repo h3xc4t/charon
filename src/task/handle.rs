@@ -91,10 +91,6 @@ pub struct Submitter<'a, 'env> {
 pub struct Started<'env>(Start<'env>);
 
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "lives on the stack of the engine thread for one submission"
-)]
 enum Start<'env> {
     Running(Ticket<'env, Running>),
     Ended(Finished),

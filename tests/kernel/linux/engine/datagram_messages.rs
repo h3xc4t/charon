@@ -12,7 +12,7 @@ fn ring_retains_the_verified_socket_until_receive_completion() {
         let _ticket = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                 control: ReceiveControl::PacketInfo,
             })
             .expect("submit");
@@ -42,7 +42,7 @@ fn zero_copy_message_returns_segments_after_the_release_notification() {
             let destination = socket.local_addr().expect("destination");
             let op = SyscallOp::SendMsgZeroCopy {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                 destination: Some(destination),
                 packet_info: Some(SendPacketInfo { source: ip, interface: None }),
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -89,7 +89,7 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
             .submit_chain([
                 SyscallOp::SendMsgZeroCopy {
                     target: id.into(),
-                    bufs: [filled(b"untouched")].into_iter().collect(),
+                    bufs: IoBufs::from(filled(b"untouched")),
                     destination: Some(destination),
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -131,7 +131,7 @@ fn transmit_timestamps_report_each_send_from_the_error_queue() {
             crate::options::apply_socket(sender.as_fd(), &setup).expect("transmit timestamps");
             let receive = || SyscallOp::RecvMsg {
                 target: sender.as_fd().into(),
-                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                 control: ReceiveControl::TransmitTimestamps,
             };
             let _ticket = engine.submit(receive()).expect("submit before the send");
@@ -186,7 +186,7 @@ fn transmit_time_needs_so_txtime() {
         let sender = UdpSocket::bind(local).expect("sender");
         let send_at = |time| SyscallOp::SendMsg {
             target: sender.as_fd().into(),
-            bufs: [filled(b"lethe")].into_iter().collect(),
+            bufs: IoBufs::from(filled(b"lethe")),
             destination: Some(destination),
             packet_info: None,
             segmentation: crate::net::SendSegmentation::Socket,
@@ -290,7 +290,7 @@ fn transmit_time_is_paced_by_etf() {
         let ticket = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"lethe")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"lethe")),
                 destination: Some(destination),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,

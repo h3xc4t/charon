@@ -5,7 +5,7 @@ use core::num::{NonZeroU16, NonZeroU32};
 use core::time::Duration;
 use std::net::Shutdown;
 
-use charon::buf::{Heap, IoBuf};
+use charon::buf::{Heap, IoBuf, IoBufs};
 use charon::error::{Error, ErrorKind};
 use charon::net::{
     HandleReceipt, ReceiveControl, SendPacketInfo, SendSegmentation, SocketAddress, SocketName,
@@ -248,8 +248,8 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             SocketOperation::SendMessage { socket, buf, to: destination, details } => {
                 let target = self.target(socket)?;
                 // An empty datagram has no buffer.
-                let bufs = Some(buf).filter(|buf| !buf.is_empty()).map(IoBuf::widen);
-                let bufs = bufs.into_iter().collect();
+                let buf = Some(buf).filter(|buf| !buf.is_empty());
+                let bufs = buf.map_or_else(IoBufs::new, |buf| buf.widen().into());
                 let SendDetails { packet_info, segment, transmit_time, zero_copy } = details;
                 let segmentation =
                     segment.map_or(SendSegmentation::Socket, SendSegmentation::Offload);
@@ -279,7 +279,7 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             }
             SocketOperation::ReceiveFrom(socket, len) => {
                 let target = self.target(socket)?;
-                let bufs = core::iter::once(IoBuf::try_heap(len)?.widen()).collect();
+                let bufs = IoBufs::from(IoBuf::try_heap(len)?.widen());
                 // Redox has no packet info.
                 let control = if cfg!(target_os = "redox") {
                     ReceiveControl::Ignore
@@ -290,7 +290,7 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
             }
             SocketOperation::ReceiveTransmitReport(socket) => {
                 let target = self.target(socket)?;
-                let bufs = core::iter::once(IoBuf::try_heap(1)?.widen()).collect();
+                let bufs = IoBufs::from(IoBuf::try_heap(1)?.widen());
                 SyscallOp::RecvMsg { target, bufs, control: ReceiveControl::TransmitTimestamps }
             }
             SocketOperation::SetOption(socket, option) => {

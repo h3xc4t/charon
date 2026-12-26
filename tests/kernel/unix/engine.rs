@@ -5071,11 +5071,11 @@ fn vectored_validation_returns_rejected_buffers() {
 
         // Empty `bufs` rejected.
         let empty_r = engine
-            .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .submit(SyscallOp::Readv { target, bufs: IoBufs::new(), offset: Some(0) })
             .expect_err("empty readv");
         assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
         let empty_w = engine
-            .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .submit(SyscallOp::Writev { target, bufs: IoBufs::new(), offset: Some(0) })
             .expect_err("empty writev");
         assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
 

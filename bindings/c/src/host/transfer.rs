@@ -3,7 +3,7 @@
 //! A file that was opened for direct I/O gets the direct operations. The alignment of memory is
 //! the host's business; that of offsets and lengths is the caller's.
 
-use charon::buf::{Heap, IoBuf};
+use charon::buf::{Heap, IoBuf, IoBufs, KernelSource};
 use charon::direct::DirectAlign;
 use charon::error::{Error, ErrorKind};
 use charon::op::{Endpoint, MAX_IOV, SyscallOp};
@@ -58,6 +58,17 @@ fn direct_offset(offset: Option<u64>) -> Result<u64, Error> {
 
 /// The most parts of one vectored operation.
 pub const MAX_PARTS: usize = MAX_IOV;
+
+/// The list of `bufs`, or the first error.
+fn gather<S: KernelSource>(
+    bufs: impl IntoIterator<Item = Result<IoBuf<S, Unsubmitted>, Error>>,
+) -> Result<IoBufs<S, Unsubmitted>, Error> {
+    let mut list = IoBufs::new();
+    for buf in bufs {
+        list.push(buf?).map_err(|(error, _buf)| error)?;
+    }
+    Ok(list)
+}
 
 const fn check_count(parts: usize) -> Result<(), Error> {
     if parts > MAX_PARTS { Err(Error::new(ErrorKind::InvalidInput)) } else { Ok(()) }
@@ -168,7 +179,7 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
         let bufs = lens
             .iter()
             .map(|&len| IoBuf::<Heap, _>::try_heap_aligned(len, memory).map(IoBuf::widen));
-        let bufs = bufs.collect::<Result<_, _>>()?;
+        let bufs = gather(bufs)?;
         Ok(match align {
             None => SyscallOp::Readv { target, bufs, offset },
             Some(_) => SyscallOp::ReadvDirect { target, bufs, offset: direct_offset(offset)? },
@@ -186,12 +197,12 @@ impl<'env, 'r> Owner<'_, 'env, 'r> {
         Ok(match self.direct_align(file)? {
             None => SyscallOp::Writev {
                 target,
-                bufs: data.into_iter().map(IoBuf::widen).collect(),
+                bufs: IoBufs::try_from_iter(data.into_iter().map(IoBuf::widen))?,
                 offset,
             },
             Some(align) => {
                 let bufs = data.into_iter().map(|data| realigned(data, align).map(IoBuf::widen));
-                let bufs = bufs.collect::<Result<_, _>>()?;
+                let bufs = gather(bufs)?;
                 SyscallOp::WritevDirect { target, bufs, offset: direct_offset(offset)? }
             }
         })

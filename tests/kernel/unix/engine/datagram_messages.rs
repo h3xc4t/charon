@@ -48,7 +48,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
             let _ticket = engine
                 .submit(SyscallOp::SendMsg {
                     target: sender.as_fd().into(),
-                    bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                    bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                     destination: Some(destination),
                     packet_info: Some(SendPacketInfo { source: ip, interface: None }),
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -72,7 +72,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
             let _ticket = engine
                 .submit(SyscallOp::SendMsg {
                     target: sender.as_fd().into(),
-                    bufs: heapless::Vec::new(),
+                    bufs: IoBufs::new(),
                     destination: None,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -98,7 +98,7 @@ fn transmit_time_is_refused_off_linux() {
         let rejected = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: Some(sender.local_addr().expect("address")),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -124,7 +124,7 @@ fn transmit_timestamps_are_refused_off_linux() {
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 control: ReceiveControl::TransmitTimestamps,
             })
             .expect_err("no error queue");
@@ -146,7 +146,7 @@ fn message_refuses_unix_datagrams_intact() {
         let rejected = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: None,
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -178,7 +178,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
         let pending = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: Some(receiver.local_addr().expect("address")),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -211,7 +211,7 @@ fn message_preserves_kernel_refusal_of_an_invalid_interface() {
         let _ticket = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: Some(receiver.local_addr().expect("address")),
                 packet_info: Some(SendPacketInfo {
                     source: local.ip(),
@@ -337,9 +337,11 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::try_heap(1).expect("heap"), IoBuf::try_heap(2).expect("heap")]
-                        .into_iter()
-                        .collect(),
+                    bufs: IoBufs::try_from_iter([
+                        IoBuf::try_heap(1).expect("heap"),
+                        IoBuf::try_heap(2).expect("heap"),
+                    ])
+                    .expect("list"),
                     control: ReceiveControl::PacketInfo,
                 })
                 .expect("submit before data arrives");
@@ -434,7 +436,7 @@ fn receive_reports_hop_limit_traffic_class_and_time_only_when_enabled() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                     control: ReceiveControl::Ignore,
                 })
                 .expect("submit");
@@ -486,7 +488,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                     control: mode,
                 })
                 .expect("receive");
@@ -533,7 +535,7 @@ fn coalesced_receive_splits_back_into_the_sent_datagrams() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: socket.as_fd().into(),
-                    bufs: [IoBuf::try_heap(4096).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(4096).expect("heap")),
                     control: ReceiveControl::Ignore,
                 })
                 .expect("receive");
@@ -596,7 +598,7 @@ fn truncated_coalesced_receive_cuts_the_last_datagram_and_drops_the_rest() {
         let _ticket = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::try_heap(150).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(150).expect("heap")),
                 control: ReceiveControl::Ignore,
             })
             .expect("receive");
@@ -626,7 +628,7 @@ fn canceling_a_pending_message_returns_empty_receive_buffers() {
         let pending = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                 control: ReceiveControl::PacketInfo,
             })
             .expect("submit");
@@ -670,8 +672,7 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
         let (sender, socket) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
         let sent = std::fs::File::open("/dev/null").expect("descriptor");
         let rights = [sent.as_fd()];
-        let mut send_storage =
-            [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut send_storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = SendAncillaryBuffer::new(&mut send_storage);
         assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
         assert_eq!(
@@ -686,7 +687,7 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),
-                bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                 control: ReceiveControl::PacketInfo,
             })
             .expect_err("ordinary receive must refuse this socket");
@@ -699,8 +700,7 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
         assert!(engine.reap().is_none());
         let mut payload = [0];
         let mut vectors = [IoSliceMut::new(&mut payload)];
-        let mut recv_storage =
-            [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut recv_storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut received = RecvAncillaryBuffer::new(&mut recv_storage);
         let message = recvmsg(&socket, &mut vectors, &mut received, RecvFlags::DONTWAIT)
             .expect("queued datagram");
@@ -738,7 +738,7 @@ fn copying_zero_copy_message_preserves_segments_and_metadata() {
             receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
             let ticket = engine.submit(SyscallOp::SendMsgZeroCopy {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                 destination: Some(receiver.local_addr().expect("address")),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -766,7 +766,7 @@ fn a_copying_backend_refuses_zero_copy_message_intact() {
         let rejected = engine
             .submit(SyscallOp::SendMsgZeroCopy {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 destination: Some(destination),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -811,7 +811,7 @@ fn offloaded_send_splits_on_linux_and_is_refused_elsewhere() {
             let destination = receiver.local_addr().expect("address");
             let op = SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [filled(b"abcd"), filled(b"efg")].into_iter().collect(),
+                bufs: IoBufs::try_from_iter([filled(b"abcd"), filled(b"efg")]).expect("list"),
                 destination: Some(destination),
                 packet_info: Some(SendPacketInfo { source: ip, interface: None }),
                 segmentation: SendSegmentation::Offload(size),
@@ -855,7 +855,7 @@ fn offloaded_send_beyond_the_segment_limit_sends_nothing() {
         let _ticket = engine
             .submit(SyscallOp::SendMsg {
                 target: sender.as_fd().into(),
-                bufs: [payload].into_iter().collect(),
+                bufs: IoBufs::from(payload),
                 destination: Some(receiver.local_addr().expect("address")),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Offload(size),

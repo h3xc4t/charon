@@ -678,7 +678,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                 let _ticket = engine
                     .submit(SyscallOp::SendMsg {
                         target: target.into(),
-                        bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                        bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                         destination,
                         packet_info: Some(info),
                         segmentation: crate::net::SendSegmentation::Socket,
@@ -699,7 +699,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
             let _ticket = engine
                 .submit(SyscallOp::SendMsg {
                     target: paired.into(),
-                    bufs: heapless::Vec::new(),
+                    bufs: IoBufs::new(),
                     destination: None,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -725,7 +725,7 @@ fn iocp_copying_zero_copy_sends_require_the_opt_in() {
             let sender = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("sender");
             let id = engine.register(sender).expect("register").id();
             let op = SyscallOp::SendMsgZeroCopy {
-                target: id.into(), bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                target: id.into(), bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                 destination: Some(receiver.local_addr().expect("address")), packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket, transmit_time: None,
             };
@@ -763,7 +763,7 @@ fn iocp_offloaded_udp_message_splits_into_datagrams() {
             let _ticket = engine
                 .submit(SyscallOp::SendMsg {
                     target: id.into(),
-                    bufs: [filled(b"abcd"), filled(b"efg")].into_iter().collect(),
+                    bufs: IoBufs::try_from_iter([filled(b"abcd"), filled(b"efg")]).expect("list"),
                     destination: Some(receiver.local_addr().expect("address")),
                     packet_info: Some(crate::net::SendPacketInfo { source: ip, interface: None }),
                     segmentation: crate::net::SendSegmentation::Offload(size),
@@ -799,7 +799,7 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
             let refused = engine
                 .submit(SyscallOp::SendMsg {
                     target: id.into(),
-                    bufs: [filled(b"intact")].into_iter().collect(),
+                    bufs: IoBufs::from(filled(b"intact")),
                     destination: Some(peer),
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -845,9 +845,11 @@ fn iocp_receives_udp_packet_info_and_truncated_payload() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: id.into(),
-                    bufs: [IoBuf::try_heap(1).expect("heap"), IoBuf::try_heap(2).expect("heap")]
-                        .into_iter()
-                        .collect(),
+                    bufs: IoBufs::try_from_iter([
+                        IoBuf::try_heap(1).expect("heap"),
+                        IoBuf::try_heap(2).expect("heap"),
+                    ])
+                    .expect("list"),
                     control: ReceiveControl::PacketInfo,
                 })
                 .expect("submit");
@@ -905,7 +907,7 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: id.into(),
-                    bufs: [IoBuf::try_heap(4).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(4).expect("heap")),
                     control: mode,
                 })
                 .expect("submit");
@@ -994,7 +996,7 @@ fn iocp_reports_hop_limit_and_traffic_class_when_enabled() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: id.into(),
-                    bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
                     control: ReceiveControl::Ignore,
                 })
                 .expect("submit");
@@ -1022,7 +1024,7 @@ fn iocp_refuses_transmit_timestamp_receives_intact() {
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
                 target: id.into(),
-                bufs: [filled(b"untouched")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"untouched")),
                 control: ReceiveControl::TransmitTimestamps,
             })
             .expect_err("no error queue");
@@ -1045,7 +1047,7 @@ fn iocp_cancels_only_the_selected_pending_udp_receive() {
         let id = engine.register(socket).expect("register").id();
         let receive = || SyscallOp::RecvMsg {
             target: id.into(),
-            bufs: [IoBuf::try_heap(8).expect("heap")].into_iter().collect(),
+            bufs: IoBufs::from(IoBuf::try_heap(8).expect("heap")),
             control: ReceiveControl::Ignore,
         };
         let canceled = engine.submit(receive()).expect("first receiver");
@@ -1613,9 +1615,11 @@ fn waiting_pool_runs_datagram_messages_when_enabled() {
             let ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: id.into(),
-                    bufs: [IoBuf::try_heap(1).expect("heap"), IoBuf::try_heap(2).expect("heap")]
-                        .into_iter()
-                        .collect(),
+                    bufs: IoBufs::try_from_iter([
+                        IoBuf::try_heap(1).expect("heap"),
+                        IoBuf::try_heap(2).expect("heap"),
+                    ])
+                    .expect("list"),
                     control: crate::net::ReceiveControl::Ignore,
                 })
                 .expect("receive");
@@ -1637,7 +1641,7 @@ fn waiting_pool_runs_datagram_messages_when_enabled() {
             let _ticket = engine
                 .submit(SyscallOp::RecvMsg {
                     target: id.into(),
-                    bufs: [IoBuf::try_heap(2).expect("heap")].into_iter().collect(),
+                    bufs: IoBufs::from(IoBuf::try_heap(2).expect("heap")),
                     control: crate::net::ReceiveControl::Ignore,
                 })
                 .expect("receive");
@@ -1653,7 +1657,7 @@ fn waiting_pool_runs_datagram_messages_when_enabled() {
             let ticket = engine
                 .submit(SyscallOp::SendMsg {
                     target: id.into(),
-                    bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                    bufs: IoBufs::try_from_iter([filled(b"st"), filled(b"yx")]).expect("list"),
                     destination,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -1669,7 +1673,7 @@ fn waiting_pool_runs_datagram_messages_when_enabled() {
             let ticket = engine
                 .submit(SyscallOp::SendMsgZeroCopy {
                     target: id.into(),
-                    bufs: [filled(b"ob"), filled(b"ol")].into_iter().collect(),
+                    bufs: IoBufs::try_from_iter([filled(b"ob"), filled(b"ol")]).expect("list"),
                     destination,
                     packet_info: None,
                     segmentation: crate::net::SendSegmentation::Socket,
@@ -1700,7 +1704,7 @@ fn waiting_pool_refuses_messages_without_their_flags() {
         let rejected = engine
             .submit(SyscallOp::SendMsgZeroCopy {
                 target: id.into(),
-                bufs: [filled(b"ob")].into_iter().collect(),
+                bufs: IoBufs::from(filled(b"ob")),
                 destination: Some((LOOPBACKS[0], 9).into()),
                 packet_info: None,
                 segmentation: crate::net::SendSegmentation::Socket,
@@ -1717,7 +1721,7 @@ fn waiting_pool_refuses_messages_without_their_flags() {
         let rejected = engine
             .submit(SyscallOp::RecvMsg {
                 target: id.into(),
-                bufs: [IoBuf::try_heap(4).expect("heap")].into_iter().collect(),
+                bufs: IoBufs::from(IoBuf::try_heap(4).expect("heap")),
                 control: crate::net::ReceiveControl::Ignore,
             })
             .expect_err("waits for the peer");

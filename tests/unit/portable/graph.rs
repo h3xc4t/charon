@@ -392,7 +392,7 @@ fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
     })
     .expect("build");
     assert_eq!(graph.len(), 4);
-    let instance = graph.instance();
+    let instance = graph.instance(Vec::new()).expect("instance");
     assert_eq!(instance.ops()[0].cookie_kind(), SyscallOpKind::Recv);
     assert!(
         matches!(instance.ops()[3], GraphOp::SendSequential { stream, source: 0 } if stream == a)
@@ -431,7 +431,12 @@ fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
     })
     .expect("full");
     assert_eq!(full.len(), MAX_NODES);
-    assert_eq!(full.instance().len(), MAX_NODES);
+    let instance = full.instance(Vec::new()).expect("instance");
+    assert_eq!(instance.len(), MAX_NODES);
+    // A running repeater hands the same memory to every instance.
+    let place = instance.ops().as_ptr();
+    let again = graph.instance(instance.into_ops()).expect("instance");
+    assert_eq!((again.len(), again.ops().as_ptr()), (4, place));
 }
 
 #[test]
