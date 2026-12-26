@@ -17,15 +17,18 @@ takes it. Types on `Driver` alone would therefore work only within the one futur
 
 ## Open
 
-The API works in the four runtimes below. These are extensions:
+The API works in the four runtimes below. The types leave out:
 
-1. **Multishot accept and receive** behind `Incoming` and `Chunks`, which repeat single operations.
-   Measure first.
-2. **What the types leave out.** On Windows: opening files and other operations on paths, which the
-   engine takes only below an open directory, anonymous pipes, which are not overlapped, and
-   Unix-domain sockets, which no backend binds or connects. On illumos and Solaris: socket options
-   and waiting for children, which have no route there. Everywhere: Unix-domain datagrams,
-   whose `RecvMsg` and `SendMsg` take only UDP.
+- **Windows:** opening files and other operations on paths, which the engine takes only below an open
+  directory, anonymous pipes, which are not overlapped, and Unix-domain sockets, which no backend
+  binds or connects.
+- **illumos and Solaris:** socket options and waiting for children, which have no route there.
+- **Everywhere:** Unix-domain datagrams, whose `RecvMsg` and `SendMsg` take only UDP.
+
+Multishot accept and receive behind `Incoming` and `Chunks` are not planned. On Linux 7.3 x86_64 with
+io_uring, sending 64 bytes over loopback TCP and receiving them in the engine took 5.9 to 7.0 µs with
+single receives and 4.7 to 6.1 µs with a multishot stream. Connecting and accepting took 15 µs with
+both. A `Handle` would also have to copy each item out of the buffers of the engine.
 
 The buffer traits of compio and monoio are not planned. They let the caller choose the type of the
 buffer, and an engine takes only its own (`IoBuf`), so an implementation would copy as `Buffered`
