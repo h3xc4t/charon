@@ -23,7 +23,8 @@ The API works in the four runtimes below. These are extensions:
    Measure first.
 2. **What the types leave out.** On Windows: opening files and other operations on paths, which the
    engine takes only below an open directory, anonymous pipes, which are not overlapped, and
-   Unix-domain sockets, which no backend binds or connects. Everywhere: Unix-domain datagrams,
+   Unix-domain sockets, which no backend binds or connects. On illumos and Solaris: socket options
+   and waiting for children, which have no route there. Everywhere: Unix-domain datagrams,
    whose `RecvMsg` and `SendMsg` take only UDP.
 
 The buffer traits of compio and monoio are not planned. They let the caller choose the type of the
