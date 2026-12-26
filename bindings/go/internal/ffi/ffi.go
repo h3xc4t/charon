@@ -2,7 +2,6 @@
 package ffi
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../../c/include
 #cgo LDFLAGS: -L${SRCDIR}/../../../c/target/release
 #cgo windows LDFLAGS: -lcharon_c.dll
 #cgo !windows LDFLAGS: -lcharon_c -Wl,-rpath,${SRCDIR}/../../../c/target/release

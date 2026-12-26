@@ -35,12 +35,12 @@ mechanism and charon has not built it. Submitting it returns `Unsupported`.
 
 ## Language APIs
 
-- [ ] The C ABI and bindings for the entire inventory, with asynchronous forms: C, C++,
-  Zig, Python, Java, Kotlin, Swift, C#, Node, Ruby and Go
-  ([language APIs and bindings](language-bindings.md)). C has its first step. The
-  bindings stay provisional until the native sign-off in
-  [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware, and
-  until the other entries here are done.
+- [ ] Release the bindings, which cover the entire inventory but are provisional and not uploaded
+  ([language APIs and bindings](language-bindings.md)). They stay provisional until the native
+  sign-off in [#42](https://github.com/h3xc4t/charon/pull/42), which needs hardware.
+- [ ] An asynchronous Rust API above operations: files, sockets and streams on `task::Driver`, the
+  I/O traits of the ecosystem, and drivers for Tokio, smol, compio, monoio and their like that
+  need no helper thread.
 
 ## Tests
 

@@ -1,5 +1,5 @@
 module CCharon {
-    header "../../../c/include/charon.h"
+    header "charon.h"
     link "charon_c"
     export *
 }

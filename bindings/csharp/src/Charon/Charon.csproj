@@ -1,4 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- `Charon` on nuget.org belongs to an unrelated package. -->
+  <PropertyGroup>
+    <PackageId>Charon.IO</PackageId>
+    <Description>Completion-based system calls</Description>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Charon.Interop/Charon.Interop.csproj" />
   </ItemGroup>

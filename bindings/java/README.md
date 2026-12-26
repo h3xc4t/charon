@@ -50,7 +50,7 @@ try (Engine engine = new Engine();
 
 Run a program with `--enable-native-access=io.github.h3xc4t.charon` (or `ALL-UNNAMED` from the
 class path), and with `-Dcharon.library=` and the path of the shared library, unless it is on
-`java.library.path`.
+`java.library.path`. The jar that `../package.py` builds has the library for Linux and macOS.
 
 The FFM API is final since Java 22. Java 21 would need a second implementation with JNI, behind the
 same package `internal`.

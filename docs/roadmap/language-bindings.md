@@ -142,8 +142,8 @@ Every binding builds from a checkout. Those over the C header use the shared lib
 | C++ | `find_library` of its CMake package | The destructor of `Engine` |
 | Go | cgo links it with a run path. On Windows it must be on `PATH` | `Engine.Close` |
 | Swift | `Package.swift` links it with a run path | `Engine.close`, or the last reference |
-| Zig | `build.zig` links it with a run path. On Windows it must be on `PATH` | `Engine.deinit` |
-| Java, Kotlin | `-Dcharon.library`, or `java.library.path` | `Engine.close` |
+| Zig | `build.zig` links it with a run path, from `library-path` if set. On Windows it must be on `PATH` | `Engine.deinit` |
+| Java, Kotlin | `-Dcharon.library`, the one in the jar, or `java.library.path` | `Engine.close` |
 | C# | The project copies it next to the assemblies | `Dispose` or `DisposeAsync` |
 | Python, Node, Ruby | The native module contains it | `Engine.close` |
 
@@ -168,6 +168,9 @@ platforms, which follows the native verification.
 - [ ] Build, install and run an external smoke client on every advertised
   OS/architecture/runtime combination. Record the kernel, backend, toolchain
   and tested commit. Use native results for a platform support claim.
+- [x] Build a package of each binding but Swift, and try it in an empty directory. See
+  [packages of the bindings](../releasing.md#packages-of-the-bindings).
+- [ ] Upload the packages, and give Swift one.
 - [ ] Document package locations, native library discovery, supported
   operations and explicit close in each language. Keep ABI and package
   compatibility checks alongside the existing [release process](../releasing.md).

@@ -55,6 +55,7 @@ The header is generated. After a change to `src/ffi.rs`, run
 
 ```sh
 cbindgen --config cbindgen.toml --output include/charon.h
+for copy in ../go/internal/ffi ../swift/Sources/CCharon ../zig/src; do cp include/charon.h "$copy"; done
 ```
 
 with cbindgen 0.29.4 (`cargo install --locked cbindgen`). It is a tool and not a dependency,

@@ -1,6 +1,6 @@
 [package]
-# `charon` on crates.io belongs to an unrelated, yanked 0.0.0 (2019); the
-# library keeps the name `charon` through `[lib]`.
+# `charon` on crates.io belongs to an unrelated crate; the library keeps the
+# name `charon` through `[lib]`.
 name = "charon-io"
 version = "0.1.0"
 edition = "2024"

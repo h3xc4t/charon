@@ -1,5 +1,6 @@
 <Project Sdk="MSTest.Sdk/4.5.3">
   <PropertyGroup>
+    <IsPackable>false</IsPackable>
     <!-- Names of tests are sentences (CA1707), and tests have no other callers (CS1591).
          A test runs without a synchronization context (CA2007), and the test framework finds
          only public classes (CA1515). Disposing of an engine while its tasks run is what some

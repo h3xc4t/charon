@@ -8,6 +8,9 @@ import static java.lang.foreign.ValueLayout.JAVA_SHORT;
 
 import org.jspecify.annotations.Nullable;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -21,10 +24,12 @@ import java.lang.invoke.MethodHandle;
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * An engine of the library.
@@ -620,8 +625,38 @@ public final class Native {
         if (path != null) {
             return SymbolLookup.libraryLookup(Path.of(path), Arena.global());
         }
+        String name = System.mapLibraryName("charon_c");
+        try (InputStream packed =
+                Native.class.getResourceAsStream("/charon-native/" + platform() + "/" + name)) {
+            if (packed != null) {
+                Path directory = Files.createTempDirectory("charon");
+                Path file = directory.resolve(name);
+                // The last one registered goes first.
+                directory.toFile().deleteOnExit();
+                file.toFile().deleteOnExit();
+                var _ = Files.copy(packed, file);
+                return SymbolLookup.libraryLookup(file, Arena.global());
+            }
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
         System.loadLibrary("charon_c");
         return SymbolLookup.loaderLookup();
+    }
+
+    /** The directory of this system in a published jar, such as {@code linux-x64}. */
+    private static String platform() {
+        String system = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+        String name =
+                system.startsWith("mac")
+                        ? "darwin"
+                        : system.startsWith("windows") ? "win32" : system.replace(" ", "");
+        String machine = System.getProperty("os.arch");
+        return switch (machine) {
+            case "aarch64" -> name + "-arm64";
+            case "amd64", "x86_64" -> name + "-x64";
+            default -> name + "-" + machine;
+        };
     }
 
     private static MethodHandle handle(String name, FunctionDescriptor type) {
