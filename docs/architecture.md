@@ -916,6 +916,28 @@ the `EngineThread` cancels everything, blocks until it has ended and leaves the
 results to their futures. If a wait fails or a closure panics, every future ends
 with an error and no buffer.
 
+On Unix `task::drive_on_tokio` and `task::drive_on_async_io` run the engine in the
+task that awaits them, for the length of one future, and give that future the same
+`Handle`. The task waits on the descriptor of the primary backend in the reactor of
+the executor. It forgets the readiness before it drains the engine, so an event
+between the two is reported again. Tokio reports only changes, so its task also looks at
+the descriptor once after each report, in case the engine left events in the kernel. A request wakes the task through its waker and
+needs no system call. `poll`, `/dev/poll` and an engine with only the pool have no
+such descriptor and are refused. Windows does not have these functions, since a
+completion port is not something that a reactor can wait on.
+
+This saves two changes of thread per operation. On Linux that halves the time of a lone
+round trip and changes little with many. On macOS a lone round trip takes longer than
+with a thread, so `EngineThread` is the better choice there. One byte sent over loopback TCP and
+echoed, all tasks on one thread of Tokio, release build, in µs per round trip:
+
+| System | Connections | Tokio's own sockets | `EngineThread` | `drive_on_tokio` |
+| --- | --- | --- | --- | --- |
+| Linux 7.3 x86_64, io_uring | 1 | 6.1 | 28.8 | 13.3 |
+| Linux 7.3 x86_64, io_uring | 64 | 5.3 | 10.9 | 10.4 |
+| macOS 27.3 ARM64, kqueue | 1 | 12.9 | 83.4 | 130.1 |
+| macOS 27.3 ARM64, kqueue | 64 | 4.1 | 13.0 | 13.1 |
+
 `task::fs`, `task::net`, `task::process` and `task::time` have typed objects on a
 `Handle`. Each method is one operation, which starts with the call, except where
 several system calls belong together: a connect creates, registers and connects a

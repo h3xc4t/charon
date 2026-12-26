@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dev-dependencies]
-charon-io = { path = "../..", features = ["futures", "tokio"] }
+charon-io = { path = "../..", features = ["async-io", "futures", "tokio"] }
 compio = { version = "0.19.2", default-features = false, features = ["runtime"] }
 smol = "2.0.2"
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "rt-multi-thread"] }

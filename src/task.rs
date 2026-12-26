@@ -49,6 +49,8 @@ mod buffered;
 pub mod fs;
 pub(crate) mod handle;
 pub mod io;
+#[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+mod local;
 pub mod net;
 pub mod process;
 pub(crate) mod readiness;
@@ -56,6 +58,10 @@ pub mod time;
 pub use handle::{
     Attaching, Descriptor, EngineThread, Finished, Handle, Refused, Started, Submission, Submitter,
 };
+#[cfg(all(unix, feature = "async-io"))]
+pub use local::drive_on_async_io;
+#[cfg(all(unix, feature = "tokio"))]
+pub use local::drive_on_tokio;
 pub use readiness::Readiness;
 
 /// What an operation future knows about its submission.

@@ -20,6 +20,8 @@ pushed (docs/releasing.md).
 - `task::io::Buffered` implements `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `futures-io`
   (feature `futures`) and of Tokio (feature `tokio`). With `futures` the streams of connections,
   chunks, datagrams and ticks implement `futures_core::Stream`.
+- Unix: `task::drive_on_tokio` and `task::drive_on_async_io` run an engine in a task, without a
+  thread between it and the executor. The feature `tokio` now also enables `net` and `time` of Tokio.
 - `Error` and `task::io::Failure` convert into `std::io::Error`.
 - Windows: `SetOption` takes options of Hyper-V sockets (`WindowsOption::HyperV`) and of RFCOMM
   sockets (`WindowsOption::Bluetooth`).

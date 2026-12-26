@@ -7738,6 +7738,31 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Poll::Ready(Ok(true))
     }
 
+    /// The descriptor that is readable when [`reap`](Self::reap) has something
+    /// to do, for a reactor.
+    #[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+    pub(crate) fn task_descriptor(&self) -> Result<std::os::fd::OwnedFd, Error> {
+        match self.drivers.primary().wait_source(&self.wake)? {
+            #[cfg(any(target_os = "linux", kqueue, event_ports, target_os = "redox"))]
+            crate::task::readiness::WaitSource::Fd(fd) => Ok(fd),
+            crate::task::readiness::WaitSource::Pool(_) => Err(Error::new(ErrorKind::Unsupported)),
+        }
+    }
+
+    /// How long a reactor may wait on
+    /// [`task_descriptor`](Self::task_descriptor).
+    #[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+    pub(crate) fn task_timeout(&mut self) -> Result<Option<Duration>, Error> {
+        self.drivers.check_wait()?;
+        Ok(self.drivers.primary_mut().readiness_timeout())
+    }
+
+    /// How many descriptors can be registered.
+    #[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+    pub(crate) const fn file_capacity(&self) -> usize {
+        self.files.capacity()
+    }
+
     pub(crate) fn arm_task_waiter(&mut self) -> Result<(), Error> {
         self.drivers.check_wait()?;
         let timeout = self.drivers.primary_mut().readiness_timeout();
@@ -13433,6 +13458,16 @@ mod shared_tests;
 ))]
 #[path = "../tests/kernel/portable/task_readiness.rs"]
 mod task_readiness_tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", kqueue, event_ports),
+    feature = "tokio",
+    feature = "async-io",
+    not(miri)
+))]
+#[path = "../tests/kernel/unix/task_local.rs"]
+mod task_local_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/kernel/unix/engine.rs"]
 mod unix_tests;

@@ -40,6 +40,8 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Builder, JoinHandle};
 
+use atomic_waker::AtomicWaker;
+
 use crate::buf::Heap;
 use crate::cookie::CompletionCookie;
 use crate::engine::{Config, Engine, Remote, Wakeup, unstarted_syscall};
@@ -203,6 +205,8 @@ struct Shared {
     queue: Mutex<Queue>,
     /// Signaled for the engine thread when its engine has nothing to wait for.
     ready: Condvar,
+    /// Wakes the task that runs the engine, if it is not a thread.
+    task: Option<AtomicWaker>,
     remote: Remote,
     operations: usize,
     files: usize,
@@ -219,6 +223,9 @@ impl core::fmt::Debug for Shared {
 
 impl Shared {
     fn wake(&self) {
+        if let Some(task) = &self.task {
+            return task.wake();
+        }
         self.ready.notify_one();
         self.remote.wake();
     }
@@ -767,7 +774,7 @@ impl Drop for EngineThread {
 /// The engine thread.
 fn own(pcb: &'static ProcessControlBlock, config: &Config, started: &SyncSender<Ready>) {
     let ran = Engine::<Heap>::scope(pcb, config, |engine| {
-        match Owner::new(engine, usize_from(config.registered_files)) {
+        match Owner::new(engine, usize_from(config.registered_files), None) {
             Ok(owner) => {
                 // It fails if `EngineThread::start` is gone.
                 if started.send(Ok(Arc::clone(&owner.shared))).is_ok() {
@@ -799,7 +806,11 @@ struct Owner<'a, 'env> {
 }
 
 impl<'a, 'env> Owner<'a, 'env> {
-    fn new(engine: &'a mut Engine<'env, Heap>, files: usize) -> Result<Self, Error> {
+    fn new(
+        engine: &'a mut Engine<'env, Heap>,
+        files: usize,
+        task: Option<AtomicWaker>,
+    ) -> Result<Self, Error> {
         let operations = engine.capacity();
         let room =
             operations.checked_mul(3).and_then(|room| room.checked_add(files.checked_mul(2)?));
@@ -813,6 +824,7 @@ impl<'a, 'env> Owner<'a, 'env> {
                 ended: false,
             }),
             ready: Condvar::new(),
+            task,
             remote: engine.remote(),
             operations,
             files,
@@ -982,12 +994,106 @@ impl Drop for Owner<'_, '_> {
                 None => break,
             }
         }
+        // The engine of a task outlives this. That of a thread ends with it.
+        if self.shared.task.is_some() {
+            self.cancel_all();
+        }
         for slot in 0..self.pending.capacity() {
             let cookie = self.pending.get_slot(slot).map(|(cookie, _)| cookie);
             if let Some(pending) = cookie.and_then(|cookie| self.pending.remove(cookie)) {
                 pending.job.end(Err(self.failure));
             }
         }
+    }
+}
+
+/// What a task that runs an engine waits on, in the reactor of its executor.
+#[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+pub(super) trait Reactor {
+    /// Ready when the descriptor of the engine is, or after `timeout`. It must
+    /// forget the readiness it reports, since the engine is drained next.
+    fn poll_ready(
+        &mut self,
+        timeout: Option<core::time::Duration>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>>;
+}
+
+/// Runs `main` and `engine` until `main` has ended and nothing runs any more.
+#[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+pub(super) async fn drive<F: Future>(
+    engine: &mut Engine<'_, Heap>,
+    mut reactor: impl Reactor,
+    main: impl FnOnce(Handle) -> F,
+) -> Result<F::Output, Error> {
+    let files = engine.file_capacity();
+    let mut owner = Owner::new(engine, files, Some(AtomicWaker::new()))?;
+    let shared = Arc::clone(&owner.shared);
+    let mut main = core::pin::pin!(main(Handle { shared: Arc::clone(&shared) }));
+    let mut output = None;
+    let ended = core::future::poll_fn(|context| {
+        // What `main` asks for is handled below, so it need not wake this task.
+        drop(shared.task.as_ref().and_then(AtomicWaker::take));
+        if output.is_none()
+            && let Poll::Ready(value) = main.as_mut().poll(context)
+        {
+            output = Some(value);
+            lock(&shared.queue).closed = true;
+            owner.cancel_all();
+        }
+        if let Some(task) = &shared.task {
+            task.register(context.waker());
+        }
+        owner.poll(&mut reactor, output.is_some(), context)
+    })
+    .await;
+    if let Err(error) = ended {
+        owner.failure = error;
+        return Err(error);
+    }
+    output.ok_or(Error::new(ErrorKind::Other))
+}
+
+#[cfg(all(unix, any(feature = "tokio", feature = "async-io")))]
+impl Owner<'_, '_> {
+    /// One turn. Ready when nothing runs any more after `main` has ended.
+    fn poll(
+        &mut self,
+        reactor: &mut impl Reactor,
+        ending: bool,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        if self.requests() {
+            context.waker().wake_by_ref();
+        }
+        // Also hands the kernel what the requests have submitted.
+        self.reap();
+        // Not `in_flight`: the engine may run operations that are not from here.
+        if ending && self.is_idle() && self.closes() {
+            return Poll::Ready(Ok(()));
+        }
+        let timeout = self.engine.task_timeout()?;
+        // It forgets the readiness before the engine is drained, so that it
+        // sees what comes after that.
+        if let Poll::Ready(ready) = reactor.poll_ready(timeout, context) {
+            ready?;
+            self.engine.take_remote_wakeup();
+            self.reap();
+            // Next the tasks that this has woken, then this one again.
+            context.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    fn is_idle(&self) -> bool {
+        (0..self.pending.capacity()).all(|slot| self.pending.get_slot(slot).is_none())
+    }
+
+    /// Takes no more requests, unless some wait.
+    fn closes(&self) -> bool {
+        let mut queue = lock(&self.shared.queue);
+        queue.ended = queue.requests.is_empty();
+        queue.ended
     }
 }
 
