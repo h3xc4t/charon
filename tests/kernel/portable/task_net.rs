@@ -278,6 +278,23 @@ mod unix {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_datagrams_keep_their_bounds() {
+        use super::super::UnixDatagram;
+
+        let engine = start(8, 8);
+        let handle = engine.handle();
+        local(async {
+            let (one, other) = UnixDatagram::pair(&handle).await.expect("pair");
+            for datagram in [&b"ferry"[..], b"obol"] {
+                one.send(filled(datagram)).await.expect("sent");
+            }
+            assert_eq!(other.receive(room(3)).await.expect("received").1.as_slice(), b"fer");
+            assert_eq!(other.receive(room(9)).await.expect("received").1.as_slice(), b"obol");
+        });
+    }
+
     #[test]
     fn a_path_needs_the_opt_in() {
         use crate::engine::Config;

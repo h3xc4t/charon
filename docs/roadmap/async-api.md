@@ -22,7 +22,9 @@ The API works in the four runtimes below. The types leave out:
 - **Windows:** `process::pipe`, whose anonymous pipes are not overlapped. An overlapped pipe needs a
   name, and most programs cannot use one as a standard stream. A `PipeReader` or `PipeWriter` takes
   the overlapped ends of a child that `std` started. `UnixStream::pair` and `from_std` need Unix.
-- **Everywhere:** Unix-domain datagrams, whose `RecvMsg` and `SendMsg` take only UDP.
+- **Unix-domain datagrams:** `UnixDatagram` takes connected sockets and uses `Send` and `Recv`. It names
+  no sender and does not tell whether a datagram was cut. `RecvMsg` could tell both, but
+  [refuses these sockets](../sockets.md), since a peer could send descriptors along.
 
 Multishot accept and receive behind `Incoming` and `Chunks` are not planned. On Linux 7.3 x86_64 with
 io_uring, sending 64 bytes over loopback TCP and receiving them in the engine took 5.9 to 7.0 µs with

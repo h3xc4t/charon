@@ -862,6 +862,56 @@ impl UnixStream {
     }
 }
 
+/// A connected Unix-domain datagram socket.
+///
+/// A datagram without a byte cannot be sent. One of a longer length than the
+/// buffer it is received into loses the rest, and the result does not tell.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct UnixDatagram {
+    socket: Socket,
+}
+
+#[cfg(unix)]
+impl UnixDatagram {
+    /// Two connected sockets.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or those of [`Handle::attach`].
+    pub async fn pair(handle: &Handle) -> Result<(Self, Self), Error> {
+        let (one, other) = std::os::unix::net::UnixDatagram::pair()?;
+        let one = Self::from_std(handle, one).await.map_err(|(error, _socket)| error)?;
+        let other = Self::from_std(handle, other).await.map_err(|(error, _socket)| error)?;
+        Ok((one, other))
+    }
+
+    /// Hands a socket to the engine. To send it must be connected, and to
+    /// receive from a socket other than that of [`pair`](Self::pair) it must
+    /// be bound.
+    ///
+    /// # Errors
+    ///
+    /// Gives the socket back with the errors of [`Handle::attach`].
+    pub async fn from_std(
+        handle: &Handle,
+        socket: std::os::unix::net::UnixDatagram,
+    ) -> Result<Self, (Error, OwnedDescriptor)> {
+        let socket = Socket::attach(handle, socket.into(), ResourceKind::Datagram).await?;
+        Ok(Self { socket })
+    }
+
+    /// Sends the filled part of `buf` as one datagram.
+    pub fn send(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
+        self.socket.send(buf)
+    }
+
+    /// Receives one datagram into `buf`, without descriptors that were sent along.
+    pub fn receive(&self, buf: IoBuf<Heap, Unsubmitted>) -> Transfer {
+        self.socket.receive(buf)
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", kqueue, event_ports, windows), not(miri)))]
 #[path = "../../tests/kernel/portable/task_net.rs"]
 mod tests;
