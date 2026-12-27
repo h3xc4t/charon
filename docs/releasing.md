@@ -50,6 +50,9 @@ None of this is in the repository; set it in the web interfaces.
    Publishing → Add → GitHub. Owner `h3xc4t`, repository `charon`,
    workflow `publish.yml`, environment `crates-io`. From then on,
    `publish.yml` publishes without a stored token.
+6. **Private vulnerability reporting.** Settings → Security → Private
+   vulnerability reporting → Enable. GitHub offers it only for a public
+   repository, and the link in [SECURITY.md](../SECURITY.md) needs it.
 
 ## Cutting a release
 
