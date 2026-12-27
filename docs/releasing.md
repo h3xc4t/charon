@@ -108,8 +108,6 @@ can be built from a checkout until then:
 | Zig | `charon-zig-X.Y.Z.tar.gz` | None: `zig fetch` takes the URL of a release file | None |
 | C, C++ | `charon-c-X.Y.Z-SYSTEM.tar.gz` | None: a release file | None |
 
-The repository is private. Go, Swift, Zig and C users can fetch nothing until it is public.
-
 `charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet. A name is free until its
 first upload, and nothing reserves it before.
 
