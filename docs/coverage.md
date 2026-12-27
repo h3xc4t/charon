@@ -319,8 +319,8 @@ via `SIGEV_KEVENT`, and falls back to `SIGEV_SIGNAL` on earlier macOS when
 the process claims a standard signal with
 `ProcessControlBlock::claim_aio_signal` (T2); without a claim, pre-26 macOS
 leaves file I/O on the pool. Native runs cover macOS 27.3 arm64 (APFS) for
-both `SIGEV_KEVENT` and the forced `SIGEV_SIGNAL` fallback; natural macOS 15
-verification remains open.
+both `SIGEV_KEVENT` and the forced `SIGEV_SIGNAL` fallback, and the hosted
+macOS 15 image for the natural one.
 
 Windows IoRing is a secondary beside the IOCP primary, for files the
 caller registers with `Engine::register_for_ioring`. `WinIoRing` runs

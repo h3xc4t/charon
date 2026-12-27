@@ -30,9 +30,7 @@ leaves an accepted request in flight until its normal event. On macOS before
 26, where `SIGEV_KEVENT` returns `EINVAL`, `DarwinPosixAio` falls back to
 `SIGEV_SIGNAL` if the process claimed a signal with
 `unsafe ProcessControlBlock::claim_aio_signal(Signal)` (T2); otherwise the
-driver stays inactive and file I/O remains on the pool. The macOS 15 native
-check remains open in the
-[native kernel checklist](native-kernel-verification.md). The other
+driver stays inactive and file I/O remains on the pool. The other
 interfaces below are evaluated, not planned.
 
 The signal fallback uses AIO's `SIGEV_SIGNAL` (such as `Signal::Io` /

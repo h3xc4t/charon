@@ -362,9 +362,10 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
   (unclaimed/claimed states, `aio_cancel` + `EVFILT_USER`, `SignalWait`
   collision refusal, and stray signal delivery). See
   [recorded runs](native-runs.md#recorded-runs).
-- [ ] **#161** On macOS 15, run the same filter in both profiles with `SIGEV_KEVENT`
+- [x] On macOS 15, run the same filter in both profiles with `SIGEV_KEVENT`
   inactive (both unclaimed pool fallback and claimed `SIGEV_SIGNAL`
-  fallback).
+  fallback). Done on the hosted `macos-15` image (ARM64, virtualized) at
+  `96b58d3a`: [run 52162048403](https://github.com/h3xc4t/charon/actions/runs/52162048403).
 - [x] Verify `flock` locks and refusals (`locks::*`) with kqueue and
   pool-only. Done on macOS 27.3 arm64 (APFS) at `0bf7fb4` with every local
   gate in AGENTS.md except Kani, which passed all 90 harnesses at
