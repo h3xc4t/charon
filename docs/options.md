@@ -350,7 +350,8 @@ A path restriction that the system lacks is `Unsupported` before the open.
 `open(2)` ignores a flag it does not know, so on Apple systems and FreeBSD
 each such open first opens a path that the flag must refuse: `/` for
 `BENEATH`, the symbolic link `/etc` for `NO_SYMLINKS`. A kernel that opens
-it gets `Unsupported` instead of an unconfined path.
+it gets `Unsupported` instead of an unconfined path. macOS 15 does so for
+`BENEATH`.
 
 Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`, in
 `src/options.rs` and `src/direct.rs`) uses

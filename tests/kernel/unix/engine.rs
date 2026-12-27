@@ -5308,6 +5308,8 @@ fn confined_opens(
     let beneath = linux || apple || cfg!(target_os = "freebsd");
     std::os::unix::fs::symlink("..", at.join("out")).expect("escaping link");
     let all = OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS;
+    // The first case tells whether an Apple kernel knows `O_RESOLVE_BENEATH`: macOS 15 does not.
+    let mut lacks_beneath = false;
     for (path, resolve, here, opens) in [
         ("../.", OpenResolve::BENEATH, beneath, false),
         ("out", OpenResolve::BENEATH, beneath, false),
@@ -5332,6 +5334,14 @@ fn confined_opens(
         let ticket = engine.submit(open).expect("admit a confined open");
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
+        let unsupported = matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::Unsupported
+        );
+        lacks_beneath |= apple && path == "../." && unsupported;
+        let refused = lacks_beneath && resolve.contains(OpenResolve::BENEATH);
+        assert_eq!(unsupported, refused, "{path} {resolve:?}");
+        let opens = opens && !refused;
         assert_eq!(done.outcome == TerminalOutcome::Completed(0), opens, "{path} {resolve:?}");
         assert_eq!(matches!(done.done, Done::OpenAt { file: Some(_), .. }), opens);
     }
