@@ -12,10 +12,10 @@ completion. Buffer ownership is tracked in the type system: code cannot
 touch, free or reuse memory that the kernel or a worker thread is still
 using.
 
-> **Status: pre-release.** Nothing is published yet, and the API changes
-> freely until the first release on crates.io. The package will be published
-> as `charon-io`; the library is imported as `charon`. The
-> [language bindings](#language-bindings) are provisional.
+> **Status: early.** Before 1.0, a minor version may break the API. The
+> crate is [`charon-io`](https://crates.io/crates/charon-io), and the library
+> is imported as `charon`. The [language bindings](#language-bindings) are
+> provisional.
 
 ## Why completions
 
@@ -180,8 +180,9 @@ There are bindings for [C](bindings/c/README.md), [C++](bindings/cpp/README.md),
 [Java](bindings/java/README.md), [Kotlin](bindings/kotlin/README.md),
 [Node](bindings/node/README.md), [Python](bindings/python/README.md),
 [Ruby](bindings/ruby/README.md), [Swift](bindings/swift/README.md) and
-[Zig](bindings/zig/README.md). They are provisional and not published. `quic`
-is available from Rust only.
+[Zig](bindings/zig/README.md). They are provisional. The
+[quickstarts](docs/quickstart/README.md) tell which are published. `quic` is
+available from Rust only.
 [Language APIs and bindings](docs/roadmap/language-bindings.md) tells what each covers.
 
 ## Design in brief

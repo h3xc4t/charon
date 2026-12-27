@@ -41,6 +41,17 @@ LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 GROUP = "io.github.h3xc4t"
 COROUTINES = "1.11.0"
 JSPECIFY = "1.0.1"
+RELEASE = f"https://github.com/h3xc4t/charon/releases/download/v{VERSION}/"
+# What `guide` takes from here instead, unless PUBLISHED is set.
+LOCAL = {
+    RELEASE: f"{PACKAGES.as_uri()}/",
+    "cargo add charon-io\n": 'cargo add charon-io --path "$CHARON"\n',
+    f"go get github.com/h3xc4t/charon/bindings/go@v{VERSION}\n": (
+        f"go mod edit -require github.com/h3xc4t/charon/bindings/go@v{VERSION}"
+        ' -replace github.com/h3xc4t/charon/bindings/go="$CHARON/bindings/go"\n'
+    ),
+    f'url: "https://github.com/h3xc4t/charon", from: "{VERSION}"': f'name: "charon", path: "{ROOT}"',
+}
 
 
 def run(*command: object, cwd: pathlib.Path = HERE, **variables: str) -> str:
@@ -451,6 +462,12 @@ def try_java(scratch: pathlib.Path) -> None:
 def guide(name: str, scratch: pathlib.Path) -> None:
     """Writes the files of the guide and runs its commands, in their order."""
     text = (ROOT / f"docs/quickstart/{name}.md").read_text()
+    text = text.replace("SYSTEM=linux-x64 ", f"SYSTEM={HOST} ")
+    if "/releases/download/" in text and RELEASE not in text:
+        sys.exit(f"The guide {name} names another version than {VERSION}")
+    if "PUBLISHED" not in os.environ:
+        for published, local in LOCAL.items():
+            text = text.replace(published, local)
     # Installers that would write to the home directory write here.
     home = scratch / "home"
     variables = {

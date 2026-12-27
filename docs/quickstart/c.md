@@ -1,10 +1,12 @@
 # C quickstart
 
-Needs a C11 compiler. [Build the package](README.md#build-the-packages) `c`,
-then unpack it in an empty directory:
+Needs a C11 compiler. In an empty directory, unpack the package for your
+system from the [release](https://github.com/h3xc4t/charon/releases):
 
 ```sh
-tar xf "$CHARON"/bindings/target/packages/charon-c-*.tar.gz --strip-components 1
+SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
+  tar xz --strip-components 1
 ```
 
 Put this in `hello.c`:

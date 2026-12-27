@@ -1,6 +1,6 @@
 # Zig binding
 
-A provisional binding of charon for Zig 0.17.1. It is not published, and it may change. It calls
+A provisional binding of charon for Zig 0.17.1. It may change. It calls
 the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 

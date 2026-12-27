@@ -1,13 +1,16 @@
 # Go quickstart
 
-Needs Go 1.27 or later and a C compiler, because the binding uses cgo.
-[Build the native libraries](README.md#build-the-packages); Go needs no
-package. In an empty directory:
+Needs Go 1.27 or later and a C compiler, because the binding uses cgo. It links
+to the C library of the [release](https://github.com/h3xc4t/charon/releases). In
+an empty directory:
 
 ```sh
 go mod init hello
-go mod edit -require github.com/h3xc4t/charon/bindings/go@v0.1.0 \
-  -replace github.com/h3xc4t/charon/bindings/go="$CHARON/bindings/go"
+go get github.com/h3xc4t/charon/bindings/go@v0.1.0
+SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
+mkdir native
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
+  tar xz -C native --strip-components 1
 ```
 
 Put this in `main.go`:
@@ -66,7 +69,7 @@ func main() {
 ```
 
 ```sh
-LIB=$(dirname "$CHARON"/bindings/target/natives/*/libcharon_c.a)
+LIB=$PWD/native/lib
 CGO_LDFLAGS="-L$LIB -Wl,-rpath,$LIB" go run .
 ```
 

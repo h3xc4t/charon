@@ -1,6 +1,6 @@
 # Go binding
 
-A provisional binding of charon for Go 1.27 and later. It is not published, and it may change.
+A provisional binding of charon for Go 1.27 and later. It may change.
 It calls the [C API](../c/README.md) through cgo and covers files, paths, sockets, pipes,
 streams, processes, timers and cancellation.
 

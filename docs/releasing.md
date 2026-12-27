@@ -83,14 +83,14 @@ None of this is in the repository; set it in the web interfaces.
 
 [`bindings/package.py`](../bindings/package.py) builds each package and tries it in an empty
 directory. The workflow `packages.yml` does so on Linux (x86-64 and ARM64) and macOS (ARM64), and
-uploads to the registry it is told, by default to none. Nothing is uploaded so far, and the jobs
-that upload have never run.
+uploads to the registry it is told, by default to none. The jobs that upload have not run yet.
 
-Planned for the first release: Rust, C, C++, Python, Node, Go, Swift and Zig. The others follow later and
-can be built from a checkout until then:
+The first release has Rust, C, C++, Go, Swift and Zig. The others follow later and can be built
+from a checkout until then:
 
 | Binding | Why later |
 |---|---|
+| Python, Node | PyPI and npm need accounts of their own |
 | C# | Many of its users are on Windows, which has no package yet |
 | Java, Kotlin | Maven Central also needs a GPG signature on each file |
 | Ruby | The gem compiles charon on installation, which needs Rust and libclang |
@@ -127,7 +127,8 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
   bundle, which the portal takes as an upload.
 - Attach the files of C and Zig by hand: `gh release upload vX.Y.Z charon-c-*.tar.gz
   charon-zig-*.tar.gz`, from the artifact `packages` of the workflow. Go and Zig programs get the C
-  library there.
+  library there. Then follow the quickstarts with the published files:
+  `PUBLISHED=1 package.py guide rust c cpp go swift zig`.
 - SwiftPM takes the package from the repository, by the release tag. `Package.swift` is at the top,
   because SwiftPM reads no other, and programs get the C library like those in Go.
 - There are no packages for Windows, FreeBSD or systems with musl. The Ruby gem and the sources of

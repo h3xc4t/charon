@@ -1,6 +1,6 @@
 # C API
 
-A provisional C interface to charon. It is not published, and it may change. It covers files,
+A provisional C interface to charon. It may change. It covers files,
 paths, sockets, pipes, streams, child processes, signals, serial lines, I2C, reserved memory, cryptography,
 compression, checksums, timers, offloaded functions, cancellation and capability queries.
 [`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.

@@ -1,11 +1,16 @@
 # Zig quickstart
 
-Needs Zig 0.17.1. [Build the package](README.md#build-the-packages) `zig`. In
-an empty directory, make a project and add the package:
+Needs Zig 0.17.1. In an empty directory, make a project and add the package. The
+program links to the C library of the
+[release](https://github.com/h3xc4t/charon/releases):
 
 ```sh
 zig init --minimal
-zig fetch --save=charon "$CHARON"/bindings/target/packages/charon-zig-*.tar.gz
+zig fetch --save=charon https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-zig-0.1.0.tar.gz
+SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
+mkdir native
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
+  tar xz -C native --strip-components 1
 ```
 
 Put this in `build.zig`:
@@ -56,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
 ```
 
 ```sh
-zig build run -Dlibrary-path="$(dirname "$CHARON"/bindings/target/natives/*/libcharon_c.a)"
+zig build run -Dlibrary-path="$PWD/native/lib"
 ```
 
 Next: the [Zig binding](../../bindings/zig/README.md).

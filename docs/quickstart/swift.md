@@ -1,19 +1,16 @@
 # Swift quickstart
 
 Needs Swift 6.4, on macOS 15 or later or on Linux.
-[Build the native libraries](README.md#build-the-packages); SwiftPM takes the
-sources from the checkout. In an empty directory, put this in `Package.swift`:
+In an empty directory, put this in `Package.swift`:
 
 ```swift
 // swift-tools-version: 6.2
-import Foundation
 import PackageDescription
 
-let checkout = ProcessInfo.processInfo.environment["CHARON"]!
 let package = Package(
     name: "hello",
     platforms: [.macOS(.v15)],
-    dependencies: [.package(name: "charon", path: checkout)],
+    dependencies: [.package(url: "https://github.com/h3xc4t/charon", from: "0.1.0")],
     targets: [
         .executableTarget(
             name: "hello", dependencies: [.product(name: "Charon", package: "charon")])
@@ -44,8 +41,15 @@ do {
 await engine.close()
 ```
 
+The program links to the C library of the
+[release](https://github.com/h3xc4t/charon/releases):
+
 ```sh
-LIB=$(dirname "$CHARON"/bindings/target/natives/*/libcharon_c.a)
+SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
+mkdir native
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
+  tar xz -C native --strip-components 1
+LIB=$PWD/native/lib
 swift run -Xlinker "-L$LIB" -Xlinker -rpath -Xlinker "$LIB"
 ```
 
