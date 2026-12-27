@@ -2524,6 +2524,10 @@ fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
 /// completion leaves the descriptor field empty: the graph closes the
 /// socket after its consumer, which the peer sees as end of stream.
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_accept_hands_the_socket_to_a_receive_or_send() {
     use std::io::{Read as _, Write as _};
 
@@ -2726,6 +2730,10 @@ fn all_of(engine: &mut Engine<'_, Heap>, tickets: &[Ticket<'_, Running>]) -> Vec
 /// One graph creates a socket, connects it, sends a request and receives the reply. The graph
 /// closes the socket after its last user. A refused connect cancels what follows.
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_socket_connects_sends_and_receives() {
     use crate::op::{SocketDomain, SocketType};
     use std::io::{Read as _, Write as _};
@@ -5308,6 +5316,8 @@ fn confined_opens(
     let beneath = linux || apple || cfg!(target_os = "freebsd");
     std::os::unix::fs::symlink("..", at.join("out")).expect("escaping link");
     let all = OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS;
+    // The first case tells whether an Apple kernel knows `O_RESOLVE_BENEATH`: macOS 15.4 is the first.
+    let mut lacks_beneath = false;
     for (path, resolve, here, opens) in [
         ("../.", OpenResolve::BENEATH, beneath, false),
         ("out", OpenResolve::BENEATH, beneath, false),
@@ -5332,6 +5342,14 @@ fn confined_opens(
         let ticket = engine.submit(open).expect("admit a confined open");
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
+        let unsupported = matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::Unsupported
+        );
+        lacks_beneath |= apple && path == "../." && unsupported;
+        let refused = lacks_beneath && resolve.contains(OpenResolve::BENEATH);
+        assert_eq!(unsupported, refused, "{path} {resolve:?}");
+        let opens = opens && !refused;
         assert_eq!(done.outcome == TerminalOutcome::Completed(0), opens, "{path} {resolve:?}");
         assert_eq!(matches!(done.done, Done::OpenAt { file: Some(_), .. }), opens);
     }

@@ -1835,6 +1835,9 @@ pub(crate) fn open_at(
 /// `open` ignores flags it does not know, so an older kernel would follow the path anyway.
 /// Opening a path that each flag must refuse proves that the flag works: an absolute path
 /// leaves every directory, and `/etc` is a symbolic link on Apple systems.
+///
+/// macOS 15.4 to 15.x refuses with `EACCES`, later ones with `ENOTCAPABLE`. A directory
+/// without permission gives `EACCES` too, so that code counts only if `/` opens without the flag.
 #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 fn confinement(resolve: crate::options::OpenResolve) -> Result<rustix::fs::OFlags, Error> {
     use crate::options::OpenResolve;
@@ -1843,8 +1846,11 @@ fn confinement(resolve: crate::options::OpenResolve) -> Result<rustix::fs::OFlag
     let proven = |flag: libc::c_int, refused: &CStr, code: libc::c_int| {
         let flag = OFlags::from_bits_retain(flag.cast_unsigned());
         let probe = flag | OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        match rustix::fs::openat(rustix::fs::CWD, refused, probe, Mode::empty()) {
+        let open = |flags| rustix::fs::openat(rustix::fs::CWD, refused, flags, Mode::empty());
+        match open(probe) {
             Err(error) if error.raw_os_error() == code => Ok(flag),
+            #[cfg(target_vendor = "apple")]
+            Err(Errno::ACCESS) if open(probe.difference(flag)).is_ok() => Ok(flag),
             Err(error) => Err(Error::from(error)),
             Ok(_) => Err(Error::new(ErrorKind::Unsupported)),
         }

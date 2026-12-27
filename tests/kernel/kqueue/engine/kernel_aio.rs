@@ -15,15 +15,14 @@ const AIO: BackendMask = KQUEUE.union(AIO_BACKEND.mask());
 /// Whether the kernel binds AIO completions to a kqueue: always on FreeBSD,
 /// from macOS 26 on Apple systems.
 fn binds_completions() -> bool {
-    if !cfg!(target_vendor = "apple") {
-        return true;
-    }
+    !cfg!(target_vendor = "apple") || macos_major() >= 26
+}
+
+fn macos_major() -> u32 {
     let output =
         std::process::Command::new("sw_vers").arg("-productVersion").output().expect("sw_vers");
     let version = String::from_utf8(output.stdout).expect("UTF-8");
-    let major: u32 =
-        version.trim().split('.').next().and_then(|it| it.parse().ok()).expect("major");
-    major >= 26
+    version.trim().split('.').next().and_then(|it| it.parse().ok()).expect("major")
 }
 
 /// The signal NetBSD AIO completions raise in this test binary.
@@ -305,9 +304,10 @@ fn open_direct<'e>(
     (scratch, file, mem, unit)
 }
 
-/// Whether `ReadvDirect`/`WritevDirect` are expected to route through kernel AIO.
+/// Whether `ReadvDirect`/`WritevDirect` are expected to route through kernel AIO: always on
+/// FreeBSD, and from macOS 27, whose kernel is the first with `aio_readv` and `aio_writev`.
 fn expects_vectored_aio() -> bool {
-    !cfg!(target_os = "netbsd") && binds_completions()
+    !cfg!(target_os = "netbsd") && (!cfg!(target_vendor = "apple") || macos_major() >= 27)
 }
 
 #[test]
@@ -656,7 +656,7 @@ fn darwin_signal_fallback_claims_transfers_cancels_and_rejects_signal_wait() {
                 offset: 0,
             })
             .expect("writev");
-        assert_eq!(on_aio(engine, &ticket), binds_completions());
+        assert_eq!(on_aio(engine, &ticket), expects_vectored_aio());
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(unit_u32 * 2));
         let ticket = engine
             .submit(SyscallOp::ReadvDirect {
@@ -665,7 +665,7 @@ fn darwin_signal_fallback_claims_transfers_cancels_and_rejects_signal_wait() {
                 offset: 0,
             })
             .expect("readv");
-        assert_eq!(on_aio(engine, &ticket), binds_completions());
+        assert_eq!(on_aio(engine, &ticket), expects_vectored_aio());
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(unit_u32 * 2));
         let Done::ReadvDirect(bufs) = done.done else { panic!("not a readv") };

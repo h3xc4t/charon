@@ -94,36 +94,49 @@ jobs:
   # requested backends passed their probes, so a runner without io_uring
   # fails here instead of skipping it.
   test:
-    name: test (${{ matrix.os }}, ${{ matrix.profile }})
+    name: test (${{ matrix.os }}, ${{ matrix.profile }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         profile: [dev, release]
+        # Two halves: one job with all of it takes about 45 minutes in release.
+        part: [single, combined]
         os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.profile }}
+          key: ${{ matrix.profile }}-${{ matrix.part }}
       - name: kernel
         run: uname -a && ulimit -a
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features checksum
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression,checksum,crypto,rayon,futures,tokio,async-io
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,futures,tokio,async-io
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features quic
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
-      - run: >-
+      - if: matrix.part == 'single'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
+      - if: matrix.part == 'single'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
+      - if: matrix.part == 'single'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression
+      - if: matrix.part == 'single'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features checksum
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features compression,checksum,crypto,rayon,futures,tokio,async-io
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,futures,tokio,async-io
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features quic
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
+      - if: matrix.part == 'combined'
+        run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
+      - if: matrix.part == 'combined'
+        run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
           test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib -- raw_fcntl hazmat
-      - if: matrix.profile == 'release'
+      - if: matrix.part == 'combined' && matrix.profile == 'release'
         run: cargo build --locked --release
 
   # One job per additional standard image. The core jobs above retain
@@ -173,6 +186,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - run: cargo test --locked --lib --features futures,tokio,async-io -- task
+      # Intel builds are for macOS 10.12 by default, where sockets do not send.
+      - if: endsWith(matrix.os, '-intel')
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo test --locked --features futures,tokio,async-io
       # The CryptoKit shim must compile against the oldest macOS it supports.
       - if: matrix.os == 'macos-15-intel'
         env:
@@ -223,12 +241,27 @@ jobs:
       - run: cargo +nightly test --locked --doc --features compression,checksum,crypto
 
   miri:
+    name: miri (${{ matrix.os }}, ${{ matrix.features || 'default' }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+        # One job each: together they take longer than an hour.
+        features:
+          - ""
+          - compression,checksum
+          - crypto
+          - rayon
+          - compression,checksum,crypto,rayon,futures,tokio,async-io
+          - crypto,rayon,futures,tokio,async-io
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
+      FEATURES: ${{ matrix.features }}
+      # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
+      # own intrusive list; charon's copies are checked under Tree Borrows.
+      # Rayon's global threads never exit.
+      MIRIFLAGS: ${{ contains(matrix.features, 'rayon') && '-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks' || '' }}
       # RustCrypto picks SHA-2, SHA-3, AES and POLYVAL instructions at runtime on
       # Apple silicon, which Miri cannot run; its portable backends can.
       SOFT_CRYPTO: >-
@@ -239,21 +272,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: cargo +nightly miri setup
-      - run: cargo +nightly miri test --locked --lib
-      - run: cargo +nightly miri test --locked --lib --features compression,checksum
-      - run: cargo +nightly miri test --locked --lib --features crypto --config "$SOFT_CRYPTO"
-      # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
-      # own intrusive list; charon's copies are checked under Tree Borrows.
-      # Rayon's global threads never exit.
-      - run: cargo +nightly miri test --locked --lib --features rayon
-        env:
-          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features compression,checksum,crypto,rayon,futures,tokio,async-io --config "$SOFT_CRYPTO"
-        env:
-          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,futures,tokio,async-io --config "$SOFT_CRYPTO"
-        env:
-          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
+      - run: cargo +nightly miri test --locked --lib --features "$FEATURES" --config "$SOFT_CRYPTO"
 
   loom:
     strategy:

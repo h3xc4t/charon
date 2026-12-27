@@ -160,6 +160,10 @@ fn standalone_aead_and_hash_across_backends() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_tls_record_round_trip_buf_and_handoff() {
     each_tls(&POLLERS, |engine| {
         let (client_std, server_std) = tcp_pair();
@@ -288,6 +292,10 @@ fn graph_tls_record_round_trip_buf_and_handoff() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_tls_auth_failure_preserves_state_and_cancels_dependents() {
     each_tls(&POLLERS, |engine| {
         let (client_std, server_std) = tcp_pair();
@@ -394,6 +402,10 @@ fn graph_tls_auth_failure_preserves_state_and_cancels_dependents() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_tls_partial_io_truncation_and_close_cancel_ordering() {
     each_tls(&POLLERS, |engine| {
         // 1. Truncated wire record on RX fails without advancing sequence and skips dependents.
@@ -597,6 +609,10 @@ fn graph_tls_partial_io_truncation_and_close_cancel_ordering() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn ktls_independent_directional_fallback_and_offload() {
     each_tls(&POLLERS, |engine| {
         let (client_std, server_std) = tcp_pair();

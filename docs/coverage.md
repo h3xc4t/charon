@@ -314,13 +314,13 @@ amd64 on FFS. OpenBSD and DragonFly keep file I/O on the pool: OpenBSD has
 no POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
 (`sys/kern/vfs_aio.c`).
 `DarwinPosixAio` runs the scalar kinds, `ReadvDirect`/`WritevDirect` (when
-`aio_readv`/`aio_writev` probe succeeds), and `FsSync` on macOS 26 and later
+`aio_readv`/`aio_writev` probe succeeds, from macOS 27), and `FsSync` on macOS 26 and later
 via `SIGEV_KEVENT`, and falls back to `SIGEV_SIGNAL` on earlier macOS when
 the process claims a standard signal with
 `ProcessControlBlock::claim_aio_signal` (T2); without a claim, pre-26 macOS
 leaves file I/O on the pool. Native runs cover macOS 27.3 arm64 (APFS) for
-both `SIGEV_KEVENT` and the forced `SIGEV_SIGNAL` fallback; natural macOS 15
-verification remains open.
+both `SIGEV_KEVENT` and the forced `SIGEV_SIGNAL` fallback, and the hosted
+macOS 15 image for the natural one.
 
 Windows IoRing is a secondary beside the IOCP primary, for files the
 caller registers with `Engine::register_for_ioring`. `WinIoRing` runs
@@ -640,7 +640,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait`; also `BsdKernelAio` on NetBSD and `DarwinPosixAio` on macOS before 26 (with a claimed signal) |
 | `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup |
-| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
+| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ (`ReadvDirect` and `WritevDirect` on macOS 27+) |
 | `EVFILT_PROC` | yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`) |
 | `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Not exposed: out-of-band data readiness (`NOTE_OOB`); no typed operation reads urgent data |

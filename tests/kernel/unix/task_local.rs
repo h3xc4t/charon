@@ -107,6 +107,10 @@ async fn cross(handle: Handle) -> usize {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn operations_end_without_another_thread() {
     each(cross, |turns| assert_eq!(turns, 200));
 }
@@ -200,6 +204,10 @@ fn a_timer_is_not_late() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 #[expect(clippy::disallowed_methods, reason = "the thread needs a `Handle` of its own")]
 fn a_request_from_another_thread_wakes_the_task() {
     let ask = async |handle: Handle| {
@@ -232,6 +240,10 @@ fn what_runs_is_canceled_when_main_ends() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn a_dropped_engine_task_ends_its_futures() {
     let runtime = runtime();
     each_backend(&ALL[..1], |engine| {
