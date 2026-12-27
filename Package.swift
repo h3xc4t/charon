@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 // The Swift binding, in bindings/swift. SwiftPM reads a manifest only at the top of a repository.
 import PackageDescription
 
