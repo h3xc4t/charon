@@ -1,12 +1,11 @@
 # Rust quickstart
 
-Needs Rust 1.100 or later. The crate will be published as `charon-io` and is
-imported as `charon`. Until then, take it from a checkout, whose directory is
-in the variable `CHARON`:
+Needs Rust 1.100 or later. The crate is called `charon-io` and imported as
+`charon`:
 
 ```sh
 cargo new hello-charon && cd hello-charon
-cargo add charon-io --path "$CHARON"
+cargo add charon-io
 cargo add tokio --features macros,rt
 ```
 

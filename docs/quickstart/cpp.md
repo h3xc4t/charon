@@ -1,12 +1,14 @@
 # C++ quickstart
 
 Needs a C++23 compiler with `std::expected`, and CMake 3.25 or later.
-[Build the package](README.md#build-the-packages) `c`, which has the C++ header
-too, then unpack it in an empty directory:
+The C package has the C++ header too. In an empty directory, unpack the one for
+your system from the [release](https://github.com/h3xc4t/charon/releases):
 
 ```sh
+SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
 mkdir charon
-tar xf "$CHARON"/bindings/target/packages/charon-c-*.tar.gz -C charon --strip-components 1
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
+  tar xz -C charon --strip-components 1
 ```
 
 Put this in `CMakeLists.txt`:

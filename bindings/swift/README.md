@@ -1,7 +1,6 @@
 # Swift binding
 
-A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It is not
-published, and it may change. It calls the [C API](../c/README.md) and covers files, paths,
+A provisional binding of charon for Swift 6.4 on macOS 15 and later, and on Linux. It may change. It calls the [C API](../c/README.md) and covers files, paths,
 sockets, pipes, streams, processes, timers and cancellation.
 
 Start with the [quickstart](../../docs/quickstart/swift.md).
