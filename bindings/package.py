@@ -4,16 +4,20 @@
     package.py natives           build the native libraries of this system
     package.py pack NAME...      build packages into target/packages
     package.py try NAME...       install each in an empty directory, and run a program with it
+    package.py guide NAME...     do what docs/quickstart/NAME.md says, in an empty directory
 
 The names are c, csharp, go, java, node, python, ruby, swift and zig, by default all but csharp. `java`
 has Kotlin too. A package holds the libraries of each system in target/natives, so a release needs
 those of the other systems there first. Nothing here uploads anything.
+
+A guide can have any name of docs/quickstart. By default it is each one but csharp.
 """
 
 import hashlib
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -442,10 +446,40 @@ def try_java(scratch: pathlib.Path) -> None:
     run("java", "--enable-native-access=ALL-UNNAMED", "-cp", path, "TryKt")
 
 
+def guide(name: str, scratch: pathlib.Path) -> None:
+    """Writes the files of the guide and runs its commands, in their order."""
+    text = (ROOT / f"docs/quickstart/{name}.md").read_text()
+    # Installers that would write to the home directory write here.
+    home = scratch / "home"
+    variables = {
+        "CHARON": str(ROOT), "GEM_HOME": str(home), "GEM_PATH": str(home),
+        "DOTNET_CLI_HOME": str(home), "NUGET_PACKAGES": str(home / "nuget"),
+    }  # fmt: skip
+    commands = ["set -eu", "mkdir project && cd project"]
+    blocks = re.finditer(r"(?:\bthis in\s+`([^`]+)`:\n\n)?^```(\w+)\n(.*?)^```$", text, re.M | re.S)
+    for count, (file, language, body) in enumerate(block.groups() for block in blocks):
+        if language == "sh":
+            commands.append(body)
+        elif file:
+            _ = (scratch / str(count)).write_text(body)
+            commands.append(f'mkdir -p "$(dirname {file})" && cp "{scratch}/{count}" {file}')
+    printed = run("bash", "-c", "\n".join(commands), cwd=scratch, **variables)
+    if not printed.endswith("hello from charon\ncanceled after 100 ms\n"):
+        sys.exit(f"{printed}\nThe guide {name} printed something else")
+
+
 def main() -> None:
     what, *names = sys.argv[1:] or [""]
     if what == "natives":
         natives()
+        return
+    if what == "guide":
+        every = {path.stem for path in (ROOT / "docs/quickstart").glob("*.md")}
+        for name in names or sorted(every - {"README", "csharp"}):
+            print("## guide", name, flush=True)
+            with tempfile.TemporaryDirectory() as scratch:
+                guide(name, pathlib.Path(scratch).resolve())
+            print(name, "works")
         return
     if what not in ("pack", "try"):
         sys.exit(__doc__)

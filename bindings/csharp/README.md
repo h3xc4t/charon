@@ -4,6 +4,8 @@ A provisional binding of charon for .NET 10 and later. It is not published, and 
 calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 
+Start with the [quickstart](../../docs/quickstart/csharp.md).
+
 ```csharp
 await using Engine engine = new();
 using CharonFile file = engine.Open("notes.txt");

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Vulnerability
+    url: https://github.com/h3xc4t/charon/security/advisories/new
+    about: Report it privately. SECURITY.md tells what counts as one.
+  - name: Troubleshooting
+    url: https://github.com/h3xc4t/charon/blob/main/docs/troubleshooting.md
+    about: What common errors mean.

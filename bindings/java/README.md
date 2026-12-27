@@ -4,6 +4,8 @@ A provisional binding of charon for Java 25 and later. It is not published, and 
 calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 
+Start with the [quickstart](../../docs/quickstart/java.md).
+
 ```java
 try (Engine engine = new Engine();
         OpenFile file = engine.open(Path.of("notes.txt"), OpenMode.READ)) {

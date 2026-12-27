@@ -4,6 +4,8 @@ A provisional header over the [C API](../c/README.md), for C++23. It is not publ
 change. [`include/charon/charon.hpp`](include/charon/charon.hpp) documents each function, and
 [`tests/client.cpp`](tests/client.cpp) uses them.
 
+Start with the [quickstart](../../docs/quickstart/cpp.md).
+
 | Class | Use |
 | --- | --- |
 | `Engine` | Submit with a tag and take completions with `wait`, from any thread. Failures are `std::expected` |

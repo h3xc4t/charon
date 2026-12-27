@@ -1,0 +1,15 @@
+name: Feature or change
+description: A new operation, option or platform, or a change to the API.
+labels: ["type:feature"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do that you cannot do now?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it look?
+      description: The system call, option or API you have in mind, and the systems that have it.

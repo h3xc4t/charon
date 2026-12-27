@@ -4,6 +4,8 @@ A provisional binding of charon for Zig 0.17.1. It is not published, and it may 
 the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 
+Start with the [quickstart](../../docs/quickstart/zig.md).
+
 ```zig
 var engine: charon.Engine = undefined;
 try engine.init(io, .{});

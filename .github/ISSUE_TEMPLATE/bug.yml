@@ -1,0 +1,32 @@
+name: Bug
+description: Something does not do what the documentation says.
+labels: ["type:bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact error, and how often it fails if not always.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Smallest program or test that shows it
+      render: text
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Operating system, kernel version and architecture.
+      placeholder: Linux 7.3.9, x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: build
+    attributes:
+      label: Build
+      description: The commit of charon, the language or Cargo features, and `rustc -vV`.
+      render: text
+    validations:
+      required: true

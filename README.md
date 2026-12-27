@@ -54,6 +54,10 @@ DragonFly, Windows, illumos and Redox, on each system's primary and with the
 pool alone. OpenBSD and DragonFly ran on packaged Rust below the MSRV
 ([native runs](docs/native-runs.md)). Nothing has been verified on Solaris.
 
+New here? Start with a [quickstart](docs/quickstart/README.md), then read the
+[concepts](docs/concepts.md). [Troubleshooting](docs/troubleshooting.md)
+explains common errors.
+
 ## What it covers
 
 - **Files and directories**, with explicit positions, direct I/O, locks,
@@ -166,6 +170,7 @@ All are off by default.
 
 ## Language bindings
 
+The [quickstarts](docs/quickstart/README.md) have a first program for each language.
 There are bindings for [C](bindings/c/README.md), [C++](bindings/cpp/README.md),
 [C#](bindings/csharp/README.md), [Go](bindings/go/README.md),
 [Java](bindings/java/README.md), [Kotlin](bindings/kotlin/README.md),
