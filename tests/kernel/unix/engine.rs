@@ -5316,7 +5316,7 @@ fn confined_opens(
     let beneath = linux || apple || cfg!(target_os = "freebsd");
     std::os::unix::fs::symlink("..", at.join("out")).expect("escaping link");
     let all = OpenResolve::BENEATH | OpenResolve::NO_SYMLINKS;
-    // The first case tells whether an Apple kernel knows `O_RESOLVE_BENEATH`: macOS 15 does not.
+    // The first case tells whether an Apple kernel knows `O_RESOLVE_BENEATH`: macOS 15.4 is the first.
     let mut lacks_beneath = false;
     for (path, resolve, here, opens) in [
         ("../.", OpenResolve::BENEATH, beneath, false),

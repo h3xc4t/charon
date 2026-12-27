@@ -56,8 +56,8 @@ bitflags! {
     ///
     /// Apple systems have `BENEATH` (`O_RESOLVE_BENEATH`) and `NO_SYMLINKS`
     /// (`O_NOFOLLOW_ANY`), and FreeBSD has `BENEATH`. A flag that the system lacks is
-    /// `Unsupported`. A path that leaves `dir` fails with `EXDEV` on Linux and with
-    /// `ENOTCAPABLE` on the others.
+    /// `Unsupported`. A path that leaves `dir` fails with `EXDEV` on Linux, with `EACCES` on
+    /// macOS 15 and with `ENOTCAPABLE` on later macOS and on FreeBSD.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct OpenResolve: u64 {
         /// Refuse mount-point crossings (`RESOLVE_NO_XDEV`).
