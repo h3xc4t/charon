@@ -67,7 +67,7 @@ const SIGEV_KEVENT: libc::c_int = libc::SIGEV_KEVENT;
 #[cfg(target_vendor = "apple")]
 const SIGEV_KEVENT: libc::c_int = 4;
 
-/// Signature of `aio_readv` and `aio_writev` on FreeBSD and macOS 26+.
+/// Signature of `aio_readv` and `aio_writev` on FreeBSD and macOS 27+.
 #[cfg(not(target_os = "netbsd"))]
 type AioVectoredFn = unsafe extern "C" fn(*mut libc::aiocb) -> libc::c_int;
 

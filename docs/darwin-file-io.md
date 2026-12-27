@@ -9,7 +9,7 @@ the others. The shipped route's contract is in
 | Interface | Availability | Engine wait group |
 | --- | --- | --- |
 | `aio_read`, `aio_write`, `aio_fsync` with `SIGEV_KEVENT` | macOS 26 and later. Shipped as `DarwinPosixAio`, probed with descriptor -1 at startup. | Registered. An AIO kqueue attached to the primary with `EVFILT_READ`. |
-| `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | macOS 26 and later. Shipped for `ReadvDirect` and `WritevDirect` in `DarwinPosixAio`, probed by `dlsym` and descriptor -1 (`EBADF`); declined to the pool where missing. | Registered, using the same AIO kqueue. |
+| `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | macOS 27 and later. Shipped for `ReadvDirect` and `WritevDirect` in `DarwinPosixAio`, probed by `dlsym` and descriptor -1 (`EBADF`); declined to the pool where missing. | Registered, using the same AIO kqueue. |
 | `lio_listio(LIO_NOWAIT)` with group `SIGEV_KEVENT` | Evaluated and not used. On macOS 27.3 `EVFILT_LIO` consumes all jobs in the group and reports only the last item's `(errno, bytes)` in `kevent64_s.ext[0..2]`, so `aio_return` returns `-1` (`EINVAL`) and individual byte counts are lost. | Not used; requests submit individually. |
 | POSIX AIO with `SIGEV_SIGNAL` | macOS before 26. Shipped behind `unsafe ProcessControlBlock::claim_aio_signal(Signal)` (T2, [quirks](quirks.md#kernel-aio)). | Registered. Observes the claimed ignored signal via `EVFILT_SIGNAL` plus an `EVFILT_USER` cancellation trigger and reaps finished requests with `aio_error` and `aio_return`. |
 | `aio_suspend` | Blocking wait over control blocks. | Requires a wait bridge if used. Prefer the registered paths. |
@@ -24,7 +24,7 @@ the kernel interface.
 
 `DarwinPosixAio` ships positioned reads and writes, `ReadvDirect` and
 `WritevDirect` (when `aio_readv` and `aio_writev` symbols and descriptor -1
-probes succeed), and `fsync` through `SIGEV_KEVENT` on macOS 26 and later
+probes succeed, which they do from macOS 27), and `fsync` through `SIGEV_KEVENT` on macOS 26 and later
 (see [quirks](quirks.md#kernel-aio)). Cancellation under `SIGEV_KEVENT`
 leaves an accepted request in flight until its normal event. On macOS before
 26, where `SIGEV_KEVENT` returns `EINVAL`, `DarwinPosixAio` falls back to

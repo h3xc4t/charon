@@ -18,6 +18,7 @@ import os
 import pathlib
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -432,7 +433,8 @@ def try_java(scratch: pathlib.Path) -> None:
         print("kotlin was not tried: no kotlinc")
         return
     kotlin = next(scratch.rglob(f"charon-kotlin-{VERSION}.jar"))
-    coroutines = next((HERE / "java/target/jars").glob("kotlinx-coroutines-*.jar"))
+    check = runpy.run_path(str(HERE / "kotlin/check.py"))
+    coroutines = check["java_check"].fetch(*check["COROUTINES"])
     path = os.pathsep.join(map(str, (found, kotlin, coroutines)))
     _ = (scratch / "Try.kt").write_text(
         "import io.github.h3xc4t.charon.Engine\nimport io.github.h3xc4t.charon.kotlin.await\n"
