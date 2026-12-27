@@ -4,6 +4,8 @@ A provisional binding of charon for Go 1.27 and later. It is not published, and 
 It calls the [C API](../c/README.md) through cgo and covers files, paths, sockets, pipes,
 streams, processes, timers and cancellation.
 
+Start with the [quickstart](../../docs/quickstart/go.md).
+
 ```go
 engine, err := charon.New(charon.Config{})
 if err != nil {

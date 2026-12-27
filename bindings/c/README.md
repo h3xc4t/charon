@@ -5,6 +5,8 @@ paths, sockets, pipes, streams, child processes, signals, serial lines, I2C, res
 compression, checksums, timers, offloaded functions, cancellation and capability queries.
 [`inventory.txt`](inventory.txt) lists each operation of charon with its C function, or `-`.
 
+Start with the [quickstart](../../docs/quickstart/c.md).
+
 ```sh
 cargo build --release   # target/release: a shared and a static library
 clang-format --dry-run -Werror tests/client.c    # version 23

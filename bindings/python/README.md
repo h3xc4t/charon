@@ -4,6 +4,8 @@ A provisional binding of charon for Python 3.12 and later. It is not published, 
 It covers files, paths, sockets, pipes, streams, processes, timers and cancellation, like the
 [C API](../c/README.md).
 
+Start with the [quickstart](../../docs/quickstart/python.md).
+
 ```python
 import asyncio
 from datetime import timedelta

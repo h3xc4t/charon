@@ -86,6 +86,15 @@ directory. The workflow `packages.yml` does so on Linux (x86-64 and ARM64) and m
 uploads to the registry it is told, by default to none. Nothing is uploaded so far, and the jobs
 that upload have never run.
 
+Planned for the first release: Rust, C, C++, Python, Node, Go, Swift and Zig. The others follow later and
+can be built from a checkout until then:
+
+| Binding | Why later |
+|---|---|
+| C# | Many of its users are on Windows, which has no package yet |
+| Java, Kotlin | Maven Central also needs a GPG signature on each file |
+| Ruby | The gem compiles charon on installation, which needs Rust and libclang |
+
 | Binding | Package | Registry | Sign-in |
 |---|---|---|---|
 | Rust | `charon-io` | crates.io | GitHub |
@@ -126,7 +135,23 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
 - There are no packages for Windows, FreeBSD or systems with musl. The Ruby gem and the sources of
   the Python package build on systems that have no library in the package.
 
+## Wiki
+
+[`docs/wiki.py`](wiki.py) writes the pages of the GitHub wiki from `docs/`, so the wiki has no text
+of its own. Turn the wiki on in Settings → General → Features, restrict editing to collaborators,
+and create its first page in the browser, because the wiki has no repository before that. After a
+change to a page:
+
+```sh
+git clone https://github.com/h3xc4t/charon.wiki.git
+python3 docs/wiki.py charon.wiki
+cd charon.wiki && git add -A && git commit -m "Update from docs" && git push
+```
+
 ## Before the first release
+
+- Follow the quickstarts with `python3 bindings/package.py guide`, and replace their steps for a
+  checkout with those of the registries.
 
 - Fill in the changelog's notes for the version.
 - Check the README against what is built.

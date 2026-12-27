@@ -4,6 +4,8 @@ A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is
 it may change. It covers files, paths, sockets, pipes, streams, processes, timers and
 cancellation, like the [C API](../c/README.md).
 
+Start with the [quickstart](../../docs/quickstart/ruby.md).
+
 ```ruby
 Charon::Engine.open do |engine|
   engine.open('notes.txt') { |file| puts file.read(4096, offset: 0).value }
