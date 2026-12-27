@@ -2524,6 +2524,10 @@ fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
 /// completion leaves the descriptor field empty: the graph closes the
 /// socket after its consumer, which the peer sees as end of stream.
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_accept_hands_the_socket_to_a_receive_or_send() {
     use std::io::{Read as _, Write as _};
 
@@ -2726,6 +2730,10 @@ fn all_of(engine: &mut Engine<'_, Heap>, tickets: &[Ticket<'_, Running>]) -> Vec
 /// One graph creates a socket, connects it, sends a request and receives the reply. The graph
 /// closes the socket after its last user. A refused connect cancels what follows.
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn graph_socket_connects_sends_and_receives() {
     use crate::op::{SocketDomain, SocketType};
     use std::io::{Read as _, Write as _};

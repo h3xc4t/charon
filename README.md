@@ -44,6 +44,10 @@ Missing backends are skipped without an error.
 | Redox | Event scheme (nonblocking pipes and connected stream sockets) | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 | Windows | I/O completion port | IoRing for registered files, alertable I/O (`WinApc`, opt-in), blocking pool, `CpuBound` (`rayon`), `Inline` |
 
+On Intel Macs, build with `MACOSX_DEPLOYMENT_TARGET=11.0` or later. Rust's
+default there is 10.12, whose sockets cannot send without `SIGPIPE`, so charon
+refuses to send on them. ARM64 Macs need nothing.
+
 Where `Config::with_backends` does not allow the system's own primary, or
 Linux refuses both of its own, `poll` takes its place. On illumos and Solaris
 `/dev/poll` comes first. Neither exists on Redox or Windows

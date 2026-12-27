@@ -60,6 +60,10 @@ fn tasks_can_be_spawned_with_them() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn a_connection_carries_bytes_both_ways() {
     let engine = start(8, 8);
     let handle = engine.handle();
@@ -81,6 +85,10 @@ fn a_connection_carries_bytes_both_ways() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn all_bytes_arrive_although_the_peer_is_slow() {
     const LEN: usize = 4 << 20;
     let engine = start(8, 8);
@@ -106,6 +114,10 @@ fn all_bytes_arrive_although_the_peer_is_slow() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn an_abandoned_wait_for_a_chunk_loses_nothing() {
     let engine = start(8, 8);
     let handle = engine.handle();
@@ -214,6 +226,10 @@ fn streams_end_with_the_engine() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn datagrams_keep_their_bounds_and_sender() {
     let engine = start(8, 8);
     let handle = engine.handle();
@@ -233,6 +249,10 @@ fn datagrams_keep_their_bounds_and_sender() {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn a_connected_socket_needs_no_address() {
     let engine = start(8, 8);
     let handle = engine.handle();
@@ -273,6 +293,10 @@ mod unix {
     use portable_atomic::{AtomicU32, Ordering};
 
     #[test]
+    #[cfg_attr(
+        all(target_os = "macos", not(darwin_msg_nosignal)),
+        ignore = "sockets send from deployment target 11 on"
+    )]
     fn a_pair_carries_bytes() {
         let engine = start(8, 8);
         let handle = engine.handle();
@@ -392,6 +416,10 @@ mod unix {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        all(target_os = "macos", not(darwin_msg_nosignal)),
+        ignore = "sockets send from deployment target 11 on"
+    )]
     fn unix_datagrams_keep_their_bounds() {
         use super::super::UnixDatagram;
 
@@ -408,6 +436,10 @@ mod unix {
     }
 
     #[test]
+    #[cfg_attr(
+        all(target_os = "macos", not(darwin_msg_nosignal)),
+        ignore = "sockets send from deployment target 11 on"
+    )]
     fn a_path_needs_the_opt_in() {
         use crate::quirks::Quirks;
 

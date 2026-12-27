@@ -240,6 +240,10 @@ fn an_offload_scope_keeps_a_remote_wakeup() {
 /// room for it, so the join has to drive the engine.
 #[cfg(any(target_os = "linux", kqueue, event_ports))]
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn an_offload_scope_drives_the_engine() {
     use std::{
         io::{Read as _, Write as _},

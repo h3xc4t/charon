@@ -173,6 +173,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - run: cargo test --locked --lib --features futures,tokio,async-io -- task
+      # Intel builds are for macOS 10.12 by default, where sockets do not send.
+      - if: endsWith(matrix.os, '-intel')
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo test --locked --features futures,tokio,async-io
       # The CryptoKit shim must compile against the oldest macOS it supports.
       - if: matrix.os == 'macos-15-intel'
         env:

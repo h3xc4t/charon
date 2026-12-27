@@ -46,6 +46,10 @@ async fn take_all<T: ByteSource>(source: &mut Buffered<T>) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(
+    all(target_os = "macos", not(darwin_msg_nosignal)),
+    ignore = "sockets send from deployment target 11 on"
+)]
 fn bytes_cross_in_order_and_end() {
     let engine = EngineThread::start(&PCB, &Config::default()).expect("engine");
     let handle = engine.handle();
