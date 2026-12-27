@@ -620,8 +620,9 @@ cargo test --lib --features quic -- --include-ignored a_guest_and_its_host_conne
 - [x] `actionlint` passed. CI starts only by dispatch, and `main` has no required
   status checks. A local test of the release guard accepted a successful run and
   refused a commit without one.
-- [ ] **CI-1** After hosted quota returns, link a successful run of every configured
-  image, dispatched on the PR branch.
+- [x] **CI-1** Every configured image passed at `e2347343` in
+  [run 52176330036](https://github.com/h3xc4t/charon/actions/runs/52176330036), with one
+  job counted from two runs ([details](https://github.com/h3xc4t/charon/pull/42#issuecomment-8132303042)).
 - [ ] **CI-2** Verify the release guard accepts a tag whose commit has a
   successful CI run dispatched on main and refuses a commit without one.
   Link the evidence and confirm every kernel above has completed native sign-off.
