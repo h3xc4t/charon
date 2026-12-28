@@ -9,10 +9,13 @@ reachable: `git -c url.https://github.com/.insteadOf=git@github.com: push`.
 
 | Rule | Effect |
 |---|---|
-| `Pull requests and conversation resolution on non-feature branches` | Every branch except `feature/*`, `main` included, changes only through a merged pull request with every review thread resolved. A `fix/*` branch therefore refuses direct pushes; use `feature/<slug>`. |
-| `Protect branch history on non-feature branches` | No force push and no deletion outside `feature/*`, and every commit reaching these branches must show as verified (`required_signatures`). |
+| `Pull requests and conversation resolution on non-feature branches` | Every branch except `feature/*` and `dependabot/**/*`, `main` included, changes only through a merged pull request with every review thread resolved. A `fix/*` branch therefore refuses direct pushes; use `feature/<slug>`. |
+| `Protect branch history on non-feature branches` | No force push and no deletion outside `feature/*` and `dependabot/**/*`, and every commit reaching these branches must show as verified (`required_signatures`). |
 | `Protect version tags` | `v*` tags are never moved or deleted. |
-| Merge settings | Merge commits only (no squash or rebase merges). GitHub deletes the head branch after a merge; nobody deletes branches by hand. Auto-merge is off. |
+| Merge settings | Merge commits only (no squash or rebase merges). GitHub deletes the head branch after a merge; nobody deletes branches by hand, except a merged `dependabot/` branch that is left over. Auto-merge is off. |
+
+The rulesets leave out `dependabot/**/*` because Dependabot force-pushes its
+branches to rebase them. Nobody else pushes there.
 
 Nobody bypasses the rulesets. Rewriting `main` (for example, to re-sign
 history) means disabling the two branch rulesets for that push, pushing
