@@ -150,6 +150,8 @@ def pack_zig() -> None:
     with tempfile.TemporaryDirectory() as scratch:
         copy_tracked(pathlib.Path(scratch), "bindings/zig")
         top = pathlib.Path(scratch) / "bindings/zig"
+        for name in LICENSES:
+            shutil.copy(ROOT / name, top)
         with tarfile.open(PACKAGES / f"charon-zig-{VERSION}.tar.gz", "w:gz") as archive:
             archive.add(top, f"charon-zig-{VERSION}")
 
