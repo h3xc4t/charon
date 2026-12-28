@@ -75,9 +75,24 @@ None of this is in the repository; set it in the web interfaces.
    ```
 
 4. `release.yml` creates the GitHub Release. Read it.
-5. Publish: the first version by hand (setup step 4), later ones with
-   Actions → Publish → Run workflow, tag `vX.Y.Z`, and approve the
-   `crates-io` deployment.
+5. Publish: the first version by hand (setup step 4), later ones with the
+   workflow. Start it from the tag, because the environments refuse
+   deployments from a branch, and approve the `crates-io` deployment:
+
+   ```sh
+   gh workflow run publish.yml --ref vX.Y.Z -f tag=vX.Y.Z
+   ```
+6. Upload the packages of the bindings to npm, PyPI, RubyGems and NuGet, and
+   approve the four deployments together. Name one registry instead of `all`
+   to upload to that one only:
+
+   ```sh
+   gh workflow run packages.yml --ref vX.Y.Z -f registry=all
+   ```
+
+   npm then holds the version back until you approve it with two factors,
+   under Staged Packages on npmjs.com or with `npm stage list charon-io` and
+   `npm stage approve <stage-id>`.
 
 ## Packages of the bindings
 

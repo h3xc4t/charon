@@ -1,6 +1,7 @@
 # Builds the packages of the bindings, and tries each on every system it has a library for. Run by
-# hand. With a registry named it then uploads the packages of that registry, which needs the
-# accounts and trusted publishers of docs/releasing.md. See bindings/package.py.
+# hand. With a registry named it then uploads the packages of that registry, or of every one with
+# `all`, which needs the accounts and trusted publishers of docs/releasing.md. See
+# bindings/package.py.
 name: Packages
 
 on:
@@ -11,7 +12,7 @@ on:
         required: true
         default: none
         type: choice
-        options: [none, npm, pypi, rubygems, nuget]
+        options: [none, all, npm, pypi, rubygems, nuget]
 
 permissions:
   contents: read
@@ -232,7 +233,7 @@ jobs:
 
   npm:
     needs: [try, try-musl]
-    if: inputs.registry == 'npm'
+    if: inputs.registry == 'npm' || inputs.registry == 'all'
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
@@ -244,11 +245,12 @@ jobs:
         with:
           name: packages
           path: packages
-      - run: npm publish ./packages/charon-io-*.tgz
+      # The trusted publisher may only stage. The version goes live once approved on npmjs.com.
+      - run: npm stage publish ./packages/charon-io-*.tgz
 
   pypi:
     needs: [try, try-musl, wheels]
-    if: inputs.registry == 'pypi'
+    if: inputs.registry == 'pypi' || inputs.registry == 'all'
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -265,7 +267,7 @@ jobs:
 
   rubygems:
     needs: [try, try-musl]
-    if: inputs.registry == 'rubygems'
+    if: inputs.registry == 'rubygems' || inputs.registry == 'all'
     runs-on: ubuntu-24.04
     environment: rubygems
     permissions:
@@ -278,7 +280,7 @@ jobs:
 
   nuget:
     needs: [try, try-musl]
-    if: inputs.registry == 'nuget'
+    if: inputs.registry == 'nuget' || inputs.registry == 'all'
     runs-on: ubuntu-24.04
     environment: nuget
     permissions:
