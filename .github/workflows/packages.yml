@@ -245,7 +245,8 @@ jobs:
         with:
           name: packages
           path: packages
-      - run: npm publish ./packages/charon-io-*.tgz
+      # The trusted publisher may only stage. The version goes live once approved on npmjs.com.
+      - run: npm stage publish ./packages/charon-io-*.tgz
 
   pypi:
     needs: [try, try-musl, wheels]

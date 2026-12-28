@@ -90,6 +90,10 @@ None of this is in the repository; set it in the web interfaces.
    gh workflow run packages.yml --ref vX.Y.Z -f registry=all
    ```
 
+   npm then holds the version back until you approve it with two factors,
+   under Staged Packages on npmjs.com or with `npm stage list charon-io` and
+   `npm stage approve <stage-id>`.
+
 ## Packages of the bindings
 
 [`bindings/package.py`](../bindings/package.py) builds each package and tries it in an empty
