@@ -335,8 +335,10 @@ fn stamp_frames(interface: &str, filter: libc::c_uint) {
         *to = libc::c_char::from_ne_bytes([from]);
     }
     request.ifr_ifru.ifru_data = (&raw mut config).cast();
+    // `SIOCSHWTSTAMP`, whose type in libc is not that of the argument on musl.
+    let code: libc::Ioctl = 0x89b0;
     // SAFETY: the request names a live `hwtstamp_config`, which the kernel reads and writes.
-    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSHWTSTAMP, &raw mut request) };
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), code, &raw mut request) };
     assert_eq!(result, 0, "{:?}", std::io::Error::last_os_error());
 }
 
