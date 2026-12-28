@@ -1,7 +1,7 @@
 # The native module of the Node binding. A package of its own, like ../c.
 [package]
 name = "charon-node"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Node binding of charon"
@@ -15,9 +15,9 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-charon = { package = "charon-io", version = "0.1.0", path = "../.." }
+charon = { package = "charon-io", version = "0.1.1", path = "../.." }
 # The engine host. The binding uses its Rust interface, not the C functions.
-charon-c = { version = "0.1.0", path = "../c" }
+charon-c = { version = "0.1.1", path = "../c" }
 # Keep unsafe code about JavaScript values out of this package.
 napi = { version = "3.17.0", default-features = false, features = ["napi9"] }
 napi-derive = "3.8.0"

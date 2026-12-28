@@ -1,6 +1,6 @@
 # Java binding
 
-A provisional binding of charon for Java 25 and later. It is not published, and it may change. It
+A provisional binding of charon for Java 25 and later. It may change. It
 calls the [C API](../c/README.md) through the FFM API and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 

@@ -4,7 +4,7 @@
 
 Gem::Specification.new do |spec|
   spec.name = 'charon-io'
-  spec.version = '0.1.0'
+  spec.version = '0.1.1'
   spec.summary = 'Completion-based system calls'
   spec.description = 'Files, sockets, processes and timers through io_uring, kqueue and a pool of threads.'
   spec.authors = ['h3xc4t']

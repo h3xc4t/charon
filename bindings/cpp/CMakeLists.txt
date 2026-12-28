@@ -1,7 +1,7 @@
 # The C++ interface as the target charon::charon. Set CHARON_LIBRARY to the C library that
 # `cargo build --release` makes in ../c, or that of a release in ../lib, on Windows to its import library.
 cmake_minimum_required(VERSION 3.25)
-project(charon-cpp VERSION 0.1.0 LANGUAGES CXX)
+project(charon-cpp VERSION 0.1.1 LANGUAGES CXX)
 
 find_library(CHARON_LIBRARY NAMES charon_c charon_c.dll
     PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../lib" "${CMAKE_CURRENT_SOURCE_DIR}/../c/target/release" NO_DEFAULT_PATH REQUIRED)

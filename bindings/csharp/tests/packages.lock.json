@@ -109,7 +109,7 @@
       "Charon.IO": {
         "type": "Project",
         "dependencies": {
-          "Charon.IO.Interop": "[0.1.0, )"
+          "Charon.IO.Interop": "[0.1.1, )"
         }
       },
       "Charon.IO.Interop": {
@@ -224,7 +224,7 @@
       "Charon.IO": {
         "type": "Project",
         "dependencies": {
-          "Charon.IO.Interop": "[0.1.0, )"
+          "Charon.IO.Interop": "[0.1.1, )"
         }
       },
       "Charon.IO.Interop": {

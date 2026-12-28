@@ -30,7 +30,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 NATIVES = HERE / "target/natives"
 PACKAGES = HERE / "target/packages"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SYSTEM = {"Windows": "win32", "SunOS": "illumos"}.get(platform.system(), platform.system().lower())
 MACHINE = {"aarch64": "arm64", "amd64": "x64", "i86pc": "x64", "x86_64": "x64"}.get(
     platform.machine().lower(), platform.machine().lower()
@@ -238,7 +238,7 @@ def try_go(scratch: pathlib.Path) -> None:
     program = scratch / "try"
     program.mkdir()
     _ = (program / "go.mod").write_text(
-        "module try\n\ngo 1.27\n\nrequire github.com/h3xc4t/charon/bindings/go v0.1.0\n"
+        "module try\n\ngo 1.27\n\nrequire github.com/h3xc4t/charon/bindings/go v0.1.1\n"
         "replace github.com/h3xc4t/charon/bindings/go => ../bindings/go\n"
     )
     _ = (program / "main.go").write_text("""package main

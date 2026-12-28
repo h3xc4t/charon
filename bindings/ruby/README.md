@@ -1,8 +1,8 @@
 # Ruby binding
 
-A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It is not published, and
-it may change. It covers files, paths, sockets, pipes, streams, processes, timers and
-cancellation, like the [C API](../c/README.md).
+A provisional binding of charon for Ruby 3.4 and later on Linux and macOS. It may change. It covers
+files, paths, sockets, pipes, streams, processes, timers and cancellation, like the
+[C API](../c/README.md).
 
 Start with the [quickstart](../../docs/quickstart/ruby.md).
 

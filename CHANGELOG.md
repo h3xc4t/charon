@@ -11,6 +11,8 @@ pushed (docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Added
 
 - The packages for C, C#, Java, Node and Python hold libraries for Windows, Linux with musl, and
@@ -22,6 +24,7 @@ pushed (docs/releasing.md).
 - The crate compiles for Linux with musl.
 - illumos: `UnlockFile` releases a whole-file lock. It failed with `EINVAL` before, and the lock
   stayed until the file was closed.
+- The Go module and the packages for Node, Python and Zig hold the licences.
 
 ## [0.1.0] - 2026-12-28
 
