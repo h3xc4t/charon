@@ -1,11 +1,11 @@
 # Node quickstart
 
-Needs Node 24 or later. The package will be published as `charon-io`. Until
-then, [build it](README.md#build-the-packages) (`node`) and install the file:
+Needs Node 24 or later. The package is
+[`charon-io`](https://www.npmjs.com/package/charon-io):
 
 ```sh
 npm init -y && npm pkg set type=module
-npm install --ignore-scripts "$CHARON"/bindings/target/packages/charon-io-*.tgz
+npm install charon-io
 ```
 
 Put this in `hello.js`:

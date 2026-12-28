@@ -1,6 +1,6 @@
 # Language APIs and bindings
 
-The bindings are provisional: their interface may change, and nothing is published. They
+The bindings are provisional: their interface may change. They
 become final once
 [native kernel verification](https://github.com/h3xc4t/charon/pull/42) is signed off and
 any other preceding roadmap work is complete. Then confirm the API

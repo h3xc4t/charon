@@ -1,12 +1,11 @@
 # Python quickstart
 
-Needs Python 3.12 or later. The package will be published as `charon-io` and
-is imported as `charon`. Until then, [build it](README.md#build-the-packages)
-(`python`) and install the wheel:
+Needs Python 3.12 or later. The package is
+[`charon-io`](https://pypi.org/project/charon-io/) and is imported as `charon`:
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
-pip install "$CHARON"/bindings/target/packages/charon_io-*.whl
+pip install charon-io
 ```
 
 Put this in `hello.py`:

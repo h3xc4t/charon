@@ -1,12 +1,11 @@
 # Ruby quickstart
 
-Needs Ruby 3.4 or later, on macOS or Linux. The gem will be published as
-`charon-io`, after the first release. Until then,
-[build it](README.md#build-the-packages) (`ruby`) and install the file. The
-installation compiles charon, which needs Rust 1.100 and libclang:
+Needs Ruby 3.4 or later, on macOS or Linux. The gem is
+[`charon-io`](https://rubygems.org/gems/charon-io) and is required as `charon`.
+Its installation compiles charon, which needs Rust 1.100 and libclang:
 
 ```sh
-gem install "$CHARON"/bindings/target/packages/charon-io-*.gem
+gem install charon-io
 ```
 
 Put this in `hello.rb`:

@@ -181,7 +181,7 @@ There are bindings for [C](bindings/c/README.md), [C++](bindings/cpp/README.md),
 [Node](bindings/node/README.md), [Python](bindings/python/README.md),
 [Ruby](bindings/ruby/README.md), [Swift](bindings/swift/README.md) and
 [Zig](bindings/zig/README.md). They are provisional. The
-[quickstarts](docs/quickstart/README.md) tell which are published. `quic` is
+[quickstarts](docs/quickstart/README.md) tell how to install each. `quic` is
 available from Rust only.
 [Language APIs and bindings](docs/roadmap/language-bindings.md) tells what each covers.
 

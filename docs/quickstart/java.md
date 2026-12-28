@@ -1,12 +1,11 @@
 # Java quickstart
 
-Needs Java 25 or later. The package will be published as
-`io.github.h3xc4t:charon`, after the first release. Until then,
-[build the package](README.md#build-the-packages) `java`, then unpack it in an
-empty directory:
+Needs Java 25 or later. The package is `io.github.h3xc4t:charon:0.1.1` on
+[Maven Central](https://central.sonatype.com/artifact/io.github.h3xc4t/charon),
+for Maven, Gradle and other build tools. This guide needs only its jar:
 
 ```sh
-unzip -q "$CHARON"/bindings/target/packages/charon-maven-*.zip
+curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon/0.1.1/charon-0.1.1.jar
 ```
 
 Put this in `Hello.java`:
@@ -51,8 +50,7 @@ void main() throws Exception {
 ```
 
 ```sh
-java --enable-native-access=ALL-UNNAMED \
-  -cp "$(echo io/github/h3xc4t/charon/*/charon-*[0-9].jar)" Hello.java
+java --enable-native-access=ALL-UNNAMED -cp charon-0.1.1.jar Hello.java
 ```
 
 Next: the [Java binding](../../bindings/java/README.md).

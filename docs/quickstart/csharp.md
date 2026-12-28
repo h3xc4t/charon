@@ -1,13 +1,11 @@
 # C# quickstart
 
-Needs .NET 10 or later. The package will be published as `Charon.IO`, after
-the first release. Until then, [build it](README.md#build-the-packages)
-(`csharp`) and add it from the directory:
+Needs .NET 10 or later. The package is
+[`Charon.IO`](https://www.nuget.org/packages/Charon.IO):
 
 ```sh
 dotnet new console --name hello && cd hello
-dotnet nuget add source "$CHARON/bindings/target/packages" --name charon
-dotnet add package Charon.IO --version 0.1.1
+dotnet add package Charon.IO
 ```
 
 Put this in `Program.cs`:
@@ -41,7 +39,5 @@ catch (OperationCanceledException)
 ```sh
 dotnet run
 ```
-
-`dotnet nuget remove source charon` removes the directory again.
 
 Next: the [C# binding](../../bindings/csharp/README.md).
