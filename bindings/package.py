@@ -46,6 +46,7 @@ GROUP = "io.github.h3xc4t"
 COROUTINES = "1.11.0"
 JSPECIFY = "1.0.1"
 RELEASE = f"https://github.com/h3xc4t/charon/releases/download/v{VERSION}/"
+MAVEN = "https://repo1.maven.org/maven2/io/github/h3xc4t/"
 # What `guide` takes from here instead, unless PUBLISHED is set.
 LOCAL = {
     RELEASE: f"{PACKAGES.as_uri()}/",
@@ -55,6 +56,18 @@ LOCAL = {
         ' -replace github.com/h3xc4t/charon/bindings/go="$CHARON/bindings/go"\n'
     ),
     f'url: "https://github.com/h3xc4t/charon", from: "{VERSION}"': f'name: "charon", path: "{ROOT}"',
+    "pip install charon-io\n": f'pip install "{PACKAGES}"/charon_io-*.whl\n',
+    "npm install charon-io\n": f'npm install --ignore-scripts "{PACKAGES}/charon-io-{VERSION}.tgz"\n',
+    "gem install charon-io\n": f'gem install "{PACKAGES}/charon-io-{VERSION}.gem"\n',
+    "dotnet add package Charon.IO\n": (
+        f'dotnet nuget add source "{PACKAGES}" --name charon\n'
+        f"dotnet add package Charon.IO --version {VERSION}\n"
+    ),
+} | {
+    f"curl -fsSO {MAVEN}{name}/{VERSION}/{name}-{VERSION}.jar\n": (
+        f'unzip -qj "{PACKAGES}/charon-maven-{VERSION}.zip" "*/{name}-{VERSION}.jar"\n'
+    )
+    for name in ("charon", "charon-kotlin")
 }
 
 
@@ -502,7 +515,7 @@ def guide(name: str, scratch: pathlib.Path) -> None:
     """Writes the files of the guide and runs its commands, in their order."""
     text = (ROOT / f"docs/quickstart/{name}.md").read_text()
     text = text.replace("SYSTEM=linux-x64 ", f"SYSTEM={HOST} ")
-    if "/releases/download/" in text and RELEASE not in text:
+    if set(re.findall(r"h3xc4t[/:]\S*?(\d+\.\d+\.\d+)", text)) - {VERSION}:
         sys.exit(f"The guide {name} names another version than {VERSION}")
     if "PUBLISHED" not in os.environ:
         for published, local in LOCAL.items():

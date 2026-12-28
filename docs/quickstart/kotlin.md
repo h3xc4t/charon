@@ -1,12 +1,14 @@
 # Kotlin quickstart
 
-Needs Kotlin 2.5 and Java 25 or later. The package will be published as
-`io.github.h3xc4t:charon-kotlin`, after the first release. Until then,
-[build the package](README.md#build-the-packages) `java`, which has both, then
-unpack it in an empty directory:
+Needs Kotlin 2.5 and Java 25 or later. The package is
+`io.github.h3xc4t:charon-kotlin:0.1.1` on
+[Maven Central](https://central.sonatype.com/artifact/io.github.h3xc4t/charon-kotlin).
+Build tools fetch the packages it needs. Without one, fetch the jars:
 
 ```sh
-unzip -q "$CHARON"/bindings/target/packages/charon-maven-*.zip
+curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon/0.1.1/charon-0.1.1.jar
+curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon-kotlin/0.1.1/charon-kotlin-0.1.1.jar
+curl -fsSO https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.11.0/kotlinx-coroutines-core-jvm-1.11.0.jar
 ```
 
 Put this in `Hello.kt`:
@@ -37,7 +39,7 @@ fun main() =
 ```
 
 ```sh
-JARS=$(echo io/github/h3xc4t/charon*/*/charon*[0-9].jar "$CHARON"/bindings/java/target/jars/kotlinx-coroutines-*.jar | tr ' ' ':')
+JARS=charon-0.1.1.jar:charon-kotlin-0.1.1.jar:kotlinx-coroutines-core-jvm-1.11.0.jar
 kotlinc Hello.kt -classpath "$JARS" -include-runtime -d hello.jar
 java --enable-native-access=ALL-UNNAMED -cp "$JARS:hello.jar" HelloKt
 ```

@@ -98,17 +98,7 @@ None of this is in the repository; set it in the web interfaces.
 
 [`bindings/package.py`](../bindings/package.py) builds each package and tries it in an empty
 directory. The workflow `packages.yml` does so on Linux (glibc and musl), macOS and Windows, each on
-x86-64 and ARM64, and uploads to the registry it is told, by default to none. The jobs that upload have not run yet.
-
-The first release has Rust, C, C++, Go, Swift and Zig. The others follow later and can be built
-from a checkout until then:
-
-| Binding | Why later |
-|---|---|
-| Python, Node | PyPI and npm need accounts of their own |
-| C# | 0.1.0 had no libraries for Windows, where many of its users are |
-| Java, Kotlin | Maven Central also needs a GPG signature on each file |
-| Ruby | The gem compiles charon on installation, which needs Rust and libclang |
+x86-64 and ARM64, and uploads to the registry it is told, by default to none.
 
 | Binding | Package | Registry | Sign-in |
 |---|---|---|---|
@@ -123,27 +113,28 @@ from a checkout until then:
 | Zig | `charon-zig-X.Y.Z.tar.gz` | None: `zig fetch` takes the URL of a release file | None |
 | C, C++ | `charon-c-X.Y.Z-SYSTEM.tar.gz` | None: a release file | None |
 
-`charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet. A name is free until its
-first upload, and nothing reserves it before.
+`charon` belongs to others on crates.io, PyPI, npm, RubyGems and NuGet.
 
 The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `python` and `ruby`,
 `package.json`, `pyproject.toml`, `charon-io.gemspec`, `Directory.Build.props`, `build.zig.zon` and
 `CMakeLists.txt`. Change all of them with that of `charon-io`, and update the lock files.
 
 - A Microsoft account can use GitHub as a way to sign in, once the two are linked.
-- PyPI and RubyGems take a pending trusted publisher, so their first upload can come from the
-  workflow. Name the repository, `packages.yml`, and the environment `pypi` or `rubygems`.
-- npm takes a trusted publisher only for a package that exists. Upload the first version by hand:
-  `npm login`, then `npm publish charon-io-X.Y.Z.tgz` with the file of the workflow. The publisher
-  must upload within two days of its creation, or it expires.
-- NuGet needs a trusted publishing policy, and the variable `NUGET_USER` in the repository.
+- PyPI, npm, RubyGems and NuGet trust this repository, the workflow `packages.yml` and the
+  environment of the registry's name (`pypi`, `npm`, `rubygems`, `nuget`). No token is stored.
+- npm drops a trusted publisher that uploads nothing within two days of its creation. Check it
+  before a release.
+- The policy on NuGet belongs to the account, whose name is the variable `NUGET_USER` in the
+  repository.
 - Maven Central gives `io.github.NAME` to who signs in with the GitHub account NAME. Each file needs
   a GPG signature, whose public key is on a key server. `SIGN=1 package.py pack java` signs the
   bundle, which the portal takes as an upload.
 - Attach the files of C and Zig by hand: `gh release upload vX.Y.Z charon-c-*.tar.gz
   charon-zig-*.tar.gz`, from the artifact `packages` of the workflow. Go and Zig programs get the C
-  library there. Then follow the quickstarts with the published files:
-  `PUBLISHED=1 package.py guide rust c cpp go swift zig`.
+  library there.
+- Then follow the quickstarts with the published packages: `PUBLISHED=1 package.py guide`, and once
+  more with `csharp`, which needs .NET. Java and Kotlin name the version in their guides, like C,
+  C++, Go, Swift and Zig.
 - SwiftPM takes the package from the repository, by the release tag. `Package.swift` is at the top,
   because SwiftPM reads no other, and programs get the C library like those in Go.
 - The C library for other systems comes from their own machines, because hosted runners have none.
