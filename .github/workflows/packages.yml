@@ -130,7 +130,8 @@ jobs:
       - &java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          # Temurin 27 is not there for Windows on ARM64 and macOS on Intel.
+          distribution: zulu
           java-version: 27
       - &dotnet
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

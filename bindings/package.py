@@ -31,8 +31,8 @@ ROOT = HERE.parent
 NATIVES = HERE / "target/natives"
 PACKAGES = HERE / "target/packages"
 VERSION = "0.1.0"
-SYSTEM = {"Darwin": "darwin", "Windows": "win32"}.get(platform.system(), platform.system().lower())
-MACHINE = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}.get(
+SYSTEM = {"Windows": "win32", "SunOS": "illumos"}.get(platform.system(), platform.system().lower())
+MACHINE = {"aarch64": "arm64", "amd64": "x64", "i86pc": "x64", "x86_64": "x64"}.get(
     platform.machine().lower(), platform.machine().lower()
 )
 if SYSTEM == "linux" and platform.libc_ver()[0] != "glibc":
@@ -490,7 +490,10 @@ def try_java(scratch: pathlib.Path) -> None:
         "    runBlocking { engine.sleep(java.time.Duration.ZERO).await() }\n}\n"
     )
     program = scratch / "try.jar"
-    run("kotlinc", scratch / "Try.kt", "-classpath", path, "-include-runtime", "-d", program)
+    # On Windows it is a batch file, whose arguments end at a semicolon.
+    arguments = scratch / "arguments"
+    _ = arguments.write_text(f'-classpath "{path}"'.replace("\\", "/"))
+    run("kotlinc", scratch / "Try.kt", f"@{arguments}", "-include-runtime", "-d", program)
     path = os.pathsep.join((path, str(program)))
     run("java", "--enable-native-access=ALL-UNNAMED", "-cp", path, "TryKt")
 
