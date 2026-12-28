@@ -35,7 +35,11 @@ SYSTEM = {"Darwin": "darwin", "Windows": "win32"}.get(platform.system(), platfor
 MACHINE = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}.get(
     platform.machine().lower(), platform.machine().lower()
 )
+if SYSTEM == "linux" and platform.libc_ver()[0] != "glibc":
+    SYSTEM = "linux-musl"
 HOST = f"{SYSTEM}-{MACHINE}"
+# The systems with packages for the languages. Others get only the C library.
+LANGUAGES = SYSTEM in {"darwin", "linux", "linux-musl", "win32"}
 RIDS = {"darwin": "osx", "win32": "win"}
 LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 GROUP = "io.github.h3xc4t"
@@ -83,11 +87,30 @@ def systems() -> list[pathlib.Path]:
     return found
 
 
+def flags() -> dict[str, str]:
+    """What the libraries need to run on every version of this system."""
+    if SYSTEM == "darwin":
+        # Rust targets 10.12 on Intel, where sockets cannot send without SIGPIPE.
+        return {"MACOSX_DEPLOYMENT_TARGET": "11.0"}
+    if SYSTEM == "win32":
+        # Not every system has the Visual C++ runtime.
+        flag, target = "+crt-static", "pc-windows-msvc"
+    elif SYSTEM == "linux-musl":
+        # Rust makes no shared libraries otherwise.
+        flag, target = "-crt-static", "unknown-linux-musl"
+    else:
+        return {}
+    machine = {"arm64": "aarch64", "x64": "x86_64"}[MACHINE]
+    name = f"CARGO_TARGET_{machine}_{target}_RUSTFLAGS".upper().replace("-", "_")
+    return {name: f"-Ctarget-feature={flag}"}
+
+
 def natives() -> None:
     into = fresh(NATIVES / HOST)
-    run("cargo", "build", "--release", "--locked", cwd=HERE / "c")
+    run("cargo", "build", "--release", "--locked", cwd=HERE / "c", **flags())
     built = HERE / "c/target/release"
-    names = (library(built).name, "libcharon_c.a", "charon_c.lib", "charon_c.dll.lib")
+    # Not `charon_c.lib`: a program would have to use the same C runtime.
+    names = (library(built).name, "libcharon_c.a", "charon_c.dll.lib")
     for name in names:
         if (built / name).exists():
             shutil.copy(built / name, into)
@@ -96,7 +119,9 @@ def natives() -> None:
         name = into / "libcharon_c.dylib"
         run("install_name_tool", "-id", f"@rpath/{name.name}", name)
         run("codesign", "--force", "--sign", "-", name)
-    run("node", "build.ts", cwd=HERE / "node")
+    if not LANGUAGES:
+        return
+    run("node", "build.ts", cwd=HERE / "node", **flags())
     shutil.copy(HERE / f"node/native/{HOST}.node", into / "charon.node")
 
 
@@ -107,6 +132,11 @@ def copy_tracked(into: pathlib.Path, *paths: str) -> None:
         if (ROOT / name).exists():
             (into / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / name, into / name)
+
+
+def with_library() -> str:
+    """Windows finds a library by PATH."""
+    return os.pathsep.join((str(NATIVES / HOST), os.environ["PATH"]))
 
 
 def pack_c() -> None:
@@ -141,8 +171,11 @@ def try_c(scratch: pathlib.Path) -> None:
         "#include <charon/charon.hpp>\nint main() { return charon::Engine::start() ? 0 : 1; }\n"
     )
     run("cmake", "-S", ".", "-B", "build", cwd=scratch)
-    run("cmake", "--build", "build", cwd=scratch)
-    run(scratch / "build/try")
+    run("cmake", "--build", "build", "--config", "Release", cwd=scratch)
+    if SYSTEM == "win32":
+        run(scratch / "build/Release/try.exe", PATH=with_library())
+    else:
+        run(scratch / "build/try")
 
 
 def pack_zig() -> None:
@@ -192,7 +225,8 @@ pub fn main(init: std.process.Init) !void {
     value = wrong.split("use this value: ")[1].split()[0]
     _ = manifest.write_text(manifest.read_text().replace("0x0", value))
     run("zig", "fetch", "--save=charon", PACKAGES / f"charon-zig-{VERSION}.tar.gz", cwd=scratch)
-    run("zig", "build", "run", f"-Dlibrary-path={NATIVES / HOST}", cwd=scratch)
+    run("zig", "build", "run", f"-Dlibrary-path={NATIVES / HOST}", cwd=scratch,
+        PATH=with_library())  # fmt: skip
 
 
 def pack_go() -> None:
@@ -318,7 +352,7 @@ def try_ruby(scratch: pathlib.Path) -> None:
 def pack_csharp() -> None:
     runtimes = fresh(HERE / "target/nuget") / "runtimes"
     for system in systems():
-        name, machine = system.name.split("-")
+        name, machine = system.name.rsplit("-", 1)
         into = runtimes / f"{RIDS.get(name, name)}-{machine}" / "native"
         into.mkdir(parents=True)
         shutil.copy(library(system), into)
