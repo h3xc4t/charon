@@ -155,8 +155,14 @@ Task memory(const charon::Loop &loop, const std::string path) {
     CHECK(failure(co_await loop.run([=](auto &e, auto tag) {
               return e.read_memory(Granule{mapped, 0}, 6, tag);
           })) == CHARON_ERROR_INVALID_INPUT);
+#ifdef __OpenBSD__
+    // It writes no file from an untouched page of the same file (docs/quirks.md, Q7).
+    const Granule source = one;
+#else
+    const Granule source{mapped, 0};
+#endif
     CHECK(moved(co_await loop.run([=](auto &e, auto tag) {
-        return e.write_from_memory(file, length, Granule{mapped, 0}, 6, tag);
+        return e.write_from_memory(file, length, source, 6, tag);
     })));
     CHECK(completed(co_await loop.run([=](auto &e, auto tag) { return e.unmap(all, tag); })));
     CHECK(holds(co_await loop.read(file, length, 9)));
