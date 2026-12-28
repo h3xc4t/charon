@@ -11,6 +11,18 @@ pushed (docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- The packages for C, C#, Java, Node and Python hold libraries for Windows, Linux with musl, and
+  macOS on Intel. The C library also comes for FreeBSD, OpenBSD, NetBSD, DragonFly BSD, illumos and,
+  as a static library, Redox.
+
+### Fixed
+
+- The crate compiles for Linux with musl.
+- illumos: `UnlockFile` releases a whole-file lock. It failed with `EINVAL` before, and the lock
+  stayed until the file was closed.
+
 ## [0.1.0] - 2026-12-28
 
 The first release. The crate is `charon-io`, imported as `charon`.

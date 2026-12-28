@@ -15,8 +15,9 @@ use charon_c::host::{
 const LIMIT: Option<Duration> = Some(Duration::from_secs(20));
 
 fn host() -> Host {
-    // Windows reads and writes a pipe only with this quirk.
-    let quirks = if cfg!(windows) { Quirks::POOL_MAY_WAIT } else { Quirks::empty() };
+    // These read and write a blocking pipe only with this quirk.
+    let pool = cfg!(any(windows, target_os = "illumos", target_os = "solaris"));
+    let quirks = if pool { Quirks::POOL_MAY_WAIT } else { Quirks::empty() };
     Host::start(&Config::default().with_capacity(8).with_quirks(quirks)).expect("an engine")
 }
 

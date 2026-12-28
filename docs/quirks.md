@@ -1977,7 +1977,8 @@ file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 On macOS, FreeBSD, DragonFly BSD, NetBSD and OpenBSD, both `MemMap` and
 `MemUnmap` require the flag. OpenBSD has no unified buffer cache: `read(2)`
 on the file sees bytes written through the mapping only after `MemUnmap`
-(probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
+(probed on an OpenBSD 8.0 snapshot). A write to that file from a mapped page
+that nothing touched yet fails with `EFAULT` there. The pool checks that the target is a regular file open for
 reading and writing before mapping it into a `KernelOnly` reservation.
 It restores anonymous, inaccessible pages on unmap. Fixed replacement can
 remove the old mapping before returning an error. A fixed replacement that fails

@@ -46,8 +46,7 @@ export CHARON=$PWD
 
 The packages are then in `$CHARON/bindings/target/packages`, and the libraries
 in `$CHARON/bindings/target/natives`. The guides use the variable `CHARON`.
-There are no packages for Windows yet: the [READMEs of the
-bindings](../../README.md#language-bindings) tell how to build there.
+On Windows run the commands in Git Bash. The gem for Ruby does not support it.
 
 ## Next steps
 

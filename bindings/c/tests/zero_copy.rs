@@ -55,6 +55,8 @@ fn a_stream_gets_the_bytes() {
         let client = TcpStream::connect(listener.local_addr().expect("its address")).expect("it");
         let (mut server, _) = listener.accept().expect("the client");
         server.set_read_timeout(LIMIT).expect("a limit");
+        // NetBSD and OpenBSD take no blocking socket (docs/quirks.md, socket identity).
+        client.set_nonblocking(true).expect("a mode");
         let socket = attach(host, client.into());
         let data: Vec<u8> = (0..60_000_u32).map(|at| at.to_le_bytes()[0]).collect();
         let send = SocketOperation::SendZeroCopy(socket, copy(&data).expect("memory"));
@@ -73,6 +75,7 @@ fn a_datagram_arrives_whole_with_and_without_an_address() {
         to.set_read_timeout(LIMIT).expect("a limit");
         let address: SocketAddr = to.local_addr().expect("its address");
         from.connect(address).expect("a peer");
+        from.set_nonblocking(true).expect("a mode");
         let socket = attach(host, from.into());
         for (data, address) in [(&b"hello"[..], None), (b"", None), (b"again", Some(address))] {
             // The BSDs and macOS refuse an address on a connected socket.

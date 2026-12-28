@@ -68,6 +68,8 @@ fn kind(refused: Result<impl core::fmt::Debug, HostError>) -> ErrorKind {
 fn connect(address: SocketAddr) -> TcpStream {
     let peer = TcpStream::connect(address).expect("a connection");
     peer.set_read_timeout(LIMIT).expect("a limit");
+    // Small writes would wait for a delayed acknowledgement, on DragonFly for 100 ms.
+    peer.set_nodelay(true).expect("no delay");
     peer
 }
 

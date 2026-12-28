@@ -2,7 +2,7 @@
     clippy::expect_used,
     reason = "test helpers, outside a #[test] function: failing is panicking"
 )]
-#[cfg(target_env = "gnu")]
+#[cfg(any(target_env = "gnu", target_os = "freebsd"))]
 use super::RealtimeSignal;
 use super::{AnySignal, SignalSet, number, sigset};
 
