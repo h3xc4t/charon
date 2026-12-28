@@ -325,7 +325,7 @@ def try_python(scratch: pathlib.Path) -> None:
     code = "import charon\nwith charon.Engine() as engine: assert engine.supports('Read')"
     for package in PACKAGES.glob("charon_io-*"):
         run("uv", "run", "--no-project", "--isolated", "--python", "python3",
-            "--with", package, "python3", "-c", code, cwd=scratch)  # fmt: skip
+            "--with", package, "python", "-c", code, cwd=scratch)  # fmt: skip
 
 
 def pack_ruby() -> None:
