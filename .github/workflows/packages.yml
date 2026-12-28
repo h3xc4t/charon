@@ -71,8 +71,8 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
         libc: ["2_28"]
         include:
-          - { runner: ubuntu-24.04, libc: musllinux_1_2 }
-          - { runner: ubuntu-24.04-arm, libc: musllinux_1_2 }
+          - { runner: ubuntu-24.04, libc: musllinux_1_2, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, libc: musllinux_1_2, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -87,6 +87,7 @@ jobs:
         with:
           maturin-version: v1.17.0
           manylinux: ${{ matrix.libc }}
+          target: ${{ matrix.target }}
           working-directory: bindings/python
           args: --release --out dist -i python3.12 python3.13 python3.14 python3.15
         env:

@@ -664,7 +664,8 @@ public final class Native {
 
     /** Whether this process runs on the C library musl, whose loader is then mapped into it. */
     private static boolean musl() {
-        try (Stream<String> maps = Files.lines(Path.of("/proc/self/maps"), StandardCharsets.ISO_8859_1)) {
+        try (Stream<String> maps =
+                Files.lines(Path.of("/proc/self/maps"), StandardCharsets.ISO_8859_1)) {
             return maps.anyMatch(line -> line.contains("/ld-musl-"));
         } catch (IOException | UncheckedIOException error) {
             return false;
