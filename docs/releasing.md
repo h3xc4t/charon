@@ -82,8 +82,8 @@ None of this is in the repository; set it in the web interfaces.
 ## Packages of the bindings
 
 [`bindings/package.py`](../bindings/package.py) builds each package and tries it in an empty
-directory. The workflow `packages.yml` does so on Linux (x86-64 and ARM64) and macOS (ARM64), and
-uploads to the registry it is told, by default to none. The jobs that upload have not run yet.
+directory. The workflow `packages.yml` does so on Linux (glibc and musl), macOS and Windows, each on
+x86-64 and ARM64, and uploads to the registry it is told, by default to none. The jobs that upload have not run yet.
 
 The first release has Rust, C, C++, Go, Swift and Zig. The others follow later and can be built
 from a checkout until then:
@@ -91,7 +91,7 @@ from a checkout until then:
 | Binding | Why later |
 |---|---|
 | Python, Node | PyPI and npm need accounts of their own |
-| C# | Many of its users are on Windows, which has no package yet |
+| C# | 0.1.0 had no libraries for Windows, where many of its users are |
 | Java, Kotlin | Maven Central also needs a GPG signature on each file |
 | Ruby | The gem compiles charon on installation, which needs Rust and libclang |
 
@@ -131,8 +131,21 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
   `PUBLISHED=1 package.py guide rust c cpp go swift zig`.
 - SwiftPM takes the package from the repository, by the release tag. `Package.swift` is at the top,
   because SwiftPM reads no other, and programs get the C library like those in Go.
-- There are no packages for Windows, FreeBSD or systems with musl. The Ruby gem and the sources of
-  the Python package build on systems that have no library in the package.
+- The C library for other systems comes from their own machines, because hosted runners have none.
+  Run `package.py natives` there, or `cargo build --release --locked` in `bindings/c` where Python
+  is missing, copy the libraries to `bindings/target/natives/SYSTEM` and run `package.py pack c`:
+
+  | System | Architectures | Notes |
+  | --- | --- | --- |
+  | FreeBSD 15.2 | x86-64, ARM64 | |
+  | OpenBSD 8.0 snapshot | x86-64, ARM64 | Its libraries change with each release, so build again there |
+  | NetBSD 11.1, illumos (OmniOS r151060) | x86-64 | |
+  | DragonFly BSD 6.4 | x86-64 | The packaged Rust 1.98 needs `RUSTC_BOOTSTRAP=1`, `--ignore-rust-version` and `#![feature(box_vec_non_null)]`, which Rust 1.100 made stable |
+  | Redox | x86-64 | Only `libcharon_c.a`, cross-compiled. Files, timers and computations work. The engine cannot register stream sockets, and refuses locks and child processes with a directory or pipes |
+
+- Packages for the languages exist for Linux, macOS and Windows. The Ruby gem and the sources of the
+  Python package build on systems that have no library in the package. The gem does not support
+  Windows.
 
 ## Wiki
 

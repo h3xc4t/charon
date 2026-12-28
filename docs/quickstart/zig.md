@@ -7,7 +7,7 @@ program links to the C library of the
 ```sh
 zig init --minimal
 zig fetch --save=charon https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-zig-0.1.0.tar.gz
-SYSTEM=linux-x64   # or linux-arm64, darwin-arm64
+SYSTEM=linux-x64   # or another of the release, such as linux-musl-arm64 or darwin-arm64
 mkdir native
 curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.0/charon-c-0.1.0-$SYSTEM.tar.gz |
   tar xz -C native --strip-components 1

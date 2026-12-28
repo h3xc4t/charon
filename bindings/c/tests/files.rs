@@ -324,6 +324,13 @@ fn direct_files_need_only_aligned_offsets_and_lengths() {
     let path =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("direct-{}", std::process::id()));
     let host = Host::start(&config()).expect("a host");
+    if cfg!(any(target_os = "openbsd", target_os = "illumos", target_os = "redox")) {
+        let (access, disposition) = (FileAccess::ReadWrite, Disposition::OpenOrCreate);
+        let setup = OpenSetup { cache: CacheMode::Direct, ..OpenSetup::default() };
+        let open = FileOperation::Open { at: at(&path), access, disposition, setup };
+        assert_eq!(failure(&run(&host, open)), ErrorKind::Unsupported);
+        return;
+    }
     let file = opened(&host, &path, CacheMode::Direct);
     let [offset, len, most] = host.alignment(file).expect("a file");
     assert!(offset > 0 && len > 0, "{offset} {len}");

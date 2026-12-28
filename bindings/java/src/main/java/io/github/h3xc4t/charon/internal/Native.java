@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Stream;
 
 /**
  * An engine of the library.
@@ -650,13 +651,25 @@ public final class Native {
         String name =
                 system.startsWith("mac")
                         ? "darwin"
-                        : system.startsWith("windows") ? "win32" : system.replace(" ", "");
+                        : system.startsWith("windows")
+                                ? "win32"
+                                : musl() ? "linux-musl" : system.replace(" ", "");
         String machine = System.getProperty("os.arch");
         return switch (machine) {
             case "aarch64" -> name + "-arm64";
             case "amd64", "x86_64" -> name + "-x64";
             default -> name + "-" + machine;
         };
+    }
+
+    /** Whether this process runs on the C library musl, whose loader is then mapped into it. */
+    private static boolean musl() {
+        try (Stream<String> maps =
+                Files.lines(Path.of("/proc/self/maps"), StandardCharsets.ISO_8859_1)) {
+            return maps.anyMatch(line -> line.contains("/ld-musl-"));
+        } catch (IOException | UncheckedIOException error) {
+            return false;
+        }
     }
 
     private static MethodHandle handle(String name, FunctionDescriptor type) {

@@ -204,6 +204,7 @@ fn a_wait_outlasts_unwanted_signals() {
 }
 
 /// `SI_QUEUE`: sent with `sigqueue(3)`.
+#[cfg(target_env = "gnu")]
 const SI_QUEUE: i32 = -1;
 
 /// Real-time signals queue: each one sent ends its own wait, in

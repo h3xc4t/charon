@@ -15,9 +15,9 @@ use charon::path::KernelPath;
 use charon::process::ProcessControlBlock;
 use charon::state::Completed;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 type Resource = libc::__rlimit_resource_t;
-#[cfg(kqueue)]
+#[cfg(any(kqueue, target_env = "musl"))]
 type Resource = libc::c_int;
 pub(super) static PCB: ProcessControlBlock = ProcessControlBlock::new();
 

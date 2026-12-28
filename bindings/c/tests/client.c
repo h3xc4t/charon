@@ -1381,7 +1381,13 @@ static void memory(const charon_engine *const engine, const char *const base) {
     CHECK(
         charon_read_memory(engine, mapped, 0, 6, TAG, &operation).kind ==
         CHARON_ERROR_INVALID_INPUT);
-    ok(charon_write_from_memory(engine, file, GRANULE, mapped, 0, 6, TAG, &operation));
+#ifdef __OpenBSD__
+    /* It writes no file from an untouched page of the same file (docs/quirks.md, Q7). */
+    const uint64_t source = memory;
+#else
+    const uint64_t source = mapped;
+#endif
+    ok(charon_write_from_memory(engine, file, GRANULE, source, 0, 6, TAG, &operation));
     CHECK(moved(engine, operation) == 6);
     ok(charon_unmap(engine, mapped, 0, 1, TAG, &operation));
     (void)moved(engine, operation);

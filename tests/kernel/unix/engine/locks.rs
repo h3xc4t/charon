@@ -92,7 +92,7 @@ fn waiting_pool_locks_a_registered_file_after_the_holder_releases_it() {
             })
             .expect("wait for lock");
         // Release before assertions so teardown cannot deadlock on a test failure.
-        flock(&first, FlockOperation::NonBlockingUnlock).expect("release lock");
+        flock(&first, FlockOperation::Unlock).expect("release lock");
         assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         assert_eq!(

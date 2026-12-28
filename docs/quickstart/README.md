@@ -46,7 +46,7 @@ export CHARON=$PWD
 
 The packages are then in `$CHARON/bindings/target/packages`, and the libraries
 in `$CHARON/bindings/target/natives`. The guides use the variable `CHARON`.
-There are no packages for Windows yet: the [READMEs of the
+The commands are for Unix shells. For Windows, the [READMEs of the
 bindings](../../README.md#language-bindings) tell how to build there.
 
 ## Next steps

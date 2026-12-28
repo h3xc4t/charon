@@ -27,9 +27,10 @@ env:
 jobs:
   natives:
     strategy:
+      fail-fast: false
       matrix:
         # The older Ubuntu has the older C library, which newer systems accept.
-        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15]
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -44,26 +45,64 @@ jobs:
           name: natives-${{ matrix.runner }}
           path: bindings/target/natives
 
-  wheels:
+  # Actions do not run in Alpine on ARM64, so the steps run in a container of their own.
+  natives-musl:
     strategy:
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          docker run --rm -v "$PWD:/charon" -w /charon alpine:3.25 sh -euc '
+            apk add -q build-base git nodejs python3 rustup
+            rustup-init -y -q --profile minimal --default-toolchain stable
+            PATH="$HOME/.cargo/bin:$PATH" python3 bindings/package.py natives'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: natives-musl-${{ matrix.runner }}
+          path: bindings/target/natives
+
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+        libc: ["2_28"]
+        include:
+          - { runner: ubuntu-24.04, libc: musllinux_1_2, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, libc: musllinux_1_2, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - if: runner.os == 'macOS'
+      - if: runner.os != 'Linux'
+        shell: bash
         run: |
           uv python install 3.15 3.14 3.13 3.12
           uv python dir --bin >> "$GITHUB_PATH"
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v1.17.0
-          manylinux: "2_28"
+          manylinux: ${{ matrix.libc }}
+          target: ${{ matrix.target }}
           working-directory: bindings/python
           args: --release --out dist -i python3.12 python3.13 python3.14 python3.15
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Try each wheel in Alpine
+        if: matrix.libc == 'musllinux_1_2'
+        run: |
+          for minor in 12 13 14 15; do
+            docker run --rm -v "$PWD/bindings/python/dist:/dist" "python:3.$minor-alpine" sh -euc "
+              pip install -q --root-user-action ignore /dist/*-cp3$minor-cp3$minor-*.whl
+              python -c 'import charon; charon.Engine().close()'"
+          done
       - name: Try each wheel
+        if: matrix.libc != 'musllinux_1_2'
+        shell: bash
         working-directory: ${{ runner.temp }}
         run: |
           for minor in 12 13 14 15; do
@@ -73,11 +112,11 @@ jobs:
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheels-${{ matrix.runner }}
+          name: wheels-${{ matrix.runner }}-${{ matrix.libc }}
           path: bindings/python/dist/*.whl
 
   pack:
-    needs: natives
+    needs: [natives, natives-musl]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -91,7 +130,8 @@ jobs:
       - &java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          # Temurin 27 is not there for Windows on ARM64 and macOS on Intel.
+          distribution: zulu
           java-version: 27
       - &dotnet
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -131,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -139,7 +179,10 @@ jobs:
       - *node
       - *java
       - *dotnet
-      - *ruby
+      - if: runner.os != 'Windows'
+        uses: ruby/setup-ruby@c04864c8440636611d91260c6d4f607989d5d39e # v1.351.0
+        with:
+          ruby-version: "4.0"
       - *uv
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -157,12 +200,38 @@ jobs:
         with:
           name: packages
           path: bindings/target/packages
-      - run: python3 bindings/package.py try c csharp go java node python ruby zig
+      # cgo needs another compiler on Windows, and the gem is not for it.
+      - run: python3 bindings/package.py try c csharp java node python zig ${{ runner.os != 'Windows' && 'go ruby' || '' }}
         env:
-          CXX: ${{ runner.os == 'Linux' && 'g++-14' || 'clang++' }}
+          CXX: ${{ runner.os == 'Linux' && 'g++-14' || runner.os == 'macOS' && 'clang++' || 'cl' }}
+
+  try-musl:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: natives-*
+          path: bindings/target/natives
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: bindings/target/packages
+      - run: |
+          docker run --rm -v "$PWD:/charon" -w /charon alpine:3.25 sh -euc '
+            apk add -q build-base cmake dotnet10-sdk git go nodejs npm openjdk25-jdk python3 zig
+            git config --global --add safe.directory /charon
+            python3 bindings/package.py try c csharp go java node zig'
 
   npm:
-    needs: try
+    needs: [try, try-musl]
     if: inputs.registry == 'npm'
     runs-on: ubuntu-24.04
     environment: npm
@@ -178,7 +247,7 @@ jobs:
       - run: npm publish ./packages/charon-io-*.tgz
 
   pypi:
-    needs: [try, wheels]
+    needs: [try, try-musl, wheels]
     if: inputs.registry == 'pypi'
     runs-on: ubuntu-24.04
     environment: pypi
@@ -195,7 +264,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   rubygems:
-    needs: try
+    needs: [try, try-musl]
     if: inputs.registry == 'rubygems'
     runs-on: ubuntu-24.04
     environment: rubygems
@@ -208,7 +277,7 @@ jobs:
       - run: gem push packages/charon-io-*.gem
 
   nuget:
-    needs: try
+    needs: [try, try-musl]
     if: inputs.registry == 'nuget'
     runs-on: ubuntu-24.04
     environment: nuget

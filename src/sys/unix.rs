@@ -4491,7 +4491,8 @@ pub(crate) fn lock_file(
                 Some(LockMode::Exclusive) if wait => F::LockExclusive,
                 Some(LockMode::Shared) => F::NonBlockingLockShared,
                 Some(LockMode::Exclusive) => F::NonBlockingLockExclusive,
-                None => F::NonBlockingUnlock,
+                // Never waits. illumos refuses `LOCK_UN | LOCK_NB` with `EINVAL`.
+                None => F::Unlock,
             };
             rustix::fs::flock(fd, operation)?;
             Ok(0)

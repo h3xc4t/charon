@@ -2,11 +2,21 @@
     clippy::expect_used,
     reason = "test helpers, outside a #[test] function: failing is panicking"
 )]
-use super::{AnySignal, RealtimeSignal, SignalSet, number, sigset};
+#[cfg(any(target_env = "gnu", target_os = "freebsd"))]
+use super::RealtimeSignal;
+use super::{AnySignal, SignalSet, number, sigset};
 
 /// The calling thread, to send signals to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Thread(libc::pthread_t);
+
+// SAFETY: musl makes `pthread_t` a pointer. It only names the thread here, and nothing reads
+// through it.
+#[cfg(target_env = "musl")]
+unsafe impl Send for Thread {}
+// SAFETY: as for `Send`.
+#[cfg(target_env = "musl")]
+unsafe impl Sync for Thread {}
 
 impl Thread {
     pub(crate) fn current() -> Self {

@@ -193,7 +193,7 @@ impl TxControl {
         // SAFETY: cmsghdr contains only integer fields, including ABI padding.
         let mut header: libc::cmsghdr = unsafe { core::mem::zeroed() };
         header.cmsg_len = core::cfg_select! {
-            target_os = "linux" => crate::num::usize_from(TX_CMSG_LEN),
+            all(target_os = "linux", not(target_env = "musl")) => crate::num::usize_from(TX_CMSG_LEN),
             _ => TX_CMSG_LEN,
         };
         header.cmsg_level = abi::CMSG_LEVEL;
