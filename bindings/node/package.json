@@ -30,7 +30,8 @@
   },
   "files": [
     "dist",
-    "native"
+    "native",
+    "LICENSE-*"
   ],
   "scripts": {
     "native": "node build.ts",
