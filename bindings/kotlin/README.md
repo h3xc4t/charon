@@ -1,8 +1,7 @@
 # Kotlin binding
 
-A provisional binding of charon for Kotlin 2.5 on Java 25 and later. It is not published, and it
-may change. It is two functions over the [Java binding](../java/README.md), whose classes Kotlin uses
-as they are:
+A provisional binding of charon for Kotlin 2.5 on Java 25 and later. It may change. It is two
+functions over the [Java binding](../java/README.md), whose classes Kotlin uses as they are:
 
 Start with the [quickstart](../../docs/quickstart/kotlin.md).
 

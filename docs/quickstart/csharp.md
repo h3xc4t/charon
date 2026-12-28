@@ -7,7 +7,7 @@ the first release. Until then, [build it](README.md#build-the-packages)
 ```sh
 dotnet new console --name hello && cd hello
 dotnet nuget add source "$CHARON/bindings/target/packages" --name charon
-dotnet add package Charon.IO --version 0.1.0
+dotnet add package Charon.IO --version 0.1.1
 ```
 
 Put this in `Program.cs`:

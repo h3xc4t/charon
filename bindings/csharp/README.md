@@ -1,6 +1,6 @@
 # C# binding
 
-A provisional binding of charon for .NET 10 and later. It is not published, and it may change. It
+A provisional binding of charon for .NET 10 and later. It may change. It
 calls the [C API](../c/README.md) and covers files, paths, sockets, pipes, streams,
 processes, timers and cancellation.
 
