@@ -31,6 +31,7 @@ ROOT = HERE.parent
 NATIVES = HERE / "target/natives"
 PACKAGES = HERE / "target/packages"
 VERSION = "0.1.2"
+GEM_VERSION = "0.1.3"  # may be ahead, see docs/releasing.md
 SYSTEM = {"Windows": "win32", "SunOS": "illumos"}.get(platform.system(), platform.system().lower())
 MACHINE = {"aarch64": "arm64", "amd64": "x64", "i86pc": "x64", "x86_64": "x64"}.get(
     platform.machine().lower(), platform.machine().lower()
@@ -58,7 +59,7 @@ LOCAL = {
     f'url: "https://github.com/h3xc4t/charon", from: "{VERSION}"': f'name: "charon", path: "{ROOT}"',
     "pip install charon-io\n": f'pip install "{PACKAGES}"/charon_io-*.whl\n',
     "npm install charon-io\n": f'npm install --ignore-scripts "{PACKAGES}/charon-io-{VERSION}.tgz"\n',
-    "gem install charon-io\n": f'gem install "{PACKAGES}/charon-io-{VERSION}.gem"\n',
+    "gem install charon-io\n": f'gem install "{PACKAGES}/charon-io-{GEM_VERSION}.gem"\n',
     "dotnet add package Charon.IO\n": (
         f'dotnet nuget add source "{PACKAGES}" --name charon\n'
         f"dotnet add package Charon.IO --version {VERSION}\n"
@@ -352,12 +353,12 @@ def pack_ruby() -> None:
                          "Cargo.toml", "Cargo.lock")))  # fmt: skip
         shutil.copy(HERE / "ruby/charon-io.gemspec", top)
         run("gem", "build", "charon-io.gemspec",
-            "--output", PACKAGES / f"charon-io-{VERSION}.gem", cwd=top)  # fmt: skip
+            "--output", PACKAGES / f"charon-io-{GEM_VERSION}.gem", cwd=top)  # fmt: skip
 
 
 def try_ruby(scratch: pathlib.Path) -> None:
     run("gem", "install", "--no-document", "--install-dir", scratch,
-        PACKAGES / f"charon-io-{VERSION}.gem")  # fmt: skip
+        PACKAGES / f"charon-io-{GEM_VERSION}.gem")  # fmt: skip
     code = "require 'charon'; Charon::Engine.open { |engine| engine.sleep(0).value }"
     run("ruby", "-e", code, cwd=scratch, GEM_HOME=str(scratch), GEM_PATH=str(scratch))
 

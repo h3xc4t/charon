@@ -119,6 +119,18 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
 `package.json`, `pyproject.toml`, `charon-io.gemspec`, `Directory.Build.props`, `build.zig.zon` and
 `CMakeLists.txt`. Change all of them with that of `charon-io`, and update the lock files.
 
+A fix that concerns only the Ruby gem can go out alone:
+
+1. Raise `GEM_VERSION` in `package.py` and the versions in `charon-io.gemspec` and `Cargo.toml` of
+   `ruby`, update its lock file, and add a changelog section `## [Ruby gem X.Y.Z] - YYYY-MM-DD`.
+2. After the merge, push the signed tag `bindings/ruby/vX.Y.Z`. It starts no workflow. The
+   environment `rubygems` must allow deployments from tags `bindings/ruby/v*`.
+3. Run `gh workflow run packages.yml --ref bindings/ruby/vX.Y.Z -f registry=rubygems` and approve
+   the deployment.
+
+RubyGems takes each version once, so the next version of `charon-io` must be higher than that of the
+gem. It sets `GEM_VERSION` to the same version again.
+
 - A Microsoft account can use GitHub as a way to sign in, once the two are linked.
 - PyPI, npm, RubyGems and NuGet trust this repository, the workflow `packages.yml` and the
   environment of the registry's name (`pypi`, `npm`, `rubygems`, `nuget`). No token is stored.

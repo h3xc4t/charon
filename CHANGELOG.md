@@ -11,6 +11,14 @@ pushed (docs/releasing.md).
 
 ## [Unreleased]
 
+## [Ruby gem 0.1.3] - 2026-12-29
+
+Only the gem has this version. It holds the sources of charon 0.1.2.
+
+### Fixed
+
+- `gem install charon-io` works on Ruby 4.1.
+
 ## [0.1.2] - 2026-12-29
 
 ### Changed
