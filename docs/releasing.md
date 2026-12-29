@@ -82,9 +82,9 @@ None of this is in the repository; set it in the web interfaces.
    ```sh
    gh workflow run publish.yml --ref vX.Y.Z -f tag=vX.Y.Z
    ```
-6. Upload the packages of the bindings to npm, PyPI, RubyGems and NuGet, and
-   approve the four deployments together. Name one registry instead of `all`
-   to upload to that one only:
+6. Upload the packages of the bindings to npm, PyPI, RubyGems, NuGet and the
+   GitHub Release, and approve the four deployments together. Name one
+   registry instead of `all` to upload to that one only:
 
    ```sh
    gh workflow run packages.yml --ref vX.Y.Z -f registry=all
@@ -129,9 +129,9 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
 - Maven Central gives `io.github.NAME` to who signs in with the GitHub account NAME. Each file needs
   a GPG signature, whose public key is on a key server. `SIGN=1 package.py pack java` signs the
   bundle, which the portal takes as an upload.
-- Attach the files of C and Zig by hand: `gh release upload vX.Y.Z charon-c-*.tar.gz
-  charon-zig-*.tar.gz`, from the artifact `packages` of the workflow. Go and Zig programs get the C
-  library there.
+- `packages.yml` attaches the files of C and Zig to the GitHub Release, with `all` or `github`. Go
+  and Zig programs get the C library there. It fails if the release has the files already, because a
+  rebuilt file has another checksum, which `zig fetch` would refuse.
 - Then follow the quickstarts with the published packages: `PUBLISHED=1 package.py guide`, and once
   more with `csharp`, which needs .NET. Java and Kotlin name the version in their guides, like C,
   C++, Go, Swift and Zig.
@@ -139,7 +139,8 @@ The version stands in `VERSION` of `package.py`, `Cargo.toml` of `c`, `node`, `p
   because SwiftPM reads no other, and programs get the C library like those in Go.
 - The C library for other systems comes from their own machines, because hosted runners have none.
   Run `package.py natives` there, or `cargo build --release --locked` in `bindings/c` where Python
-  is missing, copy the libraries to `bindings/target/natives/SYSTEM` and run `package.py pack c`:
+  is missing, copy the libraries to `bindings/target/natives/SYSTEM`, run `package.py pack c` and attach the
+  files with `gh release upload vX.Y.Z charon-c-X.Y.Z-SYSTEM.tar.gz`:
 
   | System | Architectures | Notes |
   | --- | --- | --- |
