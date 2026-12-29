@@ -10,7 +10,7 @@ import PackageDescription
 let package = Package(
     name: "hello",
     platforms: [.macOS(.v15)],
-    dependencies: [.package(url: "https://github.com/h3xc4t/charon", from: "0.1.1")],
+    dependencies: [.package(url: "https://github.com/h3xc4t/charon", from: "0.1.2")],
     targets: [
         .executableTarget(
             name: "hello", dependencies: [.product(name: "Charon", package: "charon")])
@@ -47,7 +47,7 @@ The program links to the C library of the
 ```sh
 SYSTEM=linux-x64   # or another of the release, such as linux-musl-arm64 or darwin-arm64
 mkdir native
-curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.1/charon-c-0.1.1-$SYSTEM.tar.gz |
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.2/charon-c-0.1.2-$SYSTEM.tar.gz |
   tar xz -C native --strip-components 1
 LIB=$PWD/native/lib
 swift run -Xlinker "-L$LIB" -Xlinker -rpath -Xlinker "$LIB"

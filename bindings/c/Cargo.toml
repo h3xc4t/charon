@@ -2,7 +2,7 @@
 # published crate stay as they are.
 [package]
 name = "charon-c"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 description = "C API of charon"
@@ -20,7 +20,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 rayon = ["charon/rayon"]
 
 [dependencies]
-charon = { package = "charon-io", version = "0.1.1", path = "../..", features = ["checksum", "compression", "crypto"] }
+charon = { package = "charon-io", version = "0.1.2", path = "../..", features = ["checksum", "compression", "crypto"] }
 # Wipes the copies of keys and plain text. The feature `crypto` of charon brings it anyway.
 zeroize = { version = "1.9.2", default-features = false }
 

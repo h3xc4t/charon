@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "charon-c"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "charon-io",
  "windows-sys 0.101.0",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "charon-io"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adler2",
  "aes-gcm",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "charon-ruby"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "charon-c",
  "charon-io",

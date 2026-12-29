@@ -1,13 +1,13 @@
 # Kotlin quickstart
 
 Needs Kotlin 2.5 and Java 25 or later. The package is
-`io.github.h3xc4t:charon-kotlin:0.1.1` on
+`io.github.h3xc4t:charon-kotlin:0.1.2` on
 [Maven Central](https://central.sonatype.com/artifact/io.github.h3xc4t/charon-kotlin).
 Build tools fetch the packages it needs. Without one, fetch the jars:
 
 ```sh
-curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon/0.1.1/charon-0.1.1.jar
-curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon-kotlin/0.1.1/charon-kotlin-0.1.1.jar
+curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon/0.1.2/charon-0.1.2.jar
+curl -fsSO https://repo1.maven.org/maven2/io/github/h3xc4t/charon-kotlin/0.1.2/charon-kotlin-0.1.2.jar
 curl -fsSO https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.11.0/kotlinx-coroutines-core-jvm-1.11.0.jar
 ```
 
@@ -39,7 +39,7 @@ fun main() =
 ```
 
 ```sh
-JARS=charon-0.1.1.jar:charon-kotlin-0.1.1.jar:kotlinx-coroutines-core-jvm-1.11.0.jar
+JARS=charon-0.1.2.jar:charon-kotlin-0.1.2.jar:kotlinx-coroutines-core-jvm-1.11.0.jar
 kotlinc Hello.kt -classpath "$JARS" -include-runtime -d hello.jar
 java --enable-native-access=ALL-UNNAMED -cp "$JARS:hello.jar" HelloKt
 ```

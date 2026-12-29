@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "charon-c"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "charon-io",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "charon-io"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adler2",
  "aes-gcm",

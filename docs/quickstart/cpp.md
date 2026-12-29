@@ -7,7 +7,7 @@ your system from the [release](https://github.com/h3xc4t/charon/releases):
 ```sh
 SYSTEM=linux-x64   # or another of the release, such as linux-musl-arm64 or darwin-arm64
 mkdir charon
-curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.1/charon-c-0.1.1-$SYSTEM.tar.gz |
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.2/charon-c-0.1.2-$SYSTEM.tar.gz |
   tar xz -C charon --strip-components 1
 ```
 
