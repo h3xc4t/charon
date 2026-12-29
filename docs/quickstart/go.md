@@ -6,10 +6,10 @@ an empty directory:
 
 ```sh
 go mod init hello
-go get github.com/h3xc4t/charon/bindings/go@v0.1.1
+go get github.com/h3xc4t/charon/bindings/go@v0.1.2
 SYSTEM=linux-x64   # or another of the release, such as linux-musl-arm64 or darwin-arm64
 mkdir native
-curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.1/charon-c-0.1.1-$SYSTEM.tar.gz |
+curl -fsSL https://github.com/h3xc4t/charon/releases/download/v0.1.2/charon-c-0.1.2-$SYSTEM.tar.gz |
   tar xz -C native --strip-components 1
 ```
 

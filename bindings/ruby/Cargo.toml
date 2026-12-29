@@ -1,7 +1,7 @@
 # The native module of the Ruby binding. A package of its own, like ../c.
 [package]
 name = "charon-ruby"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 description = "Ruby binding of charon"
@@ -15,9 +15,9 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-charon = { package = "charon-io", version = "0.1.1", path = "../.." }
+charon = { package = "charon-io", version = "0.1.2", path = "../.." }
 # The engine host. The binding uses its Rust interface, not the C functions.
-charon-c = { version = "0.1.1", path = "../c" }
+charon-c = { version = "0.1.2", path = "../c" }
 # Keeps unsafe code about Ruby objects out of this package. `bytes` copies a string safely.
 magnus = { version = "0.9.4", features = ["bytes"] }
 

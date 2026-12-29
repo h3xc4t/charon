@@ -1,6 +1,6 @@
 {
   "name": "charon-io",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Completion-based system calls. Provisional.",
   "license": "MIT OR Apache-2.0",
   "repository": {

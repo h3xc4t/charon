@@ -11,6 +11,13 @@ pushed (docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-29
+
+### Changed
+
+- Nothing in the library or the bindings. This version is the first that the release workflows upload
+  to every registry but Maven Central.
+
 ## [0.1.1] - 2026-12-28
 
 ### Added

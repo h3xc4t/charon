@@ -1,6 +1,6 @@
 .{
     .name = .charon,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0xa60f7b429e43668,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "src" },

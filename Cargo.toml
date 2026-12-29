@@ -2,7 +2,7 @@
 # `charon` on crates.io belongs to an unrelated crate; the library keeps the
 # name `charon` through `[lib]`.
 name = "charon-io"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 # Language and library features up to 1.100 are permitted, and preferred
 # where they give better ergonomics, type safety or shorter syntax
