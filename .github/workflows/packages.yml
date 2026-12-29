@@ -205,6 +205,13 @@ jobs:
       - run: python3 bindings/package.py try c csharp java node python zig ${{ runner.os != 'Windows' && 'go ruby' || '' }}
         env:
           CXX: ${{ runner.os == 'Linux' && 'g++-14' || runner.os == 'macOS' && 'clang++' || 'cl' }}
+      # The gem compiles against the installed Ruby, so it is tried with the newest one too.
+      - if: runner.os != 'Windows'
+        uses: ruby/setup-ruby@c04864c8440636611d91260c6d4f607989d5d39e # v1.351.0
+        with:
+          ruby-version: "4.1"
+      - if: runner.os != 'Windows'
+        run: python3 bindings/package.py try ruby
 
   try-musl:
     needs: pack

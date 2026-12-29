@@ -362,6 +362,7 @@ dependencies = [
  "charon-c",
  "charon-io",
  "magnus",
+ "rb-sys",
 ]
 
 [[package]]
