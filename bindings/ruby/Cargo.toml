@@ -20,6 +20,8 @@ charon = { package = "charon-io", version = "0.1.2", path = "../.." }
 charon-c = { version = "0.1.2", path = "../c" }
 # Keeps unsafe code about Ruby objects out of this package. `bytes` copies a string safely.
 magnus = { version = "0.9.4", features = ["bytes"] }
+# Only for its feature: the C accessors of Ruby are compiled when rb-sys does not know the Ruby version yet.
+rb-sys = { version = "0.9.130", default-features = false, features = ["stable-api-compiled-fallback"] }
 
 # The tables of the repository root.
 [lints.rust]
